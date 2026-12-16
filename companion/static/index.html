@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black" />
+  <title>Pocket Mac HUD · 盲操急停与语音面板</title>
+  <style>
+    :root {
+      --bg: #000000;
+      --card: #0b0b0d;
+      --border: #222228;
+      --red: #d92626;
+      --red-active: #ff3b3b;
+      --amber: #d97706;
+      --green: #16a34a;
+      --blue: #2563eb;
+      --text: #e5e7eb;
+      --muted: #71717a;
+    }
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100%;
+      background: var(--bg); color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
+      overflow: hidden;
+    }
+    .layout {
+      display: flex; flex-direction: column;
+      height: 100dvh; padding: env(safe-area-inset-top, 10px) 12px env(safe-area-inset-bottom, 12px);
+      gap: 10px;
+    }
+    .statusbar {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 6px 10px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; font-size: 13px;
+    }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; font-weight: 700;
+      padding: 3px 10px; border-radius: 999px; font-size: 12px; letter-spacing: 0.5px;
+    }
+    .badge.idle { background: #18181b; color: #a1a1aa; }
+    .badge.running { background: rgba(22, 163, 74, 0.22); color: #4ade80; border: 1px solid #16a34a; }
+    .badge.frozen { background: rgba(217, 119, 6, 0.25); color: #fbbf24; border: 1px solid #f59e0b; }
+
+    /* Giant Top Kill-Switch Zone (52% height for zero-look pocket press) */
+    .kill-zone {
+      flex: 1.25; display: flex; gap: 10px; min-height: 0;
+    }
+    .btn-giant {
+      flex: 1; border: 2px solid rgba(255, 68, 68, 0.45);
+      border-radius: 22px; background: radial-gradient(circle at center, rgba(217,38,38,0.28), #090303 80%);
+      color: #fca5a5; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 8px;
+      font-size: 28px; font-weight: 800; cursor: pointer;
+      transition: transform 0.06s ease, background 0.1s ease;
+    }
+    .btn-giant:active {
+      transform: scale(0.98);
+      background: var(--red-active); color: #ffffff;
+    }
+    .btn-giant .sub {
+      font-size: 13px; font-weight: 500; color: #a1a1aa; text-align: center; padding: 0 14px;
+    }
+    .frozen-actions {
+      flex: 1; display: none; gap: 10px;
+    }
+    .btn-resume {
+      flex: 1.3; border-radius: 22px; border: 2px solid #16a34a;
+      background: rgba(22, 163, 74, 0.22); color: #86efac;
+      font-size: 24px; font-weight: 800; cursor: pointer;
+    }
+    .btn-abort {
+      flex: 1; border-radius: 22px; border: 2px solid #7f1d1d;
+      background: rgba(127, 29, 29, 0.28); color: #fca5a5;
+      font-size: 20px; font-weight: 700; cursor: pointer;
+    }
+
+    /* Voice & Dictation Zone */
+    .voice-zone {
+      flex: 0.95; display: flex; flex-direction: column; gap: 8px; min-height: 0;
+    }
+    .btn-ptt {
+      flex: 1; border-radius: 18px; border: 1px solid #1d4ed8;
+      background: rgba(37, 99, 235, 0.16); color: #93c5fd;
+      font-size: 20px; font-weight: 700; display: flex; flex-direction: column;
+      align-items: center; justify-content: center; gap: 4px; cursor: pointer;
+      touch-action: none;
+    }
+    .btn-ptt.recording {
+      background: rgba(37, 99, 235, 0.5); color: #ffffff; border-color: #60a5fa;
+    }
+    .btn-ptt .hint { font-size: 12px; font-weight: 400; color: #71717a; }
+
+    .input-row {
+      display: flex; gap: 8px;
+    }
+    .input-row input {
+      flex: 1; background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px 14px; color: var(--text);
+      font-size: 16px; outline: none; user-select: text;
+    }
+    .input-row input:focus { border-color: #3b82f6; }
+    .input-row button {
+      background: #1d4ed8; color: #fff; border: none; border-radius: 12px;
+      padding: 0 18px; font-size: 15px; font-weight: 700; cursor: pointer;
+    }
+    .log-line {
+      font-size: 11px; color: var(--muted); white-space: nowrap;
+      overflow: hidden; text-overflow: ellipsis; padding: 0 4px;
+    }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <div class="statusbar">
+      <div>🕶️ Pocket HUD</div>
+      <div id="stateBadge" class="badge idle">IDLE · 待命</div>
+    </div>
+
+    <div class="kill-zone">
+      <button id="freezeBtn" class="btn-giant" type="button">
+        <span>🛑 紧 急 急 停</span>
+        <span class="sub">0.01s 冻结 AI 进程 (SIGSTOP + Esc)<br/>支持盲按屏幕 / 蓝牙指环 / Esc 键</span>
+      </button>
+      <div id="frozenBox" class="frozen-actions">
+        <button id="resumeBtn" class="btn-resume" type="button">▶️ 恢复运行<br/><span style="font-size:12px;font-weight:400">SIGCONT 解冻</span></button>
+        <button id="abortBtn" class="btn-abort" type="button">✖ 彻底终止<br/><span style="font-size:12px;font-weight:400">取消当前任务</span></button>
+      </div>
+    </div>
+
+    <div class="voice-zone">
+      <button id="pttBtn" class="btn-ptt" type="button">
+        <span id="pttLabel">🎙️ 按住说话（松开即刻执行）</span>
+        <span id="pttHint" class="hint">直传 16kHz WAV 给家里 Mac 的 Skydive</span>
+      </button>
+
+      <form id="cmdForm" class="input-row">
+        <input id="cmdInput" type="text" placeholder="点此用手机键盘语音输入 / 打字派活..." autocomplete="off" />
+        <button type="submit">执行</button>
+      </form>
+      <div id="logLine" class="log-line">准备就绪 · 纯黑省电防误触面板</div>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const qs = new URLSearchParams(location.search);
+      const token = qs.get('token') || localStorage.getItem('pocket_hud_token') || '';
+      if (qs.get('token')) localStorage.setItem('pocket_hud_token', token);
+
+      const headers = () => token ? { 'Authorization': 'Bearer ' + token } : {};
+      const stateBadge = document.getElementById('stateBadge');
+      const freezeBtn = document.getElementById('freezeBtn');
+      const frozenBox = document.getElementById('frozenBox');
+      const resumeBtn = document.getElementById('resumeBtn');
+      const abortBtn = document.getElementById('abortBtn');
+      const pttBtn = document.getElementById('pttBtn');
+      const pttLabel = document.getElementById('pttLabel');
+      const pttHint = document.getElementById('pttHint');
+      const cmdForm = document.getElementById('cmdForm');
+      const cmdInput = document.getElementById('cmdInput');
+      const logLine = document.getElementById('logLine');
+
+      let currentState = 'idle';
+      let audioCtx = null;
+
+      function ensureAudio() {
+        if (!audioCtx) {
+          const Ctx = window.AudioContext || window.webkitAudioContext;
+          if (Ctx) audioCtx = new Ctx();
+        }
+        if (audioCtx && audioCtx.state === 'suspended') audioCtx.resume();
+        return audioCtx;
+      }
+
+      // Crisp AirPods confirmation tones so pocket blind-press has instant auditory feedback
+      function playTone(kind) {
+        try {
+          const ctx = ensureAudio();
+          if (!ctx) return;
+          const now = ctx.currentTime;
+          const osc = ctx.createOscillator();
+          const gain = ctx.createGain();
+          osc.connect(gain); gain.connect(ctx.destination);
+          if (kind === 'freeze') {
+            osc.type = 'sawtooth';
+            osc.frequency.setValueAtTime(320, now);
+            osc.frequency.setValueAtTime(220, now + 0.09);
+            gain.gain.setValueAtTime(0.18, now);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+            osc.start(now); osc.stop(now + 0.22);
+          } else if (kind === 'resume') {
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(440, now);
+            osc.frequency.setValueAtTime(660, now + 0.08);
+            gain.gain.setValueAtTime(0.14, now);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+            osc.start(now); osc.stop(now + 0.18);
+          } else {
+            osc.type = 'sine';
+            osc.frequency.setValueAtTime(580, now);
+            gain.gain.setValueAtTime(0.1, now);
+            gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+            osc.start(now); osc.stop(now + 0.1);
+          }
+        } catch (_) {}
+      }
+
+      function vibrate(pattern) {
+        if (navigator.vibrate) navigator.vibrate(pattern);
+      }
+
+      function renderState(st, extraMsg) {
+        currentState = st;
+        stateBadge.className = 'badge ' + st;
+        if (st === 'frozen') {
+          stateBadge.textContent = 'FROZEN · 已冻结';
+          freezeBtn.style.display = 'none';
+          frozenBox.style.display = 'flex';
+        } else if (st === 'running') {
+          stateBadge.textContent = 'RUNNING · 执行中';
+          freezeBtn.style.display = 'flex';
+          frozenBox.style.display = 'none';
+        } else {
+          stateBadge.textContent = 'IDLE · 待命';
+          freezeBtn.style.display = 'flex';
+          frozenBox.style.display = 'none';
+        }
+        if (extraMsg) logLine.textContent = extraMsg;
+      }
+
+      async function apiPost(path, body, contentType = 'application/json') {
+        const res = await fetch(path, {
+          method: 'POST',
+          headers: { ...headers(), 'Content-Type': contentType },
+          body: contentType === 'application/json' ? JSON.stringify(body || {}) : body
+        });
+        const data = await res.json();
+        if (!res.ok || !data.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        return data;
+      }
+
+      async function triggerFreeze() {
+        vibrate([120, 50, 120]);
+        playTone('freeze');
+        try {
+          const d = await apiPost('/api/freeze');
+          renderState('frozen', `🛑 已硬急停 (${d.latency_ms}ms, 冻结进程: ${(d.frozen_pids || []).join(',') || 'Esc'})`);
+        } catch (e) {
+          logLine.textContent = '急停请求异常: ' + e.message;
+        }
+      }
+
+      freezeBtn.addEventListener('click', triggerFreeze);
+
+      resumeBtn.addEventListener('click', async () => {
+        vibrate(50); playTone('resume');
+        try {
+          const d = await apiPost('/api/resume');
+          renderState(d.state, '▶️ 已恢复进程继续执行');
+        } catch (e) { logLine.textContent = '恢复失败: ' + e.message; }
+      });
+
+      abortBtn.addEventListener('click', async () => {
+        vibrate([80, 40, 80]); playTone('freeze');
+        try {
+          await apiPost('/api/abort');
+          renderState('idle', '✖ 已彻底终止当前任务');
+        } catch (e) { logLine.textContent = '终止失败: ' + e.message; }
+      });
+
+      // Physical keys & ¥20 Bluetooth ring triggers (Escape, PageDown, MediaPrevious)
+      window.addEventListener('keydown', (e) => {
+        if (document.activeElement === cmdInput && e.key !== 'Escape') return;
+        if (['Escape', 'PageDown', 'MediaTrackPrevious', 'AudioVolumeDown'].includes(e.key)) {
+          e.preventDefault();
+          triggerFreeze();
+        }
+      });
+
+      // Text / OS Voice Dictation form
+      cmdForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const text = cmdInput.value.trim();
+        if (!text) return;
+        vibrate(35); playTone('send');
+        cmdInput.value = '';
+        cmdInput.blur();
+        try {
+          const d = await apiPost('/api/command', { text });
+          renderState(d.state, '🚀 已派发: ' + text);
+        } catch (err) {
+          logLine.textContent = '发送失败: ' + err.message;
+        }
+      });
+
+      // Check SecureContext for raw WebAudio 16kHz WAV capture
+      const canRawMic = !!(window.isSecureContext && navigator.mediaDevices && navigator.mediaDevices.getUserMedia);
+      if (!canRawMic) {
+        pttLabel.textContent = '⌨️ 点此用手机系统语音输入';
+        pttHint.textContent = '当前为 HTTP 连接，点击唤醒手机键盘麦克风（零配置超准）';
+        pttBtn.addEventListener('click', () => cmdInput.focus());
+      } else {
+        let mediaStream = null, processor = null, source = null, chunks = [], recording = false;
+
+        function encodeWav16k(floatSamples, inputRate) {
+          const targetRate = 16000;
+          const ratio = inputRate / targetRate;
+          const outLen = Math.floor(floatSamples.length / ratio);
+          const buffer = new ArrayBuffer(44 + outLen * 2);
+          const view = new DataView(buffer);
+          const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+          writeStr(0, 'RIFF');
+          view.setUint32(4, 36 + outLen * 2, true);
+          writeStr(8, 'WAVE');
+          writeStr(12, 'fmt ');
+          view.setUint32(16, 16, true);
+          view.setUint16(20, 1, true);
+          view.setUint16(22, 1, true);
+          view.setUint32(24, targetRate, true);
+          view.setUint32(28, targetRate * 2, true);
+          view.setUint16(32, 2, true);
+          view.setUint16(34, 16, true);
+          writeStr(36, 'data');
+          view.setUint32(40, outLen * 2, true);
+          for (let i = 0; i < outLen; i++) {
+            const s = Math.max(-1, Math.min(1, floatSamples[Math.floor(i * ratio)] || 0));
+            view.setInt16(44 + i * 2, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+          }
+          return buffer;
+        }
+
+        async function startRec(ev) {
+          ev.preventDefault();
+          if (recording) return;
+          try {
+            const ctx = ensureAudio();
+            mediaStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            source = ctx.createMediaStreamSource(mediaStream);
+            processor = ctx.createScriptProcessor(4096, 1, 1);
+            chunks = [];
+            processor.onaudioprocess = (e) => {
+              if (recording) chunks.push(new Float32Array(e.inputBuffer.getChannelData(0)));
+            };
+            source.connect(processor);
+            processor.connect(ctx.destination);
+            recording = true;
+            vibrate(40);
+            pttBtn.classList.add('recording');
+            pttLabel.textContent = '🔴 正在聆听... 松开立即发送';
+          } catch (err) {
+            logLine.textContent = '麦克风权限未开启，请使用下方输入框语音听写: ' + err.message;
+          }
+        }
+
+        async function stopRec(ev) {
+          ev.preventDefault();
+          if (!recording) return;
+          recording = false;
+          pttBtn.classList.remove('recording');
+          pttLabel.textContent = '🎙️ 按住说话（松开即刻执行）';
+          const ctx = ensureAudio();
+          if (processor) { processor.disconnect(); processor = null; }
+          if (source) { source.disconnect(); source = null; }
+          if (mediaStream) { mediaStream.getTracks().forEach(t => t.stop()); mediaStream = null; }
+
+          const total = chunks.reduce((acc, c) => acc + c.length, 0);
+          if (total < (ctx.sampleRate * 0.25)) {
+            logLine.textContent = '说话时间太短，已取消';
+            return;
+          }
+          const merged = new Float32Array(total);
+          let offset = 0;
+          for (const c of chunks) { merged.set(c, offset); offset += c.length; }
+          const wavBuf = encodeWav16k(merged, ctx.sampleRate);
+          vibrate(35); playTone('send');
+          logLine.textContent = '正在上传语音指令...';
+          try {
+            const d = await apiPost('/api/voice-wav', wavBuf, 'audio/wav');
+            renderState(d.state, `🚀 已上传语音 (${d.wav_meta.duration_sec}s)`);
+          } catch (err) {
+            logLine.textContent = '语音上传失败: ' + err.message;
+          }
+        }
+
+        pttBtn.addEventListener('pointerdown', startRec);
+        pttBtn.addEventListener('pointerup', stopRec);
+        pttBtn.addEventListener('pointercancel', stopRec);
+      }
+
+      // Keep screen awake on Android / iOS 16.4+ so blind pocket press never sleeps
+      if ('wakeLock' in navigator) {
+        const reqWake = () => navigator.wakeLock.request('screen').catch(() => {});
+        reqWake();
+        document.addEventListener('visibilitychange', () => {
+          if (document.visibilityState === 'visible') reqWake();
+        });
+      }
+
+      // Poll status every 1.2s
+      setInterval(async () => {
+        try {
+          const res = await fetch('/api/status', { headers: headers() });
+          if (!res.ok) return;
+          const d = await res.json();
+          const tail = (d.logs && d.logs.length) ? d.logs[d.logs.length - 1] : '';
+          renderState(d.state, tail || undefined);
+        } catch (_) {}
+      }, 1200);
+    })();
+  </script>
+</body>
+</html>

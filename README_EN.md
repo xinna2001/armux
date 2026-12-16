@@ -2,48 +2,58 @@
 
 **English** | [简体中文](./README.md)
 
-> **Leave your Mac at home running 24/7. Walk out with 80g AR glasses — see your local Mac desktop floating in mid-air anywhere on 5G, command it by voice with Skydive, and keep a millisecond hardware kill-switch in your pocket.**
+> **Leave your Mac at home running 24/7. Walk out with 80g AR glasses — see your local Mac desktop floating in mid-air anywhere on 5G, command it by voice with Skydive, and keep a 0.01s kernel-level `SIGSTOP` kill-switch in your pocket.**
+
+This repository keeps **both** production-ready approaches side-by-side:
+
+- **Option A (Turnkey Commercial)**: `Tailscale` + **`Jump Desktop`** (all-in-one video, virtual mic redirection, and blacked-out pocket trackpad).
+- **Option B (100% Free & Open-Source · New in v0.2.0)**: `Tailscale` + **`Moonlight + Sunshine`** + our zero-dependency **`Pocket HUD Companion` (`companion/server.py`)** — delivers direct 16kHz WAV / voice-dictation dispatch to `OpenSkydive` plus a pure-black OLED pocket controller with **kernel-level `SIGSTOP` / `SIGCONT` process freeze**.
 
 ---
 
-## 1. Architecture & Why Each Piece Exists
+## 1. Hardware & Smartphone USB-C DP Compatibility
 
-```text
-[AirPods Pro] ──Bluetooth──> [Phone / 5G Pocket Host] ──USB-C(DP)──> [XREAL 1 Pro+ Glasses]
-                                      │  ▲
-           (Live Mic + Kill-Switch)   │  │ (1080p 60fps Desktop Stream)
-                                      ▼  │
-                         [ Jump Desktop + Tailscale P2P ]
-                                      │  ▲
-                                      ▼  │
-        [ 24/7 Home Mac: Ethernet + Dummy Plug + Skydive Voice Agent ]
+1. **AR Glasses**: **XREAL 1 Pro+** (IPD **57–66mm → Size M**, **66–75mm → Size L**).
+2. **Pocket Host (Important!)**:
+   - **Direct Phone Connection**: Requires **USB-C DisplayPort Alt Mode** (iPhone 15/16/17 series except 16e; flagship Samsung/Huawei/vivo/OPPO/Honor).
+   - **Phones WITHOUT USB-C DP (e.g., Redmi K80 Ultra / Redmi K-series)**: Because Redmi K-series phones use USB 2.0 ports without video pins, plugging glasses directly into the phone will result in a black screen. **Best Budget Fix**: Pair a **Wi-Fi XREAL Beam Pro (~¥799 / $110)** with your Redmi phone's huge battery acting as a **5G Wi-Fi Hotspot**! You save $100+ over the 5G cellular model, keep your main phone completely wire-free, and get Beam Pro's dual USB-C ports + 6.5" touch kill-switch screen.
+3. **Earbuds**: **AirPods Pro** for street/wind noise isolation.
+4. **HDMI / USB-C Dummy Plug ($3)**: Recommended for multi-day unattended clamshell operation at home.
+
+---
+
+## 2. Quick Start
+
+### Step 1: Home Mac Base Setup
+```bash
+git clone https://github.com/xinna2001/pocket-mac-hud.git
+cd pocket-mac-hud
+bash scripts/setup-mac.sh
 ```
+Install **Tailscale** on both Mac and pocket device, and install **ChatGPT Skydive** or **[OpenSkydive](https://github.com/Anil-matcha/open-skydive)** on your home Mac.
 
-- **What is Jump Desktop?** A commercial, one-time-purchase remote desktop app (`Jump Desktop Connect` is free on Mac; `Jump Desktop` runs on your phone/puck). Unlike Moonlight or Sunlogin/ToDesk, it natively redirects your mobile microphone into a virtual macOS microphone (`Jump Desktop Microphone`), outputs true 16:9 full-screen to AR glasses, and turns your phone screen into a blacked-out pocket trackpad.
-- **What is USB-C DP Alt Mode?** Lightweight 80g AR glasses have no battery or CPU inside — they act as a pure head-mounted DisplayPort monitor. Your pocket device's USB-C port must carry native DisplayPort video signals (USB 3.x DP Alt Mode), not just charging/USB 2.0 data.
-- **Why keep a pocket touch device instead of pure SIM-in-glasses voice?** Voice recognition has a 1.5–3s latency. When an AI agent has live mouse/keyboard control over your real accounts, you need a **millisecond physical kill-switch (`Esc` / instant trackpad takeover)** in your pocket to stop misclicks immediately.
+### Step 2A: Option A — Jump Desktop
+Install **Jump Desktop Connect** on Mac (select `Jump Desktop Microphone` in macOS Sound Input) and **Jump Desktop** on your pocket host with **Microphone** enabled.
 
----
-
-## 2. Hardware Trade-offs
-
-| Component | Recommended Choice | What Problem Does It Solve? |
-| :--- | :--- | :--- |
-| **1. AR Glasses (Required)** | **XREAL 1 Pro+** | Built-in X1 spatial chip (native 3DoF + Side View HUD) & electrochromic dimming. IPD **57–66mm → M**, **66–75mm → L** |
-| **2. Pocket 5G Host (Required)** | • **Phone with DP out** (iPhone 15/16/17 series except 16e; flagship Androids)<br>• **Dedicated 5G Puck**: **XREAL Beam Pro (5G)** | Powers the glasses, streams 5G data, and acts as your pocket kill-switch trackpad. *Using a dedicated SIM-equipped Beam Pro 5G frees up your main phone's battery and port* |
-| **3. Earbuds (Required)** | **AirPods Pro** | Wind/street noise isolation for high voice recognition accuracy |
-| **4. Dummy Plug (Recommended for 24/7 unattended use)** | **HDMI / USB-C Dummy Plug ($3)** | Optional for quick open-lid testing, **highly recommended for multi-day unattended operation**: lets you close the MacBook lid safely, keeps the physical screen 100% dark for privacy, and locks a clean 16:9 (1080p) aspect ratio without notch/black bars |
-| **5. Wired Ethernet (Recommended)** | **USB-C Gigabit Ethernet on Home Mac** | Eliminates home Wi-Fi jitter for rock-solid remote streaming |
-
----
-
-## 3. 3-Step Setup (10 Minutes)
-
-1. **Home Mac**: Plug in power (plus Ethernet & Dummy Plug for unattended clamshell mode), run `bash scripts/setup-mac.sh`, disable auto screen-lock password, set `1600×900 HiDPI` via BetterDisplay, install **Jump Desktop Connect** + **Tailscale**, and set macOS Sound Input to **`Jump Desktop Microphone`**.
-2. **Voice Agent on Mac**: Enable **ChatGPT Skydive** or install **[OpenSkydive](https://github.com/Anil-matcha/open-skydive)** with Screen Recording & Accessibility permissions.
-3. **Pocket Host & Safety Kill-Switch**: Install **Tailscale** + **Jump Desktop**, enable **Microphone**, and pin **`[Speak]` (`Right Option`)** + **`[Emergency Stop]` (`Esc`)** on the darkened trackpad bar. Plug in **XREAL 1 Pro+** and walk out!
+### Step 2B: Option B — Open-Source Moonlight + Pocket HUD Companion
+1. Stream the desktop at 1080p 60/120fps with **[Sunshine](https://github.com/LizardByte/Sunshine)** (Mac) + **[Moonlight](https://moonlight-stream.org/)** (pocket host).
+2. Start the zero-dependency companion server on your home Mac:
+   ```bash
+   bash scripts/start-companion.sh
+   # Optional HTTPS for raw WebAudio mic recording in mobile browsers:
+   tailscale serve --bg 8787
+   ```
+3. Open `http://<mac-tailscale-ip>:8787/?token=...` on your phone / Beam Pro:
+   - **Top 55% Giant Kill-Switch**: Sends `SIGSTOP` to freeze the active AI process tree in `<5ms` (plus macOS `Esc×2`), plays an instant confirmation tone in AirPods, and vibrates. Resume anytime with `SIGCONT` or hard-abort.
+   - **Bottom 45% Voice Dispatch**: Hold-to-record 16kHz mono PCM WAV directly into `openskydive --voice-file`, or use instant OS keyboard voice dictation.
 
 ---
+
+## 3. Run Automated Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
 
 ## License
 
