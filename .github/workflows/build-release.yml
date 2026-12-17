@@ -100,8 +100,8 @@ jobs:
         with:
           targets: aarch64-linux-android
 
-      - name: Cache EasyTier Rust JNI Build
-        uses: actions/cache@v4
+      - name: Restore EasyTier Rust JNI Cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry/index/
@@ -109,10 +109,13 @@ jobs:
             ~/.cargo/git/db/
             /tmp/easytier-work/EasyTier/target
           key: easytier-jni-v2.6.4-arm64-${{ hashFiles('unified/android/easytier-jni/**') }}
+          restore-keys: |
+            easytier-jni-v2.6.4-arm64-
 
       - name: Build & Verify libeasytier_android_jni.so
         env:
           EASYTIER_WORK_DIR: /tmp/easytier-work
+          CARGO_TERM_COLOR: never
         run: |
           set -euo pipefail
           {
@@ -121,10 +124,21 @@ jobs:
             mkdir -p /tmp/easytier-work
             bash unified/android/build-easytier-jni.sh /tmp/jni-out/libeasytier_android_jni.so
           } 2>&1 | tee /tmp/easytier-jni.log || {
-            MSG="$(tail -n 90 /tmp/easytier-jni.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
+            MSG="$(tail -c 3500 /tmp/easytier-jni.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
             echo "::error title=EasyTier JNI Build Failed::${MSG}"
             exit 1
           }
+
+      - name: Save EasyTier Rust JNI Cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            /tmp/easytier-work/EasyTier/target
+          key: easytier-jni-v2.6.4-arm64-${{ hashFiles('unified/android/easytier-jni/**') }}
 
       - name: Build Signed PocketHUD Android APK
         run: |
@@ -176,7 +190,7 @@ jobs:
             SIZE_BYTES="$(stat -c '%s' "$OUT_APK")"
             echo "::notice title=Android APK Verified::PocketHUD-${{ steps.ver.outputs.version }}-android-arm64.apk (${SIZE_BYTES} bytes)"
           } 2>&1 | tee /tmp/android-apk.log || {
-            MSG="$(tail -n 90 /tmp/android-apk.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
+            MSG="$(tail -c 3500 /tmp/android-apk.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
             echo "::error title=Android APK Build Failed::${MSG}"
             exit 1
           }

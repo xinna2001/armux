@@ -43,8 +43,14 @@ export AR_aarch64_linux_android="${TOOLCHAIN}/llvm-ar"
 export RANLIB_aarch64_linux_android="${TOOLCHAIN}/llvm-ranlib"
 export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-android24-clang"
 
+# NDK r23+ replaced libgcc.a with libunwind.a; provide linker shim for Rust cdylib
+LIBGCC_SHIM_DIR="${WORK_DIR}/ndk-libgcc-shim"
+mkdir -p "${LIBGCC_SHIM_DIR}"
+echo "INPUT(-lunwind)" > "${LIBGCC_SHIM_DIR}/libgcc.a"
+
 # Ensure 16KB page-size alignment required by Android 15+ (compileSdk 37)
-export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
+export CARGO_TERM_COLOR=never
+export RUSTFLAGS="${RUSTFLAGS:-} -L ${LIBGCC_SHIM_DIR} -C link-arg=-Wl,-z,max-page-size=16384"
 
 pushd "${WORK_DIR}/EasyTier" >/dev/null
 rustup target add aarch64-linux-android
