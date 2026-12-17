@@ -30,7 +30,14 @@ fi
 echo "[PocketHUD] Building self-contained libeasytier_android_jni.so from EasyTier ${EASYTIER_TAG}..."
 
 if [[ ! -d "${WORK_DIR}/EasyTier/.git" ]]; then
+  if [[ -d "${WORK_DIR}/EasyTier/target" ]]; then
+    mv "${WORK_DIR}/EasyTier/target" "${WORK_DIR}/cached_target"
+  fi
+  rm -rf "${WORK_DIR}/EasyTier"
   git clone --depth 1 --branch "${EASYTIER_TAG}" https://github.com/EasyTier/EasyTier.git "${WORK_DIR}/EasyTier"
+  if [[ -d "${WORK_DIR}/cached_target" ]]; then
+    mv "${WORK_DIR}/cached_target" "${WORK_DIR}/EasyTier/target"
+  fi
 fi
 
 cp "${SCRIPT_DIR}/easytier-jni/Cargo.toml" "${WORK_DIR}/EasyTier/easytier-contrib/easytier-android-jni/Cargo.toml"
@@ -64,6 +71,7 @@ if [[ ! -f "${BUILT_SO}" ]]; then
 fi
 
 echo "[PocketHUD] Verifying exported JNI symbols in libeasytier_android_jni.so..."
+DYN_SYMS="$(readelf --dyn-syms --wide "${BUILT_SO}")"
 for sym in \
   Java_com_easytier_jni_EasyTierJNI_setTunFd \
   Java_com_easytier_jni_EasyTierJNI_parseConfig \
@@ -71,8 +79,9 @@ for sym in \
   Java_com_easytier_jni_EasyTierJNI_retainNetworkInstance \
   Java_com_easytier_jni_EasyTierJNI_collectNetworkInfos \
   Java_com_easytier_jni_EasyTierJNI_getLastError; do
-  if ! "${TOOLCHAIN}/llvm-nm" -D "${BUILT_SO}" | grep -q "${sym}"; then
+  if ! grep -Fq "${sym}" <<< "${DYN_SYMS}"; then
     echo "[ERROR] Missing JNI symbol: ${sym}" >&2
+    echo "${DYN_SYMS}" | grep -i "Java_" || true
     exit 1
   fi
   echo "  ✓ ${sym}"
