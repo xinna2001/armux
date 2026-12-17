@@ -1,6 +1,6 @@
 {
-  "version": "0.3.0",
-  "description": "Official upstream open-source stack powering Pocket Mac HUD (zero custom client fork maintenance)",
+  "version": "1.0.0",
+  "description": "Official upstream open-source stack powering PocketHUD v1.0.0 unified macOS (.pkg) & Android (.apk) apps",
   "upstreams": [
     {
       "id": "sunshine",

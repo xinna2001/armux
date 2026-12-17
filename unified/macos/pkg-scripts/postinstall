@@ -1,0 +1,82 @@
+#!/bin/bash
+set -e
+
+CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
+CONSOLE_HOME=""
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -d "/Users/$CONSOLE_USER" ]]; then
+  CONSOLE_HOME="/Users/$CONSOLE_USER"
+fi
+
+# 1. Enable AC anti-sleep so Mac stays reachable when plugged in with lid closed + dummy plug
+/usr/bin/pmset -c sleep 0 disksleep 0 displaysleep 0 autorestart 1 womp 1 >/dev/null 2>&1 || true
+
+# 2. Remove quarantine flags so installed bundles & virtual audio drivers run seamlessly
+for target in \
+  "/Applications/PocketHUD.app" \
+  "/Applications/Sunshine.app" \
+  "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver" \
+  "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver"; do
+  if [[ -e "$target" ]]; then
+    /usr/bin/xattr -dr com.apple.quarantine "$target" >/dev/null 2>&1 || true
+  fi
+done
+
+# 3. Prepare shared config directory & LaunchDaemon so EasyTier utun comes up automatically without extra password prompts
+mkdir -p /Users/Shared/PocketHUD
+chmod 1777 /Users/Shared/PocketHUD
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" ]]; then
+  chown "$CONSOLE_USER":staff /Users/Shared/PocketHUD >/dev/null 2>&1 || true
+fi
+
+ET_BIN="/Applications/PocketHUD.app/Contents/Resources/bin/easytier-core"
+PLIST_PATH="/Library/LaunchDaemons/com.pockethud.easytier.plist"
+cat > "$PLIST_PATH" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.pockethud.easytier</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>${ET_BIN}</string>
+        <string>-c</string>
+        <string>/Users/Shared/PocketHUD/easytier.toml</string>
+    </array>
+    <key>KeepAlive</key>
+    <dict>
+        <key>PathState</key>
+        <dict>
+            <key>/Users/Shared/PocketHUD/easytier.toml</key>
+            <true/>
+        </dict>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>/tmp/pockethud-easytier.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/pockethud-easytier.log</string>
+</dict>
+</plist>
+EOF
+chown root:wheel "$PLIST_PATH"
+chmod 644 "$PLIST_PATH"
+/bin/launchctl bootout system "$PLIST_PATH" >/dev/null 2>&1 || true
+/bin/launchctl bootstrap system "$PLIST_PATH" >/dev/null 2>&1 || true
+
+# 4. Pre-configure Sunshine audio sink -> BlackHole 16ch for zero-echo speaker isolation
+if [[ -n "$CONSOLE_HOME" ]]; then
+  SUN_CONF_DIR="${CONSOLE_HOME}/.config/sunshine"
+  SUN_CONF="${SUN_CONF_DIR}/sunshine.conf"
+  mkdir -p "$SUN_CONF_DIR"
+  if [[ ! -f "$SUN_CONF" ]] || ! grep -q "audio_sink" "$SUN_CONF"; then
+    echo "audio_sink = BlackHole 16ch" >> "$SUN_CONF"
+  fi
+  chown -R "$CONSOLE_USER":staff "${CONSOLE_HOME}/.config" >/dev/null 2>&1 || true
+fi
+
+# 5. Reload CoreAudio HAL so BlackHole 2ch & BlackHole 16ch appear immediately without reboot
+/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall coreaudiod >/dev/null 2>&1 || true
+
+exit 0

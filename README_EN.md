@@ -1,54 +1,43 @@
-# Pocket Mac HUD 🕶️💻 (v0.3.0)
+# PocketHUD v1.0.0 🕶️💻
 
 **English** | [简体中文](./README.md)
 
-> **One-Sentence Goal**: Stream your home Mac desktop live into lightweight AR glasses so you can walk down the street hands-free, talk naturally to `Skydive`, and watch it drive your Mac in real time.
-
-`v0.3.0` adopts a **Zero-Fork, 100% Official Upstream Open-Source Stack** — no custom APK forks to maintain, automatic upstream updates via Homebrew & official APKs, and **dual-bus `BlackHole 2ch + 16ch` isolation** for zero echo and silent headless operation at home.
-
-- **`main` branch**: Lightweight ready-to-run setup (`Brewfile`, one-command launcher, pre-flight `doctor-mac.sh`, and Google-Play-free Android APK fetcher).
-- **[`opensource-stack` branch](https://github.com/xinna2001/pocket-mac-hud/tree/opensource-stack)**: Pins all **7 upstream open-source repositories** directly under `upstreams/` as Git submodules.
+> **One-Sentence Goal**: Install **1 native `.pkg`** on your home Mac and **1 native `.apk`** on your Android phone / XREAL Beam Pro, pair once with a Room Code, and stream your 1080p 60/120fps Mac desktop + full-duplex zero-echo voice to `Skydive` over 5G from anywhere.
 
 ---
 
-## 1. Optimal 7-Node Architecture
+## 1. Downloads (v1.0.0 Unified Native Builds)
+
+Download from **[GitHub Releases (PocketHUD v1.0.0)](https://github.com/xinna2001/pocket-mac-hud/releases/tag/v1.0.0)**:
+
+| Platform | Installer | What's Inside |
+| :--- | :--- | :--- |
+| **macOS (Apple Silicon)** | **[`PocketHUD-1.0.0-macos-arm64.pkg`](https://github.com/xinna2001/pocket-mac-hud/releases/download/v1.0.0/PocketHUD-1.0.0-macos-arm64.pkg)** | `PocketHUD.app` menu bar control center + bundled `EasyTier v2.6.4` encrypted P2P mesh (`10.144.144.1`) + native CoreAudio `pockethud-mic-bridge` (`UDP 48010` ➔ `BlackHole 2ch`) + `Sunshine.app` + `BlackHole 2ch & 16ch` |
+| **Android / Beam Pro** | **[`PocketHUD-1.0.0-android-arm64.apk`](https://github.com/xinna2001/pocket-mac-hud/releases/download/v1.0.0/PocketHUD-1.0.0-android-arm64.apk)** | Standalone signed APK (`com.pockethud.android` on Moonlight `v12.2`) with embedded `EasyTier` JNI `VpnService` (`10.144.144.2`), Room Code pairing (`PHUD-<room>-<secret>`), hardware AEC/NS 16kHz live mic return, and `Skydive` hotkey bar (`Right Option` & double-`Esc`) |
+
+---
+
+## 2. Unified 1-to-1 Full-Duplex Architecture
 
 ```text
-[Eyes]   Home Mac Full Screen ──(Sunshine ➔ Moonlight)──> XREAL 1 Pro+ (1080p 60/120fps)
-[Ears]   Skydive Voice Reply  ──(BlackHole 16ch ➔ Sunshine ➔ Moonlight)──> Bluetooth Earbuds
-[Voice]  Earbuds Microphone   ──(SonoBus ➔ BlackHole 2ch)──> Home Mac Skydive Mic Input
-[Ring]   $3 Bluetooth Ring    ──(Right Option Wake / Esc×2 Interrupt)──> Native Skydive Hotkeys
+[Mesh]     PocketHUD Android (10.144.144.2) ⇄ EasyTier Encrypted P2P ⇄ PocketHUD.app Mac (10.144.144.1)
+[Eyes]     Home Mac Screen (Sunshine) ────────────────────> PocketHUD Android ➔ XREAL AR Glasses (1080p 60/120fps)
+[Ears]     Skydive Voice (macOS Out: BlackHole 16ch) ─────> Sunshine Audio ───> Bluetooth Earbuds (Mac 100% silent)
+[Voice]    Earbuds Mic (16kHz Hardware AEC/NS) ──(UDP 48010 PHUD)──> pockethud-mic-bridge ➔ BlackHole 2ch ➔ Skydive
+[Hotkeys]  On-Screen Quick Bar / Bluetooth Ring ──────────> Right Option (Wake Skydive) / Esc×2 (Interrupt)
 ```
-
-1. **AR Glasses**: **XREAL 1 Pro+** (X1 native 3DoF + Side View + electrochromic dimming; IPD **57–66mm → M**, **66–75mm → L**).
-2. **Pocket Host**:
-   - **Phones WITHOUT USB-C DP (e.g., Redmi K80 Ultra)**: Pair your Redmi phone's 5G Hotspot with **XREAL Beam Pro Wi-Fi (8GB + 256GB strongly recommended so Android never kills background `Tailscale` + `SonoBus`)**.
-   - **Phones WITH USB-C DP**: Direct single-phone USB-C connection.
-3. **Mesh Network**: Official **[Tailscale](https://tailscale.com/)** (fallback: **[EasyTier](https://easytier.cn/)**).
-4. **Screen & System Audio**: **[Sunshine](https://github.com/LizardByte/Sunshine)** (Mac) + **[Moonlight](https://moonlight-stream.org/)** (Android/Beam Pro).
-5. **15ms Live Microphone Bridge**: **[SonoBus](https://sonobus.net/)** + **Dual [BlackHole](https://existential.audio/blackhole/)** (`BlackHole 2ch` dedicated to Mic-In; `BlackHole 16ch` dedicated to Speaker-Out — zero echo, 100% silent physical Mac speakers).
-6. **Voice Screen Agent**: Official **ChatGPT `Skydive`** or open-source **[OpenSkydive](https://github.com/Anil-matcha/open-skydive)** + **$3 HDMI/USB-C Dummy Plug**.
 
 ---
 
-## 2. Quick Start (3 Commands)
+## 3. Quick Setup (3 Minutes)
 
-```bash
-git clone https://github.com/xinna2001/pocket-mac-hud.git
-cd pocket-mac-hud
+1. **Mac**: Double-click `PocketHUD-1.0.0-macos-arm64.pkg`, open **`PocketHUD.app`** in `/Applications`, and copy the generated Room Code (`PHUD-XXXXXX-YYYYYYYY`). Grant **Screen Recording** & **Accessibility** permissions to `Sunshine` and `ChatGPT / Skydive`.
+2. **Android / Beam Pro**: Install `PocketHUD-1.0.0-android-arm64.apk`, tap **`🔗 配对 Mac`** in the top bar, enter your Room Code, and approve VPN + Microphone permissions. Your Mac (`10.144.144.1`) appears automatically — complete the one-time 4-digit Sunshine PIN at `https://localhost:47990`.
+3. **Go Hands-Free**: Click **`🔊 一键设防回声双声卡`** in `PocketHUD.app` to isolate `BlackHole 2ch` (Mic-In) and `BlackHole 16ch` (Speaker-Out), plug in an HDMI/USB-C dummy plug, and talk naturally to `Skydive` from the street!
 
-# 1. Configure AC anti-sleep & install all official macOS packages from Brewfile
-bash scripts/setup-mac.sh
+---
 
-# 2. Download all 3 official Android APKs (Tailscale, Moonlight, SonoBus) to dist/android-apks/
-bash scripts/fetch-android-apks.sh
-
-# 3. Launch all Mac background daemons & run 3-second pre-flight health check
-bash scripts/start-mac-hud.sh
-bash scripts/doctor-mac.sh
-```
-
-## 3. Automated Verification
+## 4. Automated Verification
 
 ```bash
 python3 -m unittest discover -s tests -v
