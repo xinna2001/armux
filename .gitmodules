@@ -1,0 +1,28 @@
+[submodule "upstreams/sunshine"]
+	path = upstreams/sunshine
+	url = https://github.com/LizardByte/Sunshine.git
+	branch = master
+[submodule "upstreams/moonlight-android"]
+	path = upstreams/moonlight-android
+	url = https://github.com/moonlight-stream/moonlight-android.git
+	branch = master
+[submodule "upstreams/sonobus"]
+	path = upstreams/sonobus
+	url = https://github.com/sonosaurus/sonobus.git
+	branch = main
+[submodule "upstreams/blackhole"]
+	path = upstreams/blackhole
+	url = https://github.com/ExistentialAudio/BlackHole.git
+	branch = master
+[submodule "upstreams/tailscale"]
+	path = upstreams/tailscale
+	url = https://github.com/tailscale/tailscale.git
+	branch = main
+[submodule "upstreams/easytier"]
+	path = upstreams/easytier
+	url = https://github.com/EasyTier/EasyTier.git
+	branch = main
+[submodule "upstreams/open-skydive"]
+	path = upstreams/open-skydive
+	url = https://github.com/Anil-matcha/open-skydive.git
+	branch = main
