@@ -1,0 +1,63 @@
+{
+  "version": "0.3.0",
+  "description": "Official upstream open-source stack powering Pocket Mac HUD (zero custom client fork maintenance)",
+  "upstreams": [
+    {
+      "id": "sunshine",
+      "role": "macOS 1080p 60/120fps screen & system audio host",
+      "repo": "https://github.com/LizardByte/Sunshine.git",
+      "homepage": "https://app.lizardbyte.dev/Sunshine/",
+      "license": "GPL-3.0",
+      "macos_brew": "lizardbyte/homebrew/sunshine"
+    },
+    {
+      "id": "moonlight-android",
+      "role": "Android / XREAL Beam Pro ultra-low-latency video & audio client",
+      "repo": "https://github.com/moonlight-stream/moonlight-android.git",
+      "homepage": "https://moonlight-stream.org/",
+      "license": "GPL-3.0",
+      "android_apk_fallback": "https://github.com/moonlight-stream/moonlight-android/releases/download/v12.2/app-nonRoot-release.apk"
+    },
+    {
+      "id": "sonobus",
+      "role": "15ms peer-to-peer live microphone audio bridge (Android <-> macOS)",
+      "repo": "https://github.com/sonosaurus/sonobus.git",
+      "homepage": "https://sonobus.net/",
+      "license": "GPL-3.0",
+      "macos_brew_cask": "sonobus",
+      "macos_dmg": "https://sonobus.net/releases/sonobus-1.7.2-mac.dmg",
+      "android_apk_fallback": "https://sonobus.net/releases/sonobus-1.7.2b86-android.apk"
+    },
+    {
+      "id": "blackhole",
+      "role": "macOS zero-latency CoreAudio virtual audio driver (2ch mic-in + 16ch speaker-out isolation)",
+      "repo": "https://github.com/ExistentialAudio/BlackHole.git",
+      "homepage": "https://existential.audio/blackhole/",
+      "license": "GPL-3.0",
+      "macos_brew_casks": ["blackhole-2ch", "blackhole-16ch"]
+    },
+    {
+      "id": "tailscale",
+      "role": "WireGuard P2P encrypted mesh network across 5G and home broadband",
+      "repo": "https://github.com/tailscale/tailscale.git",
+      "homepage": "https://tailscale.com/",
+      "license": "BSD-3-Clause",
+      "macos_brew_cask": "tailscale-app",
+      "android_apk_fallback": "https://pkgs.tailscale.com/stable/tailscale-android-universal-1.106.7.apk"
+    },
+    {
+      "id": "easytier",
+      "role": "Domestic symmetric-NAT fallback decentralized P2P mesh network",
+      "repo": "https://github.com/EasyTier/EasyTier.git",
+      "homepage": "https://easytier.cn/",
+      "license": "Apache-2.0"
+    },
+    {
+      "id": "open-skydive",
+      "role": "Open-source voice-and-screen macOS agent alternative to OpenAI Skydive",
+      "repo": "https://github.com/Anil-matcha/open-skydive.git",
+      "homepage": "https://github.com/Anil-matcha/open-skydive",
+      "license": "MIT"
+    }
+  ]
+}
