@@ -151,20 +151,20 @@ codesign --verify --deep --strict "${BH16_DRV}"
 ditto "${BH16_DRV}" "${WORK}/pkgroot/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver"
 
 echo "[6/7] Downloading & bundling official Sunshine-macOS-arm64..."
-SUNSHINE_DMG_URL="$(curl -fsSL https://api.github.com/repos/LizardByte/Sunshine/releases/latest \
-  | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(a["browser_download_url"] for a in d.get("assets",[]) if a["name"]=="Sunshine-macOS-arm64.dmg"))')"
+SUNSHINE_DMG_URL="${SUNSHINE_DMG_URL:-https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-macOS-arm64.dmg}"
 curl -fsSL -L "${SUNSHINE_DMG_URL}" -o "${WORK}/dl/Sunshine-macOS-arm64.dmg"
 MOUNT_DIR="${WORK}/sunshine_mnt"
 mkdir -p "${MOUNT_DIR}"
 hdiutil attach "${WORK}/dl/Sunshine-macOS-arm64.dmg" -nobrowse -readonly -mountpoint "${MOUNT_DIR}"
-SUN_APP="$(find "${MOUNT_DIR}" -maxdepth 2 -type d -name "Sunshine.app" | head -n 1)"
+SUN_APP="$(find "${MOUNT_DIR}" -maxdepth 3 -type d -name "Sunshine.app" | head -n 1)"
 if [[ -z "${SUN_APP}" ]]; then
+  ls -la "${MOUNT_DIR}" || true
   hdiutil detach "${MOUNT_DIR}" || true
   echo "[ERROR] Sunshine.app not found inside Sunshine-macOS-arm64.dmg" >&2
   exit 1
 fi
 ditto "${SUN_APP}" "${WORK}/pkgroot/Applications/Sunshine.app"
-hdiutil detach "${MOUNT_DIR}"
+hdiutil detach "${MOUNT_DIR}" || hdiutil detach -force "${MOUNT_DIR}" || true
 
 # Ad-hoc sign PocketHUD.app cleanly
 codesign --force --sign - "${APP_BUNDLE}/Contents/Resources/bin/easytier-core"

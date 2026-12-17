@@ -24,7 +24,7 @@ jobs:
     name: Protocol & Overlay Unit Tests
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Run Python & C11 protocol test suite
         run: python3 -m unittest discover -s tests -v
 
@@ -33,7 +33,7 @@ jobs:
     runs-on: ubuntu-24.04
     needs: unit-tests
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Determine Version
         id: ver
@@ -45,40 +45,60 @@ jobs:
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
 
-      - name: Install Protobuf Compiler
+      - name: Install Protobuf Compiler & Tools
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler zip unzip
 
       - name: Setup JDK 21
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Setup Android SDK & NDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK 37 & NDK 29.0.14206865
+      - name: Provision Android SDK 37 & NDK 29.0.14206865
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
-            "platform-tools" \
-            "build-tools;35.0.0" \
-            "platforms;android-37" \
-            "ndk;29.0.14206865"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_ROOT=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          set -euo pipefail
+          {
+            SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            mkdir -p "$SDK_ROOT"
+            SDKMANAGER=""
+            for cand in \
+              "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" \
+              $(find "$SDK_ROOT/cmdline-tools" -name sdkmanager 2>/dev/null || true); do
+              if [[ -x "$cand" ]]; then
+                SDKMANAGER="$cand"
+                break
+              fi
+            done
+            if [[ -z "$SDKMANAGER" ]]; then
+              echo "Downloading Google Android commandlinetools..."
+              curl -fsSL -L "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdtools.zip
+              mkdir -p "$SDK_ROOT/cmdline-tools"
+              unzip -q /tmp/cmdtools.zip -d "$SDK_ROOT/cmdline-tools"
+              mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+              SDKMANAGER="$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager"
+            fi
+            yes | "$SDKMANAGER" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDKMANAGER" --sdk_root="$SDK_ROOT" \
+              "platform-tools" \
+              "build-tools;35.0.0" \
+              "platforms;android-37" \
+              "ndk;29.0.14206865"
+            echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_HOME=$SDK_ROOT/ndk/29.0.14206865" >> "$GITHUB_ENV"
+            echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/29.0.14206865" >> "$GITHUB_ENV"
+          } 2>&1 | tee /tmp/android-sdk.log || {
+            MSG="$(tail -n 80 /tmp/android-sdk.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
+            echo "::error title=Android SDK Provision Failed::${MSG}"
+            exit 1
+          }
 
       - name: Setup Rust Toolchain (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-
-      - name: Ensure Rust >= 1.95 for EasyTier v2.6.4
-        run: |
-          rustc --version
-          cargo --version
 
       - name: Cache EasyTier Rust JNI Build
         uses: actions/cache@v4
@@ -94,56 +114,72 @@ jobs:
         env:
           EASYTIER_WORK_DIR: /tmp/easytier-work
         run: |
-          mkdir -p /tmp/easytier-work
-          bash unified/android/build-easytier-jni.sh /tmp/jni-out/libeasytier_android_jni.so
-
-      - name: Clone Moonlight Android v12.2 & Apply PocketHUD Overlay
-        run: |
-          git clone --depth 1 --branch v12.2 --recurse-submodules \
-            https://github.com/moonlight-stream/moonlight-android.git /tmp/moonlight-android
-          mkdir -p /tmp/moonlight-android/app/src/main/jniLibs/arm64-v8a
-          cp /tmp/jni-out/libeasytier_android_jni.so \
-            /tmp/moonlight-android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so
-          python3 unified/android/apply-overlay.py /tmp/moonlight-android
-
-      - name: Generate Release Signing Keystore & Build Signed nonRootRelease APK
-        run: |
-          KEYSTORE_FILE="$RUNNER_TEMP/pockethud-release.p12"
-          keytool -genkeypair -noprompt \
-            -keystore "$KEYSTORE_FILE" \
-            -storetype PKCS12 \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -alias pockethud \
-            -storepass PocketHudReleaseKey2026 \
-            -keypass PocketHudReleaseKey2026 \
-            -dname "CN=PocketHUD, OU=UnifiedClient, O=PocketHUD, L=Beijing, ST=Beijing, C=CN"
-
-          export POCKETHUD_KEYSTORE_PATH="$KEYSTORE_FILE"
-          export POCKETHUD_KEYSTORE_PASSWORD="PocketHudReleaseKey2026"
-          export POCKETHUD_KEY_ALIAS="pockethud"
-          export POCKETHUD_KEY_PASSWORD="PocketHudReleaseKey2026"
-
-          pushd /tmp/moonlight-android
-          chmod +x ./gradlew
-          ./gradlew :app:assembleNonRootRelease --no-daemon --stacktrace
-          popd
-
-          APK_FOUND="$(find /tmp/moonlight-android/app/build/outputs/apk/nonRoot/release -maxdepth 2 -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
-          if [[ -z "$APK_FOUND" ]]; then
-            echo "[ERROR] Signed nonRootRelease APK not found!" >&2
-            find /tmp/moonlight-android/app/build/outputs/apk -type f
+          set -euo pipefail
+          {
+            rustc --version
+            cargo --version
+            mkdir -p /tmp/easytier-work
+            bash unified/android/build-easytier-jni.sh /tmp/jni-out/libeasytier_android_jni.so
+          } 2>&1 | tee /tmp/easytier-jni.log || {
+            MSG="$(tail -n 90 /tmp/easytier-jni.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
+            echo "::error title=EasyTier JNI Build Failed::${MSG}"
             exit 1
-          fi
+          }
 
-          mkdir -p dist-artifacts
-          OUT_APK="dist-artifacts/PocketHUD-${{ steps.ver.outputs.version }}-android-arm64.apk"
-          cp "$APK_FOUND" "$OUT_APK"
+      - name: Build Signed PocketHUD Android APK
+        run: |
+          set -euo pipefail
+          {
+            git clone --depth 1 --branch v12.2 --recurse-submodules \
+              https://github.com/moonlight-stream/moonlight-android.git /tmp/moonlight-android
+            mkdir -p /tmp/moonlight-android/app/src/main/jniLibs/arm64-v8a
+            cp /tmp/jni-out/libeasytier_android_jni.so \
+              /tmp/moonlight-android/app/src/main/jniLibs/arm64-v8a/libeasytier_android_jni.so
+            python3 unified/android/apply-overlay.py /tmp/moonlight-android
 
-          echo "=== Verifying APK Signature & Badging ==="
-          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$OUT_APK"
-          "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$OUT_APK" | grep -E "^package:|^application-label:|^native-code:"
-          unzip -l "$OUT_APK" | grep -E "lib/arm64-v8a/lib(easytier_android_jni|moonlight-core)\.so"
-          ls -lh "$OUT_APK"
+            KEYSTORE_FILE="$RUNNER_TEMP/pockethud-release.p12"
+            keytool -genkeypair -noprompt \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias pockethud \
+              -storepass PocketHudReleaseKey2026 \
+              -keypass PocketHudReleaseKey2026 \
+              -dname "CN=PocketHUD, OU=UnifiedClient, O=PocketHUD, L=Beijing, ST=Beijing, C=CN"
+
+            export POCKETHUD_KEYSTORE_PATH="$KEYSTORE_FILE"
+            export POCKETHUD_KEYSTORE_PASSWORD="PocketHudReleaseKey2026"
+            export POCKETHUD_KEY_ALIAS="pockethud"
+            export POCKETHUD_KEY_PASSWORD="PocketHudReleaseKey2026"
+
+            pushd /tmp/moonlight-android
+            chmod +x ./gradlew
+            ./gradlew :app:assembleNonRootRelease --no-daemon --stacktrace
+            popd
+
+            APK_FOUND="$(find /tmp/moonlight-android/app/build/outputs/apk/nonRoot/release -maxdepth 2 -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
+            if [[ -z "$APK_FOUND" ]]; then
+              echo "[ERROR] Signed nonRootRelease APK not found!" >&2
+              find /tmp/moonlight-android/app/build/outputs/apk -type f
+              exit 1
+            fi
+
+            mkdir -p dist-artifacts
+            OUT_APK="dist-artifacts/PocketHUD-${{ steps.ver.outputs.version }}-android-arm64.apk"
+            cp "$APK_FOUND" "$OUT_APK"
+
+            echo "=== Verifying APK Signature & Badging ==="
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$OUT_APK"
+            BADGE="$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$OUT_APK" | grep -E "^package:|^application-label:|^native-code:")"
+            echo "$BADGE"
+            unzip -l "$OUT_APK" | grep -E "lib/arm64-v8a/lib(easytier_android_jni|moonlight-core)\.so"
+            SIZE_BYTES="$(stat -c '%s' "$OUT_APK")"
+            echo "::notice title=Android APK Verified::PocketHUD-${{ steps.ver.outputs.version }}-android-arm64.apk (${SIZE_BYTES} bytes)"
+          } 2>&1 | tee /tmp/android-apk.log || {
+            MSG="$(tail -n 90 /tmp/android-apk.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
+            echo "::error title=Android APK Build Failed::${MSG}"
+            exit 1
+          }
 
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
@@ -157,7 +193,7 @@ jobs:
     runs-on: macos-15
     needs: unit-tests
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Determine Version
         id: ver
@@ -173,8 +209,18 @@ jobs:
         env:
           POCKETHUD_VERSION: ${{ steps.ver.outputs.version }}
         run: |
-          mkdir -p dist-artifacts
-          bash unified/macos/build-pkg.sh "dist-artifacts/PocketHUD-${POCKETHUD_VERSION}-macos-arm64.pkg"
+          set -euo pipefail
+          {
+            mkdir -p dist-artifacts
+            OUT_PKG="dist-artifacts/PocketHUD-${POCKETHUD_VERSION}-macos-arm64.pkg"
+            bash -x unified/macos/build-pkg.sh "$OUT_PKG"
+            SIZE_BYTES="$(stat -f '%z' "$OUT_PKG")"
+            echo "::notice title=macOS PKG Verified::PocketHUD-${POCKETHUD_VERSION}-macos-arm64.pkg (${SIZE_BYTES} bytes)"
+          } 2>&1 | tee /tmp/macos-pkg.log || {
+            MSG="$(tail -n 90 /tmp/macos-pkg.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
+            echo "::error title=macOS PKG Build Failed::${MSG}"
+            exit 1
+          }
 
       - name: Upload macOS PKG Artifact
         uses: actions/upload-artifact@v4
@@ -189,7 +235,7 @@ jobs:
     needs: [unit-tests, build-android, build-macos]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Download Built Artifacts
         uses: actions/download-artifact@v4
@@ -201,54 +247,66 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
-            VER="${GITHUB_REF_NAME#v}"
-          else
-            VER="${{ inputs.version || '1.0.0' }}"
-          fi
-          TAG="v${VER}"
-          TITLE="PocketHUD v${VER}"
-          MAC_PKG="release-assets/PocketHUD-${VER}-macos-arm64.pkg"
-          AND_APK="release-assets/PocketHUD-${VER}-android-arm64.apk"
+          set -euo pipefail
+          {
+            if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+              VER="${GITHUB_REF_NAME#v}"
+            else
+              VER="${{ inputs.version || '1.0.0' }}"
+            fi
+            TAG="v${VER}"
+            TITLE="PocketHUD v${VER}"
+            MAC_PKG="release-assets/PocketHUD-${VER}-macos-arm64.pkg"
+            AND_APK="release-assets/PocketHUD-${VER}-android-arm64.apk"
 
-          test -s "$MAC_PKG"
-          test -s "$AND_APK"
-          ls -lh "$MAC_PKG" "$AND_APK"
+            test -s "$MAC_PKG"
+            test -s "$AND_APK"
+            ls -lh "$MAC_PKG" "$AND_APK"
 
-          SHA_MAC="$(sha256sum "$MAC_PKG" | awk '{print $1}')"
-          SHA_AND="$(sha256sum "$AND_APK" | awk '{print $1}')"
-          SIZE_MAC="$(du -h "$MAC_PKG" | awk '{print $1}')"
-          SIZE_AND="$(du -h "$AND_APK" | awk '{print $1}')"
+            SHA_MAC="$(sha256sum "$MAC_PKG" | awk '{print $1}')"
+            SHA_AND="$(sha256sum "$AND_APK" | awk '{print $1}')"
+            SIZE_MAC="$(du -h "$MAC_PKG" | awk '{print $1}')"
+            SIZE_AND="$(du -h "$AND_APK" | awk '{print $1}')"
+            BYTES_MAC="$(stat -c '%s' "$MAC_PKG")"
+            BYTES_AND="$(stat -c '%s' "$AND_APK")"
 
-          cat > /tmp/release-notes.md <<EOF
-          Native 1-to-1 unified desktop HUD & low-latency full-duplex voice suite for Apple Silicon Macs and Android / XREAL Beam Pro.
+            python3 - "$VER" "$SIZE_MAC" "$SIZE_AND" "$SHA_MAC" "$SHA_AND" > /tmp/release-notes.md <<'PY'
+import sys
+ver, sz_mac, sz_and, sha_mac, sha_and = sys.argv[1:6]
+print(f"""Native 1-to-1 unified desktop HUD & low-latency full-duplex voice suite for Apple Silicon Macs and Android / XREAL Beam Pro.
 
-          ### Downloads
-          - **macOS (Apple Silicon M1/M2/M3/M4)**: \`PocketHUD-${VER}-macos-arm64.pkg\` (${SIZE_MAC})
-            - All-in-one installer: \`PocketHUD.app\` menu bar control center + bundled \`EasyTier v2.6.4\` encrypted P2P mesh (\`10.144.144.1/24\`) + native CoreAudio \`pockethud-mic-bridge\` (\`UDP 48010\` ➔ \`BlackHole 2ch\`) + \`Sunshine.app\` + \`BlackHole 2ch & 16ch\` dual virtual audio drivers.
-          - **Android / XREAL Beam Pro (ARM64)**: \`PocketHUD-${VER}-android-arm64.apk\` (${SIZE_AND})
-            - Standalone signed APK (\`com.pockethud.android\`): built on Moonlight Android \`v12.2\` with embedded \`EasyTier\` JNI \`VpnService\` (\`10.144.144.2/24\`), one-tap Room Code pairing (\`PHUD-<room>-<secret>\`), hardware AEC/NS 16kHz live microphone return (\`UDP 48010\`), and on-screen \`Skydive\` quick bar (\`Right Option\` wake & double-\`Esc\` interrupt).
+### Downloads
+- **macOS (Apple Silicon M1/M2/M3/M4)**: `PocketHUD-{ver}-macos-arm64.pkg` ({sz_mac})
+  - All-in-one installer: `PocketHUD.app` menu bar control center + bundled `EasyTier v2.6.4` encrypted P2P mesh (`10.144.144.1/24`) + native CoreAudio `pockethud-mic-bridge` (`UDP 48010` ➔ `BlackHole 2ch`) + `Sunshine.app` + `BlackHole 2ch & 16ch` dual virtual audio drivers.
+- **Android / XREAL Beam Pro (ARM64)**: `PocketHUD-{ver}-android-arm64.apk` ({sz_and})
+  - Standalone signed APK (`com.pockethud.android`): built on Moonlight Android `v12.2` with embedded `EasyTier` JNI `VpnService` (`10.144.144.2/24`), one-tap Room Code pairing (`PHUD-<room>-<secret>`), hardware AEC/NS 16kHz live microphone return (`UDP 48010`), and on-screen `Skydive` quick bar (`Right Option` wake & double-`Esc` interrupt).
 
-          ### SHA-256 Checksums
-          \`\`\`text
-          ${SHA_MAC}  PocketHUD-${VER}-macos-arm64.pkg
-          ${SHA_AND}  PocketHUD-${VER}-android-arm64.apk
-          \`\`\`
-          EOF
+### SHA-256 Checksums
+```text
+{sha_mac}  PocketHUD-{ver}-macos-arm64.pkg
+{sha_and}  PocketHUD-{ver}-android-arm64.apk
+```""")
+PY
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/release-notes.md
-            gh release upload "$TAG" "$MAC_PKG" "$AND_APK" --clobber
-          else
-            gh release create "$TAG" "$MAC_PKG" "$AND_APK" \
-              --target "$GITHUB_SHA" \
-              --title "$TITLE" \
-              --notes-file /tmp/release-notes.md
-          fi
+            if gh release view "$TAG" >/dev/null 2>&1; then
+              gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/release-notes.md
+              gh release upload "$TAG" "$MAC_PKG" "$AND_APK" --clobber
+            else
+              gh release create "$TAG" "$MAC_PKG" "$AND_APK" \
+                --target "$GITHUB_SHA" \
+                --title "$TITLE" \
+                --notes-file /tmp/release-notes.md
+            fi
 
-          echo "=== Verifying Public Download URLs via HTTP HEAD ==="
-          for asset in "PocketHUD-${VER}-macos-arm64.pkg" "PocketHUD-${VER}-android-arm64.apk"; do
-            URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
-            echo "Checking $URL ..."
-            curl -fsSLI "$URL" | grep -iE "^HTTP/|^content-length:"
-          done
+            echo "=== Verifying Public Download URLs via HTTP HEAD ==="
+            for asset in "PocketHUD-${VER}-macos-arm64.pkg" "PocketHUD-${VER}-android-arm64.apk"; do
+              URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
+              echo "Checking $URL ..."
+              curl -fsSLI "$URL" | grep -iE "^HTTP/|^content-length:"
+            done
+            echo "::notice title=Release Published::${TITLE} (${TAG}) | macOS=${BYTES_MAC}B (${SHA_MAC}) | Android=${BYTES_AND}B (${SHA_AND})"
+          } 2>&1 | tee /tmp/publish.log || {
+            MSG="$(tail -n 90 /tmp/publish.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
+            echo "::error title=Release Publish Failed::${MSG}"
+            exit 1
+          }
