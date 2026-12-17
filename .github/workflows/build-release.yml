@@ -271,22 +271,22 @@ jobs:
             BYTES_AND="$(stat -c '%s' "$AND_APK")"
 
             python3 - "$VER" "$SIZE_MAC" "$SIZE_AND" "$SHA_MAC" "$SHA_AND" > /tmp/release-notes.md <<'PY'
-import sys
-ver, sz_mac, sz_and, sha_mac, sha_and = sys.argv[1:6]
-print(f"""Native 1-to-1 unified desktop HUD & low-latency full-duplex voice suite for Apple Silicon Macs and Android / XREAL Beam Pro.
+          import sys
+          ver, sz_mac, sz_and, sha_mac, sha_and = sys.argv[1:6]
+          print(f"""Native 1-to-1 unified desktop HUD & low-latency full-duplex voice suite for Apple Silicon Macs and Android / XREAL Beam Pro.
 
-### Downloads
-- **macOS (Apple Silicon M1/M2/M3/M4)**: `PocketHUD-{ver}-macos-arm64.pkg` ({sz_mac})
-  - All-in-one installer: `PocketHUD.app` menu bar control center + bundled `EasyTier v2.6.4` encrypted P2P mesh (`10.144.144.1/24`) + native CoreAudio `pockethud-mic-bridge` (`UDP 48010` ➔ `BlackHole 2ch`) + `Sunshine.app` + `BlackHole 2ch & 16ch` dual virtual audio drivers.
-- **Android / XREAL Beam Pro (ARM64)**: `PocketHUD-{ver}-android-arm64.apk` ({sz_and})
-  - Standalone signed APK (`com.pockethud.android`): built on Moonlight Android `v12.2` with embedded `EasyTier` JNI `VpnService` (`10.144.144.2/24`), one-tap Room Code pairing (`PHUD-<room>-<secret>`), hardware AEC/NS 16kHz live microphone return (`UDP 48010`), and on-screen `Skydive` quick bar (`Right Option` wake & double-`Esc` interrupt).
+          ### Downloads
+          - **macOS (Apple Silicon M1/M2/M3/M4)**: `PocketHUD-{ver}-macos-arm64.pkg` ({sz_mac})
+            - All-in-one installer: `PocketHUD.app` menu bar control center + bundled `EasyTier v2.6.4` encrypted P2P mesh (`10.144.144.1/24`) + native CoreAudio `pockethud-mic-bridge` (`UDP 48010` ➔ `BlackHole 2ch`) + `Sunshine.app` + `BlackHole 2ch & 16ch` dual virtual audio drivers.
+          - **Android / XREAL Beam Pro (ARM64)**: `PocketHUD-{ver}-android-arm64.apk` ({sz_and})
+            - Standalone signed APK (`com.pockethud.android`): built on Moonlight Android `v12.2` with embedded `EasyTier` JNI `VpnService` (`10.144.144.2/24`), one-tap Room Code pairing (`PHUD-<room>-<secret>`), hardware AEC/NS 16kHz live microphone return (`UDP 48010`), and on-screen `Skydive` quick bar (`Right Option` wake & double-`Esc` interrupt).
 
-### SHA-256 Checksums
-```text
-{sha_mac}  PocketHUD-{ver}-macos-arm64.pkg
-{sha_and}  PocketHUD-{ver}-android-arm64.apk
-```""")
-PY
+          ### SHA-256 Checksums
+          ```text
+          {sha_mac}  PocketHUD-{ver}-macos-arm64.pkg
+          {sha_and}  PocketHUD-{ver}-android-arm64.apk
+          ```""")
+          PY
 
             if gh release view "$TAG" >/dev/null 2>&1; then
               gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/release-notes.md
