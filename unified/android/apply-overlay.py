@@ -34,16 +34,18 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
-    # 2. Patch app/src/main/jni/Application.mk -> arm64-v8a only
+    # 2. Patch app/src/main/jni/Application.mk -> arm64-v8a & API 24+ (for Bionic getifaddrs)
     app_mk = moonlight_root / "app/src/main/jni/Application.mk"
     replace_once(
         app_mk,
         "APP_PLATFORM := android-21",
-        "APP_PLATFORM := android-21\nAPP_ABI := arm64-v8a",
+        "APP_PLATFORM := android-24\nAPP_ABI := arm64-v8a",
     )
 
     # 3. Patch app/build.gradle -> com.pockethud.android, PocketHUD v1.0.0, release keystore signing, arm64-v8a
     build_gradle = moonlight_root / "app/build.gradle"
+    if "minSdk 21" in build_gradle.read_text(encoding="utf-8"):
+        replace_once(build_gradle, "minSdk 21", "minSdk 24")
     replace_once(
         build_gradle,
         """        versionName "12.2"
