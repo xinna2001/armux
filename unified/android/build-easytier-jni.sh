@@ -47,6 +47,7 @@ export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="${TOOLCHAIN}/aarch64-linux-and
 export RUSTFLAGS="${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
 
 pushd "${WORK_DIR}/EasyTier" >/dev/null
+rustup target add aarch64-linux-android
 cargo build --target aarch64-linux-android -p easytier-android-jni --release
 popd >/dev/null
 
