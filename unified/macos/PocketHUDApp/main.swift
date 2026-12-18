@@ -7,9 +7,12 @@ import Foundation
 
 struct PocketHudAppConfig: Codable {
     static let defaultBootstrapPeers: [String] = [
-        "tcp://183.66.27.22:39409",
+        "tcp://183.230.36.171:11010",
+        "tcp://easytier.weiai.org.cn:11010",
+        "wss://eo.w0m.top",
+        "https://et.chinokou.cn",
+        "tcp://225284.xyz:11010",
         "https://etnode.zkitefly.eu.org/node1",
-        "https://etnode.zkitefly.eu.org/node2",
         "wss://easytier-web-example.zkf.workers.dev"
     ]
 
@@ -140,13 +143,14 @@ struct PocketHudAppConfig: Codable {
         hostname = "pockethud-mac"
         ipv4 = "\(virtualIpv4)"
         dhcp = false
-        listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010", "tcp://[::]:11010", "udp://[::]:11010"]
+        listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010", "tcp://[::]:11012", "udp://[::]:11012"]
 
         [network_identity]
         network_name = "\(netName)"
         network_secret = "\(cleanSecret)"
         \(peerBlocks)
         [flags]
+        mtu = 1200
         enable_encryption = true
         enable_ipv6 = true
         latency_first = false
@@ -255,6 +259,7 @@ final class LocalhostTrustDelegate: NSObject, URLSessionDelegate {
 final class SunshineAutoPairBroker {
     private let lock = NSLock()
     private var serverFd: Int32 = -1
+    private var udpFd: Int32 = -1
     private var running = false
     private var roomId: String = ""
     private var roomSecret: String = ""
@@ -372,7 +377,94 @@ final class SunshineAutoPairBroker {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.acceptLoop(listenFd: fd)
         }
+        startUdpDiscoveryListener(port: UInt16(boundPort))
         return true
+    }
+
+    private func startUdpDiscoveryListener(port: UInt16) {
+        var ufd = socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP)
+        var v6 = true
+        if ufd < 0 {
+            ufd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            v6 = false
+        }
+        guard ufd >= 0 else { return }
+        var yes: Int32 = 1
+        setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(ufd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var bound = false
+        if v6 {
+            var v6Only: Int32 = 0
+            setsockopt(ufd, IPPROTO_IPV6, IPV6_V6ONLY, &v6Only, socklen_t(MemoryLayout<Int32>.size))
+            var addr6 = sockaddr_in6()
+            addr6.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+            addr6.sin6_family = sa_family_t(AF_INET6)
+            addr6.sin6_port = port.bigEndian
+            addr6.sin6_addr = in6addr_any
+            bound = withUnsafePointer(to: &addr6) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(ufd, $0, socklen_t(MemoryLayout<sockaddr_in6>.size)) == 0
+                }
+            }
+        } else {
+            var addr4 = sockaddr_in()
+            addr4.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+            addr4.sin_family = sa_family_t(AF_INET)
+            addr4.sin_port = port.bigEndian
+            addr4.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+            bound = withUnsafePointer(to: &addr4) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    bind(ufd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+                }
+            }
+        }
+
+        guard bound else {
+            close(ufd)
+            return
+        }
+        udpFd = ufd
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.udpDiscoveryLoop(fd: ufd)
+        }
+    }
+
+    private func udpDiscoveryLoop(fd: Int32) {
+        var buf = [UInt8](repeating: 0, count: 512)
+        while running {
+            var peerAddr = sockaddr_storage()
+            var peerLen = socklen_t(MemoryLayout<sockaddr_storage>.size)
+            let n = withUnsafeMutablePointer(to: &peerAddr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    recvfrom(fd, &buf, buf.count, 0, $0, &peerLen)
+                }
+            }
+            if n <= 0 {
+                if !running { break }
+                continue
+            }
+            guard let msg = String(bytes: buf[0..<n], encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  msg.uppercased().hasPrefix("PHUD_DISCOVER:") else {
+                continue
+            }
+            let queriedRoom = String(msg.dropFirst("PHUD_DISCOVER:".count)).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            lock.lock()
+            let myRoom = self.roomId
+            let myPort = self.boundPort
+            lock.unlock()
+
+            if !myRoom.isEmpty && queriedRoom == myRoom {
+                let reply = Array("PHUD_HERE:\(myRoom):\(myPort)".utf8)
+                _ = reply.withUnsafeBytes { rawPtr in
+                    withUnsafePointer(to: &peerAddr) {
+                        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                            sendto(fd, rawPtr.baseAddress, reply.count, 0, sa, peerLen)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     func stop() {
@@ -380,6 +472,10 @@ final class SunshineAutoPairBroker {
         if serverFd >= 0 {
             close(serverFd)
             serverFd = -1
+        }
+        if udpFd >= 0 {
+            close(udpFd)
+            udpFd = -1
         }
     }
 
@@ -523,6 +619,7 @@ final class SunshineAutoPairBroker {
     }
 
     func approvePendingSunshinePin(pin: String, clientName: String, maxWaitAttempts: Int = 25) -> Bool {
+        // Only start Sunshine if not running; NEVER kill an active Sunshine process mid-pairing!
         ensureCredsReady?()
         let creds = credsProvider()
         let basic = Data("\(creds.username):\(creds.password)".utf8).base64EncodedString()
@@ -704,7 +801,7 @@ final class DaemonSupervisor {
         }
     }
 
-    func ensureSunshineCredentials(store: ConfigStore, broker: SunshineAutoPairBroker) {
+    func ensureSunshineCredentials(store: ConfigStore, broker: SunshineAutoPairBroker, allowRestartOnAuthMismatch: Bool = true) {
         credsProvisionLock.lock()
         defer { credsProvisionLock.unlock() }
 
@@ -716,12 +813,16 @@ final class DaemonSupervisor {
             if status == 200 {
                 return
             }
-            if status == 401 || status == 403 {
-                // Existing Sunshine has unknown credentials; re-seed local PocketHUD credentials and restart cleanly
-                _ = runCapture(executable: bin, args: ["--creds", creds.username, creds.password])
+            if allowRestartOnAuthMismatch && (status == 401 || status == 403) {
+                // Stop Sunshine completely BEFORE running --creds so shutdown does not clobber credentials
                 _ = runCapture(executable: "/usr/bin/pkill", args: ["-x", "sunshine"])
                 _ = runCapture(executable: "/usr/bin/pkill", args: ["-x", "Sunshine"])
-                Thread.sleep(forTimeInterval: 0.4)
+                _ = runCapture(executable: "/usr/bin/pkill", args: ["-f", "Sunshine.app/Contents/MacOS/sunshine"])
+                for _ in 0..<15 {
+                    if !isSunshineRunning() { break }
+                    Thread.sleep(forTimeInterval: 0.1)
+                }
+                _ = runCapture(executable: bin, args: ["--creds", creds.username, creds.password])
                 startSunshineProcess(bin: bin)
             }
             return
@@ -741,18 +842,24 @@ final class DaemonSupervisor {
         sunshineProcess = proc
     }
 
-    func startAll(config: PocketHudAppConfig, store: ConfigStore, broker: SunshineAutoPairBroker) {
+    func startAll(config: PocketHudAppConfig, store: ConfigStore, broker: SunshineAutoPairBroker, previousSharedToml: String) {
         let tomlURL = store.syncEasyTierConfig(config)
+        let desiredToml = config.buildEasyTierToml()
         startMicBridge(port: config.micUdpPort)
         _ = runAudioTool(flag: "--configure-audio")
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.ensureSunshineCredentials(store: store, broker: broker)
+            self?.ensureSunshineCredentials(store: store, broker: broker, allowRestartOnAuthMismatch: true)
         }
 
-        // Check whether running EasyTier already uses the updated config; restart if not running
+        let watcherPlist = "/Library/LaunchDaemons/com.pockethud.easytier.watcher.plist"
+        let hasRootWatcher = FileManager.default.fileExists(atPath: watcherPlist)
+
         if !isEasyTierRunning() {
-            DispatchQueue.global().asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            if hasRootWatcher {
+                triggerEasyTierReloadSignal()
+            }
+            DispatchQueue.global().asyncAfter(deadline: .now() + 2.0) { [weak self] in
                 guard let self = self else { return }
                 if !self.isEasyTierRunning() {
                     DispatchQueue.main.async {
@@ -760,15 +867,18 @@ final class DaemonSupervisor {
                     }
                 }
             }
-        } else {
-            // Ensure active daemon picks up latest room/bootstrap config if /Users/Shared/PocketHUD/easytier.toml changed
-            let sharedPath = "/Users/Shared/PocketHUD/easytier.toml"
-            let currentShared = (try? String(contentsOfFile: sharedPath, encoding: .utf8)) ?? ""
-            let desired = config.buildEasyTierToml()
-            if currentShared != desired {
+        } else if previousSharedToml != desiredToml {
+            if hasRootWatcher {
+                triggerEasyTierReloadSignal()
+            } else {
                 authorizeAndRestartEasyTier(tomlPath: tomlURL.path)
             }
         }
+    }
+
+    func triggerEasyTierReloadSignal() {
+        let stamp = "\(Date().timeIntervalSince1970)\n"
+        try? stamp.write(toFile: "/Users/Shared/PocketHUD/easytier.reload", atomically: true, encoding: .utf8)
     }
 
     func startMicBridge(port: Int) {
@@ -911,9 +1021,9 @@ final class DaemonSupervisor {
         return sub.range(of: #"(?m)^\s*sleep\s+0\b"#, options: .regularExpression) != nil
     }
 
-    func detectNetworkAddresses() -> (lanIpv4: String, publicIpv6: String?) {
+    func detectNetworkAddresses() -> (lanIpv4: String, allLanIpv4s: [String], publicIpv6: String?) {
         let out = runCapture(executable: "/sbin/ifconfig", args: [])
-        var lanIp = "127.0.0.1"
+        var lanIps: [String] = []
         var pubV6: String? = nil
 
         for line in out.components(separatedBy: .newlines) {
@@ -922,11 +1032,11 @@ final class DaemonSupervisor {
                 let parts = trimmed.split(separator: " ")
                 if parts.count >= 2 {
                     let ip = String(parts[1])
-                    if lanIp == "127.0.0.1"
-                        && ip != "127.0.0.1"
+                    if ip != "127.0.0.1"
                         && !ip.hasPrefix("10.144.144.")
-                        && !ip.hasPrefix("169.254.") {
-                        lanIp = ip
+                        && !ip.hasPrefix("169.254.")
+                        && !lanIps.contains(ip) {
+                        lanIps.append(ip)
                     }
                 }
             } else if trimmed.hasPrefix("inet6 ") && pubV6 == nil {
@@ -943,7 +1053,8 @@ final class DaemonSupervisor {
                 }
             }
         }
-        return (lanIp, pubV6)
+        let primary = lanIps.first ?? "127.0.0.1"
+        return (primary, lanIps, pubV6)
     }
 
     func stopManagedChildren() {
@@ -1006,6 +1117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var refreshTimer: Timer?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        let previousSharedToml = (try? String(contentsOfFile: "/Users/Shared/PocketHUD/easytier.toml", encoding: .utf8)) ?? ""
         config = store.loadOrCreate()
         autoPairBroker = SunshineAutoPairBroker(
             credsProvider: { [weak self] in
@@ -1014,7 +1126,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             ensureCredsReady: { [weak self] in
                 guard let self = self else { return }
-                self.supervisor.ensureSunshineCredentials(store: self.store, broker: self.autoPairBroker)
+                self.supervisor.ensureSunshineCredentials(store: self.store, broker: self.autoPairBroker, allowRestartOnAuthMismatch: false)
             }
         )
         autoPairBroker.updateRoom(roomId: config.roomId, roomSecret: config.roomSecret)
@@ -1022,7 +1134,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         setupMenus()
         setupMinimalWindow()
-        supervisor.startAll(config: config, store: store, broker: autoPairBroker)
+        supervisor.startAll(config: config, store: store, broker: autoPairBroker, previousSharedToml: previousSharedToml)
         refreshStatusAsync()
         showControlWindow()
 
@@ -1269,7 +1381,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func copySmartLink() {
         let addrs = supervisor.detectNetworkAddresses()
-        let link = config.buildSmartLink(lanIp: addrs.lanIpv4, ipv6: addrs.publicIpv6)
+        let lanJoined = addrs.allLanIpv4s.isEmpty ? addrs.lanIpv4 : addrs.allLanIpv4s.joined(separator: ",")
+        let link = config.buildSmartLink(lanIp: lanJoined, ipv6: addrs.publicIpv6)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(link, forType: .string)
         copyLinkButton.title = "✅ 已复制连接链接（发给手机粘贴即可）"
@@ -1296,7 +1409,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             _ = config.migrateIfNeeded()
             store.save(config)
             let tomlURL = store.syncEasyTierConfig(config)
-            supervisor.authorizeAndRestartEasyTier(tomlPath: tomlURL.path)
+            if FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/com.pockethud.easytier.watcher.plist") {
+                supervisor.triggerEasyTierReloadSignal()
+            } else {
+                supervisor.authorizeAndRestartEasyTier(tomlPath: tomlURL.path)
+            }
             refreshStatusAsync()
         }
     }
@@ -1308,7 +1425,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.save(config)
         autoPairBroker.updateRoom(roomId: config.roomId, roomSecret: config.roomSecret)
         let tomlURL = store.syncEasyTierConfig(config)
-        supervisor.authorizeAndRestartEasyTier(tomlPath: tomlURL.path)
+        if FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/com.pockethud.easytier.watcher.plist") {
+            supervisor.triggerEasyTierReloadSignal()
+        } else {
+            supervisor.authorizeAndRestartEasyTier(tomlPath: tomlURL.path)
+        }
         refreshStatusAsync()
     }
 
@@ -1511,8 +1632,10 @@ func runHeadlessSelfTest() -> Int32 {
     let tomlPath = tmp.appendingPathComponent("shared/easytier.toml")
     guard let toml = try? String(contentsOf: tomlPath, encoding: .utf8),
           !toml.contains("public.easytier.top"),
-          toml.contains("tcp://183.66.27.22:39409"),
-          toml.contains("https://etnode.zkitefly.eu.org/node1"),
+          toml.contains("tcp://183.230.36.171:11010"),
+          toml.contains("wss://eo.w0m.top"),
+          toml.contains("mtu = 1200"),
+          toml.contains("tcp://[::]:11012"),
           toml.contains("enable_kcp_proxy = true"),
           toml.contains("network_secret = \"2GZ9Q4U7\"") else {
         fputs("[FAIL] Multi-node EasyTier TOML generation check failed\n", stderr)
@@ -1586,7 +1709,37 @@ func runHeadlessSelfTest() -> Int32 {
         return 1
     }
 
-    print("[OK] PocketHUD v1.1.0 headless E2E self-test passed (code=\(cfg.shortDisplayCode), autoPairPort=\(broker.boundPort)).")
+    // Verify UDP same-LAN room discovery responder on broker.boundPort
+    let ufd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard ufd >= 0 else {
+        fputs("[FAIL] Could not create UDP test socket\n", stderr)
+        return 1
+    }
+    defer { close(ufd) }
+    var tv = timeval(tv_sec: 2, tv_usec: 0)
+    setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var dst = sockaddr_in()
+    dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    dst.sin_family = sa_family_t(AF_INET)
+    dst.sin_port = UInt16(broker.boundPort).bigEndian
+    dst.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let probeBytes = Array("PHUD_DISCOVER:\(cfg.roomId)".utf8)
+    _ = probeBytes.withUnsafeBytes { rawPtr in
+        withUnsafePointer(to: &dst) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                sendto(ufd, rawPtr.baseAddress, probeBytes.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+    }
+    var rbuf = [UInt8](repeating: 0, count: 128)
+    let rn = recv(ufd, &rbuf, rbuf.count, 0)
+    let rstr = rn > 0 ? (String(bytes: rbuf[0..<rn], encoding: .utf8) ?? "") : ""
+    guard rstr.hasPrefix("PHUD_HERE:\(cfg.roomId):") else {
+        fputs("[FAIL] UDP LAN discovery responder failed: '\(rstr)'\n", stderr)
+        return 1
+    }
+
+    print("[OK] PocketHUD v1.1.2 headless E2E self-test passed (code=\(cfg.shortDisplayCode), autoPairPort=\(broker.boundPort)).")
     return 0
 }
 

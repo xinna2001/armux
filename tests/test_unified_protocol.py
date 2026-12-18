@@ -60,11 +60,14 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn('"PHUD-V1:"', swift_src)
         self.assertIn('"PHUD-V1:"', java_src)
-        # Ensure dead public.easytier.top is purged from active bootstrap lists on both ends
-        self.assertIn("tcp://183.66.27.22:39409", swift_src)
-        self.assertIn("tcp://183.66.27.22:39409", java_src)
-        self.assertIn("https://etnode.zkitefly.eu.org/node1", swift_src)
-        self.assertIn("https://etnode.zkitefly.eu.org/node1", java_src)
+        # Ensure dead public.easytier.top is purged and domestic allow_relay=true + MTU 1200 are configured on both ends
+        self.assertIn("tcp://183.230.36.171:11010", swift_src)
+        self.assertIn("tcp://183.230.36.171:11010", java_src)
+        self.assertIn("wss://eo.w0m.top", swift_src)
+        self.assertIn("wss://eo.w0m.top", java_src)
+        self.assertIn("mtu = 1200", swift_src)
+        self.assertIn("mtu = 1200", java_src)
+        self.assertIn("tcp://[::]:11012", swift_src)
 
     def test_native_c_mic_bridge_self_test_and_ring_buffer_ffi(self) -> None:
         cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
@@ -311,7 +314,7 @@ public class Game {
             self.assertEqual(res.returncode, 0, f"apply-overlay.py failed:\n{res.stderr}")
             patched_gradle = (mock_root / "app/build.gradle").read_text(encoding="utf-8")
             patched_manifest = (mock_root / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
-            self.assertIn('versionName "1.1.0"', patched_gradle)
+            self.assertIn('versionName "1.1.2"', patched_gradle)
             self.assertIn('applicationId "com.pockethud.android"', patched_gradle)
             self.assertIn('.pockethud.PocketHudHomeActivity', patched_manifest)
             self.assertEqual(patched_manifest.count("android.intent.category.LAUNCHER"), 1)

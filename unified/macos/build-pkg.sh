@@ -4,8 +4,8 @@ set -euo pipefail
 # Native Apple Silicon (arm64) builder for PocketHUD.app + PocketHUD-1.1.0-macos-arm64.pkg
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VERSION:-1.1.1}"
-OUT_PKG="${1:?Usage: build-pkg.sh <output-path/PocketHUD-1.1.1-macos-arm64.pkg>}"
+VERSION="${POCKETHUD_VERSION:-1.1.2}"
+OUT_PKG="${1:?Usage: build-pkg.sh <output-path/PocketHUD-1.1.2-macos-arm64.pkg>}"
 EASYTIER_TAG="${EASYTIER_TAG:-v2.6.4}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
@@ -119,25 +119,26 @@ instance_name = "pockethud_mac"
 hostname = "pockethud-mac"
 ipv4 = "10.144.144.1/24"
 dhcp = false
-listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010", "tcp://[::]:11010", "udp://[::]:11010"]
+listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010", "tcp://[::]:11012", "udp://[::]:11012"]
 
 [network_identity]
 network_name = "pockethud_test01"
 network_secret = "SECRET12"
 
 [[peer]]
-uri = "tcp://183.66.27.22:39409"
+uri = "tcp://183.230.36.171:11010"
 
 [[peer]]
-uri = "https://etnode.zkitefly.eu.org/node1"
+uri = "tcp://easytier.weiai.org.cn:11010"
 
 [[peer]]
-uri = "https://etnode.zkitefly.eu.org/node2"
+uri = "wss://eo.w0m.top"
 
 [[peer]]
-uri = "wss://easytier-web-example.zkf.workers.dev"
+uri = "https://et.chinokou.cn"
 
 [flags]
+mtu = 1200
 enable_encryption = true
 enable_ipv6 = true
 latency_first = false

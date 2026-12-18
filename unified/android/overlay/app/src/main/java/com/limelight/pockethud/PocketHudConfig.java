@@ -31,9 +31,12 @@ public final class PocketHudConfig {
     public static final int AUTO_PAIR_PORT = 48011;
 
     public static final List<String> DEFAULT_BOOTSTRAP_PEERS = Arrays.asList(
-            "tcp://183.66.27.22:39409",
+            "tcp://183.230.36.171:11010",
+            "tcp://easytier.weiai.org.cn:11010",
+            "wss://eo.w0m.top",
+            "https://et.chinokou.cn",
+            "tcp://225284.xyz:11010",
             "https://etnode.zkitefly.eu.org/node1",
-            "https://etnode.zkitefly.eu.org/node2",
             "wss://easytier-web-example.zkf.workers.dev"
     );
 
@@ -297,7 +300,12 @@ public final class PocketHudConfig {
             return new ArrayList<>(hosts);
         }
         if (!lanHintIp.isEmpty()) {
-            hosts.add(lanHintIp);
+            for (String part : lanHintIp.split("[,;\\s]+")) {
+                String t = part.trim();
+                if (!t.isEmpty()) {
+                    hosts.add(t);
+                }
+            }
         }
         hosts.add(MAC_VIRTUAL_IP);
         if (!ipv6Hint.isEmpty()) {
@@ -310,12 +318,19 @@ public final class PocketHudConfig {
         Set<String> peers = new LinkedHashSet<>();
         if (!ipv6Hint.isEmpty()) {
             String cleanV6 = ipv6Hint.replace("[", "").replace("]", "");
+            peers.add("tcp://[" + cleanV6 + "]:11012");
+            peers.add("udp://[" + cleanV6 + "]:11012");
             peers.add("tcp://[" + cleanV6 + "]:11010");
             peers.add("udp://[" + cleanV6 + "]:11010");
         }
-        if (!lanHintIp.isEmpty() && !lanHintIp.contains(":")) {
-            peers.add("tcp://" + lanHintIp + ":11010");
-            peers.add("udp://" + lanHintIp + ":11010");
+        if (!lanHintIp.isEmpty()) {
+            for (String part : lanHintIp.split("[,;\\s]+")) {
+                String t = part.trim();
+                if (!t.isEmpty() && !t.contains(":")) {
+                    peers.add("tcp://" + t + ":11010");
+                    peers.add("udp://" + t + ":11010");
+                }
+            }
         }
         for (String src : new String[] { relayPeer, linkPeerHint }) {
             if (src != null && !src.isEmpty()) {
@@ -341,7 +356,7 @@ public final class PocketHudConfig {
         sb.append("hostname = \"pockethud-android\"\n");
         sb.append("ipv4 = \"").append(ANDROID_VIRTUAL_IP).append("/").append(VIRTUAL_PREFIX_LEN).append("\"\n");
         sb.append("dhcp = false\n");
-        sb.append("listeners = [\"tcp://0.0.0.0:0\", \"udp://0.0.0.0:0\", \"udp://[::]:0\"]\n\n");
+        sb.append("listeners = [\"tcp://0.0.0.0:0\", \"udp://0.0.0.0:0\"]\n\n");
         sb.append("[network_identity]\n");
         sb.append("network_name = \"").append(networkName).append("\"\n");
         sb.append("network_secret = \"").append(roomSecret.toUpperCase(Locale.US)).append("\"\n\n");
@@ -350,6 +365,7 @@ public final class PocketHudConfig {
             sb.append("[[peer]]\nuri = \"").append(escaped).append("\"\n\n");
         }
         sb.append("[flags]\n");
+        sb.append("mtu = 1200\n");
         sb.append("enable_encryption = true\n");
         sb.append("enable_ipv6 = true\n");
         sb.append("latency_first = false\n");

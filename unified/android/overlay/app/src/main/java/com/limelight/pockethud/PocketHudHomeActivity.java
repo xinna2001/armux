@@ -47,16 +47,31 @@ import com.limelight.nvstream.http.PairingManager;
 import com.limelight.preferences.StreamSettings;
 import com.limelight.utils.ServerHelper;
 
+import java.io.BufferedReader;
+import java.io.FileReader;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
 import java.net.HttpURLConnection;
+import java.net.Inet4Address;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.InterfaceAddress;
+import java.net.NetworkInterface;
 import java.net.Socket;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -146,6 +161,14 @@ public class PocketHudHomeActivity extends Activity {
         return Math.round(value * getResources().getDisplayMetrics().density);
     }
 
+    private int getStatusBarTopInset() {
+        int resId = getResources().getIdentifier("status_bar_height", "dimen", "android");
+        if (resId > 0) {
+            return getResources().getDimensionPixelSize(resId);
+        }
+        return dp(28);
+    }
+
     private void buildMinimalUi() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             getWindow().setStatusBarColor(0xFF0B1120);
@@ -155,7 +178,8 @@ public class PocketHudHomeActivity extends Activity {
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(0xFF0B1120);
         int outerPad = dp(20);
-        root.setPadding(outerPad, dp(16), outerPad, outerPad);
+        int topPad = getStatusBarTopInset() + dp(10);
+        root.setPadding(outerPad, topPad, outerPad, outerPad);
 
         // Subtle top-right ⚙️ settings icon button ONLY
         TextView gearBtn = new TextView(this);
@@ -459,15 +483,37 @@ public class PocketHudHomeActivity extends Activity {
                 return;
             }
 
-            // 2. Race all candidate addresses (LAN fast-path + EasyTier 10.144.144.1 + IPv6)
-            List<String> candidates = cfg.getCandidateStreamHosts();
+            // 2. Race all candidate addresses:
+            //    - Same-network Wi-Fi / Personal Hotspot UDP auto-discovery (instant <250ms when on same LAN)
+            //    - Cross-network EasyTier encrypted mesh (10.144.144.1 over 5G / multi-carrier relay + P2P)
+            //    - Direct IPv6 hint if present
+            Set<String> candidateSet = new LinkedHashSet<>(cfg.getCandidateStreamHosts());
+            ComputerDatabaseManager dbMgr = new ComputerDatabaseManager(PocketHudHomeActivity.this);
+            if (cfg.mode == PocketHudConfig.Mode.MESH_ROOM) {
+                List<String> lanHits = discoverSameNetworkMacHosts(cfg.roomId, cfg.getAuthToken(), dbMgr);
+                if (!lanHits.isEmpty()) {
+                    Set<String> reordered = new LinkedHashSet<>(lanHits);
+                    reordered.addAll(candidateSet);
+                    candidateSet = reordered;
+                }
+            }
+
             String winningHost = null;
-            long deadline = System.currentTimeMillis() + 28_000L;
+            long deadline = System.currentTimeMillis() + 32_000L;
             int round = 0;
 
             while (connecting.get() && System.currentTimeMillis() < deadline) {
                 round++;
-                for (String host : candidates) {
+                if (cfg.mode == PocketHudConfig.Mode.MESH_ROOM && round % 4 == 0) {
+                    List<String> lanHits = discoverSameNetworkMacHosts(cfg.roomId, cfg.getAuthToken(), dbMgr);
+                    if (!lanHits.isEmpty()) {
+                        Set<String> reordered = new LinkedHashSet<>(lanHits);
+                        reordered.addAll(candidateSet);
+                        candidateSet = reordered;
+                    }
+                }
+
+                for (String host : candidateSet) {
                     if (!connecting.get()) return;
                     if (isTcpPortOpen(host, NvHTTP.DEFAULT_HTTP_PORT, 1200)) {
                         winningHost = host;
@@ -478,14 +524,21 @@ public class PocketHudHomeActivity extends Activity {
                     break;
                 }
                 if (cfg.mode == PocketHudConfig.Mode.MESH_ROOM) {
-                    boolean peerUp = PocketHudVpnService.hasConnectedPeers();
-                    updateStatusUi(
-                            peerUp
-                                    ? "已握上手，正在唤醒电脑桌面服务..."
-                                    : "正在跨网寻址连接 Mac (" + round + "s)...",
-                            0xFF38BDF8);
+                    if (round >= 3 && !PocketHudVpnService.isRunning()) {
+                        String err = PocketHudVpnService.getActiveSummary();
+                        if (err != null && !err.isEmpty()) {
+                            updateStatusUi(err, 0xFFFBBF24);
+                        }
+                    } else {
+                        boolean peerUp = PocketHudVpnService.hasConnectedPeers();
+                        updateStatusUi(
+                                peerUp
+                                        ? "已跨网握手成功，正在唤醒电脑桌面服务..."
+                                        : "正在跨网寻址连接电脑 (" + round + "s)...",
+                                0xFF38BDF8);
+                    }
                 }
-                Thread.sleep(850);
+                Thread.sleep(800);
             }
 
             if (!connecting.get()) return;
@@ -504,106 +557,126 @@ public class PocketHudHomeActivity extends Activity {
             }
 
             // Ping Mac AutoPair broker so Mac UI immediately lights up 🟢 Connected
-            pingMacBrokerQuietly(winningHost, cfg.getAuthToken());
+            pingMacBrokerVerifyAuth(winningHost, cfg.getAuthToken());
 
-            // 3. Register host in Moonlight ComputerManagerService & inspect pair state
-            updateStatusUi("已连通电脑，正在免密认证...", 0xFF38BDF8);
-
-            ComputerDetails probeDetails = new ComputerDetails();
-            probeDetails.manualAddress = new ComputerDetails.AddressTuple(winningHost, NvHTTP.DEFAULT_HTTP_PORT);
-            binder.addComputerBlocking(probeDetails);
-
-            ComputerDatabaseManager dbMgr = new ComputerDatabaseManager(PocketHudHomeActivity.this);
-            ComputerDetails savedComp = findMatchingComputer(dbMgr, binder, winningHost, probeDetails.uuid);
-            X509Certificate existingCert = savedComp != null ? savedComp.serverCert : probeDetails.serverCert;
-            int httpsPort = (savedComp != null && savedComp.httpsPort != 0) ? savedComp.httpsPort : 0;
-
+            // 3. Resilient 3-attempt Sunshine handshake + Zero-PIN Auto-Pair + Desktop App fetch
+            //    (Avoid calling binder.addComputerBlocking BEFORE pairing so ComputerManagerService's
+            //    background poller never contends with PairingManager on :47989 over 5G tunnels!)
+            ComputerDetails savedComp = findMatchingComputer(dbMgr, binder, winningHost, null);
             ComputerDetails.AddressTuple activeAddr =
                     new ComputerDetails.AddressTuple(winningHost, NvHTTP.DEFAULT_HTTP_PORT);
-            NvHTTP httpConn = new NvHTTP(
-                    activeAddr,
-                    httpsPort,
-                    binder.getUniqueId(),
-                    existingCert,
-                    PlatformBinding.getCryptoProvider(PocketHudHomeActivity.this));
+            NvApp targetApp = null;
+            IOException lastIoErr = null;
 
-            ComputerDetails freshDetails = httpConn.getComputerDetails(true);
-            if (savedComp == null) {
-                savedComp = binder.getComputer(freshDetails.uuid);
-            }
-            if (savedComp == null) {
-                savedComp = freshDetails;
-            }
-            savedComp.activeAddress = activeAddr;
-            savedComp.manualAddress = activeAddr;
-            savedComp.state = ComputerDetails.State.ONLINE;
-            if (freshDetails.httpsPort != 0) {
-                savedComp.httpsPort = freshDetails.httpsPort;
-            }
+            for (int attempt = 1; attempt <= 3 && connecting.get(); attempt++) {
+                try {
+                    updateStatusUi(
+                            attempt == 1
+                                    ? "已连通电脑，正在免密认证..."
+                                    : "正在稳定传输桌面配置 (" + attempt + "/3)...",
+                            0xFF38BDF8);
 
-            // 4. Zero-PIN Auto-Pairing if not yet paired
-            if (httpConn.getPairState() != PairingManager.PairState.PAIRED) {
-                updateStatusUi("首次连接，正在后台自动完成免 PIN 配对...", 0xFF38BDF8);
-                final String pinStr = PairingManager.generatePinString();
-                final String pairHost = winningHost;
-                final String authToken = cfg.getAuthToken();
+                    X509Certificate existingCert = savedComp != null ? savedComp.serverCert : null;
+                    int httpsPort = (savedComp != null && savedComp.httpsPort != 0) ? savedComp.httpsPort : 0;
 
-                Thread autoApproveThread = new Thread(new Runnable() {
-                    @Override
-                    public void run() {
-                        int[] delaysMs = new int[] { 220, 750, 1600 };
-                        for (int delay : delaysMs) {
-                            try {
-                                Thread.sleep(delay);
-                            } catch (InterruptedException e) {
-                                return;
-                            }
-                            if (requestMacAutoPair(pairHost, authToken, pinStr)) {
-                                return;
-                            }
-                        }
+                    NvHTTP httpConn = new NvHTTP(
+                            activeAddr,
+                            httpsPort,
+                            binder.getUniqueId(),
+                            existingCert,
+                            PlatformBinding.getCryptoProvider(PocketHudHomeActivity.this));
+
+                    ComputerDetails freshDetails = httpConn.getComputerDetails(true);
+                    if (savedComp == null) {
+                        savedComp = findMatchingComputer(dbMgr, binder, winningHost, freshDetails.uuid);
                     }
-                }, "PocketHUD-AutoPairTrigger");
-                autoApproveThread.setDaemon(true);
-                autoApproveThread.start();
+                    if (savedComp == null) {
+                        savedComp = freshDetails;
+                    }
+                    savedComp.activeAddress = activeAddr;
+                    savedComp.manualAddress = activeAddr;
+                    savedComp.state = ComputerDetails.State.ONLINE;
+                    if (freshDetails.httpsPort != 0) {
+                        savedComp.httpsPort = freshDetails.httpsPort;
+                    }
 
-                PairingManager pm = httpConn.getPairingManager();
-                PairingManager.PairState pairState = pm.pair(httpConn.getServerInfo(true), pinStr);
-                if (pairState != PairingManager.PairState.PAIRED) {
-                    updateStatusUi("自动配对未完成 (" + pairState + ")，请确认连接码完整正确", 0xFFF87171);
-                    runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            setIdleUiState();
+                    // 4. Zero-PIN Auto-Pairing if not yet paired
+                    if (httpConn.getPairState() != PairingManager.PairState.PAIRED) {
+                        updateStatusUi("首次连接，正在后台自动完成免 PIN 配对...", 0xFF38BDF8);
+                        final String pinStr = PairingManager.generatePinString();
+                        final String pairHost = winningHost;
+                        final String authToken = cfg.getAuthToken();
+
+                        Thread autoApproveThread = new Thread(new Runnable() {
+                            @Override
+                            public void run() {
+                                int[] delaysMs = new int[] { 200, 700, 1500 };
+                                for (int delay : delaysMs) {
+                                    try {
+                                        Thread.sleep(delay);
+                                    } catch (InterruptedException e) {
+                                        return;
+                                    }
+                                    if (requestMacAutoPair(pairHost, authToken, pinStr)) {
+                                        return;
+                                    }
+                                }
+                            }
+                        }, "PocketHUD-AutoPairTrigger");
+                        autoApproveThread.setDaemon(true);
+                        autoApproveThread.start();
+
+                        PairingManager pm = httpConn.getPairingManager();
+                        PairingManager.PairState pairState = pm.pair(httpConn.getServerInfo(true), pinStr);
+                        if (pairState != PairingManager.PairState.PAIRED) {
+                            if (attempt < 3) {
+                                Thread.sleep(700);
+                                continue;
+                            }
+                            updateStatusUi("自动配对未完成 (" + pairState + ")，请确认连接码完整正确", 0xFFF87171);
+                            runOnUiThread(new Runnable() {
+                                @Override
+                                public void run() {
+                                    setIdleUiState();
+                                }
+                            });
+                            return;
                         }
-                    });
-                    return;
-                }
 
-                X509Certificate pairedCert = pm.getPairedCert();
-                savedComp.serverCert = pairedCert;
-                ComputerDetails binderComp = binder.getComputer(savedComp.uuid);
-                if (binderComp != null) {
-                    binderComp.serverCert = pairedCert;
-                    binderComp.activeAddress = activeAddr;
-                    binderComp.state = ComputerDetails.State.ONLINE;
-                }
-                dbMgr.updateComputer(savedComp);
-                binder.invalidateStateForComputer(savedComp.uuid);
+                        X509Certificate pairedCert = pm.getPairedCert();
+                        savedComp.serverCert = pairedCert;
+                        httpConn = new NvHTTP(
+                                activeAddr,
+                                savedComp.httpsPort,
+                                binder.getUniqueId(),
+                                pairedCert,
+                                PlatformBinding.getCryptoProvider(PocketHudHomeActivity.this));
+                    }
 
-                httpConn = new NvHTTP(
-                        activeAddr,
-                        savedComp.httpsPort,
-                        binder.getUniqueId(),
-                        pairedCert,
-                        PlatformBinding.getCryptoProvider(PocketHudHomeActivity.this));
+                    // 5. Fetch app list & prepare Desktop stream
+                    updateStatusUi("正在打开电脑桌面...", 0xFF4ADE80);
+                    LinkedList<NvApp> apps = httpConn.getAppList();
+                    targetApp = pickDesktopApp(apps);
+                    if (savedComp.httpsPort == 0) {
+                        ComputerDetails refreshed = httpConn.getComputerDetails(true);
+                        savedComp.httpsPort = refreshed.httpsPort != 0 ? refreshed.httpsPort : 47984;
+                    }
+                    lastIoErr = null;
+                    break;
+                } catch (IOException ioEx) {
+                    lastIoErr = ioEx;
+                    LimeLog.warning("PocketHUD NvHTTP attempt " + attempt + " transient IO error: " + ioEx);
+                    if (attempt < 3 && connecting.get()) {
+                        Thread.sleep(750L * attempt);
+                    }
+                }
             }
 
-            // 5. Fetch app list & launch Desktop directly into fullscreen stream!
-            updateStatusUi("正在打开电脑桌面...", 0xFF4ADE80);
-            LinkedList<NvApp> apps = httpConn.getAppList();
-            NvApp targetApp = pickDesktopApp(apps);
-            if (targetApp == null) {
+            if (lastIoErr != null) {
+                throw lastIoErr;
+            }
+
+            if (targetApp == null || savedComp == null) {
                 updateStatusUi("电脑端 Sunshine 未配置 Desktop 应用", 0xFFF87171);
                 runOnUiThread(new Runnable() {
                     @Override
@@ -614,9 +687,20 @@ public class PocketHudHomeActivity extends Activity {
                 return;
             }
 
-            if (savedComp.httpsPort == 0) {
-                ComputerDetails refreshed = httpConn.getComputerDetails(true);
-                savedComp.httpsPort = refreshed.httpsPort != 0 ? refreshed.httpsPort : 47984;
+            // Persist paired computer into Moonlight DB & ComputerManagerService right before launching Game
+            dbMgr.updateComputer(savedComp);
+            ComputerDetails binderComp = binder.getComputer(savedComp.uuid);
+            if (binderComp == null) {
+                binder.addComputerBlocking(savedComp);
+                binderComp = binder.getComputer(savedComp.uuid);
+            }
+            if (binderComp != null) {
+                binderComp.serverCert = savedComp.serverCert;
+                binderComp.activeAddress = activeAddr;
+                binderComp.manualAddress = activeAddr;
+                binderComp.httpsPort = savedComp.httpsPort;
+                binderComp.state = ComputerDetails.State.ONLINE;
+                savedComp = binderComp;
             }
 
             final ComputerDetails launchComp = savedComp;
@@ -696,22 +780,150 @@ public class PocketHudHomeActivity extends Activity {
         return host;
     }
 
-    private static void pingMacBrokerQuietly(String host, String authToken) {
+    private static List<String> discoverSameNetworkMacHosts(
+            String roomId,
+            String authToken,
+            ComputerDatabaseManager dbMgr) {
+        if (roomId == null || roomId.isEmpty()) {
+            return Collections.emptyList();
+        }
+        Set<String> found = new LinkedHashSet<>();
+        DatagramSocket sock = null;
+        try {
+            sock = new DatagramSocket();
+            sock.setBroadcast(true);
+            sock.setSoTimeout(260);
+            byte[] payload = ("PHUD_DISCOVER:" + roomId.toUpperCase(Locale.US)).getBytes(StandardCharsets.UTF_8);
+
+            Set<InetAddress> targets = new LinkedHashSet<>();
+            try {
+                targets.add(InetAddress.getByName("255.255.255.255"));
+            } catch (Throwable ignored) {}
+
+            try {
+                Enumeration<NetworkInterface> ifs = NetworkInterface.getNetworkInterfaces();
+                while (ifs != null && ifs.hasMoreElements()) {
+                    NetworkInterface nif = ifs.nextElement();
+                    if (!nif.isUp() || nif.isLoopback()) continue;
+                    String ifName = nif.getName() != null ? nif.getName().toLowerCase(Locale.US) : "";
+                    if (ifName.startsWith("tun") || ifName.startsWith("ppp") || ifName.startsWith("rmnet") || ifName.startsWith("ccmni")) {
+                        continue;
+                    }
+                    for (InterfaceAddress ia : nif.getInterfaceAddresses()) {
+                        InetAddress bcast = ia.getBroadcast();
+                        if (bcast instanceof Inet4Address) {
+                            targets.add(bcast);
+                        }
+                        InetAddress local = ia.getAddress();
+                        if (local instanceof Inet4Address) {
+                            String lip = local.getHostAddress();
+                            if (lip != null && lip.startsWith("172.20.10.")) {
+                                for (int hostIdx = 1; hostIdx <= 14; hostIdx++) {
+                                    String cand = "172.20.10." + hostIdx;
+                                    if (!cand.equals(lip)) {
+                                        targets.add(InetAddress.getByName(cand));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+
+            // Also include ARP table neighbors (e.g., when Android itself is the Wi-Fi Hotspot!)
+            BufferedReader arpReader = null;
+            try {
+                arpReader = new BufferedReader(new FileReader("/proc/net/arp"));
+                String line;
+                while ((line = arpReader.readLine()) != null) {
+                    String[] cols = line.trim().split("\\s+");
+                    if (cols.length >= 4 && cols[0].matches("^\\d+\\.\\d+\\.\\d+\\.\\d+$") && !"00:00:00:00:00:00".equals(cols[3])) {
+                        if (!cols[0].startsWith("10.144.144.")) {
+                            targets.add(InetAddress.getByName(cols[0]));
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                if (arpReader != null) {
+                    try { arpReader.close(); } catch (Throwable ignored) {}
+                }
+            }
+
+            for (InetAddress dst : targets) {
+                try {
+                    sock.send(new DatagramPacket(payload, payload.length, dst, PocketHudConfig.AUTO_PAIR_PORT));
+                } catch (Throwable ignored) {}
+            }
+
+            long stopAt = System.currentTimeMillis() + 260L;
+            byte[] rbuf = new byte[256];
+            String expectedPrefix = "PHUD_HERE:" + roomId.toUpperCase(Locale.US);
+            while (System.currentTimeMillis() < stopAt) {
+                try {
+                    DatagramPacket pkt = new DatagramPacket(rbuf, rbuf.length);
+                    sock.receive(pkt);
+                    String msg = new String(pkt.getData(), pkt.getOffset(), pkt.getLength(), StandardCharsets.UTF_8).trim();
+                    if (msg.toUpperCase(Locale.US).startsWith(expectedPrefix) && pkt.getAddress() != null) {
+                        String senderIp = pkt.getAddress().getHostAddress();
+                        if (senderIp != null && !senderIp.isEmpty() && !senderIp.startsWith("10.144.144.")) {
+                            if (pingMacBrokerVerifyAuth(senderIp, authToken)) {
+                                found.add(senderIp);
+                            }
+                        }
+                    }
+                } catch (Throwable timeoutOrDone) {
+                    break;
+                }
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (sock != null) {
+                try { sock.close(); } catch (Throwable ignored) {}
+            }
+        }
+
+        // Also check Moonlight mDNS discovered computers on local Wi-Fi
+        if (found.isEmpty() && dbMgr != null) {
+            try {
+                for (ComputerDetails c : dbMgr.getAllComputers()) {
+                    if (c.localAddress != null && c.localAddress.address != null) {
+                        String lip = c.localAddress.address;
+                        if (!lip.startsWith("10.144.144.") && pingMacBrokerVerifyAuth(lip, authToken)) {
+                            found.add(lip);
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {}
+        }
+
+        return new ArrayList<>(found);
+    }
+
+    private static boolean pingMacBrokerVerifyAuth(String host, String authToken) {
         HttpURLConnection conn = null;
         try {
             URL url = new URL("http://" + formatUrlHost(host) + ":" + PocketHudConfig.AUTO_PAIR_PORT + "/phud/ping");
             conn = (HttpURLConnection) url.openConnection();
-            conn.setConnectTimeout(1200);
-            conn.setReadTimeout(1200);
+            conn.setConnectTimeout(900);
+            conn.setReadTimeout(900);
             conn.setRequestMethod("GET");
             if (authToken != null && !authToken.isEmpty()) {
                 conn.setRequestProperty("X-PocketHUD-Auth", authToken);
             }
-            conn.getResponseCode();
+            if (conn.getResponseCode() == 200) {
+                InputStream is = conn.getInputStream();
+                byte[] buf = new byte[256];
+                int n = is.read(buf);
+                is.close();
+                String resp = n > 0 ? new String(buf, 0, n, StandardCharsets.UTF_8) : "";
+                return resp.contains("\"authenticated\":true") || resp.contains("\"authenticated\": true");
+            }
         } catch (Throwable ignored) {
         } finally {
             if (conn != null) conn.disconnect();
         }
+        return false;
     }
 
     private static boolean requestMacAutoPair(String host, String authToken, String pin) {

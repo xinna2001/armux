@@ -17,6 +17,7 @@ public class PocketHudVpnService extends VpnService {
 
     private static volatile boolean running = false;
     private static volatile String activeSummary = "";
+    private static volatile String activeToml = "";
 
     private ParcelFileDescriptor vpnInterface;
 
@@ -75,15 +76,13 @@ public class PocketHudVpnService extends VpnService {
         }
 
         try {
-            if (EasyTierJNI.parseConfig(tomlConfig) != 0) {
-                activeSummary = "配置校验失败: " + EasyTierJNI.getLastError();
-                LimeLog.severe(activeSummary);
-                running = false;
+            if (running && vpnInterface != null && tomlConfig.equals(activeToml)) {
+                LimeLog.info("PocketHudVpnService reusing active healthy mesh tunnel");
                 return;
             }
 
-            if (EasyTierJNI.runNetworkInstance(tomlConfig) != 0) {
-                activeSummary = "启动组网失败: " + EasyTierJNI.getLastError();
+            if (EasyTierJNI.parseConfig(tomlConfig) != 0) {
+                activeSummary = "配置校验失败: " + EasyTierJNI.getLastError();
                 LimeLog.severe(activeSummary);
                 running = false;
                 return;
@@ -95,13 +94,24 @@ public class PocketHudVpnService extends VpnService {
                 } catch (IOException ignored) {}
                 vpnInterface = null;
             }
+            EasyTierJNI.stopAllInstances();
+            try {
+                Thread.sleep(120);
+            } catch (InterruptedException ignored) {}
 
-            // Split-tunnel ONLY 10.144.144.0/24 so EasyTier outer P2P UDP/TCP/WSS uses physical
-            // 5G/Wi-Fi without routing loops while in-process Moonlight + MicStreamer traffic
-            // to 10.144.144.1 flows directly through the encrypted EasyTier TUN interface.
+            if (EasyTierJNI.runNetworkInstance(tomlConfig) != 0) {
+                activeSummary = "启动组网失败: " + EasyTierJNI.getLastError();
+                LimeLog.severe(activeSummary);
+                running = false;
+                return;
+            }
+
+            // Use universal 5G / Personal Hotspot / 464XLAT safe MTU 1200 so outer encrypted UDP/WSS
+            // frames stay strictly below 1280 bytes and large Sunshine /serverinfo & /pair certificates
+            // never hit PMTUD blackholes or 'unexpected end of stream'.
             Builder builder = new Builder()
                     .setSession("PocketHUD Mesh")
-                    .setMtu(1380)
+                    .setMtu(1200)
                     .setBlocking(false)
                     .addAddress(PocketHudConfig.ANDROID_VIRTUAL_IP, PocketHudConfig.VIRTUAL_PREFIX_LEN)
                     .addRoute(PocketHudConfig.VIRTUAL_SUBNET_IP, PocketHudConfig.VIRTUAL_PREFIX_LEN);
@@ -116,6 +126,7 @@ public class PocketHudVpnService extends VpnService {
                 LimeLog.severe(activeSummary);
                 EasyTierJNI.stopAllInstances();
                 running = false;
+                activeToml = "";
                 return;
             }
 
@@ -125,22 +136,26 @@ public class PocketHudVpnService extends VpnService {
                 activeSummary = "绑定 TUN fd 失败: " + EasyTierJNI.getLastError();
                 LimeLog.severe(activeSummary);
                 running = false;
+                activeToml = "";
                 return;
             }
 
+            activeToml = tomlConfig;
             running = true;
             activeSummary = PocketHudConfig.ANDROID_VIRTUAL_IP + " ⇄ " + PocketHudConfig.MAC_VIRTUAL_IP;
-            LimeLog.info("PocketHudVpnService tunnel active: " + activeSummary);
+            LimeLog.info("PocketHudVpnService tunnel active (MTU=1200): " + activeSummary);
         } catch (Throwable t) {
             activeSummary = "隧道异常: " + t.getMessage();
             LimeLog.severe("PocketHudVpnService error: " + t);
             running = false;
+            activeToml = "";
         }
     }
 
     private synchronized void teardown() {
         running = false;
         activeSummary = "";
+        activeToml = "";
         try {
             EasyTierJNI.stopAllInstances();
         } catch (Throwable ignored) {}

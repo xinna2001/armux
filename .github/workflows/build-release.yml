@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading v (e.g. 1.1.0)'
+        description: 'Version number without leading v (e.g. 1.1.2)'
         required: false
-        default: '1.1.0'
+        default: '1.1.2'
       publish_release:
         description: 'Create/update GitHub Release v<version>'
         required: false
@@ -48,28 +48,121 @@ jobs:
           ROOM_ID="$(python3 -c 'import random; print("".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=6)))')"
           SECRET="$(python3 -c 'import random; print("".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=8)))')"
           NET_NAME="pockethud_${ROOM_ID,,}"
-          echo "=== [1/2] Live Public Cloud Relay Peer Discovery Test (room=${ROOM_ID}-${SECRET}) ==="
+          echo "=== [1/2] Live Cross-Network Relay Discovery Test (--disable-p2p NAT4<->NAT4 simulation, room=${ROOM_ID}-${SECRET}) ==="
 
-          # Start simulated Mac node (10.144.144.1) & Android node (10.144.144.2) with ZERO local loopback link,
-          # relying purely on our v1.1.0 live public bootstrap nodes!
+          # 1a. Validate exact production Mac & Android v1.1.2 TOML configs via easytier-core --check-config
+          cat > "$WORK/mac_prod.toml" <<TOML
+          instance_name = "pockethud_mac"
+          hostname = "pockethud-mac"
+          ipv4 = "10.144.144.1/24"
+          dhcp = false
+          listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010", "tcp://[::]:11012", "udp://[::]:11012"]
+
+          [network_identity]
+          network_name = "${NET_NAME}"
+          network_secret = "${SECRET}"
+
+          [[peer]]
+          uri = "tcp://183.230.36.171:11010"
+
+          [[peer]]
+          uri = "tcp://easytier.weiai.org.cn:11010"
+
+          [[peer]]
+          uri = "wss://eo.w0m.top"
+
+          [[peer]]
+          uri = "https://et.chinokou.cn"
+
+          [[peer]]
+          uri = "tcp://225284.xyz:11010"
+
+          [[peer]]
+          uri = "https://etnode.zkitefly.eu.org/node1"
+
+          [[peer]]
+          uri = "wss://easytier-web-example.zkf.workers.dev"
+
+          [flags]
+          mtu = 1200
+          enable_encryption = true
+          enable_ipv6 = true
+          latency_first = false
+          enable_kcp_proxy = true
+          enable_quic_proxy = true
+          multi_thread = true
+          TOML
+
+          cat > "$WORK/and_prod.toml" <<TOML
+          instance_name = "pockethud_android"
+          hostname = "pockethud-android"
+          ipv4 = "10.144.144.2/24"
+          dhcp = false
+          listeners = ["tcp://0.0.0.0:0", "udp://0.0.0.0:0"]
+
+          [network_identity]
+          network_name = "${NET_NAME}"
+          network_secret = "${SECRET}"
+
+          [[peer]]
+          uri = "tcp://183.230.36.171:11010"
+
+          [[peer]]
+          uri = "tcp://easytier.weiai.org.cn:11010"
+
+          [[peer]]
+          uri = "wss://eo.w0m.top"
+
+          [[peer]]
+          uri = "https://et.chinokou.cn"
+
+          [[peer]]
+          uri = "tcp://225284.xyz:11010"
+
+          [[peer]]
+          uri = "https://etnode.zkitefly.eu.org/node1"
+
+          [[peer]]
+          uri = "wss://easytier-web-example.zkf.workers.dev"
+
+          [flags]
+          mtu = 1200
+          enable_encryption = true
+          enable_ipv6 = true
+          latency_first = false
+          enable_kcp_proxy = true
+          enable_quic_proxy = true
+          multi_thread = true
+          TOML
+
+          "$WORK/easytier-core" --check-config -c "$WORK/mac_prod.toml"
+          "$WORK/easytier-core" --check-config -c "$WORK/and_prod.toml"
+
+          # 1b. Live cloud relay discovery with --disable-p2p (strict Symmetric NAT4 <-> NAT4 relay verification)
           "$WORK/easytier-core" \
             --no-tun \
+            --disable-p2p \
+            --mtu 1200 \
             --instance-name "pockethud_mac" \
             --hostname "pockethud-mac" \
             -i "10.144.144.1/24" \
             --network-name "$NET_NAME" \
             --network-secret "$SECRET" \
             --rpc-portal "127.0.0.1:15891" \
-            -l "tcp://0.0.0.0:0" -l "udp://0.0.0.0:0" \
-            -p "https://etnode.zkitefly.eu.org/node2" \
+            -l "tcp://0.0.0.0:11010" -l "udp://0.0.0.0:11010" -l "tcp://[::]:11012" -l "udp://[::]:11012" \
+            -p "wss://eo.w0m.top" \
+            -p "tcp://183.230.36.171:11010" \
+            -p "tcp://easytier.weiai.org.cn:11010" \
+            -p "https://et.chinokou.cn" \
+            -p "tcp://225284.xyz:11010" \
             -p "wss://easytier-web-example.zkf.workers.dev" \
-            -p "https://etnode.zkitefly.eu.org/node1" \
-            -p "tcp://183.66.27.22:39409" \
             --enable-kcp-proxy --enable-quic-proxy \
             >"$WORK/mac.log" 2>&1 &
 
           "$WORK/easytier-core" \
             --no-tun \
+            --disable-p2p \
+            --mtu 1200 \
             --instance-name "pockethud_android" \
             --hostname "pockethud-android" \
             -i "10.144.144.2/24" \
@@ -77,19 +170,20 @@ jobs:
             --network-secret "$SECRET" \
             --rpc-portal "127.0.0.1:15892" \
             -l "tcp://0.0.0.0:0" -l "udp://0.0.0.0:0" \
-            --port-forward "tcp://127.0.0.1:28011/10.144.144.1:48011" \
-            -p "https://etnode.zkitefly.eu.org/node2" \
+            -p "wss://eo.w0m.top" \
+            -p "tcp://183.230.36.171:11010" \
+            -p "tcp://easytier.weiai.org.cn:11010" \
+            -p "https://et.chinokou.cn" \
+            -p "tcp://225284.xyz:11010" \
             -p "wss://easytier-web-example.zkf.workers.dev" \
-            -p "https://etnode.zkitefly.eu.org/node1" \
-            -p "tcp://183.66.27.22:39409" \
             --enable-kcp-proxy --enable-quic-proxy \
             >"$WORK/android.log" 2>&1 &
 
           DISCOVERED=0
-          for i in $(seq 1 30); do
+          for i in $(seq 1 35); do
             PEERS="$("$WORK/easytier-cli" --rpc-portal 127.0.0.1:15892 -o json peer 2>/dev/null || echo "[]")"
             if echo "$PEERS" | grep -q "pockethud-mac"; then
-              echo "✓ Live public cloud discovery succeeded in ${i}s! Peer table:"
+              echo "✓ Live public cloud relay discovery succeeded in ${i}s (with exact v1.1.2 dual-stack listeners 11010/11012 + allow_relay nodes)!"
               echo "$PEERS"
               DISCOVERED=1
               break
@@ -104,7 +198,7 @@ jobs:
             exit 1
           fi
 
-          echo "=== [2/2] Real Kernel TUN Encrypted Data-Plane E2E Test (10.144.144.2 -> 10.144.144.1) ==="
+          echo "=== [2/2] Real Kernel TUN (MTU 1200) Large 4KB Certificate + AutoPair + Same-LAN UDP Discovery + 16kHz Mic E2E ==="
           pkill -f "$WORK/easytier-core" >/dev/null 2>&1 || true
           sleep 1
 
@@ -116,9 +210,11 @@ jobs:
           sudo ip link set veth_mac netns phud_mac
           sudo ip link set veth_and netns phud_and
           sudo ip netns exec phud_mac ip addr add 172.31.200.1/24 dev veth_mac
+          sudo ip netns exec phud_mac ip link set dev veth_mac mtu 1280
           sudo ip netns exec phud_mac ip link set lo up
           sudo ip netns exec phud_mac ip link set veth_mac up
           sudo ip netns exec phud_and ip addr add 172.31.200.2/24 dev veth_and
+          sudo ip netns exec phud_and ip link set dev veth_and mtu 1280
           sudo ip netns exec phud_and ip link set lo up
           sudo ip netns exec phud_and ip link set veth_and up
 
@@ -129,15 +225,16 @@ jobs:
           }
           trap 'cleanup_netns; rm -rf "$WORK"' EXIT
 
-          # Start real kernel TUN EasyTier inside both isolated namespaces (10.144.144.1 <-> 10.144.144.2)
+          # Outer link veth MTU is constrained to 1280 (strictest 5G/464XLAT/Hotspot outer MTU!) while inner EasyTier TUN uses MTU 1200!
           sudo ip netns exec phud_mac "$WORK/easytier-core" \
             --instance-name "pockethud_mac" \
             --hostname "pockethud-mac" \
             -i "10.144.144.1/24" \
+            --mtu 1200 \
             --network-name "$NET_NAME" \
             --network-secret "$SECRET" \
             --rpc-portal "127.0.0.1:15893" \
-            -l "tcp://0.0.0.0:11010" -l "udp://0.0.0.0:11010" \
+            -l "tcp://0.0.0.0:11010" -l "udp://0.0.0.0:11010" -l "tcp://[::]:11012" -l "udp://[::]:11012" \
             --enable-kcp-proxy --enable-quic-proxy \
             >"$WORK/mac_tun.log" 2>&1 &
 
@@ -145,20 +242,34 @@ jobs:
             --instance-name "pockethud_android" \
             --hostname "pockethud-android" \
             -i "10.144.144.2/24" \
+            --mtu 1200 \
             --network-name "$NET_NAME" \
             --network-secret "$SECRET" \
             --rpc-portal "127.0.0.1:15894" \
+            -l "tcp://0.0.0.0:0" -l "udp://0.0.0.0:0" \
             -p "tcp://172.31.200.1:11010" \
             --enable-kcp-proxy --enable-quic-proxy \
             >"$WORK/and_tun.log" 2>&1 &
 
-          # Run Mock Mac AutoPair HTTP (:48011) + UDP PHUD Mic Receiver (:48010) in phud_mac namespace
+          # Run Mock Mac Sunshine (:47989 6KB XML serverinfo) + AutoPair HTTP/UDP (:48011) + UDP PHUD Mic Receiver (:48010)
           cat > "$WORK/mac_srv.py" <<'PY'
           import hashlib, http.server, json, socket, struct, sys, threading, time
 
-          secret, ready_file, result_file = sys.argv[1], sys.argv[2], sys.argv[3]
+          room_id, secret, ready_file, result_file = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
           expected_auth = hashlib.sha256(("PHUD-V1:" + secret).encode()).hexdigest()
-          state = {"autopair_ok": False, "mic_frames": 0}
+          state = {"lan_discover_ok": False, "large_serverinfo_ok": False, "autopair_ok": False, "mic_frames": 0}
+
+          def udp_lan_discovery():
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.bind(("0.0.0.0", 48011))
+              s.settimeout(25)
+              try:
+                  data, addr = s.recvfrom(512)
+                  if data.decode().strip() == f"PHUD_DISCOVER:{room_id}":
+                      state["lan_discover_ok"] = True
+                      s.sendto(f"PHUD_HERE:{room_id}:48011".encode(), addr)
+              finally:
+                  s.close()
 
           def udp_mic_listener():
               s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -174,7 +285,25 @@ jobs:
               finally:
                   s.close()
 
+          class SunshineMockHandler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, *args): pass
+              def do_GET(self):
+                  # 6KB XML payload to prove zero MTU truncation across 1280-MTU outer 5G link!
+                  xml = ("<root status_code=\"200\"><PlainCert>" + ("A" * 6000) + "</PlainCert></root>").encode()
+                  state["large_serverinfo_ok"] = True
+                  self.send_response(200)
+                  self.send_header("Content-Type", "application/xml")
+                  self.send_header("Content-Length", str(len(xml)))
+                  self.end_headers()
+                  self.wfile.write(xml)
+
+          def run_sunshine_47989():
+              s47989 = http.server.HTTPServer(("0.0.0.0", 47989), SunshineMockHandler)
+              s47989.handle_request()
+
+          threading.Thread(target=udp_lan_discovery, daemon=True).start()
           threading.Thread(target=udp_mic_listener, daemon=True).start()
+          threading.Thread(target=run_sunshine_47989, daemon=True).start()
 
           class Handler(http.server.BaseHTTPRequestHandler):
               def log_message(self, *args): pass
@@ -204,7 +333,7 @@ jobs:
               time.sleep(0.1)
           PY
 
-          sudo ip netns exec phud_mac python3 "$WORK/mac_srv.py" "$SECRET" "$WORK/mac_ready" "$WORK/mac_result.json" &
+          sudo ip netns exec phud_mac python3 "$WORK/mac_srv.py" "$ROOM_ID" "$SECRET" "$WORK/mac_ready" "$WORK/mac_result.json" &
           MAC_SRV_PID=$!
 
           for _ in $(seq 1 25); do [[ -f "$WORK/mac_ready" ]] && break; sleep 0.2; done
@@ -212,13 +341,26 @@ jobs:
           cat > "$WORK/and_cli.py" <<'PY'
           import hashlib, json, socket, struct, sys, time, urllib.request
 
-          secret = sys.argv[1]
+          room_id, secret = sys.argv[1], sys.argv[2]
           expected_auth = hashlib.sha256(("PHUD-V1:" + secret).encode()).hexdigest()
 
+          # 1. Verify Same-LAN UDP broadcast discovery (255.255.255.255 / 172.31.200.255:48011)
+          dsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          dsock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+          dsock.settimeout(2.0)
+          dsock.sendto(f"PHUD_DISCOVER:{room_id}".encode(), ("172.31.200.255", 48011))
+          reply, raddr = dsock.recvfrom(256)
+          dsock.close()
+          assert reply.decode().startswith(f"PHUD_HERE:{room_id}:") and raddr[0] == "172.31.200.1", (reply, raddr)
+
+          # 2. Verify Cross-Network TUN 6KB Sunshine /serverinfo over strict 1280 outer MTU (no unexpected end of stream!) + AutoPair
           ok_http = False
           for _ in range(30):
               time.sleep(0.5)
               try:
+                  with urllib.request.urlopen("http://10.144.144.1:47989/serverinfo", timeout=3) as sresp:
+                      sbody = sresp.read().decode()
+                      assert len(sbody) > 6000 and "</PlainCert>" in sbody, len(sbody)
                   req = urllib.request.Request(
                       "http://10.144.144.1:48011/phud/autopair",
                       data=b'{"pin":"8426","name":"PocketHUD"}',
@@ -232,22 +374,22 @@ jobs:
                           break
               except Exception:
                   pass
-          assert ok_http, "Kernel TUN HTTP AutoPair to 10.144.144.1:48011 failed!"
+          assert ok_http, "Kernel TUN 6KB serverinfo + HTTP AutoPair to 10.144.144.1 failed!"
 
           pkt = struct.pack(">4sIHH", b"PHUD", 1, 16000, 1) + (b"\x10\x27" * 320)
-          usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          usock = socket.socket(socket.AF_INET, socket.AF_INET if False else socket.SOCK_DGRAM)
           for _ in range(5):
               usock.sendto(pkt, ("10.144.144.1", 48010))
               time.sleep(0.1)
           usock.close()
-          print("✓ Sent HTTP AutoPair + 16kHz PHUD UDP frame from 10.144.144.2 -> 10.144.144.1 over real kernel TUN!")
+          print("✓ Verified Same-LAN UDP discovery + 6KB /serverinfo over 1280 outer MTU + AutoPair + 16kHz Mic frame!")
           PY
 
-          sudo ip netns exec phud_and python3 "$WORK/and_cli.py" "$SECRET"
+          sudo ip netns exec phud_and python3 "$WORK/and_cli.py" "$ROOM_ID" "$SECRET"
           wait "$MAC_SRV_PID" || true
           cat "$WORK/mac_result.json"
-          python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); assert d["autopair_ok"] and d["mic_frames"]>=1, d' "$WORK/mac_result.json"
-          echo "✓ Full real-TUN 2-Namespace E2E Retest PASSED!"
+          python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); assert d["lan_discover_ok"] and d["large_serverinfo_ok"] and d["autopair_ok"] and d["mic_frames"]>=1, d' "$WORK/mac_result.json"
+          echo "✓ Full real-TUN MTU-1200 + Same-LAN + Cross-Network E2E Retest PASSED!"
 
   build-android:
     name: Build Android APK (arm64-v8a)
