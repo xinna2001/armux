@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+import hashlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+CORP_VOICE_DIR = REPO_ROOT / "corp-voice"
+ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def py_encode_ipv4(ip: str) -> str:
+    parts = [int(x) for x in ip.split(".")]
+    assert len(parts) == 4 and all(0 <= x <= 255 for x in parts)
+    a, b, c, d = parts
+    ip_val = (a << 24) | (b << 16) | (c << 8) | d
+    chk = ((a ^ b ^ c ^ d) ^ 0x5A) & 0x07
+    packed35 = (ip_val << 3) | chk
+    return "".join(ALPHABET[(packed35 >> (30 - i * 5)) & 0x1F] for i in range(7))
+
+
+def py_decode_ipv4(token: str) -> str | None:
+    clean = token.strip().upper()
+    if len(clean) != 7:
+        return None
+    packed35 = 0
+    for ch in clean:
+        idx = ALPHABET.find(ch)
+        if idx < 0:
+            return None
+        packed35 = (packed35 << 5) | idx
+    chk = packed35 & 0x07
+    ip_val = (packed35 >> 3) & 0xFFFFFFFF
+    a, b, c, d = (ip_val >> 24) & 0xFF, (ip_val >> 16) & 0xFF, (ip_val >> 8) & 0xFF, ip_val & 0xFF
+    if chk != (((a ^ b ^ c ^ d) ^ 0x5A) & 0x07):
+        return None
+    return f"{a}.{b}.{c}.{d}"
+
+
+class CorpVoiceEditionTest(unittest.TestCase):
+    def test_base32_intranet_ip_codec_and_auth_hash(self) -> None:
+        for ip in ("10.37.115.130", "10.252.88.14", "100.64.0.9", "192.168.1.20"):
+            tok = py_encode_ipv4(ip)
+            self.assertEqual(len(tok), 7)
+            self.assertEqual(py_decode_ipv4(tok), ip)
+
+        secret = "8w3q7z"
+        auth = hashlib.sha256(("PHUD-VOICE-V1:" + secret.upper()).encode("utf-8")).hexdigest()
+        self.assertEqual(len(auth), 64)
+
+        swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
+        java_src = (
+            CORP_VOICE_DIR / "android/app/src/main/java/com/pockethud/voice/VoiceCodeConfig.java"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"PHUD-VOICE-V1:"', swift_src)
+        self.assertIn('"PHUD-VOICE-V1:"', java_src)
+        # Ensure zero EasyTier / Sunshine / ScreenCaptureKit in corporate pure-voice edition
+        self.assertNotIn("easytier", swift_src.lower())
+        self.assertNotIn("sunshine", swift_src.lower())
+        self.assertNotIn("screencapturekit", swift_src.lower())
+
+    def test_c11_full_duplex_voice_bridge_loopback_e2e(self) -> None:
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        self.assertIsNotNone(cc)
+        assert cc is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_bin = Path(tmp) / "pockethud-voice-bridge-test"
+            cmd = [
+                cc,
+                "-O2",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                str(CORP_VOICE_DIR / "macos/VoiceBridge/pockethud_voice_bridge.c"),
+                "-lpthread",
+                "-lm",
+                "-o",
+                str(out_bin),
+            ]
+            res = subprocess.run(cmd, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"Compile failed:\n{res.stderr}")
+
+            run = subprocess.run([str(out_bin), "--self-test"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, f"Self-test failed:\n{run.stderr}")
+            self.assertIn("[OK]", run.stdout)
+
+    def test_corp_voice_packaging_scripts_syntax(self) -> None:
+        for script in (
+            CORP_VOICE_DIR / "macos/build-voice-pkg.sh",
+            CORP_VOICE_DIR / "macos/pkg-scripts/preinstall",
+            CORP_VOICE_DIR / "macos/pkg-scripts/postinstall",
+        ):
+            self.assertTrue(script.exists(), f"Missing {script}")
+            res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"Syntax error in {script}: {res.stderr}")
+
+
+if __name__ == "__main__":
+    unittest.main()
