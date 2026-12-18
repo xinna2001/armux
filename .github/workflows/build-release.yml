@@ -104,18 +104,79 @@ jobs:
             exit 1
           fi
 
-          echo "=== [2/2] Encrypted EasyTier Data-Plane Forwarding E2E Test (10.144.144.2 -> 10.144.144.1) ==="
+          echo "=== [2/2] Real Kernel TUN Encrypted Data-Plane E2E Test (10.144.144.2 -> 10.144.144.1) ==="
           pkill -f "$WORK/easytier-core" >/dev/null 2>&1 || true
           sleep 1
 
-          python3 - "$WORK" "$SECRET" <<'PY'
-          import hashlib, http.server, json, subprocess, sys, threading, time, urllib.request
+          sudo ip netns del phud_mac >/dev/null 2>&1 || true
+          sudo ip netns del phud_and >/dev/null 2>&1 || true
+          sudo ip netns add phud_mac
+          sudo ip netns add phud_and
+          sudo ip link add veth_mac type veth peer name veth_and
+          sudo ip link set veth_mac netns phud_mac
+          sudo ip link set veth_and netns phud_and
+          sudo ip netns exec phud_mac ip addr add 172.31.200.1/24 dev veth_mac
+          sudo ip netns exec phud_mac ip link set lo up
+          sudo ip netns exec phud_mac ip link set veth_mac up
+          sudo ip netns exec phud_and ip addr add 172.31.200.2/24 dev veth_and
+          sudo ip netns exec phud_and ip link set lo up
+          sudo ip netns exec phud_and ip link set veth_and up
 
-          work, secret = sys.argv[1], sys.argv[2]
+          cleanup_netns() {
+            sudo pkill -f "$WORK/easytier-core" >/dev/null 2>&1 || true
+            sudo ip netns del phud_mac >/dev/null 2>&1 || true
+            sudo ip netns del phud_and >/dev/null 2>&1 || true
+          }
+          trap 'cleanup_netns; rm -rf "$WORK"' EXIT
+
+          # Start real kernel TUN EasyTier inside both isolated namespaces (10.144.144.1 <-> 10.144.144.2)
+          sudo ip netns exec phud_mac "$WORK/easytier-core" \
+            --instance-name "pockethud_mac" \
+            --hostname "pockethud-mac" \
+            -i "10.144.144.1/24" \
+            --network-name "$NET_NAME" \
+            --network-secret "$SECRET" \
+            --rpc-portal "127.0.0.1:15893" \
+            -l "tcp://0.0.0.0:11010" -l "udp://0.0.0.0:11010" \
+            --enable-kcp-proxy --enable-quic-proxy \
+            >"$WORK/mac_tun.log" 2>&1 &
+
+          sudo ip netns exec phud_and "$WORK/easytier-core" \
+            --instance-name "pockethud_android" \
+            --hostname "pockethud-android" \
+            -i "10.144.144.2/24" \
+            --network-name "$NET_NAME" \
+            --network-secret "$SECRET" \
+            --rpc-portal "127.0.0.1:15894" \
+            -p "tcp://172.31.200.1:11010" \
+            --enable-kcp-proxy --enable-quic-proxy \
+            >"$WORK/and_tun.log" 2>&1 &
+
+          # Run Mock Mac AutoPair HTTP (:48011) + UDP PHUD Mic Receiver (:48010) in phud_mac namespace
+          cat > "$WORK/mac_srv.py" <<'PY'
+          import hashlib, http.server, json, socket, struct, sys, threading, time
+
+          secret, ready_file, result_file = sys.argv[1], sys.argv[2], sys.argv[3]
           expected_auth = hashlib.sha256(("PHUD-V1:" + secret).encode()).hexdigest()
-          received = []
+          state = {"autopair_ok": False, "mic_frames": 0}
 
-          class MockMacBroker(http.server.BaseHTTPRequestHandler):
+          def udp_mic_listener():
+              s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+              s.bind(("0.0.0.0", 48010))
+              s.settimeout(25)
+              try:
+                  data, _ = s.recvfrom(2048)
+                  magic, seq, sr, ch = struct.unpack(">4sIHH", data[:12])
+                  if magic == b"PHUD" and sr == 16000 and ch == 1 and len(data) == 652:
+                      state["mic_frames"] += 1
+                      with open(result_file, "w") as f:
+                          json.dump(state, f)
+              finally:
+                  s.close()
+
+          threading.Thread(target=udp_mic_listener, daemon=True).start()
+
+          class Handler(http.server.BaseHTTPRequestHandler):
               def log_message(self, *args): pass
               def do_POST(self):
                   auth = self.headers.get("X-PocketHUD-Auth", "")
@@ -123,63 +184,70 @@ jobs:
                   body = json.loads(self.rfile.read(ln).decode())
                   ok = (self.path == "/phud/autopair" and auth == expected_auth and body.get("pin") == "8426")
                   if ok:
-                      received.append(body)
-                  code = 200 if ok else 403
+                      state["autopair_ok"] = True
+                      with open(result_file, "w") as f:
+                          json.dump(state, f)
                   resp = json.dumps({"ok": ok}).encode()
-                  self.send_response(code)
+                  self.send_response(200 if ok else 403)
                   self.send_header("Content-Type", "application/json")
                   self.send_header("Content-Length", str(len(resp)))
                   self.end_headers()
                   self.wfile.write(resp)
 
-          srv = http.server.HTTPServer(("127.0.0.1", 0), MockMacBroker)
-          broker_port = srv.server_address[1]
-          threading.Thread(target=srv.serve_forever, daemon=True).start()
-
-          # Spawn encrypted 2-node EasyTier mesh & forward traffic over 10.144.144.2 -> 10.144.144.1
-          mac_p = subprocess.Popen([
-              f"{work}/easytier-core", "--no-tun", "--instance-name", "mac_dp",
-              "--hostname", "pockethud-mac", "-i", "10.144.144.1/24",
-              "--network-name", "pockethud_dptest", "--network-secret", secret,
-              "--rpc-portal", "127.0.0.1:15893",
-              "-l", "tcp://127.0.0.1:21010", "-l", "udp://127.0.0.1:21010",
-              "--tcp-whitelist", str(broker_port),
-          ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-          and_p = subprocess.Popen([
-              f"{work}/easytier-core", "--no-tun", "--instance-name", "and_dp",
-              "--hostname", "pockethud-android", "-i", "10.144.144.2/24",
-              "--network-name", "pockethud_dptest", "--network-secret", secret,
-              "--rpc-portal", "127.0.0.1:15894",
-              "-p", "tcp://127.0.0.1:21010",
-              "--port-forward", f"tcp://127.0.0.1:28012/10.144.144.1:{broker_port}",
-          ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-          try:
-              ok_resp = False
-              for _ in range(20):
-                  time.sleep(0.5)
-                  try:
-                      req = urllib.request.Request(
-                          "http://127.0.0.1:28012/phud/autopair",
-                          data=b'{"pin":"8426","name":"PocketHUD"}',
-                          headers={"Content-Type": "application/json", "X-PocketHUD-Auth": expected_auth},
-                          method="POST",
-                      )
-                      with urllib.request.urlopen(req, timeout=2) as r:
-                          data = json.loads(r.read().decode())
-                          if r.status == 200 and data.get("ok") is True:
-                              ok_resp = True
-                              break
-                  except Exception:
-                      pass
-              assert ok_resp and len(received) == 1, f"Encrypted tunnel AutoPair forwarding failed: {received}"
-              print("✓ Encrypted EasyTier 10.144.144.2 -> 10.144.144.1 AutoPair E2E test passed!")
-          finally:
-              mac_p.terminate()
-              and_p.terminate()
-              srv.shutdown()
+          srv = http.server.HTTPServer(("0.0.0.0", 48011), Handler)
+          with open(ready_file, "w") as f:
+              f.write("ready")
+          srv.handle_request()
+          for _ in range(30):
+              if state["mic_frames"] >= 1:
+                  break
+              time.sleep(0.1)
           PY
+
+          sudo ip netns exec phud_mac python3 "$WORK/mac_srv.py" "$SECRET" "$WORK/mac_ready" "$WORK/mac_result.json" &
+          MAC_SRV_PID=$!
+
+          for _ in $(seq 1 25); do [[ -f "$WORK/mac_ready" ]] && break; sleep 0.2; done
+
+          cat > "$WORK/and_cli.py" <<'PY'
+          import hashlib, json, socket, struct, sys, time, urllib.request
+
+          secret = sys.argv[1]
+          expected_auth = hashlib.sha256(("PHUD-V1:" + secret).encode()).hexdigest()
+
+          ok_http = False
+          for _ in range(30):
+              time.sleep(0.5)
+              try:
+                  req = urllib.request.Request(
+                      "http://10.144.144.1:48011/phud/autopair",
+                      data=b'{"pin":"8426","name":"PocketHUD"}',
+                      headers={"Content-Type": "application/json", "X-PocketHUD-Auth": expected_auth},
+                      method="POST",
+                  )
+                  with urllib.request.urlopen(req, timeout=2) as r:
+                      data = json.loads(r.read().decode())
+                      if r.status == 200 and data.get("ok") is True:
+                          ok_http = True
+                          break
+              except Exception:
+                  pass
+          assert ok_http, "Kernel TUN HTTP AutoPair to 10.144.144.1:48011 failed!"
+
+          pkt = struct.pack(">4sIHH", b"PHUD", 1, 16000, 1) + (b"\x10\x27" * 320)
+          usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+          for _ in range(5):
+              usock.sendto(pkt, ("10.144.144.1", 48010))
+              time.sleep(0.1)
+          usock.close()
+          print("✓ Sent HTTP AutoPair + 16kHz PHUD UDP frame from 10.144.144.2 -> 10.144.144.1 over real kernel TUN!")
+          PY
+
+          sudo ip netns exec phud_and python3 "$WORK/and_cli.py" "$SECRET"
+          wait "$MAC_SRV_PID" || true
+          cat "$WORK/mac_result.json"
+          python3 -c 'import json, sys; d=json.load(open(sys.argv[1])); assert d["autopair_ok"] and d["mic_frames"]>=1, d' "$WORK/mac_result.json"
+          echo "✓ Full real-TUN 2-Namespace E2E Retest PASSED!"
 
   build-android:
     name: Build Android APK (arm64-v8a)

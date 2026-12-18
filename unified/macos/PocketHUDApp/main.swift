@@ -1400,29 +1400,54 @@ final class MockSunshineApiServer {
         while running {
             let cfd = accept(fd, nil, nil)
             if cfd < 0 { break }
+            var tv = timeval(tv_sec: 3, tv_usec: 0)
+            setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var raw = Data()
             var buf = [UInt8](repeating: 0, count: 4096)
-            let n = recv(cfd, &buf, buf.count, 0)
-            if n > 0, let req = String(bytes: buf[0..<n], encoding: .utf8) {
-                let authed = req.contains("Authorization: \(expectedAuthHeader)")
-                let sameOrigin = req.contains("Origin: https://localhost:47990")
+            while raw.count < 16384 {
+                let n = recv(cfd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                raw.append(buf, count: n)
+                if let hEnd = raw.range(of: Data("\r\n\r\n".utf8)) {
+                    let hStr = String(data: raw.subdata(in: 0..<hEnd.lowerBound), encoding: .utf8) ?? ""
+                    var cLen = 0
+                    for line in hStr.components(separatedBy: "\r\n") {
+                        let low = line.lowercased()
+                        if low.hasPrefix("content-length:") {
+                            cLen = Int(low.dropFirst("content-length:".count).trimmingCharacters(in: .whitespaces)) ?? 0
+                        }
+                    }
+                    if raw.count - hEnd.upperBound >= cLen {
+                        break
+                    }
+                }
+            }
+
+            if let hEnd = raw.range(of: Data("\r\n\r\n".utf8)),
+               let hStr = String(data: raw.subdata(in: 0..<hEnd.lowerBound), encoding: .utf8) {
+                let bodyData = raw.subdata(in: hEnd.upperBound..<raw.count)
+                let hLower = hStr.lowercased()
+                let authed = hLower.contains("authorization: \(expectedAuthHeader.lowercased())")
+                let sameOrigin = hLower.contains("origin: https://localhost:47990")
                 if !authed || !sameOrigin {
-                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}"
+                    let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
                     _ = resp.withCString { send(cfd, $0, strlen($0), 0) }
-                } else if req.hasPrefix("GET /api/pin") {
+                } else if hStr.hasPrefix("GET /api/pin") {
                     let body = "{\"pairings\":[{\"id\":\"0123456789abcdef0123456789abcdef\",\"name\":\"Android\",\"address\":\"10.144.144.2\"}]}"
-                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
                     _ = resp.withCString { send(cfd, $0, strlen($0), 0) }
-                } else if req.hasPrefix("POST /api/pin"),
-                          let bodyRange = req.range(of: "\r\n\r\n") {
-                    let bodyStr = String(req[bodyRange.upperBound...])
-                    if let d = bodyStr.data(using: .utf8),
-                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: String],
+                } else if hStr.hasPrefix("POST /api/pin") {
+                    if let obj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: String],
                        let pid = obj["pairing_id"], let pin = obj["pin"], let name = obj["name"] {
                         lock.lock()
                         approvedPins.append((pid, pin, name))
                         lock.unlock()
                         let body = "{\"status\":true}"
-                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+                        _ = resp.withCString { send(cfd, $0, strlen($0), 0) }
+                    } else {
+                        let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
                         _ = resp.withCString { send(cfd, $0, strlen($0), 0) }
                     }
                 }
