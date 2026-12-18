@@ -28,6 +28,21 @@ public class PocketHudVpnService extends VpnService {
         return activeSummary;
     }
 
+    public static boolean hasConnectedPeers() {
+        if (!running || !EasyTierJNI.isLoaded()) {
+            return false;
+        }
+        try {
+            String json = EasyTierJNI.collectNetworkInfos();
+            if (json == null || json.isEmpty()) {
+                return false;
+            }
+            return json.contains("\"10.144.144.1\"") || json.contains("pockethud-mac");
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         if (intent != null && ACTION_STOP.equals(intent.getAction())) {
@@ -81,7 +96,7 @@ public class PocketHudVpnService extends VpnService {
                 vpnInterface = null;
             }
 
-            // Split-tunnel ONLY 10.144.144.0/24 so EasyTier outer P2P UDP/TCP uses physical
+            // Split-tunnel ONLY 10.144.144.0/24 so EasyTier outer P2P UDP/TCP/WSS uses physical
             // 5G/Wi-Fi without routing loops while in-process Moonlight + MicStreamer traffic
             // to 10.144.144.1 flows directly through the encrypted EasyTier TUN interface.
             Builder builder = new Builder()

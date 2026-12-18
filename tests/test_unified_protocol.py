@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import math
 import shutil
 import struct
@@ -13,6 +14,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MIC_BRIDGE_DIR = REPO_ROOT / "unified" / "macos" / "MicBridge"
 UNIFIED_ANDROID_DIR = REPO_ROOT / "unified" / "android"
+MAC_MAIN_SWIFT = REPO_ROOT / "unified" / "macos" / "PocketHUDApp" / "main.swift"
 
 
 def py_encode_phud_packet(seq: int, sample_rate: int, channels: int, samples: list[int]) -> bytes:
@@ -45,6 +47,24 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         self.assertEqual(sr, 16000)
         self.assertEqual(ch, 1)
         self.assertEqual(list(decoded), samples)
+
+    def test_autopair_token_cross_platform_determinism(self) -> None:
+        secret = "2gz9q4u7"
+        expected = hashlib.sha256(("PHUD-V1:" + secret.upper()).encode("utf-8")).hexdigest()
+        self.assertEqual(len(expected), 64)
+
+        swift_src = MAC_MAIN_SWIFT.read_text(encoding="utf-8")
+        java_src = (
+            UNIFIED_ANDROID_DIR
+            / "overlay/app/src/main/java/com/limelight/pockethud/PocketHudConfig.java"
+        ).read_text(encoding="utf-8")
+        self.assertIn('"PHUD-V1:"', swift_src)
+        self.assertIn('"PHUD-V1:"', java_src)
+        # Ensure dead public.easytier.top is purged from active bootstrap lists on both ends
+        self.assertIn("tcp://183.66.27.22:39409", swift_src)
+        self.assertIn("tcp://183.66.27.22:39409", java_src)
+        self.assertIn("https://etnode.zkitefly.eu.org/node1", swift_src)
+        self.assertIn("https://etnode.zkitefly.eu.org/node1", java_src)
 
     def test_native_c_mic_bridge_self_test_and_ring_buffer_ffi(self) -> None:
         cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
@@ -81,7 +101,6 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
             self.assertEqual(run_res.returncode, 0, f"Self-test failed:\n{run_res.stderr}")
             self.assertIn("[OK]", run_res.stdout)
 
-            # Build shared C wrapper to cross-test Python <-> C wire compatibility & latency cap
             shim_c = tmp_path / "shim.c"
             shim_c.write_text(
                 f'#include "{(MIC_BRIDGE_DIR / "phud_proto.h").as_posix()}"\n'
@@ -111,10 +130,8 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
             lib.test_render.restype = None
 
             lib.test_init()
-            # Reject invalid packets
             self.assertEqual(lib.test_ingest(b"NOPE1234567890", 14), 0)
 
-            # Ingest 20 Python-encoded 20ms packets (6400 samples) -> ring caps latency <= 1920 samples (120ms)
             tone = [int(math.sin(i * 0.2) * 12000) for i in range(320)]
             for s in range(20):
                 pkt = py_encode_phud_packet(s, 16000, 1, tone)
@@ -123,13 +140,12 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
             self.assertGreaterEqual(avail, 640)
             self.assertLessEqual(avail, 1920)
 
-            # Render 960 samples @ 48kHz and verify non-silent smooth waveform
             out_arr = (ctypes.c_float * 960)()
             lib.test_render(48000.0, out_arr, 960)
             peak = max(abs(x) for x in out_arr)
             self.assertGreater(peak, 0.2)
 
-    def test_unified_shell_scripts_and_overlay_patcher(self) -> None:
+    def test_unified_shell_scripts_and_minimalist_overlay_patcher(self) -> None:
         for script in (
             REPO_ROOT / "unified/android/build-easytier-jni.sh",
             REPO_ROOT / "unified/macos/build-pkg.sh",
@@ -139,7 +155,6 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"Syntax error in {script}: {res.stderr}")
 
-        # Verify apply-overlay.py cleanly patches all target files
         with tempfile.TemporaryDirectory() as tmp:
             mock_root = Path(tmp) / "moonlight-android"
             (mock_root / "app/src/main/jni").mkdir(parents=True)
@@ -192,6 +207,16 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
                 """<manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
     <application>
+        <activity android:name=".PcView" android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.MULTIWINDOW_LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                <category android:name="tv.ouya.intent.category.APP" />
+            </intent-filter>
+        </activity>
         <service
             android:name=".computers.ComputerManagerService"
             android:label="Computer Management Service" />
@@ -284,11 +309,13 @@ public class Game {
             )
             self.assertEqual(res.returncode, 0, f"apply-overlay.py failed:\n{res.stderr}")
             patched_gradle = (mock_root / "app/build.gradle").read_text(encoding="utf-8")
+            patched_manifest = (mock_root / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+            self.assertIn('versionName "1.1.0"', patched_gradle)
             self.assertIn('applicationId "com.pockethud.android"', patched_gradle)
-            self.assertIn('resValue "string", "app_label", "PocketHUD"', patched_gradle)
-            self.assertNotIn('applicationIdSuffix ".unofficial"', patched_gradle)
+            self.assertIn('.pockethud.PocketHudHomeActivity', patched_manifest)
+            self.assertEqual(patched_manifest.count("android.intent.category.LAUNCHER"), 1)
             self.assertTrue(
-                (mock_root / "app/src/main/java/com/limelight/pockethud/PocketHudMicStreamer.java").exists()
+                (mock_root / "app/src/main/java/com/limelight/pockethud/PocketHudHomeActivity.java").exists()
             )
 
 

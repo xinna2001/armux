@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Native Apple Silicon (arm64) builder for PocketHUD.app + PocketHUD-1.0.0-macos-arm64.pkg
+# Native Apple Silicon (arm64) builder for PocketHUD.app + PocketHUD-1.1.0-macos-arm64.pkg
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VERSION:-1.0.0}"
-OUT_PKG="${1:?Usage: build-pkg.sh <output-path/PocketHUD-1.0.0-macos-arm64.pkg>}"
+VERSION="${POCKETHUD_VERSION:-1.1.0}"
+OUT_PKG="${1:?Usage: build-pkg.sh <output-path/PocketHUD-1.1.0-macos-arm64.pkg>}"
 EASYTIER_TAG="${EASYTIER_TAG:-v2.6.4}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
@@ -32,11 +32,12 @@ clang -O2 -Wall -Wextra -std=c11 \
 chmod 755 "${APP_BUNDLE}/Contents/MacOS/pockethud-mic-bridge"
 "${APP_BUNDLE}/Contents/MacOS/pockethud-mic-bridge" --self-test
 
-echo "[2/7] Compiling native Swift status-bar app (PocketHUD.app)..."
+echo "[2/7] Compiling native Swift minimalist app & AutoPair broker (PocketHUD.app)..."
 cp "${SCRIPT_DIR}/PocketHUDApp/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_BUNDLE}/Contents/Info.plist" || true
 swiftc -O \
   -target arm64-apple-macos13.0 \
-  -framework Cocoa -framework Foundation \
+  -framework Cocoa -framework Foundation -framework CryptoKit \
   "${SCRIPT_DIR}/PocketHUDApp/main.swift" \
   -o "${APP_BUNDLE}/Contents/MacOS/PocketHUD"
 chmod 755 "${APP_BUNDLE}/Contents/MacOS/PocketHUD"
@@ -82,7 +83,6 @@ for sz in sizes {
     let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0])!
     ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: CGFloat(sz)), end: CGPoint(x: CGFloat(sz), y: 0), options: [])
 
-    // Neon HUD visor arc
     ctx.setStrokeColor(CGColor(red: 0.22, green: 0.74, blue: 0.97, alpha: 1.0))
     ctx.setLineWidth(max(2.0, CGFloat(sz) * 0.07))
     let visorRect = CGRect(x: CGFloat(sz) * 0.18, y: CGFloat(sz) * 0.36, width: CGFloat(sz) * 0.64, height: CGFloat(sz) * 0.28)
@@ -104,7 +104,7 @@ cp "${ICONSET}/icon_1024x1024.png" "${ICONSET}/icon_512x512@2x.png"
 rm -f "${ICONSET}/icon_64x64.png" "${ICONSET}/icon_1024x1024.png"
 iconutil -c icns "${ICONSET}" -o "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
 
-echo "[4/7] Bundling EasyTier ${EASYTIER_TAG} (easytier-core & easytier-cli) & validating TOML schema..."
+echo "[4/7] Bundling EasyTier ${EASYTIER_TAG} (easytier-core & easytier-cli) & validating v1.1.0 multi-node TOML..."
 curl -fsSL -L "https://github.com/EasyTier/EasyTier/releases/download/${EASYTIER_TAG}/easytier-macos-aarch64-${EASYTIER_TAG}.zip" \
   -o "${WORK}/dl/easytier.zip"
 unzip -q "${WORK}/dl/easytier.zip" -d "${WORK}/dl/et"
@@ -119,19 +119,31 @@ instance_name = "pockethud_mac"
 hostname = "pockethud-mac"
 ipv4 = "10.144.144.1/24"
 dhcp = false
-listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010"]
+listeners = ["tcp://0.0.0.0:11010", "udp://0.0.0.0:11010", "tcp://[::]:11010", "udp://[::]:11010"]
 
 [network_identity]
 network_name = "pockethud_test01"
 network_secret = "SECRET12"
 
 [[peer]]
-uri = "tcp://public.easytier.top:11010"
+uri = "tcp://183.66.27.22:39409"
+
+[[peer]]
+uri = "https://etnode.zkitefly.eu.org/node1"
+
+[[peer]]
+uri = "https://etnode.zkitefly.eu.org/node2"
+
+[[peer]]
+uri = "wss://easytier-web-example.zkf.workers.dev"
 
 [flags]
 enable_encryption = true
 enable_ipv6 = true
 latency_first = false
+enable_kcp_proxy = true
+enable_quic_proxy = true
+multi_thread = true
 TOML
 "${APP_BUNDLE}/Contents/Resources/bin/easytier-core" --check-config -c "${WORK}/validate_et.toml"
 
@@ -150,7 +162,7 @@ BH16_DRV="$(find "${WORK}/bh16_exp" -type d -name "BlackHole16ch.driver" | head 
 codesign --verify --deep --strict "${BH16_DRV}"
 ditto "${BH16_DRV}" "${WORK}/pkgroot/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver"
 
-echo "[6/7] Downloading & bundling official Sunshine-macOS-arm64..."
+echo "[6/7] Downloading & bundling official Sunshine-macOS-arm64 & verifying headless --creds..."
 SUNSHINE_DMG_URL="${SUNSHINE_DMG_URL:-https://github.com/SunshineStream/Sunshine/releases/download/v2026.914.233613/Sunshine-macOS-arm64.dmg}"
 curl -fsSL -L "${SUNSHINE_DMG_URL}" -o "${WORK}/dl/Sunshine-macOS-arm64.dmg"
 MOUNT_DIR="${WORK}/sunshine_mnt"
@@ -165,6 +177,9 @@ if [[ -z "${SUN_APP}" ]]; then
 fi
 ditto "${SUN_APP}" "${WORK}/pkgroot/Applications/Sunshine.app"
 hdiutil detach "${MOUNT_DIR}" || hdiutil detach -force "${MOUNT_DIR}" || true
+
+# Verify Sunshine --creds headless provisioning works cleanly on macOS arm64
+HOME="${WORK}/sun_home" "${WORK}/pkgroot/Applications/Sunshine.app/Contents/MacOS/sunshine" --creds pockethud "PhudVerify2026!"
 
 # Ad-hoc sign PocketHUD.app cleanly
 codesign --force --sign - "${APP_BUNDLE}/Contents/Resources/bin/easytier-core"
@@ -206,17 +221,17 @@ pkgbuild \
 
 RES_DIR="${WORK}/resources"
 mkdir -p "${RES_DIR}"
-cat > "${RES_DIR}/welcome.html" <<'HTML'
+cat > "${RES_DIR}/welcome.html" <<HTML
 <!DOCTYPE html>
 <html><body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 12px;">
-<h2>🕶️ 欢迎安装 PocketHUD v1.0.0</h2>
-<p>本安装包将为您一键部署全套免配置远控与无回声语音组件：</p>
+<h2>🕶️ 欢迎安装 PocketHUD v${VERSION}（极简一键直连版）</h2>
+<p>本安装包为您一键部署免配置跨网桌面投显与双向零回声语音：</p>
 <ul>
-  <li><b>PocketHUD.app</b>（状态栏控制中心 + 内置 EasyTier v2.6.4 异地直连 + CoreAudio 15ms 实时麦克风桥接）</li>
+  <li><b>PocketHUD.app</b>（极简连接码面板 + 多节点跨网直连 + 免 PIN 码自动认证 + CoreAudio 实时语音桥接）</li>
   <li><b>Sunshine.app</b>（1080p 高刷桌面与系统声音低延迟串流服务端）</li>
-  <li><b>BlackHole 2ch &amp; BlackHole 16ch</b>（进出音物理隔离双虚拟声卡，彻底消除回声）</li>
+  <li><b>BlackHole 2ch &amp; BlackHole 16ch</b>（进出音物理隔离双虚拟声卡，零回声）</li>
 </ul>
-<p>安装完成后，在「应用程序」中打开 <b>PocketHUD</b> 即可复制房间码与手机配对。</p>
+<p>安装完成后打开 <b>PocketHUD</b>，复制连接链接发给手机粘贴，手机点一下「立即连接」即可直达电脑桌面。</p>
 </body></html>
 HTML
 

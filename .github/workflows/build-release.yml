@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading v (e.g. 1.0.0)'
+        description: 'Version number without leading v (e.g. 1.1.0)'
         required: false
-        default: '1.0.0'
+        default: '1.1.0'
       publish_release:
         description: 'Create/update GitHub Release v<version>'
         required: false
@@ -28,6 +28,159 @@ jobs:
       - name: Run Python & C11 protocol test suite
         run: python3 -m unittest discover -s tests -v
 
+  live-e2e-retest:
+    name: Live 2-Node EasyTier P2P & Encrypted AutoPair E2E Retest
+    runs-on: ubuntu-24.04
+    needs: unit-tests
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify Live Public Relay Discovery & Encrypted Tunnel Forwarding
+        run: |
+          set -euo pipefail
+          WORK="$(mktemp -d)"
+          trap 'pkill -f "$WORK/easytier-core" >/dev/null 2>&1 || true; rm -rf "$WORK"' EXIT
+
+          curl -fsSL -L "https://github.com/EasyTier/EasyTier/releases/download/v2.6.4/easytier-linux-x86_64-v2.6.4.zip" \
+            -o "$WORK/et.zip"
+          unzip -q -j "$WORK/et.zip" -d "$WORK"
+          chmod +x "$WORK/easytier-core" "$WORK/easytier-cli"
+
+          ROOM_ID="$(python3 -c 'import random; print("".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=6)))')"
+          SECRET="$(python3 -c 'import random; print("".join(random.choices("ABCDEFGHJKLMNPQRSTUVWXYZ23456789", k=8)))')"
+          NET_NAME="pockethud_${ROOM_ID,,}"
+          echo "=== [1/2] Live Public Cloud Relay Peer Discovery Test (room=${ROOM_ID}-${SECRET}) ==="
+
+          # Start simulated Mac node (10.144.144.1) & Android node (10.144.144.2) with ZERO local loopback link,
+          # relying purely on our v1.1.0 live public bootstrap nodes!
+          "$WORK/easytier-core" \
+            --no-tun \
+            --instance-name "pockethud_mac" \
+            --hostname "pockethud-mac" \
+            -i "10.144.144.1/24" \
+            --network-name "$NET_NAME" \
+            --network-secret "$SECRET" \
+            --rpc-portal "127.0.0.1:15891" \
+            -l "tcp://0.0.0.0:0" -l "udp://0.0.0.0:0" \
+            -p "https://etnode.zkitefly.eu.org/node2" \
+            -p "wss://easytier-web-example.zkf.workers.dev" \
+            -p "https://etnode.zkitefly.eu.org/node1" \
+            -p "tcp://183.66.27.22:39409" \
+            --enable-kcp-proxy --enable-quic-proxy \
+            >"$WORK/mac.log" 2>&1 &
+
+          "$WORK/easytier-core" \
+            --no-tun \
+            --instance-name "pockethud_android" \
+            --hostname "pockethud-android" \
+            -i "10.144.144.2/24" \
+            --network-name "$NET_NAME" \
+            --network-secret "$SECRET" \
+            --rpc-portal "127.0.0.1:15892" \
+            -l "tcp://0.0.0.0:0" -l "udp://0.0.0.0:0" \
+            --port-forward "tcp://127.0.0.1:28011/10.144.144.1:48011" \
+            -p "https://etnode.zkitefly.eu.org/node2" \
+            -p "wss://easytier-web-example.zkf.workers.dev" \
+            -p "https://etnode.zkitefly.eu.org/node1" \
+            -p "tcp://183.66.27.22:39409" \
+            --enable-kcp-proxy --enable-quic-proxy \
+            >"$WORK/android.log" 2>&1 &
+
+          DISCOVERED=0
+          for i in $(seq 1 30); do
+            PEERS="$("$WORK/easytier-cli" --rpc-portal 127.0.0.1:15892 -o json peer 2>/dev/null || echo "[]")"
+            if echo "$PEERS" | grep -q "pockethud-mac"; then
+              echo "✓ Live public cloud discovery succeeded in ${i}s! Peer table:"
+              echo "$PEERS"
+              DISCOVERED=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [[ "$DISCOVERED" -ne 1 ]]; then
+            echo "[ERROR] Live public relay discovery timed out!" >&2
+            echo "--- mac.log ---" >&2; tail -n 50 "$WORK/mac.log" >&2 || true
+            echo "--- android.log ---" >&2; tail -n 50 "$WORK/android.log" >&2 || true
+            exit 1
+          fi
+
+          echo "=== [2/2] Encrypted EasyTier Data-Plane Forwarding E2E Test (10.144.144.2 -> 10.144.144.1) ==="
+          pkill -f "$WORK/easytier-core" >/dev/null 2>&1 || true
+          sleep 1
+
+          python3 - "$WORK" "$SECRET" <<'PY'
+          import hashlib, http.server, json, subprocess, sys, threading, time, urllib.request
+
+          work, secret = sys.argv[1], sys.argv[2]
+          expected_auth = hashlib.sha256(("PHUD-V1:" + secret).encode()).hexdigest()
+          received = []
+
+          class MockMacBroker(http.server.BaseHTTPRequestHandler):
+              def log_message(self, *args): pass
+              def do_POST(self):
+                  auth = self.headers.get("X-PocketHUD-Auth", "")
+                  ln = int(self.headers.get("Content-Length", "0"))
+                  body = json.loads(self.rfile.read(ln).decode())
+                  ok = (self.path == "/phud/autopair" and auth == expected_auth and body.get("pin") == "8426")
+                  if ok:
+                      received.append(body)
+                  code = 200 if ok else 403
+                  resp = json.dumps({"ok": ok}).encode()
+                  self.send_response(code)
+                  self.send_header("Content-Type", "application/json")
+                  self.send_header("Content-Length", str(len(resp)))
+                  self.end_headers()
+                  self.wfile.write(resp)
+
+          srv = http.server.HTTPServer(("127.0.0.1", 0), MockMacBroker)
+          broker_port = srv.server_address[1]
+          threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+          # Spawn encrypted 2-node EasyTier mesh & forward traffic over 10.144.144.2 -> 10.144.144.1
+          mac_p = subprocess.Popen([
+              f"{work}/easytier-core", "--no-tun", "--instance-name", "mac_dp",
+              "--hostname", "pockethud-mac", "-i", "10.144.144.1/24",
+              "--network-name", "pockethud_dptest", "--network-secret", secret,
+              "--rpc-portal", "127.0.0.1:15893",
+              "-l", "tcp://127.0.0.1:21010", "-l", "udp://127.0.0.1:21010",
+              "--tcp-whitelist", str(broker_port),
+          ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+          and_p = subprocess.Popen([
+              f"{work}/easytier-core", "--no-tun", "--instance-name", "and_dp",
+              "--hostname", "pockethud-android", "-i", "10.144.144.2/24",
+              "--network-name", "pockethud_dptest", "--network-secret", secret,
+              "--rpc-portal", "127.0.0.1:15894",
+              "-p", "tcp://127.0.0.1:21010",
+              "--port-forward", f"tcp://127.0.0.1:28012/10.144.144.1:{broker_port}",
+          ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+          try:
+              ok_resp = False
+              for _ in range(20):
+                  time.sleep(0.5)
+                  try:
+                      req = urllib.request.Request(
+                          "http://127.0.0.1:28012/phud/autopair",
+                          data=b'{"pin":"8426","name":"PocketHUD"}',
+                          headers={"Content-Type": "application/json", "X-PocketHUD-Auth": expected_auth},
+                          method="POST",
+                      )
+                      with urllib.request.urlopen(req, timeout=2) as r:
+                          data = json.loads(r.read().decode())
+                          if r.status == 200 and data.get("ok") is True:
+                              ok_resp = True
+                              break
+                  except Exception:
+                      pass
+              assert ok_resp and len(received) == 1, f"Encrypted tunnel AutoPair forwarding failed: {received}"
+              print("✓ Encrypted EasyTier 10.144.144.2 -> 10.144.144.1 AutoPair E2E test passed!")
+          finally:
+              mac_p.terminate()
+              and_p.terminate()
+              srv.shutdown()
+          PY
+
   build-android:
     name: Build Android APK (arm64-v8a)
     runs-on: ubuntu-24.04
@@ -41,7 +194,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             V="${GITHUB_REF_NAME#v}"
           else
-            V="${{ inputs.version || '1.0.0' }}"
+            V="${{ inputs.version || '1.1.0' }}"
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
 
@@ -182,10 +335,11 @@ jobs:
             OUT_APK="dist-artifacts/PocketHUD-${{ steps.ver.outputs.version }}-android-arm64.apk"
             cp "$APK_FOUND" "$OUT_APK"
 
-            echo "=== Verifying APK Signature & Badging ==="
+            echo "=== Verifying APK Signature, Minimalist Launcher Activity & Native Libs ==="
             "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --verbose "$OUT_APK"
-            BADGE="$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$OUT_APK" | grep -E "^package:|^application-label:|^native-code:")"
+            BADGE="$("$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$OUT_APK" | grep -E "^package:|^application-label:|^launchable-activity:|^native-code:")"
             echo "$BADGE"
+            echo "$BADGE" | grep -q "com.limelight.pockethud.PocketHudHomeActivity"
             unzip -l "$OUT_APK" | grep -E "lib/arm64-v8a/lib(easytier_android_jni|moonlight-core)\.so"
             SIZE_BYTES="$(stat -c '%s' "$OUT_APK")"
             echo "::notice title=Android APK Verified::PocketHUD-${{ steps.ver.outputs.version }}-android-arm64.apk (${SIZE_BYTES} bytes)"
@@ -215,7 +369,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             V="${GITHUB_REF_NAME#v}"
           else
-            V="${{ inputs.version || '1.0.0' }}"
+            V="${{ inputs.version || '1.1.0' }}"
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
 
@@ -246,7 +400,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [unit-tests, build-android, build-macos]
+    needs: [unit-tests, live-e2e-retest, build-android, build-macos]
     if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
     steps:
       - uses: actions/checkout@v5
@@ -257,7 +411,7 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Publish Release PocketHUD v1.0.0 & Verify Asset URLs
+      - name: Publish Release PocketHUD & Verify Asset URLs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -266,7 +420,7 @@ jobs:
             if [[ "${GITHUB_REF_NAME}" == v* ]]; then
               VER="${GITHUB_REF_NAME#v}"
             else
-              VER="${{ inputs.version || '1.0.0' }}"
+              VER="${{ inputs.version || '1.1.0' }}"
             fi
             TAG="v${VER}"
             TITLE="PocketHUD v${VER}"
@@ -287,13 +441,16 @@ jobs:
             python3 - "$VER" "$SIZE_MAC" "$SIZE_AND" "$SHA_MAC" "$SHA_AND" > /tmp/release-notes.md <<'PY'
           import sys
           ver, sz_mac, sz_and, sha_mac, sha_and = sys.argv[1:6]
-          print(f"""Native 1-to-1 unified desktop HUD & low-latency full-duplex voice suite for Apple Silicon Macs and Android / XREAL Beam Pro.
+          print(f"""Ultra-minimalist zero-step 1-to-1 desktop HUD & full-duplex voice suite for Apple Silicon Macs and Android / XREAL Beam Pro.
+
+          ### What's New in v{ver}
+          - **Extreme Minimalist One-Input UI**: Mac opens straight to a single connection code & Copy Link button; Android opens straight to a single input box & Connect button (all advanced options neatly tucked under `⚙️`).
+          - **Zero-PIN Auto-Pairing & Direct-to-Desktop**: Entering the code/link automatically completes Sunshine cryptographic certificate pairing in the background and jumps straight into fullscreen Mac Desktop (no Web UI login, no 4-digit PIN typing, no intermediate menus).
+          - **Multi-Path Live Connectivity & Real Peer Telemetry**: Replaced deprecated `public.easytier.top` with verified multi-node Mainland + Global Cloudflare bootstrap relays, dual-stack IPv6 + LAN fast-path racing, and truthful peer-handshake status indicators.
 
           ### Downloads
           - **macOS (Apple Silicon M1/M2/M3/M4)**: `PocketHUD-{ver}-macos-arm64.pkg` ({sz_mac})
-            - All-in-one installer: `PocketHUD.app` menu bar control center + bundled `EasyTier v2.6.4` encrypted P2P mesh (`10.144.144.1/24`) + native CoreAudio `pockethud-mic-bridge` (`UDP 48010` ➔ `BlackHole 2ch`) + `Sunshine.app` + `BlackHole 2ch & 16ch` dual virtual audio drivers.
           - **Android / XREAL Beam Pro (ARM64)**: `PocketHUD-{ver}-android-arm64.apk` ({sz_and})
-            - Standalone signed APK (`com.pockethud.android`): built on Moonlight Android `v12.2` with embedded `EasyTier` JNI `VpnService` (`10.144.144.2/24`), one-tap Room Code pairing (`PHUD-<room>-<secret>`), hardware AEC/NS 16kHz live microphone return (`UDP 48010`), and on-screen `Skydive` quick bar (`Right Option` wake & double-`Esc` interrupt).
 
           ### SHA-256 Checksums
           ```text

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Deterministic overlay & source patcher for PocketHUD Android v1.0.0
+Deterministic overlay & source patcher for PocketHUD Android v1.1.0
 on top of official moonlight-stream/moonlight-android (v12.2).
 """
 
@@ -42,7 +42,7 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         "APP_PLATFORM := android-24\nAPP_ABI := arm64-v8a",
     )
 
-    # 3. Patch app/build.gradle -> com.pockethud.android, PocketHUD v1.0.0, release keystore signing, arm64-v8a
+    # 3. Patch app/build.gradle -> com.pockethud.android, PocketHUD v1.1.0, release keystore signing, arm64-v8a
     build_gradle = moonlight_root / "app/build.gradle"
     if "minSdk 21" in build_gradle.read_text(encoding="utf-8"):
         replace_once(build_gradle, "minSdk 21", "minSdk 24")
@@ -50,8 +50,8 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         build_gradle,
         """        versionName "12.2"
         versionCode = 315""",
-        """        versionName "1.0.0"
-        versionCode = 100
+        """        versionName "1.1.0"
+        versionCode = 110
 
         ndk {
             abiFilters 'arm64-v8a'
@@ -137,7 +137,9 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         encoding="utf-8",
     )
 
-    # 5. Patch app/src/main/AndroidManifest.xml -> VPN & Microphone permissions + PocketHudVpnService
+    # 5. Patch AndroidManifest.xml:
+    #    - Add VPN & Microphone permissions + PocketHudVpnService
+    #    - Promote PocketHudHomeActivity as ultra-minimal MAIN/LAUNCHER + pockethud:// deep-link activity
     manifest = moonlight_root / "app/src/main/AndroidManifest.xml"
     replace_once(
         manifest,
@@ -153,10 +155,42 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
     )
     replace_once(
         manifest,
+        """            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.MULTIWINDOW_LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                <category android:name="tv.ouya.intent.category.APP" />
+            </intent-filter>""",
+        "",
+    )
+    replace_once(
+        manifest,
         """        <service
             android:name=".computers.ComputerManagerService"
             android:label="Computer Management Service" />""",
-        """        <service
+        """        <activity
+            android:name=".pockethud.PocketHudHomeActivity"
+            android:exported="true"
+            android:resizeableActivity="true"
+            android:windowSoftInputMode="adjustResize|stateHidden"
+            android:configChanges="mcc|mnc|touchscreen|keyboard|keyboardHidden|navigation|screenLayout|fontScale|uiMode|orientation|screenSize|smallestScreenSize|layoutDirection">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+                <category android:name="android.intent.category.MULTIWINDOW_LAUNCHER" />
+                <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
+                <category android:name="tv.ouya.intent.category.APP" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="pockethud" />
+            </intent-filter>
+        </activity>
+        <service
             android:name=".computers.ComputerManagerService"
             android:label="Computer Management Service" />
         <service
@@ -170,7 +204,7 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         </service>""",
     )
 
-    # 6. Patch activity_pc_view.xml -> add Pair Room Code button in top bar
+    # 6. Patch activity_pc_view.xml -> keep clean return-to-home button in advanced PcView
     pc_layout = moonlight_root / "app/src/main/res/layout/activity_pc_view.xml"
     replace_once(
         pc_layout,
@@ -198,7 +232,7 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         android:layout_toLeftOf="@+id/manuallyAddPc"
         android:paddingLeft="14dp"
         android:paddingRight="14dp"
-        android:text="🔗 配对 Mac"
+        android:text="🔗 输入连接码"
         android:textSize="13sp"
         android:textAllCaps="false"
         android:textColor="#FFFFFF"
@@ -219,7 +253,7 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         style="?android:attr/borderlessButtonStyle"/>""",
     )
 
-    # 7. Patch PcView.java -> auto-start EasyTier VPN + Pair Room dialog + VPN result callback
+    # 7. Patch PcView.java -> secondary advanced view compatibility
     pc_view = moonlight_root / "app/src/main/java/com/limelight/PcView.java"
     replace_once(
         pc_view,
@@ -235,7 +269,6 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         """                    // Start updates
                     startComputerUpdates();
 
-                    // PocketHUD: automatically establish EasyTier P2P tunnel & register 10.144.144.1
                     PocketHudTunnelManager.ensureTunnelAndRegisterHost(
                             PcView.this, localBinder, new Runnable() {
                                 @Override
@@ -566,7 +599,7 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
     @Override
     public boolean onKey(View view, int keyCode, KeyEvent keyEvent) {""",
     )
-    print(f"[PocketHUD] Successfully applied Android unified overlay to {moonlight_root}")
+    print(f"[PocketHUD] Successfully applied Android v1.1.0 unified overlay to {moonlight_root}")
 
 
 def main() -> int:

@@ -19,9 +19,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>100</string>
+    <string>110</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -29,8 +29,8 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>PocketHUD 将您手机蓝牙耳机的实时语音桥接至 BlackHole 2ch 供 Skydive 使用。</string>
+    <string>PocketHUD 将您手机蓝牙耳机的实时语音桥接至 BlackHole 2ch 供桌面语音助手使用。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>PocketHUD 用于接收手机实时麦克风流并与随身设备建立加密点对点连接。</string>
+    <string>PocketHUD 用于接收手机实时语音流并完成免 PIN 码一键桌面配对。</string>
 </dict>
 </plist>
