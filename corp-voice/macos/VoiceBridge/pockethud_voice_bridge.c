@@ -1,3 +1,4 @@
+#define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "phud_voice_proto.h"
 
@@ -789,7 +790,7 @@ static int run_self_test(void) {
     struct sockaddr_in baddr;
     memset(&baddr, 0, sizeof(baddr));
     baddr.sin_family = AF_INET;
-    baddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    baddr.sin_addr.s_addr = htonl(0x7F000001u);
     baddr.sin_port = 0;
     if (bind(lfd, (struct sockaddr *)&baddr, sizeof(baddr)) != 0 || listen(lfd, 4) != 0) {
         close(lfd);

@@ -126,7 +126,7 @@ static inline bool phud_decode_pcm_header(
                    (uint32_t)buf[7];
     uint16_t sr = (uint16_t)(((uint16_t)buf[8] << 8) | (uint16_t)buf[9]);
     uint16_t ch = (uint16_t)(((uint16_t)buf[10] << 8) | (uint16_t)buf[11]);
-    if (sr < 8000u || sr > 96000u || ch < 1u || ch > 2u) {
+    if (sr < 8000u || sr > 48000u || ch < 1u || ch > 2u) {
         return false;
     }
     size_t total_i16 = payload_bytes / 2u;
