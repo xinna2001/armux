@@ -3,14 +3,20 @@ set -e
 
 CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
 CONSOLE_HOME=""
+CONSOLE_UID=""
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -d "/Users/$CONSOLE_USER" ]]; then
   CONSOLE_HOME="/Users/$CONSOLE_USER"
+  CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || echo "")"
 fi
+
+# Ensure any lingering old process is stopped before registering & launching the fresh bundle
+/usr/bin/pkill -9 -x "PocketHUD" >/dev/null 2>&1 || true
+/usr/bin/pkill -9 -x "pockethud-mic-bridge" >/dev/null 2>&1 || true
 
 # 1. Enable AC anti-sleep so Mac stays reachable when plugged in with lid closed + dummy plug
 /usr/bin/pmset -c sleep 0 disksleep 0 displaysleep 0 autorestart 1 womp 1 >/dev/null 2>&1 || true
 
-# 2. Remove quarantine flags so installed bundles & virtual audio drivers run seamlessly
+# 2. Remove quarantine flags & refresh LaunchServices registration so Finder/Dock opens without Gatekeeper/cache issues
 for target in \
   "/Applications/PocketHUD.app" \
   "/Applications/Sunshine.app" \
@@ -20,6 +26,11 @@ for target in \
     /usr/bin/xattr -dr com.apple.quarantine "$target" >/dev/null 2>&1 || true
   fi
 done
+
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+if [[ -x "$LSREGISTER" ]]; then
+  "$LSREGISTER" -f "/Applications/PocketHUD.app" >/dev/null 2>&1 || true
+fi
 
 # 3. Prepare shared config directory & LaunchDaemon so EasyTier utun comes up automatically without extra password prompts
 mkdir -p /Users/Shared/PocketHUD
@@ -31,7 +42,7 @@ fi
 ET_BIN="/Applications/PocketHUD.app/Contents/Resources/bin/easytier-core"
 PLIST_PATH="/Library/LaunchDaemons/com.pockethud.easytier.plist"
 cat > "$PLIST_PATH" <<EOF
-<?xml version="1.0" encoding="UTF-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -78,5 +89,10 @@ fi
 
 # 5. Reload CoreAudio HAL so BlackHole 2ch & BlackHole 16ch appear immediately without reboot
 /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall coreaudiod >/dev/null 2>&1 || true
+
+# 6. Automatically launch PocketHUD.app in the active user GUI session so the window pops open immediately!
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
+  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -a "/Applications/PocketHUD.app" >/dev/null 2>&1 || true
+fi
 
 exit 0

@@ -149,6 +149,7 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         for script in (
             REPO_ROOT / "unified/android/build-easytier-jni.sh",
             REPO_ROOT / "unified/macos/build-pkg.sh",
+            REPO_ROOT / "unified/macos/pkg-scripts/preinstall",
             REPO_ROOT / "unified/macos/pkg-scripts/postinstall",
         ):
             self.assertTrue(script.exists(), f"Missing {script}")

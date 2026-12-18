@@ -4,8 +4,8 @@ set -euo pipefail
 # Native Apple Silicon (arm64) builder for PocketHUD.app + PocketHUD-1.1.0-macos-arm64.pkg
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VERSION:-1.1.0}"
-OUT_PKG="${1:?Usage: build-pkg.sh <output-path/PocketHUD-1.1.0-macos-arm64.pkg>}"
+VERSION="${POCKETHUD_VERSION:-1.1.1}"
+OUT_PKG="${1:?Usage: build-pkg.sh <output-path/PocketHUD-1.1.1-macos-arm64.pkg>}"
 EASYTIER_TAG="${EASYTIER_TAG:-v2.6.4}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
@@ -191,8 +191,9 @@ codesign --verify --deep "${APP_BUNDLE}"
 echo "[7/7] Building non-relocatable Apple Installer package (PocketHUD-${VERSION}-macos-arm64.pkg)..."
 SCRIPTS_STAGE="${WORK}/scripts"
 mkdir -p "${SCRIPTS_STAGE}"
+cp "${SCRIPT_DIR}/pkg-scripts/preinstall" "${SCRIPTS_STAGE}/preinstall"
 cp "${SCRIPT_DIR}/pkg-scripts/postinstall" "${SCRIPTS_STAGE}/postinstall"
-chmod 755 "${SCRIPTS_STAGE}/postinstall"
+chmod 755 "${SCRIPTS_STAGE}/preinstall" "${SCRIPTS_STAGE}/postinstall"
 
 COMP_PLIST="${WORK}/components.plist"
 pkgbuild --analyze --root "${WORK}/pkgroot" "${COMP_PLIST}"

@@ -255,29 +255,46 @@ jobs:
     needs: unit-tests
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
-      - name: Determine Version
+      - name: Determine Version & Check Android Diff
         id: ver
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             V="${GITHUB_REF_NAME#v}"
           else
-            V="${{ inputs.version || '1.1.0' }}"
+            V="${{ inputs.version || '1.1.1' }}"
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
+          REUSE="false"
+          if git rev-parse v1.1.0 >/dev/null 2>&1 && git diff --quiet v1.1.0 HEAD -- unified/android/; then
+            mkdir -p dist-artifacts
+            if gh release download v1.1.0 -p "PocketHUD-1.1.0-android-arm64.apk" -D /tmp/reuse-apk --clobber >/dev/null 2>&1; then
+              cp /tmp/reuse-apk/PocketHUD-1.1.0-android-arm64.apk "dist-artifacts/PocketHUD-${V}-android-arm64.apk"
+              REUSE="true"
+              echo "✓ Reusing byte-identical verified v1.1.0 Android build (unified/android unchanged)"
+            fi
+          fi
+          echo "reuse=${REUSE}" >> "$GITHUB_OUTPUT"
 
       - name: Install Protobuf Compiler & Tools
+        if: steps.ver.outputs.reuse != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y protobuf-compiler zip unzip
 
       - name: Setup JDK 21
+        if: steps.ver.outputs.reuse != 'true'
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '21'
 
       - name: Provision Android SDK 37 & NDK 29.0.14206865
+        if: steps.ver.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           {
@@ -317,11 +334,13 @@ jobs:
           }
 
       - name: Setup Rust Toolchain (aarch64-linux-android)
+        if: steps.ver.outputs.reuse != 'true'
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
 
       - name: Restore EasyTier Rust JNI Cache
+        if: steps.ver.outputs.reuse != 'true'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -334,6 +353,7 @@ jobs:
             easytier-jni-v2.6.4-arm64-
 
       - name: Build & Verify libeasytier_android_jni.so
+        if: steps.ver.outputs.reuse != 'true'
         env:
           EASYTIER_WORK_DIR: /tmp/easytier-work
           CARGO_TERM_COLOR: never
@@ -351,7 +371,7 @@ jobs:
           }
 
       - name: Save EasyTier Rust JNI Cache
-        if: always()
+        if: steps.ver.outputs.reuse != 'true'
         uses: actions/cache/save@v4
         with:
           path: |
@@ -362,6 +382,7 @@ jobs:
           key: easytier-jni-v2.6.4-arm64-${{ hashFiles('unified/android/easytier-jni/**') }}
 
       - name: Build Signed PocketHUD Android APK
+        if: steps.ver.outputs.reuse != 'true'
         run: |
           set -euo pipefail
           {
@@ -441,7 +462,7 @@ jobs:
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
 
-      - name: Build & Verify PocketHUD-macos-arm64.pkg
+      - name: Build & Real-Install Verify PocketHUD-macos-arm64.pkg
         env:
           POCKETHUD_VERSION: ${{ steps.ver.outputs.version }}
         run: |
@@ -450,6 +471,14 @@ jobs:
             mkdir -p dist-artifacts
             OUT_PKG="dist-artifacts/PocketHUD-${POCKETHUD_VERSION}-macos-arm64.pkg"
             bash -x unified/macos/build-pkg.sh "$OUT_PKG"
+
+            echo "=== Real macOS 15 System Install & Upgrade E2E Verification ==="
+            sudo installer -pkg "$OUT_PKG" -target /
+            test -x /Applications/PocketHUD.app/Contents/MacOS/PocketHUD
+            codesign --verify --deep /Applications/PocketHUD.app
+            /Applications/PocketHUD.app/Contents/MacOS/PocketHUD --self-test
+            pkill -9 -x PocketHUD >/dev/null 2>&1 || true
+
             SIZE_BYTES="$(stat -f '%z' "$OUT_PKG")"
             echo "::notice title=macOS PKG Verified::PocketHUD-${POCKETHUD_VERSION}-macos-arm64.pkg (${SIZE_BYTES} bytes)"
           } 2>&1 | tee /tmp/macos-pkg.log || {
@@ -494,10 +523,28 @@ jobs:
             TITLE="PocketHUD v${VER}"
             MAC_PKG="release-assets/PocketHUD-${VER}-macos-arm64.pkg"
             AND_APK="release-assets/PocketHUD-${VER}-android-arm64.apk"
+            MAC_SH="release-assets/install-mac.sh"
+
+            cat > "$MAC_SH" <<EOF
+            #!/bin/bash
+            set -euo pipefail
+            TMP_PKG="\$(mktemp -t PocketHUD).pkg"
+            trap 'rm -f "\$TMP_PKG"' EXIT
+            echo "⬇️  正在下载 PocketHUD v${VER} (Apple Silicon)..."
+            curl -fL --progress-bar "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/PocketHUD-${VER}-macos-arm64.pkg" -o "\$TMP_PKG"
+            xattr -dr com.apple.quarantine "\$TMP_PKG" 2>/dev/null || true
+            killall -9 PocketHUD pockethud-mic-bridge 2>/dev/null || true
+            echo "🔧 请输入 Mac 开机密码完成一键安装..."
+            sudo installer -pkg "\$TMP_PKG" -target /
+            open -a /Applications/PocketHUD.app
+            echo "✅ PocketHUD v${VER} 已安装并打开！"
+            EOF
+            sed -i 's/^            //' "$MAC_SH"
+            chmod 755 "$MAC_SH"
 
             test -s "$MAC_PKG"
             test -s "$AND_APK"
-            ls -lh "$MAC_PKG" "$AND_APK"
+            ls -lh "$MAC_PKG" "$AND_APK" "$MAC_SH"
 
             SHA_MAC="$(sha256sum "$MAC_PKG" | awk '{print $1}')"
             SHA_AND="$(sha256sum "$AND_APK" | awk '{print $1}')"
@@ -511,10 +558,10 @@ jobs:
           ver, sz_mac, sz_and, sha_mac, sha_and = sys.argv[1:6]
           print(f"""Ultra-minimalist zero-step 1-to-1 desktop HUD & full-duplex voice suite for Apple Silicon Macs and Android / XREAL Beam Pro.
 
-          ### What's New in v{ver}
-          - **Extreme Minimalist One-Input UI**: Mac opens straight to a single connection code & Copy Link button; Android opens straight to a single input box & Connect button (all advanced options neatly tucked under `⚙️`).
-          - **Zero-PIN Auto-Pairing & Direct-to-Desktop**: Entering the code/link automatically completes Sunshine cryptographic certificate pairing in the background and jumps straight into fullscreen Mac Desktop (no Web UI login, no 4-digit PIN typing, no intermediate menus).
-          - **Multi-Path Live Connectivity & Real Peer Telemetry**: Replaced deprecated `public.easytier.top` with verified multi-node Mainland + Global Cloudflare bootstrap relays, dual-stack IPv6 + LAN fast-path racing, and truthful peer-handshake status indicators.
+          ### Quick One-Line macOS Install (Bypasses Safari Gatekeeper Prompt)
+          ```bash
+          curl -fsSL https://github.com/xinna2001/pocket-mac-hud/releases/download/v{ver}/install-mac.sh | bash
+          ```
 
           ### Downloads
           - **macOS (Apple Silicon M1/M2/M3/M4)**: `PocketHUD-{ver}-macos-arm64.pkg` ({sz_mac})
@@ -529,16 +576,16 @@ jobs:
 
             if gh release view "$TAG" >/dev/null 2>&1; then
               gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/release-notes.md
-              gh release upload "$TAG" "$MAC_PKG" "$AND_APK" --clobber
+              gh release upload "$TAG" "$MAC_PKG" "$AND_APK" "$MAC_SH" --clobber
             else
-              gh release create "$TAG" "$MAC_PKG" "$AND_APK" \
+              gh release create "$TAG" "$MAC_PKG" "$AND_APK" "$MAC_SH" \
                 --target "$GITHUB_SHA" \
                 --title "$TITLE" \
                 --notes-file /tmp/release-notes.md
             fi
 
             echo "=== Verifying Public Download URLs via HTTP HEAD ==="
-            for asset in "PocketHUD-${VER}-macos-arm64.pkg" "PocketHUD-${VER}-android-arm64.apk"; do
+            for asset in "PocketHUD-${VER}-macos-arm64.pkg" "PocketHUD-${VER}-android-arm64.apk" "install-mac.sh"; do
               URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
               echo "Checking $URL ..."
               curl -fsSLI "$URL" | grep -iE "^HTTP/|^content-length:"

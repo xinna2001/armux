@@ -1037,6 +1037,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         supervisor.stopManagedChildren()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showControlWindow()
+        return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if window != nil && !window.isVisible {
+            showControlWindow()
+        }
+    }
+
     private func setupMenus() {
         settingsMenu = NSMenu(title: "PocketHUD 设置")
 
@@ -1249,7 +1260,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func showControlWindow() {
         refreshStatusAsync()
         NSApp.activate(ignoringOtherApps: true)
+        if window.isMiniaturized {
+            window.deminiaturize(nil)
+        }
         window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
     }
 
     @objc private func copySmartLink() {
@@ -1580,7 +1595,7 @@ if CommandLine.arguments.contains("--self-test") {
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(.regular)
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
