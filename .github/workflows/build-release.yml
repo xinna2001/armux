@@ -18,6 +18,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
   unit-tests:
@@ -412,12 +413,15 @@ jobs:
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
           REUSE="false"
-          if git rev-parse v1.1.0 >/dev/null 2>&1 && git diff --quiet v1.1.0 HEAD -- unified/android/; then
-            mkdir -p dist-artifacts
-            if gh release download v1.1.0 -p "PocketHUD-1.1.0-android-arm64.apk" -D /tmp/reuse-apk --clobber >/dev/null 2>&1; then
-              cp /tmp/reuse-apk/PocketHUD-1.1.0-android-arm64.apk "dist-artifacts/PocketHUD-${V}-android-arm64.apk"
-              REUSE="true"
-              echo "✓ Reusing byte-identical verified v1.1.0 Android build (unified/android unchanged)"
+          if git rev-parse c5e080f >/dev/null 2>&1 && git diff --quiet c5e080f HEAD -- unified/android/; then
+            mkdir -p dist-artifacts /tmp/reuse-apk
+            if gh run download 50270561251 -n pockethud-android-apk -D /tmp/reuse-apk >/dev/null 2>&1; then
+              FOUND_REUSE="$(find /tmp/reuse-apk -name '*.apk' | head -n 1)"
+              if [[ -n "$FOUND_REUSE" ]]; then
+                cp "$FOUND_REUSE" "dist-artifacts/PocketHUD-${V}-android-arm64.apk"
+                REUSE="true"
+                echo "✓ Reusing byte-identical verified c5e080f Android build from Run 50270561251"
+              fi
             fi
           fi
           echo "reuse=${REUSE}" >> "$GITHUB_OUTPUT"
@@ -667,21 +671,26 @@ jobs:
             AND_APK="release-assets/PocketHUD-${VER}-android-arm64.apk"
             MAC_SH="release-assets/install-mac.sh"
 
-            cat > "$MAC_SH" <<EOF
-            #!/bin/bash
-            set -euo pipefail
-            TMP_PKG="\$(mktemp -t PocketHUD).pkg"
-            trap 'rm -f "\$TMP_PKG"' EXIT
-            echo "⬇️  正在下载 PocketHUD v${VER} (Apple Silicon)..."
-            curl -fL --progress-bar "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/PocketHUD-${VER}-macos-arm64.pkg" -o "\$TMP_PKG"
-            xattr -dr com.apple.quarantine "\$TMP_PKG" 2>/dev/null || true
-            killall -9 PocketHUD pockethud-mic-bridge 2>/dev/null || true
-            echo "🔧 请输入 Mac 开机密码完成一键安装..."
-            sudo installer -pkg "\$TMP_PKG" -target /
-            open -a /Applications/PocketHUD.app
-            echo "✅ PocketHUD v${VER} 已安装并打开！"
-            EOF
-            sed -i 's/^            //' "$MAC_SH"
+            python3 - "$MAC_SH" "$VER" "$GITHUB_REPOSITORY" "$TAG" <<'PY'
+          import pathlib, sys
+          out, ver, repo, tag = sys.argv[1:5]
+          script = "\n".join([
+              "#!/bin/bash",
+              "set -euo pipefail",
+              'TMP_PKG="$(mktemp -t PocketHUD).pkg"',
+              'trap \'rm -f "$TMP_PKG"\' EXIT',
+              f'echo "⬇️  正在下载 PocketHUD v{ver} (Apple Silicon)..."',
+              f'curl -fL --progress-bar "https://github.com/{repo}/releases/download/{tag}/PocketHUD-{ver}-macos-arm64.pkg" -o "$TMP_PKG"',
+              'xattr -dr com.apple.quarantine "$TMP_PKG" 2>/dev/null || true',
+              'killall -9 PocketHUD pockethud-mic-bridge 2>/dev/null || true',
+              'echo "🔧 请输入 Mac 开机密码完成一键升级安装..."',
+              'sudo installer -pkg "$TMP_PKG" -target /',
+              'open -a /Applications/PocketHUD.app',
+              f'echo "✅ PocketHUD v{ver} 已安装并打开！"',
+              "",
+          ])
+          pathlib.Path(out).write_text(script, encoding="utf-8")
+          PY
             chmod 755 "$MAC_SH"
 
             test -s "$MAC_PKG"
