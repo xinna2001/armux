@@ -1222,7 +1222,7 @@ final class IphonePersonalGateway {
         dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
         dst.sin_family = sa_family_t(AF_INET)
         dst.sin_port = UInt16(port).bigEndian
-        dst.sin_addr = in_addr(s_addr: 0x7F000001u.bigEndian)
+        dst.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
 
         phudPacket.withUnsafeBytes { rawPtr in
             guard let base = rawPtr.baseAddress else { return }
