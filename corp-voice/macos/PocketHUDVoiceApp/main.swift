@@ -1388,6 +1388,7 @@ func runSelfTest() -> Int32 {
     let cfg = PocketHudVoiceConfig(secret: "8W3Q7Z", tcpPort: mockTcpPort, httpsPort: 0)
     let authHex = PocketHudVoiceConfig.computeAuthToken(secret: cfg.secret)
     var receivedCmdOnBackend = ""
+    let mockDoneSem = DispatchSemaphore(value: 0)
 
     DispatchQueue.global().async {
         let cfd = accept(mockFd, nil, nil)
@@ -1410,9 +1411,10 @@ func runSelfTest() -> Int32 {
             if plen > 0 && recv(cfd, &body, plen, MSG_WAITALL) == plen {
                 receivedCmdOnBackend = String(bytes: body, encoding: .utf8) ?? ""
             }
-            // Reply with a PHV1 PONG frame
+            // Reply with a PHV1 PONG frame and keep socket alive until client receives it over TLS/WSS
             let pong: [UInt8] = [0x50, 0x48, 0x56, 0x31, 0x05, 0x00, 0x00, 0x00]
             _ = pong.withUnsafeBytes { send(cfd, $0.baseAddress, pong.count, 0) }
+            _ = mockDoneSem.wait(timeout: .now() + 4.0)
         }
     }
 
@@ -1465,6 +1467,7 @@ func runSelfTest() -> Int32 {
         }
     }
     _ = wsSem.wait(timeout: .now() + 4.0)
+    mockDoneSem.signal()
     wsTask.cancel(with: .normalClosure, reason: nil)
 
     guard gotPong && receivedCmdOnBackend == "WAKE_OPTION" else {

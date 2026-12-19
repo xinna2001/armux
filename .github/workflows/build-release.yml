@@ -420,14 +420,14 @@ jobs:
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
           REUSE="false"
-          if git rev-parse c5e080f >/dev/null 2>&1 && git diff --quiet c5e080f HEAD -- unified/android/; then
+          if git rev-parse 4f86cf5 >/dev/null 2>&1 && git diff --quiet 4f86cf5 HEAD -- unified/android/; then
             mkdir -p dist-artifacts /tmp/reuse-apk
-            if gh run download 50270561251 -n pockethud-android-apk -D /tmp/reuse-apk >/dev/null 2>&1; then
+            if gh run download 50502452399 -n pockethud-android-apk -D /tmp/reuse-apk >/dev/null 2>&1; then
               FOUND_REUSE="$(find /tmp/reuse-apk -name '*.apk' | head -n 1)"
               if [[ -n "$FOUND_REUSE" ]]; then
                 cp "$FOUND_REUSE" "dist-artifacts/PocketHUD-${V}-android-arm64.apk"
                 REUSE="true"
-                echo "✓ Reusing byte-identical verified c5e080f Android build from Run 50270561251"
+                echo "✓ Reusing byte-identical verified v1.2.0 Android build from Run 50502452399"
               fi
             fi
           fi
@@ -562,6 +562,39 @@ jobs:
             export POCKETHUD_KEY_PASSWORD="PocketHudReleaseKey2026"
 
             pushd /tmp/moonlight-android
+            mkdir -p "$HOME/.gradle/init.d"
+            cat > "$HOME/.gradle/init.d/gcs-maven-mirror.gradle" <<'GRADLE'
+            initscript {
+                repositories {
+                    maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
+                }
+            }
+            beforeSettings { settings ->
+                settings.buildscript.repositories {
+                    maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
+                }
+                settings.pluginManagement.repositories {
+                    google()
+                    maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
+                    gradlePluginPortal()
+                    mavenCentral()
+                }
+            }
+            allprojects {
+                buildscript {
+                    repositories {
+                        google()
+                        maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
+                        mavenCentral()
+                    }
+                }
+                repositories {
+                    google()
+                    maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
+                    mavenCentral()
+                }
+            }
+            GRADLE
             chmod +x ./gradlew
             ./gradlew :app:assembleNonRootRelease --no-daemon --stacktrace
             popd

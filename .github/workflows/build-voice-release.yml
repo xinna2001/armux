@@ -96,7 +96,9 @@ jobs:
           export POCKETHUD_KEY_PASSWORD="PocketHudVoiceKey2026"
 
           pushd corp-voice/android
-          gradle :app:assembleRelease --no-daemon --stacktrace
+          gradle :app:assembleRelease --no-daemon --stacktrace \
+            -Dorg.gradle.internal.http.retry.max.attempts=5 \
+            -Dorg.gradle.internal.http.retry.initial.backoff=2000
           popd
 
           APK_FOUND="$(find corp-voice/android/app/build/outputs/apk/release -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
