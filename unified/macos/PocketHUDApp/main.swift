@@ -1,9 +1,12 @@
+import ApplicationServices
 import Cocoa
 import CryptoKit
 import Darwin
 import Foundation
+import Network
+import Security
 
-// MARK: - Configuration & Multi-Node Live Bootstrap
+// MARK: - Configuration & Multi-Node Live Bootstrap (v1.2.0 iPhone 17 + Android + Mac Suite)
 
 struct PocketHudAppConfig: Codable {
     static let defaultBootstrapPeers: [String] = [
@@ -29,9 +32,14 @@ struct PocketHudAppConfig: Codable {
     var virtualIpv4: String
     var micUdpPort: Int
     var autoPairPort: Int?
+    var iphoneHttpsPort: Int?
 
     var effectiveAutoPairPort: Int {
         return autoPairPort ?? 48011
+    }
+
+    var effectiveIphoneHttpsPort: Int {
+        return iphoneHttpsPort ?? 48444
     }
 
     var shortDisplayCode: String {
@@ -56,6 +64,11 @@ struct PocketHudAppConfig: Codable {
         }
         let query = items.isEmpty ? "" : "?" + items.joined(separator: "&")
         return "pockethud://\(shortDisplayCode)\(query)"
+    }
+
+    func buildIphoneWebLink(preferredHost: String) -> String {
+        let host = (preferredHost.isEmpty || preferredHost == "127.0.0.1") ? "10.144.144.1" : preferredHost
+        return "https://\(host):\(effectiveIphoneHttpsPort)/#\(shortDisplayCode)"
     }
 
     func customRelayPeers() -> [String] {
@@ -102,7 +115,8 @@ struct PocketHudAppConfig: Codable {
             relayPeer: "",
             virtualIpv4: "10.144.144.1/24",
             micUdpPort: 48010,
-            autoPairPort: 48011
+            autoPairPort: 48011,
+            iphoneHttpsPort: 48444
         )
     }
 
@@ -125,6 +139,10 @@ struct PocketHudAppConfig: Codable {
         }
         if autoPairPort == nil {
             autoPairPort = 48011
+            changed = true
+        }
+        if iphoneHttpsPort == nil {
+            iphoneHttpsPort = 48444
             changed = true
         }
         return changed
@@ -159,12 +177,78 @@ struct PocketHudAppConfig: Codable {
         multi_thread = true
         """ + "\n"
     }
+
+    func buildIosEasyTierToml() -> String {
+        let netName = "pockethud_\(roomId.lowercased())"
+        let cleanSecret = roomSecret.uppercased()
+        var peerBlocks = ""
+        for p in effectiveBootstrapPeers() {
+            let safePeer = p.replacingOccurrences(of: "\"", with: "")
+            peerBlocks += "\n[[peer]]\nuri = \"\(safePeer)\"\n"
+        }
+        return """
+        instance_name = "pockethud_iphone"
+        hostname = "pockethud-iphone"
+        ipv4 = "10.144.144.3/24"
+        dhcp = false
+        listeners = ["tcp://0.0.0.0:0", "udp://0.0.0.0:0"]
+
+        [network_identity]
+        network_name = "\(netName)"
+        network_secret = "\(cleanSecret)"
+        \(peerBlocks)
+        [flags]
+        mtu = 1200
+        enable_encryption = true
+        enable_ipv6 = true
+        latency_first = false
+        enable_kcp_proxy = true
+        enable_quic_proxy = true
+        multi_thread = true
+        """ + "\n"
+    }
+}
+
+// MARK: - macOS CGEvent Key Injector (Right Option / Option+Space / Double Esc)
+
+enum MacKeyInjector {
+    static func trigger(_ cmd: String) {
+        switch cmd.uppercased() {
+        case "WAKE_OPTION":
+            DispatchQueue.global(qos: .userInteractive).async {
+                postKey(code: 61, flags: .maskAlternate, holdMs: 45)
+            }
+        case "OPT_SPACE":
+            DispatchQueue.global(qos: .userInteractive).async {
+                postKey(code: 49, flags: .maskAlternate, holdMs: 40)
+            }
+        case "DOUBLE_ESC":
+            DispatchQueue.global(qos: .userInteractive).async {
+                postKey(code: 53, flags: [], holdMs: 30)
+                Thread.sleep(forTimeInterval: 0.055)
+                postKey(code: 53, flags: [], holdMs: 30)
+            }
+        default:
+            break
+        }
+    }
+
+    private static func postKey(code: CGKeyCode, flags: CGEventFlags, holdMs: UInt32) {
+        let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true)
+        down?.flags = flags
+        down?.post(tap: .cghidEventTap)
+        usleep(holdMs * 1000)
+        let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false)
+        up?.flags = []
+        up?.post(tap: .cghidEventTap)
+    }
 }
 
 final class ConfigStore {
     let configDir: URL
     let configFile: URL
     let credsFile: URL
+    let tlsDir: URL
     let sharedDir: URL
 
     init(baseDir: URL? = nil, sharedOverride: URL? = nil) {
@@ -172,6 +256,7 @@ final class ConfigStore {
         self.configDir = baseDir ?? home.appendingPathComponent(".pockethud", isDirectory: true)
         self.configFile = self.configDir.appendingPathComponent("config.json")
         self.credsFile = self.configDir.appendingPathComponent("sunshine_creds.json")
+        self.tlsDir = self.configDir.appendingPathComponent("tls", isDirectory: true)
         self.sharedDir = sharedOverride ?? URL(fileURLWithPath: "/Users/Shared/PocketHUD", isDirectory: true)
     }
 
@@ -238,7 +323,7 @@ final class ConfigStore {
     }
 }
 
-// MARK: - Localhost Self-Signed TLS Trust & Zero-PIN Sunshine Auto-Pair Broker
+// MARK: - Localhost Self-Signed TLS Trust & Zero-PIN Sunshine Auto-Pair + Key Broker
 
 final class LocalhostTrustDelegate: NSObject, URLSessionDelegate {
     func urlSession(
@@ -266,6 +351,7 @@ final class SunshineAutoPairBroker {
     private var sunshineBaseUrl: String
     private var credsProvider: () -> (username: String, password: String)
     private var ensureCredsReady: (() -> Void)?
+    private var keyHandler: (String) -> Void
     private let urlSession: URLSession
     private(set) var boundPort: Int = 0
     private var _lastClientSeenAt: Date?
@@ -279,11 +365,13 @@ final class SunshineAutoPairBroker {
     init(
         sunshineBaseUrl: String = "https://127.0.0.1:47990",
         credsProvider: @escaping () -> (username: String, password: String),
-        ensureCredsReady: (() -> Void)? = nil
+        ensureCredsReady: (() -> Void)? = nil,
+        keyHandler: @escaping (String) -> Void = { MacKeyInjector.trigger($0) }
     ) {
         self.sunshineBaseUrl = sunshineBaseUrl
         self.credsProvider = credsProvider
         self.ensureCredsReady = ensureCredsReady
+        self.keyHandler = keyHandler
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 8.0
         cfg.timeoutIntervalForResource = 12.0
@@ -586,13 +674,28 @@ final class SunshineAutoPairBroker {
             let clientName = ((jsonObj["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? "PocketHUD"
             markClientSeen()
 
-            // Spawn asynchronous Sunshine PIN approval because Sunshine's POST /api/pin blocks
-            // until the Moonlight client finishes Phases 2-4 of the cryptographic handshake.
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                 _ = self?.approvePendingSunshinePin(pin: pin, clientName: clientName)
             }
 
             sendHttpResponse(fd: fd, status: 200, json: ["ok": true, "accepted": true])
+            return
+        }
+
+        if path == "/phud/key" && method == "POST" {
+            guard authMatched else {
+                sendHttpResponse(fd: fd, status: 403, json: ["ok": false, "error": "invalid_room_secret"])
+                return
+            }
+            guard let jsonObj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
+                  let cmd = (jsonObj["cmd"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
+                  ["WAKE_OPTION", "OPT_SPACE", "DOUBLE_ESC"].contains(cmd) else {
+                sendHttpResponse(fd: fd, status: 400, json: ["ok": false, "error": "invalid_cmd"])
+                return
+            }
+            markClientSeen()
+            keyHandler(cmd)
+            sendHttpResponse(fd: fd, status: 200, json: ["ok": true, "cmd": cmd])
             return
         }
 
@@ -619,12 +722,11 @@ final class SunshineAutoPairBroker {
     }
 
     func approvePendingSunshinePin(pin: String, clientName: String, maxWaitAttempts: Int = 25) -> Bool {
-        // Only start Sunshine if not running; NEVER kill an active Sunshine process mid-pairing!
         ensureCredsReady?()
         let creds = credsProvider()
         let basic = Data("\(creds.username):\(creds.password)".utf8).base64EncodedString()
         guard let listUrl = URL(string: "\(sunshineBaseUrl)/api/pin"),
-              let postUrl = URL(string: "\(sunshineBaseUrl)/api/pin") else {
+               let postUrl = URL(string: "\(sunshineBaseUrl)/api/pin") else {
             return false
         }
 
@@ -699,10 +801,10 @@ final class SunshineAutoPairBroker {
         return 0
     }
 
-    private static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
+    static func constantTimeEquals(_ a: String, _ b: String) -> Bool {
         let ab = Array(a.utf8)
         let bb = Array(b.utf8)
-        guard ab.count == bb.count else { return false }
+        guard ab.count == bb.count && !ab.isEmpty else { return false }
         var diff: UInt8 = 0
         for i in 0..<ab.count {
             diff |= ab[i] ^ bb[i]
@@ -734,12 +836,647 @@ final class SunshineAutoPairBroker {
     }
 }
 
+// MARK: - Built-in Personal Edition iPhone 17 HTTPS + WSS Companion Gateway (:48444)
+// Bridges Safari AirPods 16kHz Mic -> UDP 127.0.0.1:48010 (BlackHole 2ch) + Moonlight Zero-PIN + Wake Keys + Pure-Black OLED Lock
+
+final class IphonePersonalGateway {
+    private let lock = NSLock()
+    private var listener: NWListener?
+    private var udpForwardFd: Int32 = -1
+    private var expectedAuthHex: String = ""
+    private var micUdpPort: Int = 48010
+    private var iosEasyTierToml: String = ""
+    private weak var broker: SunshineAutoPairBroker?
+    private var keyHandler: (String) -> Void
+    private(set) var boundPort: Int = 0
+    private var _activeWebClients: Int = 0
+
+    var hasActiveWebClient: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _activeWebClients > 0
+    }
+
+    init(
+        broker: SunshineAutoPairBroker,
+        keyHandler: @escaping (String) -> Void = { MacKeyInjector.trigger($0) }
+    ) {
+        self.broker = broker
+        self.keyHandler = keyHandler
+    }
+
+    func updateConfig(_ config: PocketHudAppConfig) {
+        lock.lock()
+        self.expectedAuthHex = PocketHudAppConfig.computeAuthToken(secret: config.roomSecret).lowercased()
+        self.micUdpPort = config.micUdpPort
+        self.iosEasyTierToml = config.buildIosEasyTierToml()
+        lock.unlock()
+    }
+
+    private func adjustClientCount(_ delta: Int) {
+        lock.lock()
+        _activeWebClients = max(0, _activeWebClients + delta)
+        lock.unlock()
+    }
+
+    private static func generateSelfSignedIdentity(tlsDir: URL, sanIps: [String]) -> SecIdentity? {
+        try? FileManager.default.createDirectory(at: tlsDir, withIntermediateDirectories: true)
+        let keyFile = tlsDir.appendingPathComponent("personal_server.key")
+        let certFile = tlsDir.appendingPathComponent("personal_server.crt")
+        let p12File = tlsDir.appendingPathComponent("personal_server.p12")
+        let cnfFile = tlsDir.appendingPathComponent("personal_openssl.cnf")
+        let p12Pass = "phudpersonaltls"
+
+        var altLines = ["DNS.1 = localhost", "IP.1 = 127.0.0.1", "IP.2 = 10.144.144.1"]
+        var ipIdx = 3
+        for ip in sanIps where !ip.isEmpty && ip != "127.0.0.1" && ip != "10.144.144.1" && !ip.contains(":") {
+            altLines.append("IP.\(ipIdx) = \(ip)")
+            ipIdx += 1
+        }
+        let cnf = """
+        [req]
+        distinguished_name = req_dn
+        x509_extensions = v3_req
+        prompt = no
+
+        [req_dn]
+        CN = PocketHUD iPhone Companion
+
+        [v3_req]
+        basicConstraints = CA:TRUE
+        keyUsage = digitalSignature, keyEncipherment, keyCertSign
+        extendedKeyUsage = serverAuth
+        subjectAltName = @alt_names
+
+        [alt_names]
+        \(altLines.joined(separator: "\n"))
+        """
+        try? cnf.write(to: cnfFile, atomically: true, encoding: .utf8)
+
+        let reqProc = Process()
+        reqProc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        reqProc.arguments = [
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", keyFile.path,
+            "-out", certFile.path,
+            "-days", "3650",
+            "-config", cnfFile.path,
+            "-extensions", "v3_req"
+        ]
+        reqProc.standardOutput = FileHandle.nullDevice
+        reqProc.standardError = FileHandle.nullDevice
+        try? reqProc.run()
+        reqProc.waitUntilExit()
+
+        let p12Proc = Process()
+        p12Proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        p12Proc.arguments = [
+            "pkcs12", "-export",
+            "-out", p12File.path,
+            "-inkey", keyFile.path,
+            "-in", certFile.path,
+            "-passout", "pass:\(p12Pass)"
+        ]
+        p12Proc.standardOutput = FileHandle.nullDevice
+        p12Proc.standardError = FileHandle.nullDevice
+        try? p12Proc.run()
+        p12Proc.waitUntilExit()
+
+        guard let p12Data = try? Data(contentsOf: p12File) else { return nil }
+        let options: [String: Any] = [kSecImportExportPassphrase as String: p12Pass]
+        var items: CFArray?
+        let status = SecPKCS12Import(p12Data as CFData, options as CFDictionary, &items)
+        guard status == errSecSuccess,
+              let arr = items as? [[String: Any]],
+              let first = arr.first,
+              let identRef = first[kSecImportItemIdentity as String] else {
+            return nil
+        }
+        return (identRef as! SecIdentity)
+    }
+
+    @discardableResult
+    func start(port: UInt16, tlsDir: URL, sanIps: [String]) -> Bool {
+        stop()
+        let ufd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard ufd >= 0 else { return false }
+        self.udpForwardFd = ufd
+
+        guard let identity = Self.generateSelfSignedIdentity(tlsDir: tlsDir, sanIps: sanIps),
+              let secIdent = sec_identity_create(identity) else {
+            close(ufd)
+            self.udpForwardFd = -1
+            return false
+        }
+
+        let tlsOpts = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tlsOpts.securityProtocolOptions, secIdent)
+        sec_protocol_options_set_min_tls_protocol_version(tlsOpts.securityProtocolOptions, .TLSv12)
+
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+
+        let params = NWParameters(tls: tlsOpts, tcp: tcpOpts)
+        let nwPort: NWEndpoint.Port = port == 0 ? .any : (NWEndpoint.Port(rawValue: port) ?? 48444)
+        guard let lst = try? NWListener(using: params, on: nwPort) else {
+            close(ufd)
+            self.udpForwardFd = -1
+            return false
+        }
+
+        let readySem = DispatchSemaphore(value: 0)
+        var startedOk = false
+
+        lst.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                if let p = lst.port?.rawValue {
+                    self?.boundPort = Int(p)
+                }
+                startedOk = true
+                readySem.signal()
+            case .failed, .cancelled:
+                readySem.signal()
+            default:
+                break
+            }
+        }
+
+        lst.newConnectionHandler = { [weak self] conn in
+            conn.start(queue: DispatchQueue.global(qos: .userInitiated))
+            self?.readHttpHeader(conn: conn, accumulated: Data())
+        }
+
+        self.listener = lst
+        lst.start(queue: DispatchQueue.global(qos: .userInitiated))
+        _ = readySem.wait(timeout: .now() + 4.0)
+        return startedOk
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        boundPort = 0
+        if udpForwardFd >= 0 {
+            close(udpForwardFd)
+            udpForwardFd = -1
+        }
+    }
+
+    private func readHttpHeader(conn: NWConnection, accumulated: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
+            guard let self = self else { conn.cancel(); return }
+            if error != nil { conn.cancel(); return }
+            var buf = accumulated
+            if let d = data, !d.isEmpty { buf.append(d) }
+            if let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+                let headerData = buf.subdata(in: 0..<range.lowerBound)
+                let leftover = buf.subdata(in: range.upperBound..<buf.count)
+                self.routeHttpRequest(conn: conn, headerData: headerData, leftover: leftover)
+                return
+            }
+            if isComplete || buf.count > 16384 {
+                conn.cancel()
+                return
+            }
+            self.readHttpHeader(conn: conn, accumulated: buf)
+        }
+    }
+
+    private func routeHttpRequest(conn: NWConnection, headerData: Data, leftover: Data) {
+        guard let headerStr = String(data: headerData, encoding: .utf8) else { conn.cancel(); return }
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { conn.cancel(); return }
+        let parts = reqLine.split(separator: " ")
+        guard parts.count >= 2 else { conn.cancel(); return }
+        let rawTarget = String(parts[1])
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let idx = line.firstIndex(of: ":") {
+                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        if rawTarget.hasPrefix("/ws") {
+            handleWebSocketUpgrade(conn: conn, rawTarget: rawTarget, headers: headers, leftover: leftover)
+            return
+        }
+
+        if rawTarget.hasPrefix("/easytier.toml") {
+            var token = ""
+            if let comps = URLComponents(string: "https://localhost" + rawTarget),
+               let items = comps.queryItems {
+                token = (items.first(where: { $0.name == "token" })?.value ?? "").lowercased()
+            }
+            lock.lock()
+            let expected = self.expectedAuthHex
+            let toml = self.iosEasyTierToml
+            lock.unlock()
+            guard SunshineAutoPairBroker.constantTimeEquals(expected, token) else {
+                sendSimpleHttp(conn: conn, status: "403 Forbidden", contentType: "text/plain", body: Data("Forbidden".utf8))
+                return
+            }
+            sendSimpleHttp(conn: conn, status: "200 OK", contentType: "text/plain; charset=utf-8", body: Data(toml.utf8))
+            return
+        }
+
+        let html = Self.iphonePersonalWebHtml.data(using: .utf8) ?? Data()
+        sendSimpleHttp(conn: conn, status: "200 OK", contentType: "text/html; charset=utf-8", body: html)
+    }
+
+    private func sendSimpleHttp(conn: NWConnection, status: String, contentType: String, body: Data) {
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(body)
+        conn.send(content: payload, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+
+    private func handleWebSocketUpgrade(conn: NWConnection, rawTarget: String, headers: [String: String], leftover: Data) {
+        guard let wsKey = headers["sec-websocket-key"], !wsKey.isEmpty else {
+            sendSimpleHttp(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data("Missing Sec-WebSocket-Key".utf8))
+            return
+        }
+
+        var token = ""
+        if let comps = URLComponents(string: "https://localhost" + rawTarget),
+           let items = comps.queryItems {
+            token = (items.first(where: { $0.name == "token" })?.value ?? "").lowercased()
+        }
+
+        lock.lock()
+        let expected = self.expectedAuthHex
+        lock.unlock()
+
+        guard SunshineAutoPairBroker.constantTimeEquals(expected, token) else {
+            sendSimpleHttp(conn: conn, status: "403 Forbidden", contentType: "text/plain", body: Data("Invalid token".utf8))
+            return
+        }
+
+        let magic = wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        let sha1Digest = Insecure.SHA1.hash(data: Data(magic.utf8))
+        let acceptVal = Data(sha1Digest).base64EncodedString()
+        let upgradeResp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(acceptVal)\r\n\r\n"
+
+        conn.send(content: Data(upgradeResp.utf8), completion: .contentProcessed { [weak self] err in
+            guard let self = self else { conn.cancel(); return }
+            if err != nil { conn.cancel(); return }
+            self.startWsLoop(conn: conn, initialBuffer: leftover)
+        })
+    }
+
+    private func startWsLoop(conn: NWConnection, initialBuffer: Data) {
+        adjustClientCount(1)
+        broker?.markClientSeen()
+
+        let closedLock = NSLock()
+        var closed = false
+        let cleanup: () -> Void = { [weak self] in
+            closedLock.lock()
+            let wasClosed = closed
+            closed = true
+            closedLock.unlock()
+            if !wasClosed {
+                conn.cancel()
+                self?.adjustClientCount(-1)
+            }
+        }
+
+        func sendWsText(_ text: String) {
+            let bytes = Array(text.utf8)
+            var frame = Data([0x81])
+            if bytes.count < 126 {
+                frame.append(UInt8(bytes.count))
+            } else {
+                frame.append(126)
+                frame.append(UInt8((bytes.count >> 8) & 0xFF))
+                frame.append(UInt8(bytes.count & 0xFF))
+            }
+            frame.append(contentsOf: bytes)
+            conn.send(content: frame, completion: .contentProcessed { _ in })
+        }
+
+        func pump(_ carry: Data) {
+            var buf = carry
+            while let parsed = Self.parseOneWsFrame(&buf) {
+                broker?.markClientSeen()
+                if parsed.opcode == 0x08 {
+                    cleanup()
+                    return
+                } else if parsed.opcode == 0x09 {
+                    var pong = Data([0x8A, UInt8(min(parsed.payload.count, 125))])
+                    pong.append(parsed.payload.prefix(125))
+                    conn.send(content: pong, completion: .contentProcessed { _ in })
+                } else if parsed.opcode == 0x02 {
+                    // Binary 652-byte PHUD 16kHz PCM frame -> forward to 127.0.0.1:<micUdpPort>
+                    if parsed.payload.count >= 14 && parsed.payload.starts(with: [0x50, 0x48, 0x55, 0x44]) {
+                        forwardUdpMicPacket(parsed.payload)
+                    }
+                } else if parsed.opcode == 0x01, let txt = String(data: parsed.payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    if txt.hasPrefix("CMD:") {
+                        let cmd = String(txt.dropFirst(4)).uppercased()
+                        keyHandler(cmd)
+                        sendWsText("ACK:\(cmd)")
+                    } else if txt.hasPrefix("PIN:") {
+                        let pin = String(txt.dropFirst(4)).trimmingCharacters(in: .whitespaces)
+                        if pin.range(of: #"^\d{4}$"#, options: .regularExpression) != nil {
+                            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                                let ok = self?.broker?.approvePendingSunshinePin(pin: pin, clientName: "PocketHUD-iPhone") ?? false
+                                sendWsText(ok ? "PIN_OK:\(pin)" : "PIN_WAIT:\(pin)")
+                            }
+                        }
+                    } else if txt == "PING" {
+                        sendWsText("PONG")
+                    }
+                }
+            }
+
+            conn.receive(minimumIncompleteLength: 2, maximumLength: 8192) { data, _, isComplete, err in
+                if err != nil { cleanup(); return }
+                if let d = data, !d.isEmpty {
+                    buf.append(d)
+                    pump(buf)
+                } else if isComplete {
+                    cleanup()
+                } else {
+                    pump(buf)
+                }
+            }
+        }
+
+        pump(initialBuffer)
+    }
+
+    private func forwardUdpMicPacket(_ phudPacket: Data) {
+        lock.lock()
+        let ufd = self.udpForwardFd
+        let port = self.micUdpPort
+        lock.unlock()
+        guard ufd >= 0 else { return }
+
+        var dst = sockaddr_in()
+        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dst.sin_family = sa_family_t(AF_INET)
+        dst.sin_port = UInt16(port).bigEndian
+        dst.sin_addr = in_addr(s_addr: 0x7F000001u.bigEndian)
+
+        phudPacket.withUnsafeBytes { rawPtr in
+            guard let base = rawPtr.baseAddress else { return }
+            _ = withUnsafePointer(to: &dst) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(ufd, base, phudPacket.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+
+    private static func parseOneWsFrame(_ buffer: inout Data) -> (opcode: UInt8, payload: Data)? {
+        let bytes = [UInt8](buffer)
+        guard bytes.count >= 2 else { return nil }
+        let opcode = bytes[0] & 0x0F
+        let masked = (bytes[1] & 0x80) != 0
+        var len = Int(bytes[1] & 0x7F)
+        var idx = 2
+        if len == 126 {
+            guard bytes.count >= 4 else { return nil }
+            len = (Int(bytes[2]) << 8) | Int(bytes[3])
+            idx = 4
+        } else if len == 127 {
+            guard bytes.count >= 10 else { return nil }
+            var l64 = 0
+            for k in 2..<10 { l64 = (l64 << 8) | Int(bytes[k]) }
+            len = l64
+            idx = 10
+        }
+        if len < 0 || len > 65536 { return nil }
+        var maskKey = [UInt8](repeating: 0, count: 4)
+        if masked {
+            guard bytes.count >= idx + 4 else { return nil }
+            maskKey = Array(bytes[idx..<(idx + 4)])
+            idx += 4
+        }
+        guard bytes.count >= idx + len else { return nil }
+        var out = [UInt8](repeating: 0, count: len)
+        if masked {
+            for i in 0..<len { out[i] = bytes[idx + i] ^ maskKey[i & 3] }
+        } else if len > 0 {
+            out = Array(bytes[idx..<(idx + len)])
+        }
+        buffer.removeFirst(idx + len)
+        return (opcode, Data(out))
+    }
+
+    static let iphonePersonalWebHtml: String = """
+    <!DOCTYPE html>
+    <html lang="zh-CN">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="theme-color" content="#000000">
+    <title>PocketHUD 个人版 · iPhone 17 伴侣</title>
+    <style>
+      * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+      html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #070d19; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; overflow: hidden; }
+      .wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; padding: 18px; }
+      .card { width: 100%; max-width: 410px; background: #0f1b31; border: 1px solid rgba(56,189,248,0.4); border-radius: 22px; padding: 22px 20px; text-align: center; }
+      h1 { margin: 0; font-size: 21px; }
+      .sub { color: #94a3b8; font-size: 12.5px; margin-top: 6px; line-height: 1.45; }
+      input { width: 100%; margin-top: 14px; padding: 13px; border-radius: 12px; border: 1px solid #1e3a5f; background: #070d19; color: #fff; font-size: 16px; font-family: ui-monospace, Menlo, monospace; text-align: center; text-transform: uppercase; }
+      .btn { width: 100%; border: none; border-radius: 14px; color: #fff; font-weight: 700; font-size: 15.5px; padding: 14px; margin-top: 11px; cursor: pointer; display: block; text-decoration: none; }
+      .btn-cyan { background: #0284c7; }
+      .btn-green { background: #10b981; }
+      .btn-wake { background: #0ea5e9; padding: 22px 12px; font-size: 17.5px; }
+      .btn-dark { background: #1e293b; font-size: 13.5px; }
+      .btn-red { background: #7f1d1d; font-size: 13.5px; }
+      .btn-blackout { background: #000; border: 1px solid #334155; font-size: 14px; color: #cbd5e1; }
+      .row { display: flex; gap: 9px; width: 100%; align-items: center; }
+      .row .btn { flex: 1; }
+      #status { margin-top: 10px; font-size: 12.5px; color: #38bdf8; min-height: 18px; }
+      #deck { display: none; }
+      #blackout { display: none; position: fixed; inset: 0; background: #000000; z-index: 9999; flex-direction: column; align-items: center; justify-content: center; touch-action: none; }
+      .ring { width: 190px; height: 190px; border-radius: 95px; border: 1px dashed #1e293b; display: flex; align-items: center; justify-content: center; color: #334155; font-size: 12px; text-align: center; padding: 20px; line-height: 1.5; }
+    </style>
+    </head>
+    <body>
+    <div class="wrap">
+      <div class="card" id="setup">
+        <h1>🕶️ PocketHUD · iPhone 17 个人版</h1>
+        <div class="sub">配合 App Store「Moonlight」高刷投头显 +「EasyTier」跨网直连<br>本页提供免碰电脑一键过 PIN、AirPods 麦克风回传与揣兜盲按</div>
+        <input id="codeInput" placeholder="输入连接码（如 U62LQ9-2GZ9Q4U7）" autocomplete="off" />
+        <button class="btn btn-cyan" id="connectBtn">🔗 连接 Mac 伴侣（开麦 + 远程唤醒）</button>
+        <div id="status"></div>
+      </div>
+
+      <div class="card" id="deck">
+        <div style="color:#4ade80;font-weight:700;font-size:14.5px;" id="liveHdr">🟢 AirPods 麦克风回传与快捷键已就绪</div>
+        <div class="row" style="margin-top:8px;">
+          <input id="pinInput" style="margin-top:0;flex:1;padding:11px;" placeholder="Moonlight 4位PIN" maxlength="4" inputmode="numeric" />
+          <button class="btn btn-green" style="margin-top:0;flex:0.95;padding:12px;" onclick="submitPin()">一键秒过 PIN</button>
+        </div>
+        <a class="btn btn-dark" href="moonlight://">🚀 切到 Moonlight 看高刷桌面（头显全屏）</a>
+        <button class="btn btn-wake" onclick="sendCmd('WAKE_OPTION')">⌥ 唤醒语音助手 (Right Option)</button>
+        <div class="row">
+          <button class="btn btn-dark" onclick="sendCmd('OPT_SPACE')">⌥+Space 对话</button>
+          <button class="btn btn-red" onclick="sendCmd('DOUBLE_ESC')">⏹ 双击 Esc 打断</button>
+        </div>
+        <button class="btn btn-blackout" onclick="enterBlackout()">🌑 纯黑 OLED 揣兜防误触锁（省电不灭头显）</button>
+        <div class="row">
+          <button class="btn btn-green" id="muteBtn" onclick="toggleMute()">🎙️ 麦回传开启中</button>
+          <button class="btn btn-dark" style="flex:0.55" onclick="disconnectAll()">断开</button>
+        </div>
+        <div id="deckMsg" style="margin-top:8px;font-size:12px;color:#38bdf8;min-height:16px;"></div>
+      </div>
+    </div>
+
+    <div id="blackout">
+      <div class="ring">纯黑省电揣兜中<br>双击圆圈 = ⌥ 唤醒 AI<br>长按 1.5 秒 = 解锁界面</div>
+    </div>
+
+    <script>
+    let ws = null, audioCtx = null, mediaStream = null, procNode = null, muted = false, upSeq = 0;
+
+    (function initHash() {
+      const h = (location.hash || '').replace(/^#/, '').trim();
+      if (h) document.getElementById('codeInput').value = h;
+    })();
+
+    async function sha256Hex(str) {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function extractSecret(raw) {
+      const t = raw.trim().toUpperCase();
+      if (t.includes('-')) return t.split('-').pop();
+      return t;
+    }
+
+    function buildPhudMicPacket(pcm16) {
+      const buf = new ArrayBuffer(12 + pcm16.length * 2);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x50); dv.setUint8(1, 0x48); dv.setUint8(2, 0x55); dv.setUint8(3, 0x44);
+      dv.setUint32(4, upSeq >>> 0, false); upSeq = (upSeq + 1) >>> 0;
+      dv.setUint16(8, 16000, false); dv.setUint16(10, 1, false);
+      for (let i = 0; i < pcm16.length; i++) dv.setInt16(12 + i * 2, pcm16[i], true);
+      return buf;
+    }
+
+    document.getElementById('connectBtn').onclick = async () => {
+      const st = document.getElementById('status');
+      const sec = extractSecret(document.getElementById('codeInput').value);
+      if (!sec) { st.textContent = '请输入电脑 PocketHUD 显示的连接码'; return; }
+      try {
+        st.textContent = '正在连接 Mac 伴侣并启动 AirPods 麦克风...';
+        const AC = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AC();
+        await audioCtx.resume();
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+        const authHex = await sha256Hex('PHUD-V1:' + sec);
+        ws = new WebSocket('wss://' + location.host + '/ws?token=' + authHex);
+        ws.binaryType = 'arraybuffer';
+        ws.onopen = () => {
+          document.getElementById('setup').style.display = 'none';
+          document.getElementById('deck').style.display = 'block';
+          startMicPump();
+        };
+        ws.onmessage = (ev) => {
+          if (typeof ev.data === 'string') {
+            if (ev.data.startsWith('PIN_OK:')) document.getElementById('deckMsg').textContent = '✅ Moonlight PIN 已自动放行！切回 Moonlight 即可进桌面';
+            else if (ev.data.startsWith('PIN_WAIT:')) document.getElementById('deckMsg').textContent = '⚠️ 未检测到待配对请求，请先在 Moonlight 点击 Mac 弹出 PIN 码';
+            else if (ev.data.startsWith('ACK:')) document.getElementById('deckMsg').textContent = '⚡ 已发送快捷键: ' + ev.data.slice(4);
+          }
+        };
+        ws.onclose = () => disconnectAll('连接已断开');
+        ws.onerror = () => disconnectAll('连接失败：请确认连接码正确（异地请先开 EasyTier）');
+      } catch (e) {
+        st.textContent = '异常: ' + e.message;
+      }
+    };
+
+    function startMicPump() {
+      const src = audioCtx.createMediaStreamSource(mediaStream);
+      procNode = audioCtx.createScriptProcessor(2048, 1, 1);
+      const ratio = audioCtx.sampleRate / 16000;
+      let carry = [], pos = 0;
+      procNode.onaudioprocess = (e) => {
+        if (muted || !ws || ws.readyState !== 1) return;
+        const input = e.inputBuffer.getChannelData(0);
+        while (pos < input.length) {
+          const s = Math.max(-1, Math.min(1, input[Math.floor(pos)]));
+          carry.push((s * 32767) | 0);
+          pos += ratio;
+          if (carry.length === 320) {
+            ws.send(buildPhudMicPacket(carry));
+            carry = [];
+          }
+        }
+        pos -= input.length;
+      };
+      const zero = audioCtx.createGain();
+      zero.gain.value = 0;
+      src.connect(procNode);
+      procNode.connect(zero);
+      zero.connect(audioCtx.destination);
+    }
+
+    function sendCmd(c) { if (ws && ws.readyState === 1) ws.send('CMD:' + c); }
+    function submitPin() {
+      const pin = document.getElementById('pinInput').value.trim();
+      if (!/^\\d{4}$/.test(pin)) { document.getElementById('deckMsg').textContent = '请输入 Moonlight 弹出的 4 位数字 PIN'; return; }
+      if (ws && ws.readyState === 1) {
+        document.getElementById('deckMsg').textContent = '正在向 Mac Sunshine 自动提交 PIN ' + pin + '...';
+        ws.send('PIN:' + pin);
+      }
+    }
+    function toggleMute() {
+      muted = !muted;
+      const b = document.getElementById('muteBtn');
+      b.textContent = muted ? '🔇 麦已静音' : '🎙️ 麦回传开启中';
+      b.style.background = muted ? '#475569' : '#10b981';
+    }
+    function disconnectAll(msg) {
+      try { if (procNode) procNode.disconnect(); } catch (_) {}
+      try { if (mediaStream) mediaStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+      try { if (ws) ws.close(); } catch (_) {}
+      try { if (audioCtx) audioCtx.close(); } catch (_) {}
+      ws = null; audioCtx = null; mediaStream = null; procNode = null;
+      document.getElementById('blackout').style.display = 'none';
+      document.getElementById('deck').style.display = 'none';
+      document.getElementById('setup').style.display = 'block';
+      if (msg) document.getElementById('status').textContent = msg;
+    }
+    function enterBlackout() { document.getElementById('blackout').style.display = 'flex'; }
+    (function setupBlackout() {
+      const ov = document.getElementById('blackout');
+      let lastTap = 0, timer = null;
+      ov.addEventListener('touchstart', (e) => { e.preventDefault(); timer = setTimeout(() => { ov.style.display = 'none'; }, 1400); }, { passive: false });
+      ov.addEventListener('touchend', (e) => {
+        e.preventDefault();
+        if (timer) { clearTimeout(timer); timer = null; }
+        const now = Date.now();
+        if (now - lastTap < 360) { sendCmd('WAKE_OPTION'); lastTap = 0; } else { lastTap = now; }
+      }, { passive: false });
+    })();
+    </script>
+    </body>
+    </html>
+    """
+}
+
 // MARK: - Background Service Supervisor & Real Peer Telemetry
 
 struct MeshTelemetry {
     var daemonRunning: Bool
-    var bootstrapConnectedCount: Int
+    var bootstrapConnectedCount: BoolOrCount
     var phonePeerConnected: Bool
+    typealias BoolOrCount = Int
 }
 
 final class DaemonSupervisor {
@@ -814,7 +1551,6 @@ final class DaemonSupervisor {
                 return
             }
             if allowRestartOnAuthMismatch && (status == 401 || status == 403) {
-                // Stop Sunshine completely BEFORE running --creds so shutdown does not clobber credentials
                 _ = runCapture(executable: "/usr/bin/pkill", args: ["-x", "sunshine"])
                 _ = runCapture(executable: "/usr/bin/pkill", args: ["-x", "Sunshine"])
                 _ = runCapture(executable: "/usr/bin/pkill", args: ["-f", "Sunshine.app/Contents/MacOS/sunshine"])
@@ -998,7 +1734,10 @@ final class DaemonSupervisor {
                 continue
             }
             peersCount += 1
-            if ipv4.hasPrefix("10.144.144.2") || host.contains("pockethud-android") {
+            if ipv4.hasPrefix("10.144.144.2")
+                || ipv4.hasPrefix("10.144.144.3")
+                || host.contains("pockethud-android")
+                || host.contains("pockethud-iphone") {
                 phoneConnected = true
             }
         }
@@ -1044,7 +1783,6 @@ final class DaemonSupervisor {
                 if parts.count >= 2 {
                     let rawV6 = String(parts[1]).split(separator: "%").first.map(String.init) ?? ""
                     let lower = rawV6.lowercased()
-                    // Select global unicast IPv6 (2000::/3 -> starts with 2 or 3), skip link-local fe80:: and ULA fc/fd::
                     if (lower.hasPrefix("2") || lower.hasPrefix("3"))
                         && !lower.contains("deprecated")
                         && !trimmed.contains("deprecated") {
@@ -1097,12 +1835,13 @@ final class DaemonSupervisor {
     }
 }
 
-// MARK: - Ultra-Minimalist macOS Control Window & Settings Menu
+// MARK: - Ultra-Minimalist macOS Control Window & Settings Menu (iPhone 17 + Android Dual Support)
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = ConfigStore()
     private let supervisor = DaemonSupervisor()
     private var autoPairBroker: SunshineAutoPairBroker!
+    private var iphoneGateway: IphonePersonalGateway!
     private var config: PocketHudAppConfig!
     private var statusItem: NSStatusItem!
     private var settingsMenu: NSMenu!
@@ -1111,6 +1850,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var window: NSWindow!
     private var shortCodeLabel: NSTextField!
+    private var copyIphoneButton: NSButton!
     private var copyLinkButton: NSButton!
     private var statusPillLabel: NSTextField!
     private var settingsButton: NSButton!
@@ -1132,6 +1872,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         autoPairBroker.updateRoom(roomId: config.roomId, roomSecret: config.roomSecret)
         _ = autoPairBroker.start(port: UInt16(config.effectiveAutoPairPort))
 
+        iphoneGateway = IphonePersonalGateway(broker: autoPairBroker)
+        iphoneGateway.updateConfig(config)
+        let addrs = supervisor.detectNetworkAddresses()
+        _ = iphoneGateway.start(port: UInt16(config.effectiveIphoneHttpsPort), tlsDir: store.tlsDir, sanIps: addrs.allLanIpv4s)
+
         setupMenus()
         setupMinimalWindow()
         supervisor.startAll(config: config, store: store, broker: autoPairBroker, previousSharedToml: previousSharedToml)
@@ -1145,6 +1890,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         refreshTimer?.invalidate()
+        iphoneGateway?.stop()
         autoPairBroker?.stop()
         supervisor.stopManagedChildren()
     }
@@ -1167,9 +1913,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openPanelItem.target = self
         settingsMenu.addItem(openPanelItem)
 
-        let copyItem = NSMenuItem(title: "复制手机连接链接", action: #selector(copySmartLink), keyEquivalent: "c")
+        let copyIosWebItem = NSMenuItem(title: "复制 iPhone Safari 伴侣直连链接", action: #selector(copyIphoneCompanionLink), keyEquivalent: "i")
+        copyIosWebItem.target = self
+        settingsMenu.addItem(copyIosWebItem)
+
+        let copyIosTomlItem = NSMenuItem(title: "复制 iPhone EasyTier 跨网配置 (TOML)", action: #selector(copyIosEasyTierToml), keyEquivalent: "t")
+        copyIosTomlItem.target = self
+        settingsMenu.addItem(copyIosTomlItem)
+
+        let copyItem = NSMenuItem(title: "复制原生 App 智能连接链接", action: #selector(copySmartLink), keyEquivalent: "c")
         copyItem.target = self
         settingsMenu.addItem(copyItem)
+
+        let iosGuideItem = NSMenuItem(title: "查看「iPhone 17 个人版高刷投头显 + 双声卡」步骤", action: #selector(showIphonePersonalGuide), keyEquivalent: "")
+        iosGuideItem.target = self
+        settingsMenu.addItem(iosGuideItem)
 
         settingsMenu.addItem(NSMenuItem.separator())
 
@@ -1227,14 +1985,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupMinimalWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 440, height: 268)
+        let rect = NSRect(x: 0, y: 0, width: 468, height: 278)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "PocketHUD"
+        window.title = "PocketHUD v1.2.0（个人跨网高刷版 · iPhone 17 & 安卓通用）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.14, alpha: 1.0)
@@ -1243,8 +2001,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let root = NSView(frame: rect)
         window.contentView = root
 
-        // Top Bar: clean title on left, subtle gear button on right
-        let titleLbl = makeLabel("PocketHUD", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("PocketHUD · 个人版", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 
@@ -1253,7 +2010,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsButton.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(settingsButton)
 
-        // Central Hero Card: ONLY the connection code + 1-click Copy Link button
         let card = NSBox()
         card.boxType = .custom
         card.cornerRadius = 14
@@ -1263,7 +2019,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         card.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(card)
 
-        let hintLbl = makeLabel("手机打开 PocketHUD 输入下方连接码（或粘贴链接）直达桌面", size: 12, color: NSColor(calibratedWhite: 0.72, alpha: 1.0))
+        let hintLbl = makeLabel("iPhone 可点左侧复制伴侣链接配合 Moonlight 投头显 · 原生 App 输入连接码", size: 11.5, color: NSColor(calibratedWhite: 0.75, alpha: 1.0))
         hintLbl.alignment = .center
         hintLbl.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1272,28 +2028,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         shortCodeLabel.isSelectable = true
         shortCodeLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        copyLinkButton = NSButton(title: "📋 一键复制连接链接", target: self, action: #selector(copySmartLink))
+        copyIphoneButton = NSButton(title: "🍎 复制 iPhone 伴侣链接", target: self, action: #selector(copyIphoneCompanionLink))
+        copyIphoneButton.bezelStyle = .rounded
+        copyIphoneButton.keyEquivalent = "\r"
+        copyIphoneButton.controlSize = .large
+        copyIphoneButton.translatesAutoresizingMaskIntoConstraints = false
+
+        copyLinkButton = NSButton(title: "📋 复制 App 连接链接", target: self, action: #selector(copySmartLink))
         copyLinkButton.bezelStyle = .rounded
-        copyLinkButton.keyEquivalent = "\r"
         copyLinkButton.controlSize = .large
         copyLinkButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let btnStack = NSStackView(views: [copyIphoneButton, copyLinkButton])
+        btnStack.orientation = .horizontal
+        btnStack.spacing = 10
+        btnStack.translatesAutoresizingMaskIntoConstraints = false
 
         if let cv = card.contentView {
             cv.addSubview(hintLbl)
             cv.addSubview(shortCodeLabel)
-            cv.addSubview(copyLinkButton)
+            cv.addSubview(btnStack)
             NSLayoutConstraint.activate([
                 hintLbl.topAnchor.constraint(equalTo: cv.topAnchor, constant: 16),
                 hintLbl.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
                 shortCodeLabel.topAnchor.constraint(equalTo: hintLbl.bottomAnchor, constant: 12),
                 shortCodeLabel.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
-                copyLinkButton.topAnchor.constraint(equalTo: shortCodeLabel.bottomAnchor, constant: 14),
-                copyLinkButton.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
-                copyLinkButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 210)
+                btnStack.topAnchor.constraint(equalTo: shortCodeLabel.bottomAnchor, constant: 14),
+                btnStack.centerXAnchor.constraint(equalTo: cv.centerXAnchor)
             ])
         }
 
-        // Single truthful status line at bottom
         statusPillLabel = makeLabel("正在初始化直连通道...", size: 12.5, color: .secondaryLabelColor)
         statusPillLabel.alignment = .center
         statusPillLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1306,19 +2070,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settingsButton.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             settingsButton.centerYAnchor.constraint(equalTo: titleLbl.centerYAnchor),
 
-            card.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
-            card.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+            card.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            card.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             card.topAnchor.constraint(equalTo: titleLbl.bottomAnchor, constant: 14),
-            card.heightAnchor.constraint(equalToConstant: 152),
+            card.heightAnchor.constraint(equalToConstant: 156),
 
             statusPillLabel.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 14),
-            statusPillLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
-            statusPillLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20)
+            statusPillLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
+            statusPillLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18)
         ])
     }
 
     private func refreshStatusAsync() {
         let cfgSnapshot = self.config!
+        let webClientActive = iphoneGateway?.hasActiveWebClient ?? false
         let recentClientHeartbeat: Bool = {
             guard let seen = autoPairBroker.lastClientSeenAt else { return false }
             return Date().timeIntervalSince(seen) < 45.0
@@ -1338,9 +2103,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.audioIsolatedItem.state = audioIsolated ? .on : .off
                 self.antiSleepItem.state = sleepOk ? .on : .off
 
-                let phoneOnline = mesh.phonePeerConnected || recentClientHeartbeat
+                let phoneOnline = webClientActive || mesh.phonePeerConnected || recentClientHeartbeat
                 if phoneOnline && sunUp {
-                    self.statusPillLabel.stringValue = "🟢 手机已连接 · 桌面投屏与双向语音在线"
+                    self.statusPillLabel.stringValue = "🟢 手机已连接 · 高刷桌面投屏与 AirPods 双向语音在线"
                     self.statusPillLabel.textColor = .systemGreen
                     self.statusItem.button?.title = "🕶️🟢 PocketHUD"
                 } else if !sunUp {
@@ -1348,7 +2113,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.statusPillLabel.textColor = .systemYellow
                     self.statusItem.button?.title = "🕶️ PocketHUD"
                 } else if mesh.daemonRunning && mesh.bootstrapConnectedCount > 0 {
-                    self.statusPillLabel.stringValue = "🔵 跨网直连已就绪 · 等待手机输入上方连接码"
+                    self.statusPillLabel.stringValue = "🔵 跨网直连已就绪 · 支持 iPhone 17 (Moonlight + 伴侣) 与安卓一键连"
                     self.statusPillLabel.textColor = .systemCyan
                     self.statusItem.button?.title = "🕶️ PocketHUD"
                 } else if mesh.daemonRunning {
@@ -1379,16 +2144,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         window.orderFrontRegardless()
     }
 
+    @objc private func copyIphoneCompanionLink() {
+        let addrs = supervisor.detectNetworkAddresses()
+        let host = (addrs.lanIpv4 != "127.0.0.1") ? addrs.lanIpv4 : "10.144.144.1"
+        let link = config.buildIphoneWebLink(preferredHost: host)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
+        copyIphoneButton.title = "✅ 已复制（iPhone Safari 粘贴打开）"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.copyIphoneButton.title = "🍎 复制 iPhone 伴侣链接"
+        }
+    }
+
+    @objc private func copyIosEasyTierToml() {
+        let toml = config.buildIosEasyTierToml()
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(toml, forType: .string)
+        statusPillLabel.stringValue = "✅ 已复制 iPhone EasyTier 跨网配置 TOML（粘贴到 iOS EasyTier 即可连 10.144.144.1）"
+        statusPillLabel.textColor = .systemGreen
+    }
+
     @objc private func copySmartLink() {
         let addrs = supervisor.detectNetworkAddresses()
         let lanJoined = addrs.allLanIpv4s.isEmpty ? addrs.lanIpv4 : addrs.allLanIpv4s.joined(separator: ",")
         let link = config.buildSmartLink(lanIp: lanJoined, ipv6: addrs.publicIpv6)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(link, forType: .string)
-        copyLinkButton.title = "✅ 已复制连接链接（发给手机粘贴即可）"
+        copyLinkButton.title = "✅ 已复制连接链接"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-            self?.copyLinkButton.title = "📋 一键复制连接链接"
+            self?.copyLinkButton.title = "📋 复制 App 连接链接"
         }
+    }
+
+    @objc private func showIphonePersonalGuide() {
+        let addrs = supervisor.detectNetworkAddresses()
+        let alert = NSAlert()
+        alert.messageText = "iPhone 17 个人版（高刷桌面投头显 + 跨网 + AirPods 双声卡）"
+        alert.informativeText = """
+        1. 装 App Store 官方免费端：
+           在 iPhone App Store 安装「Moonlight Game Streaming」（异地跨网再加装官方「EasyTier」，点右上角 ⚙️ 复制 iPhone EasyTier TOML 一键导入，连上后电脑固定 IP 为 10.144.144.1；同 Wi-Fi 下直连 \(addrs.lanIpv4)）。
+
+        2. 免碰电脑过 PIN + AirPods 麦克风回传（二选一）：
+           · 免签网页版：点主窗口「🍎 复制 iPhone 伴侣链接」在 Safari 打开（跨网把地址改成 https://10.144.144.1:48444/#\(config.shortDisplayCode)），可一键秒过 Moonlight 4 位 PIN，并把 AirPods 语音传回电脑 BlackHole 2ch。
+           · 原生 iOS 伴侣（推荐）：用 AltStore / SideStore 安装 PocketHUD-1.2.0-ios-arm64.ipa，开启后台麦克风保活后切到 Moonlight 前台插头显，即可边满屏高刷看桌面，边用 AirPods 后台双工对话！
+        """
+        alert.addButton(withTitle: "知道了")
+        alert.runModal()
     }
 
     @objc private func configureCustomRelayPeer() {
@@ -1408,6 +2209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             config.relayPeer = input.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
             _ = config.migrateIfNeeded()
             store.save(config)
+            iphoneGateway.updateConfig(config)
             let tomlURL = store.syncEasyTierConfig(config)
             if FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/com.pockethud.easytier.watcher.plist") {
                 supervisor.triggerEasyTierReloadSignal()
@@ -1424,6 +2226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         config.relayPeer = savedCustomRelay
         store.save(config)
         autoPairBroker.updateRoom(roomId: config.roomId, roomSecret: config.roomSecret)
+        iphoneGateway.updateConfig(config)
         let tomlURL = store.syncEasyTierConfig(config)
         if FileManager.default.fileExists(atPath: "/Library/LaunchDaemons/com.pockethud.easytier.watcher.plist") {
             supervisor.triggerEasyTierReloadSignal()
@@ -1453,6 +2256,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func restartAllServices() {
         let tomlURL = store.syncEasyTierConfig(config)
         supervisor.startMicBridge(port: config.micUdpPort)
+        let addrs = supervisor.detectNetworkAddresses()
+        iphoneGateway.updateConfig(config)
+        _ = iphoneGateway.start(port: UInt16(config.effectiveIphoneHttpsPort), tlsDir: store.tlsDir, sanIps: addrs.allLanIpv4s)
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             self.supervisor.ensureSunshineCredentials(store: self.store, broker: self.autoPairBroker)
@@ -1474,7 +2280,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-// MARK: - Comprehensive Headless E2E Self-Test (Config Migration + Smart Link + Live Auto-Pair HTTP Broker)
+// MARK: - Comprehensive Headless E2E Self-Test (Config + AutoPair + Remote Key + Live TLS/WSS iPhone Gateway -> UDP :48010)
 
 final class MockSunshineApiServer {
     private var serverFd: Int32 = -1
@@ -1570,7 +2376,7 @@ final class MockSunshineApiServer {
                     let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"
                     _ = resp.withCString { send(cfd, $0, strlen($0), 0) }
                 } else if hStr.hasPrefix("GET /api/pin") {
-                    let body = "{\"pairings\":[{\"id\":\"0123456789abcdef0123456789abcdef\",\"name\":\"Android\",\"address\":\"10.144.144.2\"}]}"
+                    let body = "{\"pairings\":[{\"id\":\"0123456789abcdef0123456789abcdef\",\"name\":\"iPhone\",\"address\":\"10.144.144.3\"}]}"
                     let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
                     _ = resp.withCString { send(cfd, $0, strlen($0), 0) }
                 } else if hStr.hasPrefix("POST /api/pin") {
@@ -1616,9 +2422,10 @@ func runHeadlessSelfTest() -> Int32 {
         baseDir: cfgDir,
         sharedOverride: tmp.appendingPathComponent("shared", isDirectory: true)
     )
-    let cfg = store.loadOrCreate()
+    var cfg = store.loadOrCreate()
     guard cfg.shortDisplayCode == "U62LQ9-2GZ9Q4U7",
-          cfg.relayPeer.isEmpty else {
+          cfg.relayPeer.isEmpty,
+          cfg.effectiveIphoneHttpsPort == 48444 else {
         fputs("[FAIL] Legacy config migration failed: code=\(cfg.shortDisplayCode) relay=\(cfg.relayPeer)\n", stderr)
         return 1
     }
@@ -1626,6 +2433,14 @@ func runHeadlessSelfTest() -> Int32 {
     let smartLink = cfg.buildSmartLink(lanIp: "172.20.10.2", ipv6: "2409:8a00::1")
     guard smartLink.hasPrefix("pockethud://U62LQ9-2GZ9Q4U7?lan=172.20.10.2&v6=") else {
         fputs("[FAIL] Smart link generation mismatch: \(smartLink)\n", stderr)
+        return 1
+    }
+
+    let iosToml = cfg.buildIosEasyTierToml()
+    guard iosToml.contains("hostname = \"pockethud-iphone\""),
+          iosToml.contains("ipv4 = \"10.144.144.3/24\""),
+          iosToml.contains("mtu = 1200") else {
+        fputs("[FAIL] iOS EasyTier TOML generation check failed\n", stderr)
         return 1
     }
 
@@ -1642,7 +2457,7 @@ func runHeadlessSelfTest() -> Int32 {
         return 1
     }
 
-    // 2. Verify live HTTP Auto-Pair Broker <-> Sunshine /api/pin CSRF + Basic Auth E2E handshake
+    // 2. Verify live HTTP Auto-Pair + /phud/key Broker <-> Sunshine /api/pin E2E
     let creds = store.loadOrCreateSunshineCreds()
     let mockSunshine = MockSunshineApiServer(username: creds.username, password: creds.password)
     guard mockSunshine.start() else {
@@ -1651,9 +2466,18 @@ func runHeadlessSelfTest() -> Int32 {
     }
     defer { mockSunshine.stop() }
 
+    var triggeredKeys: [String] = []
+    let keyLock = NSLock()
+    let recordKey: (String) -> Void = { k in
+        keyLock.lock()
+        triggeredKeys.append(k)
+        keyLock.unlock()
+    }
+
     let broker = SunshineAutoPairBroker(
         sunshineBaseUrl: "http://127.0.0.1:\(mockSunshine.port)",
-        credsProvider: { creds }
+        credsProvider: { creds },
+        keyHandler: recordKey
     )
     broker.updateRoom(roomId: cfg.roomId, roomSecret: cfg.roomSecret)
     guard broker.start(port: 0), broker.boundPort > 0 else {
@@ -1661,6 +2485,8 @@ func runHeadlessSelfTest() -> Int32 {
         return 1
     }
     defer { broker.stop() }
+
+    let authToken = PocketHudAppConfig.computeAuthToken(secret: cfg.roomSecret)
 
     // Reject wrong secret
     var badReq = URLRequest(url: URL(string: "http://127.0.0.1:\(broker.boundPort)/phud/autopair")!)
@@ -1682,7 +2508,7 @@ func runHeadlessSelfTest() -> Int32 {
     // Accept valid secret & auto-approve PIN in Sunshine
     var goodReq = URLRequest(url: URL(string: "http://127.0.0.1:\(broker.boundPort)/phud/autopair")!)
     goodReq.httpMethod = "POST"
-    goodReq.setValue(PocketHudAppConfig.computeAuthToken(secret: cfg.roomSecret), forHTTPHeaderField: "X-PocketHUD-Auth")
+    goodReq.setValue(authToken, forHTTPHeaderField: "X-PocketHUD-Auth")
     goodReq.httpBody = Data("{\"pin\":\"7391\",\"name\":\"PocketHUDPhone\"}".utf8)
     let sem2 = DispatchSemaphore(value: 0)
     var goodStatus = 0
@@ -1709,12 +2535,26 @@ func runHeadlessSelfTest() -> Int32 {
         return 1
     }
 
-    // Verify UDP same-LAN room discovery responder on broker.boundPort
-    let ufd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
-    guard ufd >= 0 else {
-        fputs("[FAIL] Could not create UDP test socket\n", stderr)
+    // Verify /phud/key HTTP shortcut endpoint for Native iOS App
+    var keyReq = URLRequest(url: URL(string: "http://127.0.0.1:\(broker.boundPort)/phud/key")!)
+    keyReq.httpMethod = "POST"
+    keyReq.setValue(authToken, forHTTPHeaderField: "X-PocketHUD-Auth")
+    keyReq.httpBody = Data("{\"cmd\":\"DOUBLE_ESC\"}".utf8)
+    let keySem = DispatchSemaphore(value: 0)
+    var keyStatus = 0
+    URLSession.shared.dataTask(with: keyReq) { _, resp, _ in
+        keyStatus = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        keySem.signal()
+    }.resume()
+    _ = keySem.wait(timeout: .now() + 3.0)
+    guard keyStatus == 200, triggeredKeys.contains("DOUBLE_ESC") else {
+        fputs("[FAIL] /phud/key failed: status=\(keyStatus) keys=\(triggeredKeys)\n", stderr)
         return 1
     }
+
+    // Verify UDP same-LAN room discovery responder on broker.boundPort
+    let ufd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard ufd >= 0 else { return 1 }
     defer { close(ufd) }
     var tv = timeval(tv_sec: 2, tv_usec: 0)
     setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
@@ -1739,7 +2579,84 @@ func runHeadlessSelfTest() -> Int32 {
         return 1
     }
 
-    print("[OK] PocketHUD v1.1.2 headless E2E self-test passed (code=\(cfg.shortDisplayCode), autoPairPort=\(broker.boundPort)).")
+    // 3. Verify Live Personal iPhone HTTPS/WSS Gateway (:48444) -> UDP Mic (:48010) + CMD:WAKE_OPTION E2E
+    let micRxFd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard micRxFd >= 0 else { return 1 }
+    defer { close(micRxFd) }
+    setsockopt(micRxFd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    var micAddr = sockaddr_in()
+    micAddr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    micAddr.sin_family = sa_family_t(AF_INET)
+    micAddr.sin_port = 0
+    micAddr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let micBound = withUnsafePointer(to: &micAddr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(micRxFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+        }
+    }
+    guard micBound else { return 1 }
+    var micLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &micAddr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            getsockname(micRxFd, $0, &micLen)
+        }
+    }
+    cfg.micUdpPort = Int(UInt16(bigEndian: micAddr.sin_port))
+
+    let iosGateway = IphonePersonalGateway(broker: broker, keyHandler: recordKey)
+    iosGateway.updateConfig(cfg)
+    guard iosGateway.start(port: 0, tlsDir: store.tlsDir, sanIps: ["127.0.0.1"]), iosGateway.boundPort > 0 else {
+        fputs("[FAIL] IphonePersonalGateway failed to start TLS listener\n", stderr)
+        return 1
+    }
+    defer { iosGateway.stop() }
+
+    let tlsSession = URLSession(configuration: .ephemeral, delegate: LocalhostTrustDelegate(), delegateQueue: nil)
+    let htmlSem = DispatchSemaphore(value: 0)
+    var htmlBody = ""
+    tlsSession.dataTask(with: URL(string: "https://127.0.0.1:\(iosGateway.boundPort)/")!) { data, _, _ in
+        if let d = data { htmlBody = String(data: d, encoding: .utf8) ?? "" }
+        htmlSem.signal()
+    }.resume()
+    _ = htmlSem.wait(timeout: .now() + 4.0)
+    guard htmlBody.contains("纯黑 OLED 揣兜防误触锁") && htmlBody.contains("一键秒过 PIN") else {
+        fputs("[FAIL] IphonePersonalGateway HTML check failed\n", stderr)
+        return 1
+    }
+
+    let wsTask = tlsSession.webSocketTask(with: URL(string: "wss://127.0.0.1:\(iosGateway.boundPort)/ws?token=\(authToken)")!)
+    wsTask.resume()
+
+    let wsSem = DispatchSemaphore(value: 0)
+    var gotAck = false
+    wsTask.send(.string("CMD:WAKE_OPTION")) { err in
+        if err != nil { wsSem.signal(); return }
+        wsTask.receive { res in
+            if case let .success(.string(s)) = res, s == "ACK:WAKE_OPTION" {
+                gotAck = true
+            }
+            wsSem.signal()
+        }
+    }
+    _ = wsSem.wait(timeout: .now() + 4.0)
+
+    // Send 1 binary 652-byte PHUD 16kHz frame over WSS and verify UDP arrival on micRxFd
+    var phud = Data([0x50, 0x48, 0x55, 0x44, 0x00, 0x00, 0x00, 0x01, 0x3E, 0x80, 0x00, 0x01])
+    phud.append(Data(repeating: 0x12, count: 640))
+    let binSem = DispatchSemaphore(value: 0)
+    wsTask.send(.data(phud)) { _ in binSem.signal() }
+    _ = binSem.wait(timeout: .now() + 3.0)
+
+    var udpRxBuf = [UInt8](repeating: 0, count: 1024)
+    let udpN = recv(micRxFd, &udpRxBuf, udpRxBuf.count, 0)
+    wsTask.cancel(with: .normalClosure, reason: nil)
+
+    guard gotAck, triggeredKeys.contains("WAKE_OPTION"), udpN == 652, udpRxBuf[0] == 0x50, udpRxBuf[3] == 0x44 else {
+        fputs("[FAIL] IphonePersonalGateway WSS->UDP/Key E2E failed: gotAck=\(gotAck) udpN=\(udpN)\n", stderr)
+        return 1
+    }
+
+    print("[OK] PocketHUD v1.2.0 headless E2E self-test passed (code=\(cfg.shortDisplayCode), autoPair=\(broker.boundPort), iosHttps=\(iosGateway.boundPort)).")
     return 0
 }
 
