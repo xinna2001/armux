@@ -50,8 +50,8 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         build_gradle,
         """        versionName "12.2"
         versionCode = 315""",
-        """        versionName "1.1.2"
-        versionCode = 112
+        """        versionName "1.2.0"
+        versionCode = 120
 
         ndk {
             abiFilters 'arm64-v8a'

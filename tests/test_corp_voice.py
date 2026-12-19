@@ -57,6 +57,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
         ).read_text(encoding="utf-8")
         self.assertIn('"PHUD-VOICE-V1:"', swift_src)
         self.assertIn('"PHUD-VOICE-V1:"', java_src)
+        self.assertIn("纯黑 OLED 揣兜防误触锁", swift_src)
+        self.assertTrue((CORP_VOICE_DIR / "ios/PocketHUDVoiceiOS/AppMain.swift").exists())
         # Ensure zero EasyTier / Sunshine / ScreenCaptureKit in corporate pure-voice edition
         self.assertNotIn("easytier", swift_src.lower())
         self.assertNotIn("sunshine", swift_src.lower())
@@ -93,6 +95,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
             CORP_VOICE_DIR / "macos/build-voice-pkg.sh",
             CORP_VOICE_DIR / "macos/pkg-scripts/preinstall",
             CORP_VOICE_DIR / "macos/pkg-scripts/postinstall",
+            CORP_VOICE_DIR / "ios/build-ios-ipa.sh",
         ):
             self.assertTrue(script.exists(), f"Missing {script}")
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)

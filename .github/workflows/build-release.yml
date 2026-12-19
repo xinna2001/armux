@@ -1,15 +1,22 @@
-name: Build and Release PocketHUD
+name: Build and Release PocketHUD (Personal Cross-Network Suite)
 
 on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'unified/**'
+      - 'tests/**'
+      - '.github/workflows/build-release.yml'
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading v (e.g. 1.1.2)'
+        description: 'Version number without leading v (e.g. 1.2.0)'
         required: false
-        default: '1.1.2'
+        default: '1.2.0'
       publish_release:
         description: 'Create/update GitHub Release v<version>'
         required: false
@@ -409,7 +416,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             V="${GITHUB_REF_NAME#v}"
           else
-            V="${{ inputs.version || '1.1.1' }}"
+            V="${{ inputs.version || '1.2.0' }}"
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
           REUSE="false"
@@ -592,7 +599,7 @@ jobs:
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS Installer PKG (arm64)
+    name: Build macOS PKG & Native iOS IPA (arm64)
     runs-on: macos-15
     needs: unit-tests
     steps:
@@ -604,11 +611,11 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             V="${GITHUB_REF_NAME#v}"
           else
-            V="${{ inputs.version || '1.1.0' }}"
+            V="${{ inputs.version || '1.2.0' }}"
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
 
-      - name: Build & Real-Install Verify PocketHUD-macos-arm64.pkg
+      - name: Build & Real-Install Verify PocketHUD-macos-arm64.pkg + Native iOS IPA
         env:
           POCKETHUD_VERSION: ${{ steps.ver.outputs.version }}
         run: |
@@ -625,26 +632,34 @@ jobs:
             /Applications/PocketHUD.app/Contents/MacOS/PocketHUD --self-test
             pkill -9 -x PocketHUD >/dev/null 2>&1 || true
 
+            OUT_IPA="dist-artifacts/PocketHUD-${POCKETHUD_VERSION}-ios-arm64.ipa"
+            chmod +x unified/ios/build-ios-ipa.sh
+            bash -x unified/ios/build-ios-ipa.sh "$OUT_IPA"
+            unzip -l "$OUT_IPA" | grep -q "Payload/PocketHUDiOS.app/PocketHUDiOS"
+
             SIZE_BYTES="$(stat -f '%z' "$OUT_PKG")"
-            echo "::notice title=macOS PKG Verified::PocketHUD-${POCKETHUD_VERSION}-macos-arm64.pkg (${SIZE_BYTES} bytes)"
+            IPA_BYTES="$(stat -f '%z' "$OUT_IPA")"
+            echo "::notice title=Apple Personal Suite Verified::PocketHUD-${POCKETHUD_VERSION}-macos-arm64.pkg (${SIZE_BYTES}B) + iOS IPA (${IPA_BYTES}B)"
           } 2>&1 | tee /tmp/macos-pkg.log || {
             MSG="$(tail -n 90 /tmp/macos-pkg.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
-            echo "::error title=macOS PKG Build Failed::${MSG}"
+            echo "::error title=macOS/iOS Build Failed::${MSG}"
             exit 1
           }
 
-      - name: Upload macOS PKG Artifact
+      - name: Upload Apple Personal Artifacts (macOS PKG + iOS IPA)
         uses: actions/upload-artifact@v4
         with:
           name: pockethud-macos-pkg
-          path: dist-artifacts/PocketHUD-*-macos-arm64.pkg
+          path: |
+            dist-artifacts/PocketHUD-*-macos-arm64.pkg
+            dist-artifacts/PocketHUD-*-ios-arm64.ipa
           if-no-files-found: error
 
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
     needs: [unit-tests, live-e2e-retest, build-android, build-macos]
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
     steps:
       - uses: actions/checkout@v5
 
@@ -663,11 +678,12 @@ jobs:
             if [[ "${GITHUB_REF_NAME}" == v* ]]; then
               VER="${GITHUB_REF_NAME#v}"
             else
-              VER="${{ inputs.version || '1.1.0' }}"
+              VER="${{ inputs.version || '1.2.0' }}"
             fi
             TAG="v${VER}"
-            TITLE="PocketHUD v${VER}"
+            TITLE="PocketHUD v${VER} (Mac + iPhone 17 + Android Cross-Network Suite)"
             MAC_PKG="release-assets/PocketHUD-${VER}-macos-arm64.pkg"
+            IOS_IPA="release-assets/PocketHUD-${VER}-ios-arm64.ipa"
             AND_APK="release-assets/PocketHUD-${VER}-android-arm64.apk"
             MAC_SH="release-assets/install-mac.sh"
 
@@ -679,7 +695,7 @@ jobs:
               "set -euo pipefail",
               'TMP_PKG="$(mktemp -t PocketHUD).pkg"',
               'trap \'rm -f "$TMP_PKG"\' EXIT',
-              f'echo "⬇️  正在下载 PocketHUD v{ver} (Apple Silicon)..."',
+              f'echo "⬇️  正在下载 PocketHUD v{ver} (个人跨网高刷版 · Mac + iPhone 17 + 安卓)..."',
               f'curl -fL --progress-bar "https://github.com/{repo}/releases/download/{tag}/PocketHUD-{ver}-macos-arm64.pkg" -o "$TMP_PKG"',
               'xattr -dr com.apple.quarantine "$TMP_PKG" 2>/dev/null || true',
               'killall -9 PocketHUD pockethud-mic-bridge 2>/dev/null || true',
@@ -694,20 +710,24 @@ jobs:
             chmod 755 "$MAC_SH"
 
             test -s "$MAC_PKG"
+            test -s "$IOS_IPA"
             test -s "$AND_APK"
-            ls -lh "$MAC_PKG" "$AND_APK" "$MAC_SH"
+            ls -lh "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_SH"
 
             SHA_MAC="$(sha256sum "$MAC_PKG" | awk '{print $1}')"
+            SHA_IOS="$(sha256sum "$IOS_IPA" | awk '{print $1}')"
             SHA_AND="$(sha256sum "$AND_APK" | awk '{print $1}')"
             SIZE_MAC="$(du -h "$MAC_PKG" | awk '{print $1}')"
+            SIZE_IOS="$(du -h "$IOS_IPA" | awk '{print $1}')"
             SIZE_AND="$(du -h "$AND_APK" | awk '{print $1}')"
             BYTES_MAC="$(stat -c '%s' "$MAC_PKG")"
+            BYTES_IOS="$(stat -c '%s' "$IOS_IPA")"
             BYTES_AND="$(stat -c '%s' "$AND_APK")"
 
-            python3 - "$VER" "$SIZE_MAC" "$SIZE_AND" "$SHA_MAC" "$SHA_AND" > /tmp/release-notes.md <<'PY'
+            python3 - "$VER" "$SIZE_MAC" "$SIZE_IOS" "$SIZE_AND" "$SHA_MAC" "$SHA_IOS" "$SHA_AND" > /tmp/release-notes.md <<'PY'
           import sys
-          ver, sz_mac, sz_and, sha_mac, sha_and = sys.argv[1:6]
-          print(f"""Ultra-minimalist zero-step 1-to-1 desktop HUD & full-duplex voice suite for Apple Silicon Macs and Android / XREAL Beam Pro.
+          ver, sz_mac, sz_ios, sz_and, sha_mac, sha_ios, sha_and = sys.argv[1:8]
+          print(f"""Personal cross-network 1080p/120fps desktop HUD & full-duplex BlackHole voice suite for **Apple Silicon Mac + iPhone 17 (Safari Zero-Sign Companion + Native iOS Background-Audio Companion IPA alongside App Store Moonlight & EasyTier) + Android**.
 
           ### Quick One-Line macOS Install (Bypasses Safari Gatekeeper Prompt)
           ```bash
@@ -715,33 +735,35 @@ jobs:
           ```
 
           ### Downloads
-          - **macOS (Apple Silicon M1/M2/M3/M4)**: `PocketHUD-{ver}-macos-arm64.pkg` ({sz_mac})
-          - **Android / XREAL Beam Pro (ARM64)**: `PocketHUD-{ver}-android-arm64.apk` ({sz_and})
+          - **macOS (Apple Silicon — Sunshine + EasyTier + BlackHole 2ch/16ch + iPhone HTTPS/WSS Companion)**: `PocketHUD-{ver}-macos-arm64.pkg` ({sz_mac})
+          - **iOS Native Companion (iPhone 17 / ARM64 — Background AirPods Mic + Zero-PIN + OLED Pocket Lock)**: `PocketHUD-{ver}-ios-arm64.ipa` ({sz_ios})
+          - **Android All-in-One Client (ARM64)**: `PocketHUD-{ver}-android-arm64.apk` ({sz_and})
 
           ### SHA-256 Checksums
           ```text
           {sha_mac}  PocketHUD-{ver}-macos-arm64.pkg
+          {sha_ios}  PocketHUD-{ver}-ios-arm64.ipa
           {sha_and}  PocketHUD-{ver}-android-arm64.apk
           ```""")
           PY
 
             if gh release view "$TAG" >/dev/null 2>&1; then
               gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/release-notes.md
-              gh release upload "$TAG" "$MAC_PKG" "$AND_APK" "$MAC_SH" --clobber
+              gh release upload "$TAG" "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_SH" --clobber
             else
-              gh release create "$TAG" "$MAC_PKG" "$AND_APK" "$MAC_SH" \
+              gh release create "$TAG" "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_SH" \
                 --target "$GITHUB_SHA" \
                 --title "$TITLE" \
                 --notes-file /tmp/release-notes.md
             fi
 
             echo "=== Verifying Public Download URLs via HTTP HEAD ==="
-            for asset in "PocketHUD-${VER}-macos-arm64.pkg" "PocketHUD-${VER}-android-arm64.apk" "install-mac.sh"; do
+            for asset in "PocketHUD-${VER}-macos-arm64.pkg" "PocketHUD-${VER}-ios-arm64.ipa" "PocketHUD-${VER}-android-arm64.apk" "install-mac.sh"; do
               URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
               echo "Checking $URL ..."
               curl -fsSLI "$URL" | grep -iE "^HTTP/|^content-length:"
             done
-            echo "::notice title=Release Published::${TITLE} (${TAG}) | macOS=${BYTES_MAC}B (${SHA_MAC}) | Android=${BYTES_AND}B (${SHA_AND})"
+            echo "::notice title=Release Published::${TITLE} (${TAG}) | macOS=${BYTES_MAC}B | iOS=${BYTES_IOS}B | Android=${BYTES_AND}B"
           } 2>&1 | tee /tmp/publish.log || {
             MSG="$(tail -n 90 /tmp/publish.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
             echo "::error title=Release Publish Failed::${MSG}"

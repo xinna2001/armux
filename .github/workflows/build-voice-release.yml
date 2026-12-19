@@ -1,15 +1,22 @@
-name: Build and Release PocketHUD-Voice (Corp Compliant Edition)
+name: Build and Release PocketHUD-Voice (Corp & iPhone Suite)
 
 on:
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'corp-voice/**'
+      - 'tests/**'
+      - '.github/workflows/build-voice-release.yml'
   push:
     tags:
       - 'voice-v*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading prefix (e.g. 1.1.2)'
+        description: 'Version number without leading prefix (e.g. 1.2.0)'
         required: false
-        default: '1.1.2'
+        default: '1.2.0'
 
 permissions:
   contents: write
@@ -47,7 +54,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.1.2' }}"
+            VER="${{ inputs.version || '1.2.0' }}"
           fi
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -109,23 +116,24 @@ jobs:
           path: voice-artifacts/PocketHUD-Voice-*-android-arm64.apk
           if-no-files-found: error
 
-  build-voice-macos:
-    name: Build PocketHUD-Voice macOS PKG (arm64)
+  build-voice-apple:
+    name: Build macOS PKG & Native iOS IPA (arm64)
     runs-on: macos-15
     needs: unit-and-duplex-tests
     steps:
       - uses: actions/checkout@v5
 
-      - name: Build & Real-Install Verify PocketHUD-Voice.pkg
+      - name: Build & Real-Install Verify macOS PKG + Native iOS IPA
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.1.2' }}"
+            VER="${{ inputs.version || '1.2.0' }}"
           fi
           export POCKETHUD_VOICE_VERSION="$VER"
           mkdir -p voice-artifacts
+
           OUT_PKG="voice-artifacts/PocketHUD-Voice-${VER}-macos-arm64.pkg"
           bash -x corp-voice/macos/build-voice-pkg.sh "$OUT_PKG"
 
@@ -137,19 +145,27 @@ jobs:
           /Applications/PocketHUD-Voice.app/Contents/MacOS/PocketHUDVoice --self-test
           pkill -9 -x PocketHUDVoice >/dev/null 2>&1 || true
           pkill -9 -x pockethud-voice-bridge >/dev/null 2>&1 || true
-          ls -lh "$OUT_PKG"
 
-      - name: Upload Voice macOS PKG
+          OUT_IPA="voice-artifacts/PocketHUD-Voice-${VER}-ios-arm64.ipa"
+          chmod +x corp-voice/ios/build-ios-ipa.sh
+          bash -x corp-voice/ios/build-ios-ipa.sh "$OUT_IPA"
+          unzip -l "$OUT_IPA" | grep -q "Payload/PocketHUDVoiceiOS.app/PocketHUDVoiceiOS"
+          ls -lh "$OUT_PKG" "$OUT_IPA"
+
+      - name: Upload Apple Voice Artifacts (macOS PKG + iOS IPA)
         uses: actions/upload-artifact@v4
         with:
-          name: pockethud-voice-pkg
-          path: voice-artifacts/PocketHUD-Voice-*-macos-arm64.pkg
+          name: pockethud-voice-apple
+          path: |
+            voice-artifacts/PocketHUD-Voice-*-macos-arm64.pkg
+            voice-artifacts/PocketHUD-Voice-*-ios-arm64.ipa
           if-no-files-found: error
 
   publish-voice-release:
     name: Publish PocketHUD-Voice GitHub Release
     runs-on: ubuntu-24.04
-    needs: [unit-and-duplex-tests, build-voice-android, build-voice-macos]
+    needs: [unit-and-duplex-tests, build-voice-android, build-voice-apple]
+    if: startsWith(github.ref, 'refs/tags/voice-v') || github.event_name == 'workflow_dispatch'
     steps:
       - uses: actions/checkout@v5
 
@@ -167,11 +183,12 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.1.2' }}"
+            VER="${{ inputs.version || '1.2.0' }}"
           fi
           TAG="voice-v${VER}"
-          TITLE="PocketHUD-Voice v${VER} (Corporate Intranet Pure-Voice Edition)"
+          TITLE="PocketHUD-Voice v${VER} (Mac + iPhone 17 + Android Intranet Suite)"
           MAC_PKG="voice-release/PocketHUD-Voice-${VER}-macos-arm64.pkg"
+          IOS_IPA="voice-release/PocketHUD-Voice-${VER}-ios-arm64.ipa"
           AND_APK="voice-release/PocketHUD-Voice-${VER}-android-arm64.apk"
           MAC_SH="voice-release/install-voice-mac.sh"
 
@@ -183,7 +200,7 @@ jobs:
               "set -euo pipefail",
               'TMP_PKG="$(mktemp -t PocketHUDVoice).pkg"',
               'trap \'rm -f "$TMP_PKG"\' EXIT',
-              f'echo "⬇️  正在下载 PocketHUD-Voice v{ver} (飞连内网合规双工语音版)..."',
+              f'echo "⬇️  正在下载 PocketHUD-Voice v{ver} (iPhone 17 & 安卓双模内网语音版)..."',
               f'curl -fL --progress-bar "https://github.com/{repo}/releases/download/{tag}/PocketHUD-Voice-{ver}-macos-arm64.pkg" -o "$TMP_PKG"',
               'xattr -dr com.apple.quarantine "$TMP_PKG" 2>/dev/null || true',
               'killall -9 PocketHUDVoice pockethud-voice-bridge 2>/dev/null || true',
@@ -198,16 +215,19 @@ jobs:
           chmod 755 "$MAC_SH"
 
           test -s "$MAC_PKG"
+          test -s "$IOS_IPA"
           test -s "$AND_APK"
           SHA_MAC="$(sha256sum "$MAC_PKG" | awk '{print $1}')"
+          SHA_IOS="$(sha256sum "$IOS_IPA" | awk '{print $1}')"
           SHA_AND="$(sha256sum "$AND_APK" | awk '{print $1}')"
           SZ_MAC="$(du -h "$MAC_PKG" | awk '{print $1}')"
+          SZ_IOS="$(du -h "$IOS_IPA" | awk '{print $1}')"
           SZ_AND="$(du -h "$AND_APK" | awk '{print $1}')"
 
-          python3 - "$VER" "$TAG" "$SZ_MAC" "$SZ_AND" "$SHA_MAC" "$SHA_AND" > /tmp/voice-notes.md <<'PY'
+          python3 - "$VER" "$TAG" "$SZ_MAC" "$SZ_IOS" "$SZ_AND" "$SHA_MAC" "$SHA_IOS" "$SHA_AND" > /tmp/voice-notes.md <<'PY'
           import sys
-          ver, tag, sz_mac, sz_and, sha_mac, sha_and = sys.argv[1:7]
-          print(f"""Pure-voice corporate intranet full-duplex bridge designed to pair with **Feishu Video Meeting HMD screen sharing** + **Seal (飞连) VPN** (Zero screen capture, zero external servers, zero third-party remote-control daemons; general edition `v1.1.2` remains intact for personal Macs).
+          ver, tag, sz_mac, sz_ios, sz_and, sha_mac, sha_ios, sha_and = sys.argv[1:9]
+          print(f"""Pure-voice corporate intranet full-duplex suite for **Mac + iPhone 17 (Zero-Sign HTTPS/WSS Safari + Native iOS IPA with Pure-Black OLED Pocket Lock) + Android** — designed to pair seamlessly with **Feishu Video Meeting HMD screen sharing** + **Seal (飞连) VPN**.
 
           ### Quick One-Line macOS Install
           ```bash
@@ -215,26 +235,28 @@ jobs:
           ```
 
           ### Downloads
-          - **macOS (Apple Silicon)**: `PocketHUD-Voice-{ver}-macos-arm64.pkg` ({sz_mac})
-          - **Android (Pocket Background Full-Duplex + Blind-Press Wake)**: `PocketHUD-Voice-{ver}-android-arm64.apk` ({sz_and})
+          - **macOS (Apple Silicon — includes Zero-Sign iPhone HTTPS/WSS Gateway)**: `PocketHUD-Voice-{ver}-macos-arm64.pkg` ({sz_mac})
+          - **iOS Native App (iPhone 17 / ARM64 — SideStore / AltStore / Sideloadly)**: `PocketHUD-Voice-{ver}-ios-arm64.ipa` ({sz_ios})
+          - **Android Native App**: `PocketHUD-Voice-{ver}-android-arm64.apk` ({sz_and})
 
           ### SHA-256 Checksums
           ```text
           {sha_mac}  PocketHUD-Voice-{ver}-macos-arm64.pkg
+          {sha_ios}  PocketHUD-Voice-{ver}-ios-arm64.ipa
           {sha_and}  PocketHUD-Voice-{ver}-android-arm64.apk
           ```""")
           PY
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/voice-notes.md
-            gh release upload "$TAG" "$MAC_PKG" "$AND_APK" "$MAC_SH" --clobber
+            gh release upload "$TAG" "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_SH" --clobber
           else
-            gh release create "$TAG" "$MAC_PKG" "$AND_APK" "$MAC_SH" \
+            gh release create "$TAG" "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_SH" \
               --target "$GITHUB_SHA" \
               --title "$TITLE" \
               --notes-file /tmp/voice-notes.md
           fi
 
-          for asset in "PocketHUD-Voice-${VER}-macos-arm64.pkg" "PocketHUD-Voice-${VER}-android-arm64.apk" "install-voice-mac.sh"; do
+          for asset in "PocketHUD-Voice-${VER}-macos-arm64.pkg" "PocketHUD-Voice-${VER}-ios-arm64.ipa" "PocketHUD-Voice-${VER}-android-arm64.apk" "install-voice-mac.sh"; do
             curl -fsSLI "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}" | grep -iE "^HTTP/|^content-length:"
           done

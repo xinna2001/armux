@@ -68,6 +68,10 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         self.assertIn("mtu = 1200", swift_src)
         self.assertIn("mtu = 1200", java_src)
         self.assertIn("tcp://[::]:11012", swift_src)
+        self.assertIn("IphonePersonalGateway", swift_src)
+        self.assertIn("pockethud-iphone", swift_src)
+        self.assertIn("纯黑 OLED 揣兜防误触锁", swift_src)
+        self.assertTrue((REPO_ROOT / "unified/ios/PocketHUDiOS/AppMain.swift").exists())
 
     def test_native_c_mic_bridge_self_test_and_ring_buffer_ffi(self) -> None:
         cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
@@ -154,6 +158,7 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
             REPO_ROOT / "unified/macos/build-pkg.sh",
             REPO_ROOT / "unified/macos/pkg-scripts/preinstall",
             REPO_ROOT / "unified/macos/pkg-scripts/postinstall",
+            REPO_ROOT / "unified/ios/build-ios-ipa.sh",
         ):
             self.assertTrue(script.exists(), f"Missing {script}")
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
@@ -314,7 +319,7 @@ public class Game {
             self.assertEqual(res.returncode, 0, f"apply-overlay.py failed:\n{res.stderr}")
             patched_gradle = (mock_root / "app/build.gradle").read_text(encoding="utf-8")
             patched_manifest = (mock_root / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
-            self.assertIn('versionName "1.1.2"', patched_gradle)
+            self.assertIn('versionName "1.2.0"', patched_gradle)
             self.assertIn('applicationId "com.pockethud.android"', patched_gradle)
             self.assertIn('.pockethud.PocketHudHomeActivity', patched_manifest)
             self.assertEqual(patched_manifest.count("android.intent.category.LAUNCHER"), 1)

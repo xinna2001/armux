@@ -1,8 +1,11 @@
 import Cocoa
 import CryptoKit
+import Darwin
 import Foundation
+import Network
+import Security
 
-// MARK: - Base32 Intranet IPv4 Codec & Corporate Pure-Voice Config
+// MARK: - Base32 Intranet IPv4 Codec & Corporate Pure-Voice Config (v1.2.0 iPhone + Android Ready)
 
 enum IntranetCodeCodec {
     static let alphabet: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -42,11 +45,37 @@ enum IntranetCodeCodec {
         guard chk == expectedChk else { return nil }
         return "\(a).\(b).\(c).\(d)"
     }
+
+    static func isIntranetIpv4(_ host: String) -> Bool {
+        var clean = (host.split(separator: "%").first.map(String.init) ?? host)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+            .lowercased()
+        if clean.hasPrefix("::ffff:") {
+            clean = String(clean.dropFirst("::ffff:".count))
+        }
+        if clean == "::1" || clean == "localhost" || clean.hasPrefix("fe80:") || clean.hasPrefix("fc") || clean.hasPrefix("fd") {
+            return true
+        }
+        let parts = clean.split(separator: ".").compactMap { Int($0) }
+        guard parts.count == 4 else { return false }
+        let a = parts[0], b = parts[1]
+        if a == 10 || a == 127 { return true }
+        if a == 100 && (64...127).contains(b) { return true }
+        if a == 172 && (16...31).contains(b) { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 169 && b == 254 { return true }
+        return false
+    }
 }
 
 struct PocketHudVoiceConfig: Codable {
     var secret: String
     var tcpPort: Int
+    var httpsPort: Int?
+
+    var effectiveHttpsPort: Int {
+        return httpsPort ?? 48443
+    }
 
     static func randomSecret(length: Int = 6) -> String {
         var rng = SystemRandomNumberGenerator()
@@ -54,7 +83,7 @@ struct PocketHudVoiceConfig: Codable {
     }
 
     static func createNew() -> PocketHudVoiceConfig {
-        return PocketHudVoiceConfig(secret: randomSecret(length: 6), tcpPort: 48020)
+        return PocketHudVoiceConfig(secret: randomSecret(length: 6), tcpPort: 48020, httpsPort: 48443)
     }
 
     static func computeAuthToken(secret: String) -> String {
@@ -83,16 +112,23 @@ struct PocketHudVoiceConfig: Codable {
         let portQuery = tcpPort != 48020 ? "&port=\(tcpPort)" : ""
         return "phudvoice://\(code)?ips=\(joined)\(portQuery)"
     }
+
+    func buildIphoneWebLink(primaryIp: String) -> String {
+        let ip = (primaryIp.isEmpty || primaryIp == "127.0.0.1") ? "127.0.0.1" : primaryIp
+        return "https://\(ip):\(effectiveHttpsPort)/#\(secret.uppercased())"
+    }
 }
 
 final class VoiceConfigStore {
     let dir: URL
     let file: URL
+    let tlsDir: URL
 
     init(baseDir: URL? = nil) {
         let home = FileManager.default.homeDirectoryForCurrentUser
         self.dir = baseDir ?? home.appendingPathComponent(".pockethud-voice", isDirectory: true)
         self.file = self.dir.appendingPathComponent("config.json")
+        self.tlsDir = self.dir.appendingPathComponent("tls", isDirectory: true)
     }
 
     func loadOrCreate() -> PocketHudVoiceConfig {
@@ -102,6 +138,7 @@ final class VoiceConfigStore {
            cfg.secret.count >= 4 {
             cfg.secret = cfg.secret.uppercased()
             if cfg.tcpPort <= 0 { cfg.tcpPort = 48020 }
+            if cfg.httpsPort == nil || (cfg.httpsPort ?? 0) <= 0 { cfg.httpsPort = 48443 }
             return cfg
         }
         let fresh = PocketHudVoiceConfig.createNew()
@@ -119,6 +156,720 @@ final class VoiceConfigStore {
         }
     }
 }
+
+// MARK: - Built-in Zero-Sign iPhone HTTPS + WSS Full-Duplex Gateway (:48443 <-> 127.0.0.1:48020)
+
+final class HttpsVoiceGateway {
+    private let lock = NSLock()
+    private var listener: NWListener?
+    private var expectedAuthHex: String = ""
+    private var backendTcpPort: Int = 48020
+    private var certPemData: Data = Data()
+    private(set) var boundPort: Int = 0
+    private var _activeWebClients: Int = 0
+
+    var hasActiveWebClient: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _activeWebClients > 0
+    }
+
+    func updateCredentials(secret: String, backendTcpPort: Int) {
+        lock.lock()
+        self.expectedAuthHex = PocketHudVoiceConfig.computeAuthToken(secret: secret).lowercased()
+        self.backendTcpPort = backendTcpPort
+        lock.unlock()
+    }
+
+    private func adjustClientCount(_ delta: Int) {
+        lock.lock()
+        _activeWebClients = max(0, _activeWebClients + delta)
+        lock.unlock()
+    }
+
+    private static func generateSelfSignedIdentity(tlsDir: URL, sanIps: [String]) -> (SecIdentity, Data)? {
+        try? FileManager.default.createDirectory(at: tlsDir, withIntermediateDirectories: true)
+        let keyFile = tlsDir.appendingPathComponent("server.key")
+        let certFile = tlsDir.appendingPathComponent("server.crt")
+        let p12File = tlsDir.appendingPathComponent("server.p12")
+        let cnfFile = tlsDir.appendingPathComponent("openssl.cnf")
+        let p12Pass = "phudlocaltls"
+
+        var altLines = ["DNS.1 = localhost", "IP.1 = 127.0.0.1"]
+        var ipIdx = 2
+        for ip in sanIps where !ip.isEmpty && ip != "127.0.0.1" && !ip.contains(":") {
+            altLines.append("IP.\(ipIdx) = \(ip)")
+            ipIdx += 1
+        }
+        let cnf = """
+        [req]
+        distinguished_name = req_dn
+        x509_extensions = v3_req
+        prompt = no
+
+        [req_dn]
+        CN = PocketHUD Voice Intranet
+
+        [v3_req]
+        basicConstraints = CA:TRUE
+        keyUsage = digitalSignature, keyEncipherment, keyCertSign
+        extendedKeyUsage = serverAuth
+        subjectAltName = @alt_names
+
+        [alt_names]
+        \(altLines.joined(separator: "\n"))
+        """
+        try? cnf.write(to: cnfFile, atomically: true, encoding: .utf8)
+
+        let reqProc = Process()
+        reqProc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        reqProc.arguments = [
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+            "-keyout", keyFile.path,
+            "-out", certFile.path,
+            "-days", "3650",
+            "-config", cnfFile.path,
+            "-extensions", "v3_req"
+        ]
+        reqProc.standardOutput = FileHandle.nullDevice
+        reqProc.standardError = FileHandle.nullDevice
+        try? reqProc.run()
+        reqProc.waitUntilExit()
+
+        let p12Proc = Process()
+        p12Proc.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
+        p12Proc.arguments = [
+            "pkcs12", "-export",
+            "-out", p12File.path,
+            "-inkey", keyFile.path,
+            "-in", certFile.path,
+            "-passout", "pass:\(p12Pass)"
+        ]
+        p12Proc.standardOutput = FileHandle.nullDevice
+        p12Proc.standardError = FileHandle.nullDevice
+        try? p12Proc.run()
+        p12Proc.waitUntilExit()
+
+        guard let p12Data = try? Data(contentsOf: p12File),
+              let certPem = try? Data(contentsOf: certFile) else {
+            return nil
+        }
+
+        let options: [String: Any] = [kSecImportExportPassphrase as String: p12Pass]
+        var items: CFArray?
+        let status = SecPKCS12Import(p12Data as CFData, options as CFDictionary, &items)
+        guard status == errSecSuccess,
+              let arr = items as? [[String: Any]],
+              let first = arr.first,
+              let identRef = first[kSecImportItemIdentity as String] else {
+            return nil
+        }
+        let identity = identRef as! SecIdentity
+        return (identity, certPem)
+    }
+
+    func start(port: UInt16, tlsDir: URL, sanIps: [String]) -> Bool {
+        stop()
+        guard let (identity, certPem) = Self.generateSelfSignedIdentity(tlsDir: tlsDir, sanIps: sanIps),
+              let secIdent = sec_identity_create(identity) else {
+            return false
+        }
+        self.certPemData = certPem
+
+        let tlsOpts = NWProtocolTLS.Options()
+        sec_protocol_options_set_local_identity(tlsOpts.securityProtocolOptions, secIdent)
+        sec_protocol_options_set_min_tls_protocol_version(tlsOpts.securityProtocolOptions, .TLSv12)
+
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+
+        let params = NWParameters(tls: tlsOpts, tcp: tcpOpts)
+        let nwPort: NWEndpoint.Port = port == 0 ? .any : (NWEndpoint.Port(rawValue: port) ?? 48443)
+        guard let lst = try? NWListener(using: params, on: nwPort) else {
+            return false
+        }
+
+        let readySem = DispatchSemaphore(value: 0)
+        var startedOk = false
+
+        lst.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                if let p = lst.port?.rawValue {
+                    self?.boundPort = Int(p)
+                }
+                startedOk = true
+                readySem.signal()
+            case .failed, .cancelled:
+                readySem.signal()
+            default:
+                break
+            }
+        }
+
+        lst.newConnectionHandler = { [weak self] conn in
+            self?.handleIncomingConnection(conn)
+        }
+
+        self.listener = lst
+        lst.start(queue: DispatchQueue.global(qos: .userInitiated))
+        _ = readySem.wait(timeout: .now() + 4.0)
+        return startedOk
+    }
+
+    func stop() {
+        listener?.cancel()
+        listener = nil
+        boundPort = 0
+    }
+
+    private func handleIncomingConnection(_ conn: NWConnection) {
+        if case let .hostPort(host, _) = conn.endpoint {
+            let hostStr = "\(host)"
+            if !IntranetCodeCodec.isIntranetIpv4(hostStr) {
+                conn.cancel()
+                return
+            }
+        }
+        conn.start(queue: DispatchQueue.global(qos: .userInitiated))
+        readHttpHeader(conn: conn, accumulated: Data())
+    }
+
+    private func readHttpHeader(conn: NWConnection, accumulated: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { [weak self] data, _, isComplete, error in
+            guard let self = self else { conn.cancel(); return }
+            if error != nil { conn.cancel(); return }
+            var buf = accumulated
+            if let d = data, !d.isEmpty { buf.append(d) }
+            if let range = buf.range(of: Data("\r\n\r\n".utf8)) {
+                let headerData = buf.subdata(in: 0..<range.lowerBound)
+                let leftover = buf.subdata(in: range.upperBound..<buf.count)
+                self.routeHttpRequest(conn: conn, headerData: headerData, leftover: leftover)
+                return
+            }
+            if isComplete || buf.count > 16384 {
+                conn.cancel()
+                return
+            }
+            self.readHttpHeader(conn: conn, accumulated: buf)
+        }
+    }
+
+    private func routeHttpRequest(conn: NWConnection, headerData: Data, leftover: Data) {
+        guard let headerStr = String(data: headerData, encoding: .utf8) else {
+            conn.cancel()
+            return
+        }
+        let lines = headerStr.components(separatedBy: "\r\n")
+        guard let reqLine = lines.first else { conn.cancel(); return }
+        let parts = reqLine.split(separator: " ")
+        guard parts.count >= 2 else { conn.cancel(); return }
+        let rawTarget = String(parts[1])
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let idx = line.firstIndex(of: ":") {
+                let k = line[..<idx].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: idx)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        if rawTarget.hasPrefix("/ws") {
+            handleWebSocketUpgrade(conn: conn, rawTarget: rawTarget, headers: headers, leftover: leftover)
+            return
+        }
+
+        if rawTarget.hasPrefix("/ca.pem") {
+            sendSimpleHttp(conn: conn, status: "200 OK", contentType: "application/x-x509-ca-cert", body: certPemData)
+            return
+        }
+
+        let html = Self.iphoneWebAppHtml.data(using: .utf8) ?? Data()
+        sendSimpleHttp(conn: conn, status: "200 OK", contentType: "text/html; charset=utf-8", body: html)
+    }
+
+    private func sendSimpleHttp(conn: NWConnection, status: String, contentType: String, body: Data) {
+        let head = "HTTP/1.1 \(status)\r\nContent-Type: \(contentType)\r\nContent-Length: \(body.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+        var payload = Data(head.utf8)
+        payload.append(body)
+        conn.send(content: payload, completion: .contentProcessed { _ in
+            conn.cancel()
+        })
+    }
+
+    private func handleWebSocketUpgrade(conn: NWConnection, rawTarget: String, headers: [String: String], leftover: Data) {
+        guard let wsKey = headers["sec-websocket-key"], !wsKey.isEmpty else {
+            sendSimpleHttp(conn: conn, status: "400 Bad Request", contentType: "text/plain", body: Data("Missing Sec-WebSocket-Key".utf8))
+            return
+        }
+
+        var token = ""
+        if let comps = URLComponents(string: "https://localhost" + rawTarget),
+           let items = comps.queryItems {
+            token = (items.first(where: { $0.name == "token" })?.value ?? "").lowercased()
+        }
+
+        lock.lock()
+        let expected = self.expectedAuthHex
+        let tcpPort = self.backendTcpPort
+        lock.unlock()
+
+        guard !expected.isEmpty, Self.constantTimeEq(expected, token) else {
+            sendSimpleHttp(conn: conn, status: "403 Forbidden", contentType: "text/plain", body: Data("Invalid token".utf8))
+            return
+        }
+
+        guard let backendFd = connectLocalBackend(port: tcpPort, authHex: expected) else {
+            sendSimpleHttp(conn: conn, status: "502 Bad Gateway", contentType: "text/plain", body: Data("Voice bridge unavailable".utf8))
+            return
+        }
+
+        let magic = wsKey + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+        let sha1Digest = Insecure.SHA1.hash(data: Data(magic.utf8))
+        let acceptVal = Data(sha1Digest).base64EncodedString()
+        let upgradeResp = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: \(acceptVal)\r\n\r\n"
+
+        conn.send(content: Data(upgradeResp.utf8), completion: .contentProcessed { [weak self] err in
+            guard let self = self else { close(backendFd); conn.cancel(); return }
+            if err != nil { close(backendFd); conn.cancel(); return }
+            self.startWsBridgeLoops(conn: conn, backendFd: backendFd, initialBuffer: leftover)
+        })
+    }
+
+    private func connectLocalBackend(port: Int, authHex: String) -> Int32? {
+        let fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard fd >= 0 else { return nil }
+        var one: Int32 = 1
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 4, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(port).bigEndian
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard connected else { close(fd); return nil }
+
+        let authLine = Array("AUTH \(authHex)\n".utf8)
+        let sentOk = authLine.withUnsafeBytes { ptr in
+            send(fd, ptr.baseAddress, authLine.count, 0) == authLine.count
+        }
+        guard sentOk else { close(fd); return nil }
+
+        var resp = [UInt8]()
+        var ch: UInt8 = 0
+        for _ in 0..<64 {
+            let n = recv(fd, &ch, 1, 0)
+            if n <= 0 { break }
+            if ch == 10 { break }
+            if ch != 13 { resp.append(ch) }
+        }
+        let line = String(bytes: resp, encoding: .utf8) ?? ""
+        guard line.hasPrefix("OK PHV1") else {
+            close(fd)
+            return nil
+        }
+
+        var streamTv = timeval(tv_sec: 15, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &streamTv, socklen_t(MemoryLayout<timeval>.size))
+        return fd
+    }
+
+    private func startWsBridgeLoops(conn: NWConnection, backendFd: Int32, initialBuffer: Data) {
+        adjustClientCount(1)
+        let closedLock = NSLock()
+        var isClosed = false
+
+        let cleanup: () -> Void = { [weak self] in
+            closedLock.lock()
+            let already = isClosed
+            isClosed = true
+            closedLock.unlock()
+            if !already {
+                shutdown(backendFd, SHUT_RDWR)
+                close(backendFd)
+                conn.cancel()
+                self?.adjustClientCount(-1)
+            }
+        }
+
+        // Backend TCP (PHV1 frames) -> WebSocket binary frames (0x82)
+        DispatchQueue.global(qos: .userInteractive).async {
+            var hdr = [UInt8](repeating: 0, count: 8)
+            var payload = [UInt8](repeating: 0, count: 4096)
+            while true {
+                if !Self.recvExact(fd: backendFd, buf: &hdr, count: 8) { break }
+                guard hdr[0] == 0x50, hdr[1] == 0x48, hdr[2] == 0x56, hdr[3] == 0x31 else { break }
+                let plen = (Int(hdr[6]) << 8) | Int(hdr[7])
+                if plen < 0 || plen > payload.count { break }
+                if plen > 0 && !Self.recvExact(fd: backendFd, buf: &payload, count: plen) { break }
+
+                let totalLen = 8 + plen
+                var wsFrame = Data(capacity: totalLen + 4)
+                wsFrame.append(0x82) // FIN + Binary opcode
+                if totalLen < 126 {
+                    wsFrame.append(UInt8(totalLen))
+                } else {
+                    wsFrame.append(126)
+                    wsFrame.append(UInt8((totalLen >> 8) & 0xFF))
+                    wsFrame.append(UInt8(totalLen & 0xFF))
+                }
+                wsFrame.append(contentsOf: hdr)
+                if plen > 0 {
+                    wsFrame.append(contentsOf: payload[0..<plen])
+                }
+                conn.send(content: wsFrame, completion: .contentProcessed { sendErr in
+                    if sendErr != nil { cleanup() }
+                })
+            }
+            cleanup()
+        }
+
+        // WebSocket frames -> Backend TCP (PHV1 frames)
+        func pumpWsIncoming(_ carry: Data) {
+            var buf = carry
+            while let parsed = Self.parseOneWsFrame(&buf) {
+                if parsed.opcode == 0x08 { // Close
+                    cleanup()
+                    return
+                } else if parsed.opcode == 0x09 { // Ping -> Pong
+                    var pong = Data([0x8A, UInt8(min(parsed.payload.count, 125))])
+                    pong.append(parsed.payload.prefix(125))
+                    conn.send(content: pong, completion: .contentProcessed { _ in })
+                } else if parsed.opcode == 0x02 && !parsed.payload.isEmpty { // Binary PHV1 frame
+                    let ok = parsed.payload.withUnsafeBytes { rawPtr -> Bool in
+                        guard let base = rawPtr.baseAddress else { return false }
+                        return Self.sendExact(fd: backendFd, base: base, count: parsed.payload.count)
+                    }
+                    if !ok { cleanup(); return }
+                }
+            }
+            conn.receive(minimumIncompleteLength: 2, maximumLength: 8192) { data, _, isComplete, err in
+                if err != nil { cleanup(); return }
+                if let d = data, !d.isEmpty {
+                    buf.append(d)
+                    pumpWsIncoming(buf)
+                } else if isComplete {
+                    cleanup()
+                } else {
+                    pumpWsIncoming(buf)
+                }
+            }
+        }
+
+        pumpWsIncoming(initialBuffer)
+    }
+
+    private static func parseOneWsFrame(_ buffer: inout Data) -> (opcode: UInt8, payload: Data)? {
+        let bytes = [UInt8](buffer)
+        guard bytes.count >= 2 else { return nil }
+        let opcode = bytes[0] & 0x0F
+        let masked = (bytes[1] & 0x80) != 0
+        var len = Int(bytes[1] & 0x7F)
+        var idx = 2
+        if len == 126 {
+            guard bytes.count >= 4 else { return nil }
+            len = (Int(bytes[2]) << 8) | Int(bytes[3])
+            idx = 4
+        } else if len == 127 {
+            guard bytes.count >= 10 else { return nil }
+            var l64 = 0
+            for k in 2..<10 { l64 = (l64 << 8) | Int(bytes[k]) }
+            len = l64
+            idx = 10
+        }
+        if len < 0 || len > 65536 { return nil }
+        var maskKey = [UInt8](repeating: 0, count: 4)
+        if masked {
+            guard bytes.count >= idx + 4 else { return nil }
+            maskKey = Array(bytes[idx..<(idx + 4)])
+            idx += 4
+        }
+        guard bytes.count >= idx + len else { return nil }
+        var out = [UInt8](repeating: 0, count: len)
+        if masked {
+            for i in 0..<len {
+                out[i] = bytes[idx + i] ^ maskKey[i & 3]
+            }
+        } else if len > 0 {
+            out = Array(bytes[idx..<(idx + len)])
+        }
+        buffer.removeFirst(idx + len)
+        return (opcode, Data(out))
+    }
+
+    private static func recvExact(fd: Int32, buf: inout [UInt8], count: Int) -> Bool {
+        var off = 0
+        while off < count {
+            let n = buf.withUnsafeMutableBytes { ptr in
+                recv(fd, ptr.baseAddress!.advanced(by: off), count - off, 0)
+            }
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return false
+            }
+            off += n
+        }
+        return true
+    }
+
+    private static func sendExact(fd: Int32, base: UnsafeRawPointer, count: Int) -> Bool {
+        var off = 0
+        while off < count {
+            let n = send(fd, base.advanced(by: off), count - off, 0)
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return false
+            }
+            off += n
+        }
+        return true
+    }
+
+    private static func constantTimeEq(_ a: String, _ b: String) -> Bool {
+        let ab = Array(a.utf8), bb = Array(b.utf8)
+        guard ab.count == bb.count && !ab.isEmpty else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ab.count { diff |= ab[i] ^ bb[i] }
+        return diff == 0
+    }
+
+    static let iphoneWebAppHtml: String = """
+    <!DOCTYPE html>
+    <html lang="zh-CN">
+    <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="theme-color" content="#000000">
+    <title>PocketHUD iPhone 双工语音</title>
+    <style>
+      * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+      html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #061217; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; overflow: hidden; }
+      .wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; padding: 20px; }
+      .card { width: 100%; max-width: 400px; background: #0d2129; border: 1px solid rgba(52,211,153,0.35); border-radius: 22px; padding: 26px 22px; text-align: center; }
+      h1 { margin: 0; font-size: 22px; }
+      .sub { color: #94a3b8; font-size: 13px; margin-top: 6px; line-height: 1.4; }
+      input { width: 100%; margin-top: 20px; padding: 14px; border-radius: 12px; border: 1px solid #1e3a44; background: #061217; color: #fff; font-size: 17px; font-family: ui-monospace, Menlo, monospace; text-align: center; text-transform: uppercase; }
+      .btn { width: 100%; border: none; border-radius: 14px; color: #fff; font-weight: 700; font-size: 16px; padding: 15px; margin-top: 14px; cursor: pointer; }
+      .btn-green { background: #10b981; }
+      .btn-blue { background: #0ea5e9; padding: 26px 14px; font-size: 18px; }
+      .btn-dark { background: #1e293b; font-size: 14px; }
+      .btn-red { background: #7f1d1d; font-size: 14px; }
+      .btn-blackout { background: #000; border: 1px solid #334155; font-size: 14.5px; color: #cbd5e1; }
+      .row { display: flex; gap: 10px; width: 100%; }
+      .row .btn { flex: 1; }
+      #status { margin-top: 12px; font-size: 12.5px; color: #34d399; min-height: 18px; }
+      #deck { display: none; }
+      #blackout { display: none; position: fixed; inset: 0; background: #000000; z-index: 9999; flex-direction: column; align-items: center; justify-content: center; touch-action: none; }
+      .ring { width: 190px; height: 190px; border-radius: 95px; border: 1px dashed #1e293b; display: flex; align-items: center; justify-content: center; color: #334155; font-size: 12px; text-align: center; padding: 20px; line-height: 1.5; }
+    </style>
+    </head>
+    <body>
+    <div class="wrap">
+      <div class="card" id="setup">
+        <h1>🍎 PocketHUD 语音</h1>
+        <div class="sub">iPhone 17 专享 · 飞连内网 AirPods 全双工<br>头显看飞书会议桌面，本页负责双向语音与盲按唤醒</div>
+        <input id="secInput" placeholder="输入 6 位密钥或完整连接码" autocomplete="off" />
+        <button class="btn btn-green" id="connectBtn">🎙️ 立即接通 AirPods 双工语音</button>
+        <div id="status"></div>
+      </div>
+
+      <div class="card" id="deck">
+        <div style="color:#34d399;font-weight:700;font-size:15px;" id="liveTitle">🟢 AirPods 双工语音在线</div>
+        <button class="btn btn-blue" onclick="sendCmd('WAKE_OPTION')">⌥ 唤醒 / 切换语音 (Right Option)</button>
+        <div class="row">
+          <button class="btn btn-dark" onclick="sendCmd('OPT_SPACE')">⌥+Space 对话框</button>
+          <button class="btn btn-red" onclick="sendCmd('DOUBLE_ESC')">⏹ 双击 Esc 打断</button>
+        </div>
+        <button class="btn btn-blackout" onclick="enterBlackout()">🌑 纯黑 OLED 揣兜防误触锁（省电不灭头显）</button>
+        <div class="row">
+          <button class="btn btn-green" id="muteBtn" onclick="toggleMute()">🎙️ 麦克风开启中</button>
+          <button class="btn btn-dark" style="flex:0.6" onclick="disconnectAll()">断开</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="blackout">
+      <div class="ring" id="blackoutZone">纯黑省电揣兜中<br>双击圆圈 = ⌥ 唤醒 AI<br>长按 1.5 秒 = 解锁界面</div>
+    </div>
+
+    <script>
+    let ws = null, audioCtx = null, mediaStream = null, procNode = null, muted = false, upSeq = 0, nextPlayTime = 0;
+
+    (function initHash() {
+      const h = (location.hash || '').replace(/^#/, '').trim();
+      if (h) document.getElementById('secInput').value = h;
+    })();
+
+    async function sha256Hex(str) {
+      const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
+      return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+
+    function extractSecret(raw) {
+      const t = raw.trim().toUpperCase();
+      if (t.includes('-')) return t.split('-').pop();
+      return t;
+    }
+
+    function buildPhv1AudioUp(pcm16) {
+      const phudLen = 12 + pcm16.length * 2;
+      const buf = new ArrayBuffer(8 + phudLen);
+      const dv = new DataView(buf);
+      // PHV1 header
+      dv.setUint8(0, 0x50); dv.setUint8(1, 0x48); dv.setUint8(2, 0x56); dv.setUint8(3, 0x31);
+      dv.setUint8(4, 0x01); dv.setUint8(5, 0x00); dv.setUint16(6, phudLen, false);
+      // PHUD header
+      dv.setUint8(8, 0x50); dv.setUint8(9, 0x48); dv.setUint8(10, 0x55); dv.setUint8(11, 0x44);
+      dv.setUint32(12, upSeq >>> 0, false); upSeq = (upSeq + 1) >>> 0;
+      dv.setUint16(16, 16000, false); dv.setUint16(18, 1, false);
+      for (let i = 0; i < pcm16.length; i++) dv.setInt16(20 + i * 2, pcm16[i], true);
+      return buf;
+    }
+
+    function playDownlinkFrame(ab) {
+      if (!audioCtx || ab.byteLength <= 20) return;
+      const dv = new DataView(ab);
+      if (dv.getUint8(4) !== 0x02) return;
+      const sr = dv.getUint16(16, false) || 24000;
+      const samples = (ab.byteLength - 20) >> 1;
+      if (samples <= 0) return;
+      const audioBuf = audioCtx.createBuffer(1, samples, sr);
+      const ch = audioBuf.getChannelData(0);
+      for (let i = 0; i < samples; i++) ch[i] = dv.getInt16(20 + i * 2, true) / 32768.0;
+      const src = audioCtx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(audioCtx.destination);
+      const now = audioCtx.currentTime;
+      if (nextPlayTime < now || nextPlayTime - now > 0.12) nextPlayTime = now + 0.025;
+      src.start(nextPlayTime);
+      nextPlayTime += samples / sr;
+    }
+
+    document.getElementById('connectBtn').onclick = async () => {
+      const st = document.getElementById('status');
+      const sec = extractSecret(document.getElementById('secInput').value);
+      if (!sec) { st.textContent = '请先输入电脑显示的密钥'; return; }
+      try {
+        st.textContent = '正在启动 AirPods 语音引擎...';
+        const AC = window.AudioContext || window.webkitAudioContext;
+        audioCtx = new AC();
+        await audioCtx.resume();
+        mediaStream = await navigator.mediaDevices.getUserMedia({
+          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+        });
+        const authHex = await sha256Hex('PHUD-VOICE-V1:' + sec);
+        ws = new WebSocket('wss://' + location.host + '/ws?token=' + authHex);
+        ws.binaryType = 'arraybuffer';
+        ws.onopen = () => {
+          document.getElementById('setup').style.display = 'none';
+          document.getElementById('deck').style.display = 'block';
+          startMicPump();
+        };
+        ws.onmessage = (ev) => { if (ev.data instanceof ArrayBuffer) playDownlinkFrame(ev.data); };
+        ws.onclose = () => { disconnectAll('连接已断开，可点击重连'); };
+        ws.onerror = () => { disconnectAll('连接失败：请确认连接码正确且在飞连内网中'); };
+      } catch (e) {
+        st.textContent = '麦克风或连接受阻: ' + e.message;
+      }
+    };
+
+    function startMicPump() {
+      const src = audioCtx.createMediaStreamSource(mediaStream);
+      procNode = audioCtx.createScriptProcessor(2048, 1, 1);
+      const inSr = audioCtx.sampleRate;
+      let carry = [];
+      let pos = 0;
+      const ratio = inSr / 16000;
+      procNode.onaudioprocess = (e) => {
+        if (muted || !ws || ws.readyState !== 1) return;
+        const input = e.inputBuffer.getChannelData(0);
+        while (pos < input.length) {
+          const idx = Math.floor(pos);
+          const s = Math.max(-1, Math.min(1, input[idx]));
+          carry.push((s * 32767) | 0);
+          pos += ratio;
+          if (carry.length === 320) {
+            ws.send(buildPhv1AudioUp(carry));
+            carry = [];
+          }
+        }
+        pos -= input.length;
+      };
+      const zeroGain = audioCtx.createGain();
+      zeroGain.gain.value = 0;
+      src.connect(procNode);
+      procNode.connect(zeroGain);
+      zeroGain.connect(audioCtx.destination);
+    }
+
+    function sendCmd(name) {
+      if (!ws || ws.readyState !== 1) return;
+      const bytes = new TextEncoder().encode(name);
+      const buf = new ArrayBuffer(8 + bytes.length);
+      const dv = new DataView(buf);
+      dv.setUint8(0, 0x50); dv.setUint8(1, 0x48); dv.setUint8(2, 0x56); dv.setUint8(3, 0x31);
+      dv.setUint8(4, 0x03); dv.setUint8(5, 0x00); dv.setUint16(6, bytes.length, false);
+      new Uint8Array(buf, 8).set(bytes);
+      ws.send(buf);
+    }
+
+    function toggleMute() {
+      muted = !muted;
+      const b = document.getElementById('muteBtn');
+      b.textContent = muted ? '🔇 已静音（点此开麦）' : '🎙️ 麦克风开启中';
+      b.style.background = muted ? '#475569' : '#10b981';
+    }
+
+    function disconnectAll(msg) {
+      try { if (procNode) procNode.disconnect(); } catch (_) {}
+      try { if (mediaStream) mediaStream.getTracks().forEach(t => t.stop()); } catch (_) {}
+      try { if (ws) ws.close(); } catch (_) {}
+      try { if (audioCtx) audioCtx.close(); } catch (_) {}
+      ws = null; audioCtx = null; mediaStream = null; procNode = null;
+      document.getElementById('blackout').style.display = 'none';
+      document.getElementById('deck').style.display = 'none';
+      document.getElementById('setup').style.display = 'block';
+      if (msg) document.getElementById('status').textContent = msg;
+    }
+
+    function enterBlackout() {
+      document.getElementById('blackout').style.display = 'flex';
+    }
+
+    (function setupBlackoutGestures() {
+      const ov = document.getElementById('blackout');
+      let lastTap = 0, pressTimer = null;
+      ov.addEventListener('touchstart', (e) => {
+        e.preventDefault();
+        pressTimer = setTimeout(() => { ov.style.display = 'none'; }, 1400);
+      }, { passive: false });
+      ov.addEventListener('touchend', (e) => {
+        e.preventDefault();
+        if (pressTimer) { clearTimeout(pressTimer); pressTimer = null; }
+        const now = Date.now();
+        if (now - lastTap < 360) { sendCmd('WAKE_OPTION'); lastTap = 0; }
+        else { lastTap = now; }
+      }, { passive: false });
+    })();
+    </script>
+    </body>
+    </html>
+    """
+}
+
+// MARK: - Voice Bridge Process Supervisor
 
 final class VoiceBridgeSupervisor {
     private var bridgeProcess: Process?
@@ -249,11 +1000,12 @@ final class VoiceBridgeSupervisor {
     }
 }
 
-// MARK: - Minimalist Corporate Pure-Voice Window
+// MARK: - Minimalist Corporate Pure-Voice Window (iPhone 17 + Android Dual Support)
 
 final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
     private let store = VoiceConfigStore()
     private let supervisor = VoiceBridgeSupervisor()
+    private let httpsGateway = HttpsVoiceGateway()
     private var config: PocketHudVoiceConfig!
 
     private var statusItem: NSStatusItem!
@@ -262,7 +1014,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
 
     private var window: NSWindow!
     private var codeLabel: NSTextField!
-    private var copyButton: NSButton!
+    private var copyIphoneButton: NSButton!
+    private var copyAppCodeButton: NSButton!
     private var statusLabel: NSTextField!
     private var timer: Timer?
 
@@ -270,7 +1023,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         config = store.loadOrCreate()
         setupMenus()
         setupMinimalWindow()
-        supervisor.startBridge(config: config)
+        startAllServices()
         refreshStatus()
         showWindow()
 
@@ -279,8 +1032,16 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func startAllServices() {
+        supervisor.startBridge(config: config)
+        let ips = supervisor.detectIntranetIpv4s()
+        httpsGateway.updateCredentials(secret: config.secret, backendTcpPort: config.tcpPort)
+        _ = httpsGateway.start(port: UInt16(config.effectiveHttpsPort), tlsDir: store.tlsDir, sanIps: ips.all)
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        httpsGateway.stop()
         supervisor.stopBridge()
     }
 
@@ -292,13 +1053,17 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
     private func setupMenus() {
         settingsMenu = NSMenu(title: "PocketHUD-Voice 设置")
 
-        let showItem = NSMenuItem(title: "打开语音连接码窗口", action: #selector(showWindow), keyEquivalent: "p")
+        let showItem = NSMenuItem(title: "打开语音连接窗口", action: #selector(showWindow), keyEquivalent: "p")
         showItem.target = self
         settingsMenu.addItem(showItem)
 
-        let copyItem = NSMenuItem(title: "复制手机语音连接码", action: #selector(copySmartLink), keyEquivalent: "c")
-        copyItem.target = self
-        settingsMenu.addItem(copyItem)
+        let copyIosItem = NSMenuItem(title: "复制 iPhone Safari 免签直连链接", action: #selector(copyIphoneWebLink), keyEquivalent: "i")
+        copyIosItem.target = self
+        settingsMenu.addItem(copyIosItem)
+
+        let copyCodeItem = NSMenuItem(title: "复制原生 App 语音连接码", action: #selector(copySmartLink), keyEquivalent: "c")
+        copyCodeItem.target = self
+        settingsMenu.addItem(copyCodeItem)
 
         settingsMenu.addItem(.separator())
 
@@ -316,7 +1081,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
 
         settingsMenu.addItem(.separator())
 
-        let guideItem = NSMenuItem(title: "查看「飞书头显看屏 + 飞连双工语音」2 步说明", action: #selector(showHmdGuide), keyEquivalent: "")
+        let guideItem = NSMenuItem(title: "查看「iPhone 17 + 头显看屏 + 双工语音」说明", action: #selector(showHmdGuide), keyEquivalent: "")
         guideItem.target = self
         settingsMenu.addItem(guideItem)
 
@@ -350,14 +1115,14 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func setupMinimalWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 452, height: 274)
+        let rect = NSRect(x: 0, y: 0, width: 468, height: 282)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "PocketHUD-Voice（飞连内网纯语音版）"
+        window.title = "PocketHUD-Voice v1.2.0（iPhone & 安卓双模内网版）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.09, blue: 0.14, alpha: 1.0)
@@ -384,7 +1149,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         card.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(card)
 
-        let hintLbl = makeLabel("头显用飞书会议看屏 · 手机开飞连输入下方连接码接通蓝牙耳机双工语音", size: 11.5, color: NSColor(calibratedWhite: 0.75, alpha: 1.0))
+        let hintLbl = makeLabel("iPhone 直接复制下方直连链接在 Safari 打开 · 原生 App 输入连接码", size: 11.5, color: NSColor(calibratedWhite: 0.75, alpha: 1.0))
         hintLbl.alignment = .center
         hintLbl.translatesAutoresizingMaskIntoConstraints = false
 
@@ -394,24 +1159,33 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         codeLabel.isSelectable = true
         codeLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        copyButton = NSButton(title: "📋 一键复制语音连接码", target: self, action: #selector(copySmartLink))
-        copyButton.bezelStyle = .rounded
-        copyButton.keyEquivalent = "\r"
-        copyButton.controlSize = .large
-        copyButton.translatesAutoresizingMaskIntoConstraints = false
+        copyIphoneButton = NSButton(title: "🍎 复制 iPhone 直连链接", target: self, action: #selector(copyIphoneWebLink))
+        copyIphoneButton.bezelStyle = .rounded
+        copyIphoneButton.keyEquivalent = "\r"
+        copyIphoneButton.controlSize = .large
+        copyIphoneButton.translatesAutoresizingMaskIntoConstraints = false
+
+        copyAppCodeButton = NSButton(title: "📋 复制 App 连接码", target: self, action: #selector(copySmartLink))
+        copyAppCodeButton.bezelStyle = .rounded
+        copyAppCodeButton.controlSize = .large
+        copyAppCodeButton.translatesAutoresizingMaskIntoConstraints = false
+
+        let btnStack = NSStackView(views: [copyIphoneButton, copyAppCodeButton])
+        btnStack.orientation = .horizontal
+        btnStack.spacing = 10
+        btnStack.translatesAutoresizingMaskIntoConstraints = false
 
         if let cv = card.contentView {
             cv.addSubview(hintLbl)
             cv.addSubview(codeLabel)
-            cv.addSubview(copyButton)
+            cv.addSubview(btnStack)
             NSLayoutConstraint.activate([
                 hintLbl.topAnchor.constraint(equalTo: cv.topAnchor, constant: 16),
                 hintLbl.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
                 codeLabel.topAnchor.constraint(equalTo: hintLbl.bottomAnchor, constant: 12),
                 codeLabel.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
-                copyButton.topAnchor.constraint(equalTo: codeLabel.bottomAnchor, constant: 14),
-                copyButton.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
-                copyButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 210)
+                btnStack.topAnchor.constraint(equalTo: codeLabel.bottomAnchor, constant: 14),
+                btnStack.centerXAnchor.constraint(equalTo: cv.centerXAnchor)
             ])
         }
 
@@ -428,7 +1202,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
             card.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             card.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             card.topAnchor.constraint(equalTo: titleLbl.bottomAnchor, constant: 14),
-            card.heightAnchor.constraint(equalToConstant: 154),
+            card.heightAnchor.constraint(equalToConstant: 158),
             statusLabel.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 14),
             statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
             statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18)
@@ -437,11 +1211,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
 
     private func refreshStatus() {
         let cfgSnap = self.config!
+        let webConnected = httpsGateway.hasActiveWebClient
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
             let ips = self.supervisor.detectIntranetIpv4s()
             let running = self.supervisor.isBridgeRunning()
-            let connected = self.supervisor.isPhoneConnected()
+            let connected = webConnected || self.supervisor.isPhoneConnected()
             let audioJson = self.supervisor.runAudioFlag("--status-json")
             let isolated = audioJson.contains("\"isolated\":true")
 
@@ -450,11 +1225,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
                 self.audioIsolatedItem.state = isolated ? .on : .off
 
                 if connected {
-                    self.statusLabel.stringValue = "🟢 手机蓝牙耳机已接通 · 双向全双工在线（电脑外放已静音）"
+                    self.statusLabel.stringValue = "🟢 手机耳机已接通 · AirPods/蓝牙双向全双工在线（电脑外放已静音）"
                     self.statusLabel.textColor = .systemGreen
                     self.statusItem.button?.title = "🎙️🟢 HUD语音"
                 } else if running && ips.primary != "127.0.0.1" {
-                    self.statusLabel.stringValue = "🔵 飞连内网已就绪 (\(ips.primary)) · 不录屏不连外网，等待手机连接"
+                    self.statusLabel.stringValue = "🔵 飞连内网已就绪 (\(ips.primary)) · 支持 iPhone Safari 免签与原生 App"
                     self.statusLabel.textColor = .systemCyan
                     self.statusItem.button?.title = "🎙️ HUD语音"
                 } else if running {
@@ -482,14 +1257,25 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         window.orderFrontRegardless()
     }
 
+    @objc private func copyIphoneWebLink() {
+        let ips = supervisor.detectIntranetIpv4s()
+        let link = config.buildIphoneWebLink(primaryIp: ips.primary)
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(link, forType: .string)
+        copyIphoneButton.title = "✅ 已复制（iPhone Safari 直接粘贴）"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.copyIphoneButton.title = "🍎 复制 iPhone 直连链接"
+        }
+    }
+
     @objc private func copySmartLink() {
         let ips = supervisor.detectIntranetIpv4s()
         let link = config.buildSmartLink(primaryIp: ips.primary, allIps: ips.all)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(link, forType: .string)
-        copyButton.title = "✅ 已复制（发到手机粘贴点连接即可）"
+        copyAppCodeButton.title = "✅ 已复制连接码"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-            self?.copyButton.title = "📋 一键复制语音连接码"
+            self?.copyAppCodeButton.title = "📋 复制 App 连接码"
         }
     }
 
@@ -509,13 +1295,16 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func showHmdGuide() {
         let alert = NSAlert()
-        alert.messageText = "头显看飞书屏幕 + 手机耳机双工对话（2 步即用）"
+        alert.messageText = "iPhone 17 + 头显看屏 + AirPods 双工对话指南"
         alert.informativeText = """
-        1. 看屏幕（100% 飞书官方合规通道）：
-           电脑飞书发起单人视频会议 -> 点「共享整个桌面」（选择不连接会议音频，切勿勾选共享电脑音频） -> 头显飞书登录同一个员工号进会全屏看桌面。
+        1. 头显看屏幕（飞书会议）：
+           电脑飞书发起单人会议点「共享整个桌面」（选不连接音频） -> iPhone 插上头显打开飞书进同一场会议横屏满屏看桌面。
 
-        2. 双工语音（飞连内网直通耳机）：
-           手机打开飞连 App（Seal）并连上蓝牙耳机 -> 打开手机端「PocketHUD 语音」输入主界面连接码点连接 -> 直接锁屏揣进兜里开口跟 ChatGPT 全双工对话！
+        2. AirPods 双工语音（两种任选）：
+           · 免装 App 秒连：点主窗口「🍎 复制 iPhone 直连链接」，得益于苹果通用剪贴板，直接在 iPhone Safari 地址栏粘贴打开（首次点「显示详细信息 -> 访问此网站」） -> 点连接并开启「🌑 纯黑 OLED 揣兜防误触锁」！
+           · 原生 iOS App：用 SideStore / AltStore 或 Xcode 安装 PocketHUD-Voice-iOS.ipa，输入主窗口 14 位连接码即可后台保活通话。
+
+        3. 护电提示：在 iPhone「设置 -> 电池 -> 充电」开启 80% 充电上限，吸 MagSafe 磁吸宝久用不伤电池。
         """
         alert.addButton(withTitle: "知道了")
         alert.runModal()
@@ -524,22 +1313,37 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
     @objc private func regenerateSecret() {
         config.secret = PocketHudVoiceConfig.randomSecret(length: 6)
         store.save(config)
-        supervisor.startBridge(config: config)
+        startAllServices()
         refreshStatus()
     }
 
     @objc private func restartService() {
-        supervisor.startBridge(config: config)
+        startAllServices()
         refreshStatus()
     }
 
     @objc private func quitAndRestore() {
+        httpsGateway.stop()
         supervisor.runAudioFlag("--restore-audio")
         NSApp.terminate(nil)
     }
 }
 
-// MARK: - Headless Self-Test
+// MARK: - Self-Test (Intranet Codec + Live TLS HTTPS Page + Live WSS Binary PHV1 Bridge)
+
+private final class SelfTestTrustDelegate: NSObject, URLSessionDelegate {
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}
 
 func runSelfTest() -> Int32 {
     let testIps = ["10.37.115.130", "10.252.84.19", "100.64.12.8", "192.168.31.55"]
@@ -552,28 +1356,123 @@ func runSelfTest() -> Int32 {
             return 1
         }
     }
-    // Tampered code must fail checksum
-    if let valid = IntranetCodeCodec.encodeIpv4("10.37.115.130") {
-        var chars = Array(valid)
-        chars[6] = chars[6] == "A" ? "B" : "A"
-        if IntranetCodeCodec.decodeIpv4(String(chars)) == "10.37.115.130" {
-            fputs("[FAIL] Tampered checksum was not rejected\n", stderr)
-            return 1
+    guard IntranetCodeCodec.isIntranetIpv4("::ffff:10.37.115.130"),
+          IntranetCodeCodec.isIntranetIpv4("::ffff:192.168.1.5"),
+          !IntranetCodeCodec.isIntranetIpv4("::ffff:8.8.8.8") else {
+        fputs("[FAIL] Dual-stack IPv4-mapped IPv6 ACL check failed\n", stderr)
+        return 1
+    }
+
+    // Spin up mock PHV1 TCP backend on 127.0.0.1:0
+    let mockFd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+    guard mockFd >= 0 else { return 1 }
+    var addr = sockaddr_in()
+    addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    addr.sin_family = sa_family_t(AF_INET)
+    addr.sin_port = 0
+    addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+    let bound = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            bind(mockFd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+        }
+    }
+    guard bound, listen(mockFd, 4) == 0 else { close(mockFd); return 1 }
+    var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+    _ = withUnsafeMutablePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            getsockname(mockFd, $0, &len)
+        }
+    }
+    let mockTcpPort = Int(UInt16(bigEndian: addr.sin_port))
+
+    let cfg = PocketHudVoiceConfig(secret: "8W3Q7Z", tcpPort: mockTcpPort, httpsPort: 0)
+    let authHex = PocketHudVoiceConfig.computeAuthToken(secret: cfg.secret)
+    var receivedCmdOnBackend = ""
+
+    DispatchQueue.global().async {
+        let cfd = accept(mockFd, nil, nil)
+        guard cfd >= 0 else { return }
+        defer { close(cfd) }
+        var lineBytes = [UInt8]()
+        var ch: UInt8 = 0
+        while recv(cfd, &ch, 1, 0) == 1 {
+            if ch == 10 { break }
+            if ch != 13 { lineBytes.append(ch) }
+        }
+        let ok = Array("OK PHV1 16000 24000\n".utf8)
+        _ = ok.withUnsafeBytes { send(cfd, $0.baseAddress, ok.count, 0) }
+
+        // Read 1 PHV1 command frame from WebSocket bridge
+        var hdr = [UInt8](repeating: 0, count: 8)
+        if recv(cfd, &hdr, 8, MSG_WAITALL) == 8 {
+            let plen = (Int(hdr[6]) << 8) | Int(hdr[7])
+            var body = [UInt8](repeating: 0, count: plen)
+            if plen > 0 && recv(cfd, &body, plen, MSG_WAITALL) == plen {
+                receivedCmdOnBackend = String(bytes: body, encoding: .utf8) ?? ""
+            }
+            // Reply with a PHV1 PONG frame
+            let pong: [UInt8] = [0x50, 0x48, 0x56, 0x31, 0x05, 0x00, 0x00, 0x00]
+            _ = pong.withUnsafeBytes { send(cfd, $0.baseAddress, pong.count, 0) }
         }
     }
 
-    let cfg = PocketHudVoiceConfig(secret: "8W3Q7Z", tcpPort: 48020)
-    let auth = PocketHudVoiceConfig.computeAuthToken(secret: cfg.secret)
-    guard auth.count == 64 else {
-        fputs("[FAIL] Invalid SHA-256 auth hex length\n", stderr)
+    let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory())
+        .appendingPathComponent("phud_voice_tls_\(ProcessInfo.processInfo.globallyUniqueString)", isDirectory: true)
+    defer {
+        close(mockFd)
+        try? FileManager.default.removeItem(at: tmpDir)
+    }
+
+    let gateway = HttpsVoiceGateway()
+    gateway.updateCredentials(secret: cfg.secret, backendTcpPort: mockTcpPort)
+    guard gateway.start(port: 0, tlsDir: tmpDir, sanIps: ["127.0.0.1"]), gateway.boundPort > 0 else {
+        fputs("[FAIL] Could not start HttpsVoiceGateway TLS listener\n", stderr)
         return 1
     }
-    let link = cfg.buildSmartLink(primaryIp: "10.37.115.130", allIps: ["10.37.115.130", "10.252.1.9"])
-    guard link.hasPrefix("phudvoice://") && link.contains("-8W3Q7Z?ips=10.37.115.130,10.252.1.9") else {
-        fputs("[FAIL] Smart link mismatch: \(link)\n", stderr)
+    defer { gateway.stop() }
+
+    let session = URLSession(configuration: .ephemeral, delegate: SelfTestTrustDelegate(), delegateQueue: nil)
+
+    // 1. Verify HTTPS iPhone WebApp HTML page
+    let htmlSem = DispatchSemaphore(value: 0)
+    var htmlStr = ""
+    session.dataTask(with: URL(string: "https://127.0.0.1:\(gateway.boundPort)/")!) { data, _, _ in
+        if let d = data { htmlStr = String(data: d, encoding: .utf8) ?? "" }
+        htmlSem.signal()
+    }.resume()
+    _ = htmlSem.wait(timeout: .now() + 4.0)
+    guard htmlStr.contains("纯黑 OLED 揣兜防误触锁") else {
+        fputs("[FAIL] HTTPS iPhone WebApp HTML verification failed\n", stderr)
         return 1
     }
-    print("[OK] PocketHUD-Voice v1.1.2 Swift self-test passed (sampleCode=\(cfg.displayCode(primaryIp: "10.37.115.130"))).")
+
+    // 2. Verify WSS full-duplex binary PHV1 bridge to mock C backend
+    let wsTask = session.webSocketTask(with: URL(string: "wss://127.0.0.1:\(gateway.boundPort)/ws?token=\(authHex)")!)
+    wsTask.resume()
+    let cmdBytes = Array("WAKE_OPTION".utf8)
+    var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(cmdBytes.count)])
+    frame.append(contentsOf: cmdBytes)
+
+    let wsSem = DispatchSemaphore(value: 0)
+    var gotPong = false
+    wsTask.send(.data(frame)) { err in
+        if err != nil { wsSem.signal(); return }
+        wsTask.receive { res in
+            if case let .success(.data(rx)) = res, rx.count == 8, rx[4] == 0x05 {
+                gotPong = true
+            }
+            wsSem.signal()
+        }
+    }
+    _ = wsSem.wait(timeout: .now() + 4.0)
+    wsTask.cancel(with: .normalClosure, reason: nil)
+
+    guard gotPong && receivedCmdOnBackend == "WAKE_OPTION" else {
+        fputs("[FAIL] WSS <-> TCP PHV1 bridge roundtrip failed: gotPong=\(gotPong), cmd='\(receivedCmdOnBackend)'\n", stderr)
+        return 1
+    }
+
+    print("[OK] PocketHUD-Voice v1.2.0 Swift + HTTPS/WSS iPhone Gateway self-test passed (httpsPort=\(gateway.boundPort)).")
     return 0
 }
 

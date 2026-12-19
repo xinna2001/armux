@@ -1,0 +1,562 @@
+import AVFoundation
+import CryptoKit
+import Darwin
+import Foundation
+import SwiftUI
+import UIKit
+
+// MARK: - Personal Edition iOS Companion (Works Alongside App Store Moonlight + EasyTier)
+
+enum PersonalRoomParser {
+    static let defaultPeers: [String] = [
+        "tcp://183.230.36.171:11010",
+        "tcp://easytier.weiai.org.cn:11010",
+        "wss://eo.w0m.top",
+        "https://et.chinokou.cn",
+        "tcp://225284.xyz:11010",
+        "https://etnode.zkitefly.eu.org/node1",
+        "wss://easytier-web-example.zkf.workers.dev"
+    ]
+
+    struct ParsedRoom {
+        var roomId: String
+        var secret: String
+        var candidateHosts: [String]
+    }
+
+    static func parse(_ raw: String) -> ParsedRoom? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        var codePart = trimmed
+        var extraHosts: [String] = []
+
+        if trimmed.lowercased().hasPrefix("pockethud://"), let comps = URLComponents(string: trimmed) {
+            codePart = (comps.host ?? "").uppercased()
+            if let lan = comps.queryItems?.first(where: { $0.name == "lan" })?.value {
+                for ip in lan.split(separator: ",").map({ String($0).trimmingCharacters(in: .whitespaces) }) where !ip.isEmpty {
+                    extraHosts.append(ip)
+                }
+            }
+        }
+
+        var clean = codePart.uppercased().replacingOccurrences(of: " ", with: "")
+        if clean.hasPrefix("PHUD-") {
+            clean = String(clean.dropFirst(5))
+        }
+        let parts = clean.split(separator: "-")
+        guard parts.count == 2, parts[0].count >= 4, parts[1].count >= 4 else { return nil }
+
+        var hosts = extraHosts
+        if !hosts.contains("10.144.144.1") {
+            hosts.append("10.144.144.1")
+        }
+        return ParsedRoom(roomId: String(parts[0]), secret: String(parts[1]), candidateHosts: hosts)
+    }
+
+    static func authHex(secret: String) -> String {
+        let digest = SHA256.hash(data: Data(("PHUD-V1:" + secret.uppercased()).utf8))
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func buildIosEasyTierToml(roomId: String, secret: String) -> String {
+        let netName = "pockethud_\(roomId.lowercased())"
+        let peers = defaultPeers.map { "\n[[peer]]\nuri = \"\($0)\"\n" }.joined()
+        return """
+        instance_name = "pockethud_iphone"
+        hostname = "pockethud-iphone"
+        ipv4 = "10.144.144.3/24"
+        dhcp = false
+        listeners = ["tcp://0.0.0.0:0", "udp://0.0.0.0:0"]
+
+        [network_identity]
+        network_name = "\(netName)"
+        network_secret = "\(secret.uppercased())"
+        \(peers)
+        [flags]
+        mtu = 1200
+        enable_encryption = true
+        enable_ipv6 = true
+        latency_first = false
+        enable_kcp_proxy = true
+        enable_quic_proxy = true
+        multi_thread = true
+        """ + "\n"
+    }
+}
+
+final class IOSPersonalCompanionEngine: ObservableObject {
+    @Published var connected = false
+    @Published var connecting = false
+    @Published var muted = false
+    @Published var activeHost = ""
+    @Published var statusText = ""
+    @Published var currentRoom: PersonalRoomParser.ParsedRoom?
+
+    private let audioEngine = AVAudioEngine()
+    private var udpFd: Int32 = -1
+    private var upSeq: UInt32 = 0
+    private var targetIp: String = ""
+    private var authToken: String = ""
+
+    func connect(rawCode: String) {
+        guard let room = PersonalRoomParser.parse(rawCode) else {
+            statusText = "请输入电脑端 PocketHUD 显示的连接码（如 U62LQ9-2GZ9Q4U7）"
+            return
+        }
+        UserDefaults.standard.set(rawCode, forKey: "saved_personal_code")
+        self.currentRoom = room
+        self.authToken = PersonalRoomParser.authHex(secret: room.secret)
+        self.connecting = true
+        self.statusText = "正在探测同局域网与 EasyTier 跨网通道..."
+
+        AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
+            guard let self = self else { return }
+            if !granted {
+                DispatchQueue.main.async {
+                    self.connecting = false
+                    self.statusText = "请开启麦克风权限，以便后台回传 AirPods 语音至电脑"
+                }
+                return
+            }
+            DispatchQueue.global(qos: .userInitiated).async {
+                let discoveredLan = Self.discoverSameLanHost(roomId: room.roomId)
+                var candidates: [String] = []
+                if let d = discoveredLan { candidates.append(d) }
+                for h in room.candidateHosts where !candidates.contains(h) {
+                    candidates.append(h)
+                }
+
+                var matchedHost: String?
+                for h in candidates {
+                    if Self.probeBrokerPing(host: h, authToken: self.authToken) {
+                        matchedHost = h
+                        break
+                    }
+                }
+
+                DispatchQueue.main.async {
+                    guard let host = matchedHost else {
+                        self.connecting = false
+                        self.statusText = "未连上电脑：异地请先复制下方 EasyTier 配置到 EasyTier App 启动，再点连接"
+                        return
+                    }
+                    self.startBackgroundMicStreamer(host: host)
+                }
+            }
+        }
+    }
+
+    private static func discoverSameLanHost(roomId: String) -> String? {
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &yes, socklen_t(MemoryLayout<Int32>.size))
+        var tv = timeval(tv_sec: 0, tv_usec: 650_000)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+        var bcast = sockaddr_in()
+        bcast.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        bcast.sin_family = sa_family_t(AF_INET)
+        bcast.sin_port = UInt16(48011).bigEndian
+        bcast.sin_addr = in_addr(s_addr: INADDR_BROADCAST)
+
+        let msg = Array("PHUD_DISCOVER:\(roomId.uppercased())".utf8)
+        _ = msg.withUnsafeBytes { ptr in
+            withUnsafePointer(to: &bcast) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(fd, ptr.baseAddress, msg.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+
+        var rbuf = [UInt8](repeating: 0, count: 128)
+        var peer = sockaddr_in()
+        var plen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let n = withUnsafeMutablePointer(to: &peer) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                recvfrom(fd, &rbuf, rbuf.count, 0, sa, &plen)
+            }
+        }
+        guard n > 0,
+              let reply = String(bytes: rbuf[0..<n], encoding: .utf8),
+              reply.hasPrefix("PHUD_HERE:\(roomId.uppercased()):") else {
+            return nil
+        }
+        var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        var addrCopy = peer.sin_addr
+        guard inet_ntop(AF_INET, &addrCopy, &ipBuf, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
+        return String(cString: ipBuf)
+    }
+
+    private static func probeBrokerPing(host: String, authToken: String) -> Bool {
+        guard let url = URL(string: "http://\(host):48011/phud/ping") else { return false }
+        var req = URLRequest(url: url, timeoutInterval: 1.8)
+        req.setValue(authToken, forHTTPHeaderField: "X-PocketHUD-Auth")
+        let sem = DispatchSemaphore(value: 0)
+        var ok = false
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            if (resp as? HTTPURLResponse)?.statusCode == 200,
+               let d = data,
+               let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+               (obj["authenticated"] as? Bool) == true {
+                ok = true
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.0)
+        return ok
+    }
+
+    private func startBackgroundMicStreamer(host: String) {
+        disconnect()
+        let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard fd >= 0 else {
+            connecting = false
+            statusText = "无法创建 UDP 语音通道"
+            return
+        }
+        self.udpFd = fd
+        self.targetIp = host
+
+        do {
+            let session = AVAudioSession.sharedInstance()
+            // .mixWithOthers allows Moonlight iOS to play Mac BlackHole 16ch desktop audio simultaneously!
+            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers])
+            try session.setActive(true)
+
+            let input = audioEngine.inputNode
+            let fmt = input.inputFormat(forBus: 0)
+            let inSr = fmt.sampleRate > 0 ? fmt.sampleRate : 48000.0
+            let ratio = inSr / 16000.0
+            var carry: [Int16] = []
+            carry.reserveCapacity(640)
+            var pos = 0.0
+
+            input.removeTap(onBus: 0)
+            input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buffer, _ in
+                guard let self = self, self.connected, !self.muted,
+                      let ch0 = buffer.floatChannelData?[0] else { return }
+                let n = Int(buffer.frameLength)
+                while Int(pos) < n {
+                    let s = max(-1.0, min(1.0, Double(ch0[Int(pos)])))
+                    carry.append(Int16(s * 32767.0))
+                    pos += ratio
+                    if carry.count == 320 {
+                        self.sendUdpMicFrame(samples: carry)
+                        carry.removeAll(keepingCapacity: true)
+                    }
+                }
+                pos -= Double(n)
+            }
+
+            audioEngine.prepare()
+            try audioEngine.start()
+            connecting = false
+            connected = true
+            activeHost = host
+            statusText = "🟢 已连通 \(host) · 现在可切去 Moonlight 全屏看头显，AirPods 麦在后台持续工作"
+        } catch {
+            disconnect(msg: "音频引擎启动失败: \(error.localizedDescription)")
+        }
+    }
+
+    private func sendUdpMicFrame(samples: [Int16]) {
+        guard udpFd >= 0 else { return }
+        var pkt = Data(capacity: 652)
+        pkt.append(contentsOf: [0x50, 0x48, 0x55, 0x44])
+        let seq = upSeq
+        upSeq &+= 1
+        pkt.append(contentsOf: [UInt8((seq >> 24) & 0xFF), UInt8((seq >> 16) & 0xFF), UInt8((seq >> 8) & 0xFF), UInt8(seq & 0xFF)])
+        pkt.append(contentsOf: [0x3E, 0x80, 0x00, 0x01])
+        for s in samples {
+            let u = UInt16(bitPattern: s)
+            pkt.append(UInt8(u & 0xFF))
+            pkt.append(UInt8((u >> 8) & 0xFF))
+        }
+
+        var dst = sockaddr_in()
+        dst.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        dst.sin_family = sa_family_t(AF_INET)
+        dst.sin_port = UInt16(48010).bigEndian
+        _ = targetIp.withCString { inet_pton(AF_INET, $0, &dst.sin_addr) }
+
+        pkt.withUnsafeBytes { ptr in
+            guard let base = ptr.baseAddress else { return }
+            _ = withUnsafePointer(to: &dst) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    sendto(udpFd, base, pkt.count, 0, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+        }
+    }
+
+    func approveMoonlightPin(_ pin: String) {
+        let clean = pin.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard clean.range(of: #"^\d{4}$"#, options: .regularExpression) != nil,
+              !activeHost.isEmpty,
+              let url = URL(string: "http://\(activeHost):48011/phud/autopair") else {
+            statusText = "请输入 Moonlight 弹出的 4 位数字 PIN 码"
+            return
+        }
+        var req = URLRequest(url: url, timeoutInterval: 4.0)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(authToken, forHTTPHeaderField: "X-PocketHUD-Auth")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["pin": clean, "name": "iPhone17-PocketHUD"])
+        statusText = "正在为 Moonlight 自动批准 PIN \(clean)..."
+        URLSession.shared.dataTask(with: req) { [weak self] _, resp, _ in
+            DispatchQueue.main.async {
+                if (resp as? HTTPURLResponse)?.statusCode == 200 {
+                    self?.statusText = "✅ PIN \(clean) 已自动通过！切回 Moonlight 即可直达高刷桌面"
+                } else {
+                    self?.statusText = "⚠️ 提交失败，请检查网络连接"
+                }
+            }
+        }.resume()
+    }
+
+    func sendShortcut(_ cmd: String) {
+        guard !activeHost.isEmpty, let url = URL(string: "http://\(activeHost):48011/phud/key") else { return }
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        var req = URLRequest(url: url, timeoutInterval: 2.5)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(authToken, forHTTPHeaderField: "X-PocketHUD-Auth")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["cmd": cmd])
+        URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
+    }
+
+    func disconnect(msg: String = "") {
+        audioEngine.inputNode.removeTap(onBus: 0)
+        if audioEngine.isRunning { audioEngine.stop() }
+        if udpFd >= 0 {
+            close(udpFd)
+            udpFd = -1
+        }
+        connecting = false
+        connected = false
+        if !msg.isEmpty { statusText = msg }
+    }
+}
+
+struct PocketHUDPersonalRootView: View {
+    @StateObject private var engine = IOSPersonalCompanionEngine()
+    @State private var codeInput: String = UserDefaults.standard.string(forKey: "saved_personal_code") ?? ""
+    @State private var pinInput: String = ""
+    @State private var blackout = false
+
+    var body: some View {
+        ZStack {
+            Color(red: 0.03, green: 0.06, blue: 0.12).ignoresSafeArea()
+
+            if !engine.connected {
+                VStack(spacing: 14) {
+                    Text("🕶️ PocketHUD 个人版")
+                        .font(.system(size: 23, weight: .bold))
+                        .foregroundColor(.white)
+                    Text("iPhone 17 原生伴侣 · 配合 Moonlight 高刷投头显 + 后台双工麦")
+                        .font(.system(size: 12.5))
+                        .foregroundColor(.gray)
+                        .multilineTextAlignment(.center)
+
+                    TextField("粘贴连接链接或输入 14 位连接码", text: $codeInput)
+                        .font(.system(size: 16, weight: .medium, design: .monospaced))
+                        .multilineTextAlignment(.center)
+                        .textInputAutocapitalization(.characters)
+                        .disableAutocorrection(true)
+                        .padding(13)
+                        .background(Color.black.opacity(0.45))
+                        .cornerRadius(12)
+                        .foregroundColor(.white)
+
+                    Button(action: { engine.connect(rawCode: codeInput) }) {
+                        Text(engine.connecting ? "正在连接电脑..." : "🔗 一键连接 Mac 并开启后台 AirPods 麦")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 14)
+                            .background(Color.cyan.opacity(0.85))
+                            .cornerRadius(14)
+                    }
+
+                    Button(action: {
+                        if let r = PersonalRoomParser.parse(codeInput) {
+                            UIPasteboard.general.string = PersonalRoomParser.buildIosEasyTierToml(roomId: r.roomId, secret: r.secret)
+                            engine.statusText = "✅ 已复制 EasyTier 配置 TOML！打开 iOS EasyTier 导入启动即可异地直连 10.144.144.1"
+                        } else {
+                            engine.statusText = "请先在上方填入连接码，再复制 EasyTier 跨网配置"
+                        }
+                    }) {
+                        Text("📋 复制异地跨网配置（供 App Store EasyTier 导入）")
+                            .font(.system(size: 13, weight: .semibold))
+                            .foregroundColor(.cyan)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 11)
+                            .background(Color.white.opacity(0.07))
+                            .cornerRadius(12)
+                    }
+
+                    if !engine.statusText.isEmpty {
+                        Text(engine.statusText)
+                            .font(.system(size: 12.5))
+                            .foregroundColor(.orange)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding(22)
+                .background(Color(red: 0.06, green: 0.11, blue: 0.21))
+                .cornerRadius(22)
+                .padding(.horizontal, 18)
+            } else {
+                VStack(spacing: 12) {
+                    Text("🟢 已连 \(engine.activeHost) · 后台 AirPods 麦保活中")
+                        .font(.system(size: 14.5, weight: .bold))
+                        .foregroundColor(.green)
+
+                    HStack(spacing: 8) {
+                        TextField("Moonlight 4位PIN", text: $pinInput)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.center)
+                            .padding(11)
+                            .background(Color.black.opacity(0.45))
+                            .cornerRadius(11)
+                            .foregroundColor(.white)
+                        Button(action: { engine.approveMoonlightPin(pinInput) }) {
+                            Text("秒过 PIN")
+                                .font(.system(size: 14, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 12)
+                                .background(Color.green.opacity(0.85))
+                                .cornerRadius(11)
+                        }
+                    }
+
+                    Button(action: {
+                        if let u = URL(string: "moonlight://") { UIApplication.shared.open(u) }
+                    }) {
+                        Text("🚀 切到 Moonlight 看高刷桌面（电脑地址 \(engine.activeHost)）")
+                            .font(.system(size: 13.5, weight: .bold))
+                            .foregroundColor(.cyan)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(Color.white.opacity(0.08))
+                            .cornerRadius(13)
+                    }
+
+                    Button(action: { engine.sendShortcut("WAKE_OPTION") }) {
+                        Text("⌥ 唤醒语音助手 (Right Option)")
+                            .font(.system(size: 17.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 24)
+                            .background(Color.blue)
+                            .cornerRadius(15)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button(action: { engine.sendShortcut("OPT_SPACE") }) {
+                            Text("⌥+Space 对话")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(Color.gray.opacity(0.35))
+                                .cornerRadius(13)
+                        }
+                        Button(action: { engine.sendShortcut("DOUBLE_ESC") }) {
+                            Text("⏹ 双击 Esc 打断")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 14)
+                                .background(Color.red.opacity(0.75))
+                                .cornerRadius(13)
+                        }
+                    }
+
+                    Button(action: { blackout = true }) {
+                        Text("🌑 纯黑 OLED 揣兜防误触锁")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.85))
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 13)
+                            .background(Color.black)
+                            .cornerRadius(13)
+                    }
+
+                    HStack(spacing: 10) {
+                        Button(action: { engine.muted.toggle() }) {
+                            Text(engine.muted ? "🔇 麦已静音" : "🎙️ 后台麦开启中")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(engine.muted ? Color.gray : Color.green.opacity(0.8))
+                                .cornerRadius(13)
+                        }
+                        Button(action: { engine.disconnect(msg: "已断开连接") }) {
+                            Text("断开")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 13)
+                                .background(Color.gray.opacity(0.4))
+                                .cornerRadius(13)
+                        }
+                    }
+
+                    if !engine.statusText.isEmpty {
+                        Text(engine.statusText)
+                            .font(.system(size: 12))
+                            .foregroundColor(.cyan)
+                            .multilineTextAlignment(.center)
+                    }
+                }
+                .padding(20)
+                .background(Color(red: 0.06, green: 0.11, blue: 0.21))
+                .cornerRadius(22)
+                .padding(.horizontal, 18)
+            }
+
+            if blackout {
+                Color.black.ignoresSafeArea()
+                    .overlay(
+                        Circle()
+                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [6]))
+                            .foregroundColor(Color.white.opacity(0.18))
+                            .frame(width: 200, height: 200)
+                            .overlay(
+                                Text("纯黑省电揣兜中\n双击 = ⌥ 唤醒 AI\n长按 1.5 秒 = 解锁")
+                                    .font(.system(size: 12))
+                                    .foregroundColor(Color.white.opacity(0.28))
+                                    .multilineTextAlignment(.center)
+                            )
+                    )
+                    .onTapGesture(count: 2) {
+                        engine.sendShortcut("WAKE_OPTION")
+                    }
+                    .onLongPressGesture(minimumDuration: 1.4) {
+                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        blackout = false
+                    }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onOpenURL { url in
+            codeInput = url.absoluteString
+            engine.connect(rawCode: codeInput)
+        }
+    }
+}
+
+@main
+struct PocketHUDPersonalIOSApp: App {
+    var body: some Scene {
+        WindowGroup {
+            PocketHUDPersonalRootView()
+        }
+    }
+}
