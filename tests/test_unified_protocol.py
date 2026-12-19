@@ -73,6 +73,17 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         self.assertIn("纯黑 OLED 揣兜防误触锁", swift_src)
         self.assertTrue((REPO_ROOT / "unified/ios/PocketHUDiOS/AppMain.swift").exists())
 
+        import plistlib
+        for plist_rel in (
+            "unified/macos/PocketHUDApp/Info.plist",
+            "unified/ios/PocketHUDiOS/Info.plist",
+            "corp-voice/macos/PocketHUDVoiceApp/Info.plist",
+            "corp-voice/ios/PocketHUDVoiceiOS/Info.plist",
+        ):
+            with (REPO_ROOT / plist_rel).open("rb") as pf:
+                pdata = plistlib.load(pf)
+                self.assertEqual(pdata["CFBundleShortVersionString"], "1.2.0", plist_rel)
+
     def test_native_c_mic_bridge_self_test_and_ring_buffer_ffi(self) -> None:
         cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
         self.assertIsNotNone(cc, "C compiler required for protocol test")

@@ -15,7 +15,7 @@
     <key>CFBundleName</key>
     <string>PocketHUDiOS</string>
     <key>CFBundlePackageType</key>
-    <key>APPL</string>
+    <string>APPL</string>
     <key>CFBundleShortVersionString</key>
     <string>1.2.0</string>
     <key>CFBundleVersion</key>
