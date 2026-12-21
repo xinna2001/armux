@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>PocketHUD</string>
+    <string>ARMux</string>
     <key>CFBundleExecutable</key>
     <string>PocketHUD</string>
     <key>CFBundleIconFile</key>
@@ -15,13 +15,13 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>PocketHUD</string>
+    <string>ARMux</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4.0</string>
+    <string>1.5.0</string>
     <key>CFBundleVersion</key>
-    <string>140</string>
+    <string>150</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -29,8 +29,8 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>PocketHUD 将您手机蓝牙耳机的实时语音桥接至 BlackHole 2ch 供桌面语音助手使用。</string>
+    <string>ARMux 将您手机蓝牙耳机的实时语音桥接至 BlackHole 2ch 供桌面 AI 语音助手使用。</string>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>PocketHUD 用于接收手机实时语音流并完成免 PIN 码一键桌面配对。</string>
+    <string>ARMux 用于接收手机实时语音流并完成免 PIN 码一键桌面配对。</string>
 </dict>
 </plist>

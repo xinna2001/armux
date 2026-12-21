@@ -18,16 +18,8 @@
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.WRITE_SETTINGS" />
 
-    <queries>
-        <package android:name="com.realvnc.viewer.android" />
-        <intent>
-            <action android:name="android.intent.action.VIEW" />
-            <data android:scheme="vnc" />
-        </intent>
-    </queries>
-
     <application
-        android:label="PocketHUD 语音"
+        android:label="ARMux 安全版"
         android:icon="@drawable/ic_launcher"
         android:allowBackup="false"
         android:supportsRtl="true">
@@ -37,7 +29,7 @@
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize|stateHidden"
-            android:configChanges="orientation|screenSize|keyboardHidden|uiMode">
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|uiMode">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />

@@ -877,7 +877,7 @@ final class HttpsVoiceGateway {
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="theme-color" content="#000000">
-    <title>PocketHUD 语音 v1.4.0</title>
+    <title>ARMux 安全版 v1.5.0</title>
     <style>
       * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
       html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #061217; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; overflow: hidden; }
@@ -904,7 +904,7 @@ final class HttpsVoiceGateway {
     <body>
     <div class="wrap">
       <div class="card" id="setup">
-        <h1>🕶️ PocketHUD 语音 v1.4.0</h1>
+        <h1>🕶️ ARMux 安全版 v1.5.0</h1>
         <div class="sub">极简一步直连：接通耳机全双工语音 + 自动拉起 VNC 桌面<br>解锁瞬间自动压黑电脑屏幕 · 断开自动重新锁屏</div>
         <input id="secInput" placeholder="输入 6 位密钥或完整连接码" autocomplete="off" />
         <button class="btn btn-green" id="connectBtn">🚀 一键连接并打开 Mac 桌面</button>
@@ -1452,7 +1452,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         settingsMenu.addItem(quitItem)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "🎙️ HUD语音"
+        statusItem.button?.title = "🕶️ ARMux"
         statusItem.menu = settingsMenu
     }
 
@@ -1476,7 +1476,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "PocketHUD 语音 v1.4.0（极简 VNC 桌面 + 双工语音）"
+        window.title = "ARMux 安全版 v1.5.0（AR 头显桌面 + AI 全双工语音）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.09, blue: 0.11, alpha: 1.0)
@@ -1485,7 +1485,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("PocketHUD 语音 · 极简安全版", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("🕶️ ARMux 安全版 v1.5.0", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 
@@ -1503,7 +1503,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         card.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(card)
 
-        hintLabel = makeLabel("手机一点连接即通语音并跳 VNC 桌面 · VNC 用户名: \(NSUserName())", size: 11.5, color: NSColor(calibratedWhite: 0.78, alpha: 1.0))
+        hintLabel = makeLabel("手机只装 ARMux 一个软件即可 · 电脑账号: \(NSUserName())", size: 11.5, color: NSColor(calibratedWhite: 0.78, alpha: 1.0))
         hintLabel.alignment = .center
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1581,7 +1581,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
 
             DispatchQueue.main.async {
                 self.codeLabel.stringValue = cfgSnap.displayCode(primaryIp: ips.primary)
-                self.hintLabel.stringValue = "VNC 地址: \(ips.primary) · 用户名: \(localUser)（手机点连接自动跳转）"
+                self.hintLabel.stringValue = "手机装 ARMux 一个软件即可 · 电脑账号: \(localUser) (\(ips.primary))"
                 self.autoBlackoutItem.state = cfgSnap.isAutoMacBlackoutEnabled ? .on : .off
                 self.autoRelockItem.state = cfgSnap.isAutoLockOnDisconnectEnabled ? .on : .off
                 self.keepAwakeItem.state = keepAwakeOn ? .on : .off
@@ -1592,7 +1592,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
                     let lockTag = cfgSnap.isAutoLockOnDisconnectEnabled ? "断开自动回锁" : "断开自动恢复亮度"
                     self.statusLabel.stringValue = "🟢 全双工在线 · \(dimTag)（\(lockTag)）"
                     self.statusLabel.textColor = .systemGreen
-                    self.statusItem.button?.title = "🎙️🟢 HUD语音"
+                    self.statusItem.button?.title = "🕶️🟢 ARMux"
                 } else if running && ips.primary != "127.0.0.1" {
                     if vnc.listening {
                         self.statusLabel.stringValue = "🔵 飞连与屏幕共享已就绪 (\(ips.primary)) · 下班可直接锁屏待命"
@@ -1601,15 +1601,15 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
                         self.statusLabel.stringValue = "🟡 语音已就绪 (\(ips.primary)) · 请点 ⚙️ 开启系统「屏幕共享」"
                         self.statusLabel.textColor = .systemYellow
                     }
-                    self.statusItem.button?.title = "🎙️ HUD语音"
+                    self.statusItem.button?.title = "🕶️ ARMux"
                 } else if running {
                     self.statusLabel.stringValue = "🟡 语音服务已启动 · 请连接公司 Wi-Fi 或打开飞连 (Seal)"
                     self.statusLabel.textColor = .systemYellow
-                    self.statusItem.button?.title = "🎙️ HUD语音"
+                    self.statusItem.button?.title = "🕶️ ARMux"
                 } else {
                     self.statusLabel.stringValue = "🟠 语音桥未运行 · 请点右上角 ⚙️ 选择「重启本地语音服务」"
                     self.statusLabel.textColor = .systemOrange
-                    self.statusItem.button?.title = "🎙️ HUD语音"
+                    self.statusItem.button?.title = "🕶️ ARMux"
                 }
             }
         }

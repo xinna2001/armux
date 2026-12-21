@@ -1,33 +1,10 @@
-# PocketHUD v1.4.0 🕶️🍎💻
+# 🕶️ ARMux (English Overview)
 
-**English** | [简体中文](./README.md)
+**Phone + AR Glasses + Mac = Always-On Voice-Controlled Spatial Workstation**
 
-Ultra-minimalist pocket Mac HUD & zero-echo full-duplex voice suite for **Apple Silicon Mac + iPhone / Android + AR Glasses (XREAL, etc.)**, shipped in two synchronized editions:
+**[中文主页 (Chinese README)](./README.md)** · **[📦 Releases & Installers](https://github.com/xinna2001/armux/releases)**
 
-1. **Corporate Intranet Safe Edition (`PocketHUD-Voice v1.4.0`, `corp-voice/`)**: One-tap intranet full-duplex voice over **Seal VPN** paired with **macOS Built-in Screen Sharing (`vnc://:5900`)**, automatic Mac `0`-brightness re-clamp upon VNC lock-screen unlock, automatic Mac screen re-lock (`SACLockScreenImmediate`) on disconnect / HMD unplug / network loss, and dual-phone seamless preemption.
-2. **Personal Cross-Network Edition (`PocketHUD v1.4.0`, `unified/`)**: 1080p/120fps **Sunshine** desktop streaming + **EasyTier** encrypted mesh (`MTU 1200`) + **BlackHole 2ch/16ch** isolated audio + automatic Mac/phone brightness dim & restore + iPhone/Android native clients.
+**ARMux** (`AR` + `Multiplexer`) multiplexes your **Mac desktop video**, **OpenAI / AI full-duplex voice**, and **pure-black OLED pocket trackpad** into lightweight 80g USB-C AR glasses:
 
----
-
-## Downloads (`v1.4.0`)
-
-- **Corporate Safe Edition ([voice-v1.4.0](https://github.com/xinna2001/pocket-mac-hud/releases/tag/voice-v1.4.0))**:
-  - `PocketHUD-Voice-1.4.0-macos-arm64.pkg`
-  - `PocketHUD-Voice-1.4.0-android-arm64.apk`
-  - `PocketHUD-Voice-1.4.0-ios-arm64.ipa`
-- **Personal Cross-Network Edition ([v1.4.0](https://github.com/xinna2001/pocket-mac-hud/releases/tag/v1.4.0))**:
-  - `PocketHUD-1.4.0-macos-arm64.pkg`
-  - `PocketHUD-1.4.0-android-arm64.apk`
-  - `PocketHUD-1.4.0-ios-arm64.ipa`
-
----
-
-## Automated Verification
-
-```bash
-python3 -m unittest discover -s tests -v
-```
-
-## License
-
-[MIT](./LICENSE)
+1. **🏢 ARMux Safe Edition (`voice-v1.5.0`)**: Zero P2P tunneling binaries for strict corporate compliance (works over office Wi-Fi or corporate VPN). All-in-one single mobile app with built-in **Apple ARD Type-30 lock-screen unlock + VNC desktop**, **iOS `ExternalDisplay` & Android `Presentation` independent dual-screen blackout trackpad**, **full-duplex BlackHole voice**, **0-brightness physical Mac blackout on unlock**, and **automatic Mac re-lock on disconnect/HMD unplug**.
+2. **🚀 ARMux Personal Edition (`v1.5.0`)**: 1080p 60–120fps H.265 `Sunshine + Moonlight` streaming + built-in cross-network `EasyTier` P2P + **Apple ARD remote lock-screen unlocker** + automatic Mac 0-brightness & remote re-lock.

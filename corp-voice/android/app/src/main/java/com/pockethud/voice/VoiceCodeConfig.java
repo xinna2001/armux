@@ -17,6 +17,8 @@ import java.util.regex.Pattern;
 public final class VoiceCodeConfig {
     public static final String PREFS = "PocketHudVoicePrefs";
     public static final String KEY_RAW_INPUT = "raw_input";
+    public static final String KEY_MAC_USER = "mac_username";
+    public static final String KEY_MAC_PASS = "mac_password";
     public static final int DEFAULT_PORT = 48020;
 
     private static final String ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -32,13 +34,31 @@ public final class VoiceCodeConfig {
     public final String secret;
     public final int port;
     public final List<String> candidateHosts;
+    public final String macUsername;
+    public final String macPassword;
 
-    private VoiceCodeConfig(boolean valid, String rawInput, String secret, int port, List<String> candidateHosts) {
+    private VoiceCodeConfig(
+            boolean valid,
+            String rawInput,
+            String secret,
+            int port,
+            List<String> candidateHosts,
+            String macUsername,
+            String macPassword
+    ) {
         this.valid = valid;
         this.rawInput = rawInput;
         this.secret = secret;
         this.port = port;
         this.candidateHosts = candidateHosts;
+        this.macUsername = macUsername != null ? macUsername : "bytedance";
+        this.macPassword = macPassword != null ? macPassword : "";
+    }
+
+    public VoiceCodeConfig withMacCredentials(String user, String pass) {
+        String u = (user == null || user.trim().isEmpty()) ? "bytedance" : user.trim();
+        String p = (pass == null) ? "" : pass;
+        return new VoiceCodeConfig(valid, rawInput, secret, port, candidateHosts, u, p);
     }
 
     public static String encodeIpv4(String ip) {
@@ -98,7 +118,7 @@ public final class VoiceCodeConfig {
     public static VoiceCodeConfig parse(String raw) {
         String trimmed = raw == null ? "" : raw.trim();
         if (trimmed.isEmpty()) {
-            return new VoiceCodeConfig(false, "", "", DEFAULT_PORT, new ArrayList<String>());
+            return new VoiceCodeConfig(false, "", "", DEFAULT_PORT, new ArrayList<String>(), "bytedance", "");
         }
 
         Set<String> hosts = new LinkedHashSet<>();
@@ -134,7 +154,9 @@ public final class VoiceCodeConfig {
                             trimmed,
                             m.group(2).toUpperCase(Locale.US),
                             port,
-                            new ArrayList<>(hosts));
+                            new ArrayList<>(hosts),
+                            "bytedance",
+                            "");
                 }
             } catch (Throwable ignored) {}
         }
@@ -153,7 +175,9 @@ public final class VoiceCodeConfig {
                     ipPart + "-" + secPart,
                     secPart,
                     DEFAULT_PORT,
-                    new ArrayList<>(hosts));
+                    new ArrayList<>(hosts),
+                    "bytedance",
+                    "");
         }
 
         Matcher mIp = IP_SECRET_PATTERN.matcher(compact);
@@ -167,21 +191,36 @@ public final class VoiceCodeConfig {
                     compact,
                     mIp.group(3).toUpperCase(Locale.US),
                     port,
-                    new ArrayList<>(hosts));
+                    new ArrayList<>(hosts),
+                    "bytedance",
+                    "");
         }
 
-        return new VoiceCodeConfig(false, trimmed, "", DEFAULT_PORT, new ArrayList<String>());
+        return new VoiceCodeConfig(false, trimmed, "", DEFAULT_PORT, new ArrayList<String>(), "bytedance", "");
     }
 
     public static VoiceCodeConfig load(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
-        return parse(sp.getString(KEY_RAW_INPUT, ""));
+        VoiceCodeConfig base = parse(sp.getString(KEY_RAW_INPUT, ""));
+        String u = sp.getString(KEY_MAC_USER, "bytedance");
+        String p = sp.getString(KEY_MAC_PASS, "");
+        return base.withMacCredentials(u, p);
     }
 
     public static void save(Context ctx, String rawInput) {
         ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .edit()
                 .putString(KEY_RAW_INPUT, rawInput == null ? "" : rawInput.trim())
+                .apply();
+    }
+
+    public static void saveAll(Context ctx, String rawInput, String macUser, String macPass) {
+        String cleanUser = (macUser == null || macUser.trim().isEmpty()) ? "bytedance" : macUser.trim();
+        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_RAW_INPUT, rawInput == null ? "" : rawInput.trim())
+                .putString(KEY_MAC_USER, cleanUser)
+                .putString(KEY_MAC_PASS, macPass == null ? "" : macPass)
                 .apply();
     }
 

@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Native iOS ARM64 builder for PocketHUD-Voice-1.2.0-ios-unsigned.ipa
-# Compiles directly with Apple iPhoneOS SDK swiftc + ad-hoc codesign (zero external Pod/SPM dependencies!)
+# Native iOS ARM64 builder for PocketHUD-Voice v1.5.0 (All-in-One Built-in ARD VNC + Dual-Screen AR HUD + Full-Duplex Voice)
+# Compiles ANSI C11 Apple ARD/RFB engine + SwiftUI Dual-Screen ExternalDisplay UI directly with Apple iPhoneOS SDK!
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.4.0}"
-OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/PocketHUD-Voice-1.4.0-ios-arm64.ipa>}"
+COMMON_DIR="${SCRIPT_DIR}/../common"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.5.0}"
+OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/PocketHUD-Voice-1.5.0-ios-arm64.ipa>}"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 WORK="$(mktemp -d)"
@@ -19,19 +20,29 @@ cp "${SCRIPT_DIR}/PocketHUDVoiceiOS/Info.plist" "${APP_DIR}/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_DIR}/Info.plist" || true
 echo -n "APPL????" > "${APP_DIR}/PkgInfo"
 
-echo "[1/2] Compiling native SwiftUI + AVAudioEngine iOS arm64 binary..."
+echo "[1/3] Compiling C11 Apple ARD Type-30 + ZRLE/Zlib VNC engine (arm64-apple-ios16.0)..."
+xcrun --sdk iphoneos clang -O2 -std=c11 -Wall -Wextra \
+  -isysroot "${SDK_PATH}" \
+  -target arm64-apple-ios16.0 \
+  -c "${COMMON_DIR}/phud_rfb_ard.c" \
+  -o "${WORK}/phud_rfb_ard.o"
+
+echo "[2/3] Compiling native SwiftUI Dual-Screen ExternalDisplay + AVAudioEngine iOS arm64 binary..."
 xcrun --sdk iphoneos swiftc -O \
   -sdk "${SDK_PATH}" \
   -target arm64-apple-ios16.0 \
   -parse-as-library \
-  -framework UIKit -framework SwiftUI -framework AVFoundation -framework Network -framework CryptoKit \
+  -import-objc-header "${COMMON_DIR}/phud_rfb_ard.h" \
+  -framework UIKit -framework SwiftUI -framework AVFoundation -framework Network -framework CryptoKit -framework CoreGraphics \
   "${SCRIPT_DIR}/PocketHUDVoiceiOS/AppMain.swift" \
+  "${WORK}/phud_rfb_ard.o" \
+  -lz \
   -o "${APP_DIR}/PocketHUDVoiceiOS"
 
 chmod 755 "${APP_DIR}/PocketHUDVoiceiOS"
 codesign --force --sign - "${APP_DIR}"
 
-echo "[2/2] Packaging IPA archive (${OUT_IPA})..."
+echo "[3/3] Packaging IPA archive (${OUT_IPA})..."
 mkdir -p "$(dirname "${OUT_IPA}")"
 OUT_ABS="$(cd "$(dirname "${OUT_IPA}")" && pwd)/$(basename "${OUT_IPA}")"
 pushd "${WORK}" >/dev/null

@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>PocketHUD-Voice</string>
+    <string>ARMux 安全版</string>
     <key>CFBundleExecutable</key>
     <string>PocketHUDVoice</string>
     <key>CFBundleIconFile</key>
@@ -15,13 +15,13 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>PocketHUD-Voice</string>
+    <string>ARMux-Safe</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4.0</string>
+    <string>1.5.0</string>
     <key>CFBundleVersion</key>
-    <string>140</string>
+    <string>150</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <key>LSUIElement</key>
@@ -29,6 +29,6 @@
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSMicrophoneUsageDescription</key>
-    <string>PocketHUD-Voice 需要访问 BlackHole 虚拟声卡以在飞连内网中实现手机蓝牙耳机与电脑 AI 的零回声双向全双工语音（绝不录制屏幕、绝不连接外网）。</string>
+    <string>ARMux 安全版需要访问 BlackHole 虚拟声卡以在飞连内网中实现手机蓝牙耳机与电脑 AI 的零回声双向全双工语音（0 内网穿透、绝不连外网）。</string>
 </dict>
 </plist>
