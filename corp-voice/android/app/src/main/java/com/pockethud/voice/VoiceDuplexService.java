@@ -89,7 +89,7 @@ public class VoiceDuplexService extends Service {
     private static volatile boolean touchGuardActive = false;
     private static volatile String statusText = "未连接";
     private static volatile String activeHost = "";
-    private static volatile String activeMeetingUrl = "";
+    private static volatile String activeMacUser = "bytedance";
     private static volatile VoiceDuplexService activeInstance = null;
 
     private final AtomicBoolean workerRunning = new AtomicBoolean(false);
@@ -124,7 +124,7 @@ public class VoiceDuplexService extends Service {
         public void onDisplayRemoved(int displayId) {
             if (displayId != Display.DEFAULT_DISPLAY && hadExternalDisplay && serviceRunning) {
                 hadExternalDisplay = false;
-                statusText = "检测到头显已拔出，已自动断开并恢复双端亮度";
+                statusText = "检测到头显已拔出，已自动断开并把电脑重新锁屏";
                 gracefulUserStop();
             }
         }
@@ -139,7 +139,7 @@ public class VoiceDuplexService extends Service {
     public static boolean isTouchGuardActive() { return touchGuardActive; }
     public static String getStatusText() { return statusText; }
     public static String getActiveHost() { return activeHost; }
-    public static String getActiveMeetingUrl() { return activeMeetingUrl; }
+    public static String getActiveMacUser() { return activeMacUser; }
 
     public static void setMicMuted(boolean muted) {
         micMuted = muted;
@@ -191,7 +191,7 @@ public class VoiceDuplexService extends Service {
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_STOP.equals(action)) {
-            statusText = "已断开（电脑与手机已自动恢复原亮度）";
+            statusText = "已断开（电脑已自动重新锁屏，双端恢复原亮度）";
             gracefulUserStop();
             return START_NOT_STICKY;
         }
@@ -310,7 +310,7 @@ public class VoiceDuplexService extends Service {
             lp.gravity = Gravity.TOP | Gravity.START;
 
             FrameLayout guard = new FrameLayout(this);
-            // 100% transparent over Feishu so mirrored AR glasses stay crisp & bright; Samsung DeX independent phone display can still absorb all touches!
+            // 100% transparent over VNC so mirrored AR glasses stay crisp & bright while phone screen absorbs pocket touches!
             guard.setBackgroundColor(Color.TRANSPARENT);
 
             TextView hintPill = new TextView(this);
@@ -426,7 +426,7 @@ public class VoiceDuplexService extends Service {
         stopDuplexEngine();
         serviceRunning = true;
         micMuted = false;
-        activeMeetingUrl = "";
+        activeMacUser = "bytedance";
         supersededByPeer.set(false);
         workerRunning.set(true);
         statusText = "正在连接飞连内网语音桥...";
@@ -445,7 +445,6 @@ public class VoiceDuplexService extends Service {
         serviceRunning = false;
         sessionConnected = false;
         activeHost = "";
-        activeMeetingUrl = "";
         closeActiveSocket();
         if (sessionThread != null && sessionThread != Thread.currentThread()) {
             sessionThread.interrupt();
@@ -466,7 +465,7 @@ public class VoiceDuplexService extends Service {
 
     private void runSupervisorLoop(VoiceCodeConfig cfg) {
         int attempt = 0;
-        boolean autoLaunchedFeishuOnce = false;
+        boolean autoLaunchedVncOnce = false;
 
         while (workerRunning.get() && !supersededByPeer.get() && !Thread.currentThread().isInterrupted()) {
             attempt++;
@@ -511,20 +510,24 @@ public class VoiceDuplexService extends Service {
             statusText = "双工语音在线 (" + wonHost + ") · 双端已自动调暗";
             updateNotification("🟢 双工语音在线 · 长按 1.5s 解锁或点此断开");
 
-            final boolean shouldAutoOverlay = !autoLaunchedFeishuOnce;
+            final boolean shouldAutoLaunchVnc = !autoLaunchedVncOnce;
+            final String vncHost = wonHost;
             mainHandler.post(new Runnable() {
                 @Override
                 public void run() {
                     dimSystemBrightnessIfPermitted();
-                    if (shouldAutoOverlay && Settings.canDrawOverlays(VoiceDuplexService.this)) {
-                        showTransparentTouchGuard();
+                    if (shouldAutoLaunchVnc) {
+                        if (Settings.canDrawOverlays(VoiceDuplexService.this)) {
+                            showTransparentTouchGuard();
+                        }
+                        launchVncDesktop(VoiceDuplexService.this, vncHost, activeMacUser);
                     }
                 }
             });
 
             routeAudioToBluetoothHeadset();
-            runActiveDuplexStreaming(connectedSock, !autoLaunchedFeishuOnce);
-            autoLaunchedFeishuOnce = true;
+            runActiveDuplexStreaming(connectedSock);
+            autoLaunchedVncOnce = true;
 
             sessionConnected = false;
             closeActiveSocket();
@@ -553,30 +556,37 @@ public class VoiceDuplexService extends Service {
         }
     }
 
-    public static void launchFeishuMeetingUrl(Context ctx, String rawUrl) {
-        if (rawUrl == null || rawUrl.isEmpty()) return;
-        StringBuilder digits = new StringBuilder();
-        for (int i = 0; i < rawUrl.length(); i++) {
-            char c = rawUrl.charAt(i);
-            if (c >= '0' && c <= '9') digits.append(c);
-        }
-        if (digits.length() == 9) {
-            String[] schemes = new String[] { "lark", "feishu" };
-            for (String sc : schemes) {
-                try {
-                    Intent deep = new Intent(Intent.ACTION_VIEW,
-                            Uri.parse(sc + "://applink.feishu.cn/client/videochat/open?action=join&id=" + digits));
-                    deep.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                    ctx.startActivity(deep);
-                    return;
-                } catch (Throwable ignored) {}
-            }
-        }
+    public static void launchVncDesktop(Context ctx, String host, String macUser) {
+        if (host == null || host.isEmpty()) return;
         try {
-            Intent web = new Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl));
-            web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(web);
+            android.content.ClipboardManager cm =
+                    (android.content.ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(android.content.ClipData.newPlainText("Mac VNC IP", host));
+            }
         } catch (Throwable ignored) {}
+
+        try {
+            Intent vnc = new Intent(Intent.ACTION_VIEW, Uri.parse("vnc://" + host + ":5900"));
+            vnc.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(vnc);
+            return;
+        } catch (Throwable ignored) {}
+
+        try {
+            Intent rvnc = ctx.getPackageManager().getLaunchIntentForPackage("com.realvnc.viewer.android");
+            if (rvnc != null) {
+                rvnc.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(rvnc);
+                return;
+            }
+        } catch (Throwable ignored) {}
+
+        android.widget.Toast.makeText(
+                ctx,
+                "已复制电脑地址 " + host + "，请打开 RVNC Viewer 连接（账号 " + macUser + "）",
+                android.widget.Toast.LENGTH_LONG
+        ).show();
     }
 
     private Socket tryConnectAndAuthenticate(String host, int port, String authHex) {
@@ -611,7 +621,7 @@ public class VoiceDuplexService extends Service {
         return null;
     }
 
-    private void runActiveDuplexStreaming(final Socket sock, final boolean allowAutoJumpMeeting) {
+    private void runActiveDuplexStreaming(final Socket sock) {
         final AtomicBoolean linkAlive = new AtomicBoolean(true);
 
         Thread uplinkThread = new Thread(new Runnable() {
@@ -646,7 +656,7 @@ public class VoiceDuplexService extends Service {
         uplinkThread.start();
         keepaliveThread.start();
 
-        runSpeakerDownlinkLoop(sock, linkAlive, allowAutoJumpMeeting);
+        runSpeakerDownlinkLoop(sock, linkAlive);
 
         linkAlive.set(false);
         closeActiveSocket();
@@ -744,7 +754,7 @@ public class VoiceDuplexService extends Service {
         }
     }
 
-    private void runSpeakerDownlinkLoop(Socket sock, AtomicBoolean linkAlive, boolean allowAutoJumpMeeting) {
+    private void runSpeakerDownlinkLoop(Socket sock, AtomicBoolean linkAlive) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         int minTrackBuf = AudioTrack.getMinBufferSize(
                 DOWN_SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
@@ -752,7 +762,6 @@ public class VoiceDuplexService extends Service {
         int trackBufBytes = Math.max(minTrackBuf, (DOWN_SAMPLE_RATE * 2 * 80) / 1000);
 
         AudioTrack track = null;
-        boolean jumpedThisStream = false;
         try {
             AudioAttributes attrs = new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -804,19 +813,10 @@ public class VoiceDuplexService extends Service {
                         supersededByPeer.set(true);
                         linkAlive.set(false);
                         break;
-                    } else if (meta.startsWith("MEETING_URL:")) {
-                        final String url = meta.substring("MEETING_URL:".length()).trim();
-                        if (!url.isEmpty()) {
-                            activeMeetingUrl = url;
-                            if (allowAutoJumpMeeting && !jumpedThisStream) {
-                                jumpedThisStream = true;
-                                mainHandler.post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        launchFeishuMeetingUrl(VoiceDuplexService.this, url);
-                                    }
-                                });
-                            }
+                    } else if (meta.startsWith("VNC_USER:")) {
+                        String u = meta.substring("VNC_USER:".length()).trim();
+                        if (!u.isEmpty()) {
+                            activeMacUser = u;
                         }
                     }
                 }
@@ -1000,13 +1000,13 @@ public class VoiceDuplexService extends Service {
                 : new Notification.Builder(this);
 
         b.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("PocketHUD 飞连双工语音 v1.3.0")
+                .setContentTitle("PocketHUD 飞连双工语音 v1.4.0")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)
                 .addAction(android.R.drawable.ic_media_play, "⌥ 唤醒 AI", wakePi)
                 .addAction(android.R.drawable.ic_lock_idle_lock, touchGuardActive ? "解锁触摸" : "防误触", lockPi)
-                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "断开", stopPi);
+                .addAction(android.R.drawable.ic_menu_close_clear_cancel, "断开锁屏", stopPi);
 
         return b.build();
     }

@@ -7,7 +7,7 @@ import Foundation
 import Network
 import Security
 
-// MARK: - Configuration & Multi-Node Live Bootstrap (v1.3.0 Auto-Blackout + iPhone 17 + Android + Mac Suite)
+// MARK: - Configuration & Multi-Node Live Bootstrap (v1.4.0 Auto-Blackout + iPhone 17 + Android + Mac Suite)
 
 struct PocketHudAppConfig: Codable {
     static let defaultBootstrapPeers: [String] = [
@@ -2207,7 +2207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "PocketHUD v1.3.0（个人跨网高刷版 · 自动灭屏恢复 · iPhone & 安卓）"
+        window.title = "PocketHUD v1.4.0（个人跨网高刷版 · 自动灭屏恢复 · iPhone & 安卓）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.14, alpha: 1.0)
@@ -2417,7 +2417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         2. 免碰电脑过 PIN + AirPods 麦克风回传（二选一）：
            · 免签网页版：点主窗口「🍎 复制 iPhone 伴侣链接」在 Safari 打开（跨网把地址改成 https://10.144.144.1:48444/#\(config.shortDisplayCode)），可一键秒过 Moonlight 4 位 PIN，并把 AirPods 语音传回电脑 BlackHole 2ch。
-           · 原生 iOS 伴侣（推荐）：用 AltStore / SideStore 安装 PocketHUD-1.3.0-ios-arm64.ipa，连上即自动把电脑与手机调暗，断开或拔下头显自动恢复双端原本亮度！
+           · 原生 iOS 伴侣（推荐）：用 AltStore / SideStore 安装 PocketHUD-1.4.0-ios-arm64.ipa，连上即自动把电脑与手机调暗，断开或拔下头显自动恢复双端原本亮度！
         """
         alert.addButton(withTitle: "知道了")
         alert.runModal()
@@ -2824,7 +2824,7 @@ func runHeadlessSelfTest() -> Int32 {
     guard triggeredKeys.contains("TOGGLE_MAC_BLACKOUT"),
           triggeredKeys.contains("CLIENT_DISCONNECT"),
           broker.lastClientSeenAt == nil else {
-        fputs("[FAIL] /phud/key v1.3.0 blackout/disconnect check failed: keys=\(triggeredKeys)\n", stderr)
+        fputs("[FAIL] /phud/key v1.4.0 blackout/disconnect check failed: keys=\(triggeredKeys)\n", stderr)
         return 1
     }
 
@@ -2932,7 +2932,7 @@ func runHeadlessSelfTest() -> Int32 {
         return 1
     }
 
-    print("[OK] PocketHUD v1.3.0 headless E2E self-test passed (code=\(cfg.shortDisplayCode), autoPair=\(broker.boundPort), iosHttps=\(iosGateway.boundPort)).")
+    print("[OK] PocketHUD v1.4.0 headless E2E self-test passed (code=\(cfg.shortDisplayCode), autoPair=\(broker.boundPort), iosHttps=\(iosGateway.boundPort)).")
     return 0
 }
 

@@ -47,7 +47,7 @@ public class VoiceMainActivity extends Activity {
     private LinearLayout setupCard;
     private LinearLayout pocketDeckCard;
     private TextView liveHostLabel;
-    private Button feishuJumpBtn;
+    private Button vncJumpBtn;
     private Button touchLockBtn;
     private Button muteToggleBtn;
     private FrameLayout inAppLockOverlay;
@@ -160,7 +160,7 @@ public class VoiceMainActivity extends Activity {
 
         int maxW = Math.min(getResources().getDisplayMetrics().widthPixels - dp(40), dp(430));
 
-        // 1. Disconnected Minimalist Setup Card
+        // 1. Minimalist Disconnected Card
         setupCard = new LinearLayout(this);
         setupCard.setOrientation(LinearLayout.VERTICAL);
         setupCard.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -175,7 +175,7 @@ public class VoiceMainActivity extends Activity {
         setupCard.setLayoutParams(setupLp);
 
         TextView title = new TextView(this);
-        title.setText("PocketHUD 语音 v1.3.0");
+        title.setText("PocketHUD 语音 v1.4.0");
         title.setTextSize(22f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.WHITE);
@@ -183,7 +183,7 @@ public class VoiceMainActivity extends Activity {
         setupCard.addView(title);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("连上自动拉起电脑飞书投屏 + 双端自动降最低亮度\n断开自动挂断会议并恢复原本亮度");
+        subtitle.setText("一键接通后台双工语音并自动打开 Mac 桌面\n解锁自动压黑电脑屏幕 · 断开自动重新锁屏");
         subtitle.setTextSize(12.5f);
         subtitle.setTextColor(0xFF94A3B8);
         subtitle.setGravity(Gravity.CENTER);
@@ -195,7 +195,7 @@ public class VoiceMainActivity extends Activity {
 
         codeInput = new EditText(this);
         codeInput.setSingleLine(true);
-        codeInput.setHint("输入电脑语音连接码");
+        codeInput.setHint("输入电脑 14 位连接码");
         codeInput.setHintTextColor(0xFF475569);
         codeInput.setTextColor(Color.WHITE);
         codeInput.setTextSize(16f);
@@ -231,7 +231,7 @@ public class VoiceMainActivity extends Activity {
         codeInput.setLayoutParams(inLp);
         setupCard.addView(codeInput);
 
-        primaryConnectBtn = styledButton("🎙️ 立即连接并自动拉起投屏", 0xFF10B981, 16f, 13);
+        primaryConnectBtn = styledButton("🚀 一键连接并打开 Mac 桌面", 0xFF10B981, 16f, 14);
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         btnLp.topMargin = dp(15);
@@ -255,7 +255,7 @@ public class VoiceMainActivity extends Activity {
         statusView.setLayoutParams(stLp);
         setupCard.addView(statusView);
 
-        // 2. Connected Pocket Blind-Press Deck Card
+        // 2. Ultra-Minimalist Connected Pocket Deck
         pocketDeckCard = new LinearLayout(this);
         pocketDeckCard.setOrientation(LinearLayout.VERTICAL);
         pocketDeckCard.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -267,28 +267,30 @@ public class VoiceMainActivity extends Activity {
         pocketDeckCard.setLayoutParams(deckLp);
 
         liveHostLabel = new TextView(this);
-        liveHostLabel.setText("🟢 双工语音在线 · 双端已自动调暗");
+        liveHostLabel.setText("🟢 全双工在线");
         liveHostLabel.setTextSize(14.5f);
         liveHostLabel.setTypeface(Typeface.DEFAULT_BOLD);
         liveHostLabel.setTextColor(0xFF34D399);
         liveHostLabel.setGravity(Gravity.CENTER);
         pocketDeckCard.addView(liveHostLabel);
 
-        feishuJumpBtn = styledButton("📺 一键跳入飞书投屏会议", 0xFF2563EB, 14.5f, 12);
-        LinearLayout.LayoutParams fjLp = new LinearLayout.LayoutParams(
+        vncJumpBtn = styledButton("🖥️ 切回 Mac 桌面 (VNC)", 0xFF2563EB, 14.5f, 13);
+        LinearLayout.LayoutParams vjLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fjLp.topMargin = dp(12);
-        feishuJumpBtn.setLayoutParams(fjLp);
-        feishuJumpBtn.setVisibility(View.GONE);
-        feishuJumpBtn.setOnClickListener(new View.OnClickListener() {
+        vjLp.topMargin = dp(12);
+        vncJumpBtn.setLayoutParams(vjLp);
+        vncJumpBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                VoiceDuplexService.launchFeishuMeetingUrl(VoiceMainActivity.this, VoiceDuplexService.getActiveMeetingUrl());
+                VoiceDuplexService.launchVncDesktop(
+                        VoiceMainActivity.this,
+                        VoiceDuplexService.getActiveHost(),
+                        VoiceDuplexService.getActiveMacUser());
             }
         });
-        pocketDeckCard.addView(feishuJumpBtn);
+        pocketDeckCard.addView(vncJumpBtn);
 
-        Button wakeBtn = styledButton("⌥ 唤醒 / 切换语音 (Right Option)", 0xFF0EA5E9, 17f, 22);
+        Button wakeBtn = styledButton("⌥ 唤醒 AI 语音 (Right Option)", 0xFF0EA5E9, 17f, 22);
         LinearLayout.LayoutParams wakeLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         wakeLp.topMargin = dp(12);
@@ -309,23 +311,10 @@ public class VoiceMainActivity extends Activity {
         midLp.topMargin = dp(10);
         midRow.setLayoutParams(midLp);
 
-        Button spaceBtn = styledButton("⌥+Space 对话", 0xFF1E293B, 13.5f, 14);
+        Button escBtn = styledButton("⏹ 双击 Esc 打断", 0xFF7F1D1D, 13.5f, 13);
         LinearLayout.LayoutParams half1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         half1.rightMargin = dp(5);
-        spaceBtn.setLayoutParams(half1);
-        spaceBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                VoiceDuplexService.sendShortcutToMac("OPT_SPACE");
-            }
-        });
-        midRow.addView(spaceBtn);
-
-        Button escBtn = styledButton("⏹ 双击 Esc 打断", 0xFF7F1D1D, 13.5f, 14);
-        LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        half2.leftMargin = dp(5);
-        escBtn.setLayoutParams(half2);
+        escBtn.setLayoutParams(half1);
         escBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -334,43 +323,11 @@ public class VoiceMainActivity extends Activity {
             }
         });
         midRow.addView(escBtn);
-        pocketDeckCard.addView(midRow);
 
-        LinearLayout macCtrlRow = new LinearLayout(this);
-        macCtrlRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout.LayoutParams mcLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        mcLp.topMargin = dp(10);
-        macCtrlRow.setLayoutParams(mcLp);
-
-        Button macDimBtn = styledButton("🌑 切换电脑黑屏", 0xFF1E293B, 13f, 12);
-        macDimBtn.setLayoutParams(half1);
-        macDimBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                VoiceDuplexService.sendShortcutToMac("TOGGLE_MAC_BLACKOUT");
-            }
-        });
-        macCtrlRow.addView(macDimBtn);
-
-        Button macShareBtn = styledButton("📺 重开飞书投屏", 0xFF1E293B, 13f, 12);
-        macShareBtn.setLayoutParams(half2);
-        macShareBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                VoiceDuplexService.sendShortcutToMac("LAUNCH_FEISHU_SHARE");
-            }
-        });
-        macCtrlRow.addView(macShareBtn);
-        pocketDeckCard.addView(macCtrlRow);
-
-        touchLockBtn = styledButton("🛡️ 开启透明防误触锁（长按 1.5s 解锁）", 0xFF0F172A, 13.5f, 13);
-        LinearLayout.LayoutParams tlLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tlLp.topMargin = dp(10);
-        touchLockBtn.setLayoutParams(tlLp);
+        touchLockBtn = styledButton("🛡️ 防误触锁", 0xFF0F172A, 13.5f, 13);
+        LinearLayout.LayoutParams half2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        half2.leftMargin = dp(5);
+        touchLockBtn.setLayoutParams(half2);
         touchLockBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -382,7 +339,8 @@ public class VoiceMainActivity extends Activity {
                 }
             }
         });
-        pocketDeckCard.addView(touchLockBtn);
+        midRow.addView(touchLockBtn);
+        pocketDeckCard.addView(midRow);
 
         LinearLayout botRow = new LinearLayout(this);
         botRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -392,7 +350,7 @@ public class VoiceMainActivity extends Activity {
         botRow.setLayoutParams(botLp);
 
         muteToggleBtn = styledButton("🎙️ 麦克风开启中", 0xFF065F46, 13.5f, 13);
-        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.4f);
+        LinearLayout.LayoutParams b1 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.25f);
         b1.rightMargin = dp(6);
         muteToggleBtn.setLayoutParams(b1);
         muteToggleBtn.setOnClickListener(new View.OnClickListener() {
@@ -406,8 +364,8 @@ public class VoiceMainActivity extends Activity {
         });
         botRow.addView(muteToggleBtn);
 
-        Button stopBtn = styledButton("断开语音", 0xFF334155, 13.5f, 13);
-        LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.8f);
+        Button stopBtn = styledButton("🔒 断开并锁屏", 0xFF334155, 13.5f, 13);
+        LinearLayout.LayoutParams b2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.95f);
         b2.leftMargin = dp(6);
         stopBtn.setLayoutParams(b2);
         stopBtn.setOnClickListener(new View.OnClickListener() {
@@ -423,7 +381,6 @@ public class VoiceMainActivity extends Activity {
         botRow.addView(stopBtn);
         pocketDeckCard.addView(botRow);
 
-        // Built-in fallback touch lock (requires zero extra permissions)
         inAppLockOverlay = new FrameLayout(this);
         inAppLockOverlay.setBackgroundColor(Color.BLACK);
         inAppLockOverlay.setVisibility(View.GONE);
@@ -478,14 +435,14 @@ public class VoiceMainActivity extends Activity {
     private void showPermissionSettingsDialog() {
         boolean overlayOk = Settings.canDrawOverlays(this);
         boolean writeOk = Settings.System.canWrite(this);
-        String msg = "开启以下两项可选权限后，连上电脑切去飞书看投屏时也能自动把手机压到最低亮度并开启全透明防误触浮窗（不遮挡头显画面）：\n\n"
-                + "• 跨飞书透明防误触浮窗权限：" + (overlayOk ? "✅ 已开启" : "未开启") + "\n"
+        String msg = "开启以下两项可选权限后，切到 RVNC Viewer 看头显时可自动把手机调到最低亮度并开启透明防误触浮窗（不遮挡镜像头显）：\n\n"
+                + "• 跨应用透明防误触浮窗权限：" + (overlayOk ? "✅ 已开启" : "未开启") + "\n"
                 + "• 全局自动最低亮度恢复权限：" + (writeOk ? "✅ 已开启" : "未开启");
 
         new AlertDialog.Builder(this)
-                .setTitle("揣兜自动调暗与透明防误触设置")
+                .setTitle("揣兜自动调暗与透明防误触")
                 .setMessage(msg)
-                .setPositiveButton("开启透明防误触权限", new DialogInterface.OnClickListener() {
+                .setPositiveButton("开启防误触权限", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int w) {
                         Intent i = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
@@ -493,7 +450,7 @@ public class VoiceMainActivity extends Activity {
                         startActivity(i);
                     }
                 })
-                .setNeutralButton("开启全局调光权限", new DialogInterface.OnClickListener() {
+                .setNeutralButton("开启调光权限", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int w) {
                         Intent i = new Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS,
@@ -550,7 +507,7 @@ public class VoiceMainActivity extends Activity {
         }
         VoiceCodeConfig parsed = VoiceCodeConfig.parse(raw);
         if (!parsed.valid) {
-            Toast.makeText(this, "请输入电脑 PocketHUD-Voice 显示的连接码", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "请输入电脑显示的 14 位连接码", Toast.LENGTH_SHORT).show();
             return;
         }
         VoiceCodeConfig.save(this, raw);
@@ -608,15 +565,11 @@ public class VoiceMainActivity extends Activity {
             applyWindowBrightness(true);
             setupCard.setVisibility(View.GONE);
             pocketDeckCard.setVisibility(View.VISIBLE);
-            liveHostLabel.setText("🟢 双工在线 (" + VoiceDuplexService.getActiveHost() + ") · 双端已调暗");
-
-            String mtgUrl = VoiceDuplexService.getActiveMeetingUrl();
-            feishuJumpBtn.setVisibility((mtgUrl != null && !mtgUrl.isEmpty()) ? View.VISIBLE : View.GONE);
+            liveHostLabel.setText("🟢 全双工在线 (" + VoiceDuplexService.getActiveHost() + ")");
+            vncJumpBtn.setText("🖥️ 切回 Mac 桌面 (VNC · 账号 " + VoiceDuplexService.getActiveMacUser() + ")");
 
             boolean guardOn = VoiceDuplexService.isTouchGuardActive();
-            touchLockBtn.setText(guardOn
-                    ? "🛡️ 透明防误触已锁（点此或长按 1.5s 解锁）"
-                    : "🛡️ 开启透明防误触锁（长按 1.5s 解锁）");
+            touchLockBtn.setText(guardOn ? "🛡️ 已锁 (1.5s解锁)" : "🛡️ 防误触锁");
 
             boolean muted = VoiceDuplexService.isMicMuted();
             muteToggleBtn.setText(muted ? "🔇 已静音（点此开麦）" : "🎙️ 麦克风开启中");
@@ -630,7 +583,7 @@ public class VoiceMainActivity extends Activity {
             pocketDeckCard.setVisibility(View.GONE);
             setupCard.setVisibility(View.VISIBLE);
             codeInput.setEnabled(!running);
-            primaryConnectBtn.setText(running ? "取消连接" : "🎙️ 立即连接并自动拉起投屏");
+            primaryConnectBtn.setText(running ? "取消连接" : "🚀 一键连接并打开 Mac 桌面");
             if (running) {
                 statusView.setVisibility(View.VISIBLE);
                 statusView.setTextColor(0xFF38BDF8);

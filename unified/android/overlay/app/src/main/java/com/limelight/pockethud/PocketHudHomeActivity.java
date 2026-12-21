@@ -221,7 +221,7 @@ public class PocketHudHomeActivity extends Activity {
         card.setLayoutParams(cardLp);
 
         TextView titleView = new TextView(this);
-        titleView.setText("PocketHUD v1.3.0");
+        titleView.setText("PocketHUD v1.4.0");
         titleView.setTextSize(24f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setTextColor(Color.WHITE);

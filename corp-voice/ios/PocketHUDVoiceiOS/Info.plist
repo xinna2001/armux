@@ -17,9 +17,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.3.0</string>
+    <string>1.4.0</string>
     <key>CFBundleVersion</key>
-    <string>130</string>
+    <string>140</string>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
@@ -28,8 +28,7 @@
     <string>PocketHUD 语音需要麦克风权限，以通过飞连内网将您的蓝牙耳机语音实时传输至办公 Mac。</string>
     <key>LSApplicationQueriesSchemes</key>
     <array>
-        <string>lark</string>
-        <string>feishu</string>
+        <string>vnc</string>
     </array>
     <key>UIBackgroundModes</key>
     <array>

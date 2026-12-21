@@ -5,8 +5,8 @@ set -euo pipefail
 # Compiles directly with Apple iPhoneOS SDK swiftc + ad-hoc codesign (zero external Pod/SPM dependencies!)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.3.0}"
-OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/PocketHUD-Voice-1.3.0-ios-unsigned.ipa>}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.4.0}"
+OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/PocketHUD-Voice-1.4.0-ios-arm64.ipa>}"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 WORK="$(mktemp -d)"

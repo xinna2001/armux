@@ -7,7 +7,7 @@ import Foundation
 import Network
 import Security
 
-// MARK: - Base32 Intranet IPv4 Codec & Corporate Pure-Voice Config (v1.3.0 Auto-Blackout + Auto-Feishu + Dual-Phone Preempt)
+// MARK: - Base32 Intranet IPv4 Codec & Corporate Pure-Voice Config (v1.4.0 Minimalist VNC + Auto-Blackout + Auto-Relock)
 
 enum IntranetCodeCodec {
     static let alphabet: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -75,17 +75,13 @@ struct PocketHudVoiceConfig: Codable {
     var tcpPort: Int
     var httpsPort: Int?
     var autoMacBlackout: Bool?
-    var autoFeishuMeeting: Bool?
-    var autoEndFeishuOnDisconnect: Bool?
+    var autoLockOnDisconnect: Bool?
     var keepAwakeCaffeinate: Bool?
-    var fixedMeetingUrl: String?
 
     var effectiveHttpsPort: Int { httpsPort ?? 48443 }
     var isAutoMacBlackoutEnabled: Bool { autoMacBlackout ?? true }
-    var isAutoFeishuMeetingEnabled: Bool { autoFeishuMeeting ?? true }
-    var isAutoEndFeishuEnabled: Bool { autoEndFeishuOnDisconnect ?? true }
+    var isAutoLockOnDisconnectEnabled: Bool { autoLockOnDisconnect ?? true }
     var isKeepAwakeEnabled: Bool { keepAwakeCaffeinate ?? true }
-    var trimmedFixedMeetingUrl: String { (fixedMeetingUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
 
     static func randomSecret(length: Int = 6) -> String {
         var rng = SystemRandomNumberGenerator()
@@ -98,10 +94,8 @@ struct PocketHudVoiceConfig: Codable {
             tcpPort: 48020,
             httpsPort: 48443,
             autoMacBlackout: true,
-            autoFeishuMeeting: true,
-            autoEndFeishuOnDisconnect: true,
-            keepAwakeCaffeinate: true,
-            fixedMeetingUrl: ""
+            autoLockOnDisconnect: true,
+            keepAwakeCaffeinate: true
         )
     }
 
@@ -178,7 +172,7 @@ final class VoiceConfigStore {
     }
 }
 
-// MARK: - Apple Silicon Hardware Backlight Controller (Auto 0-Brightness on Connect & Restore on Disconnect)
+// MARK: - Apple Silicon Hardware Backlight Controller (Auto 0-Brightness on Connect/VNC-Unlock & Restore)
 
 final class MacBacklightController {
     private typealias GetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
@@ -260,23 +254,100 @@ final class MacBacklightController {
             target = prev
         }
         if target <= 0.02 { target = 0.65 }
-        if isDimmedByApp || FileManager.default.fileExists(atPath: persistenceFile.path) {
+        if isDimmedByApp || FileManager.default.fileExists(atPath: persistenceFile.path) || (readCurrentBrightness() ?? 1.0) < 0.02 {
             _ = writeHardwareBrightness(target)
         }
         isDimmedByApp = false
         try? FileManager.default.removeItem(at: persistenceFile)
     }
 
-    func toggleManual() {
+    @discardableResult
+    func toggleManual() -> Bool {
         if isDimmedByApp {
             restoreOriginal()
+            return false
         } else {
             dimToZero()
+            return true
         }
     }
 }
 
-// MARK: - Built-in Zero-Password Caffeinate Keep-Awake Supervisor (/usr/bin/caffeinate -d -i)
+// MARK: - macOS Session Lock & System VNC (:5900) Inspector
+
+final class MacSessionLockController {
+    private typealias LockScreenFn = @convention(c) () -> Void
+    private var lockFn: LockScreenFn?
+
+    init() {
+        if let h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+           let sym = dlsym(h, "SACLockScreenImmediate") {
+            self.lockFn = unsafeBitCast(sym, to: LockScreenFn.self)
+        }
+    }
+
+    static func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let b = dict["CGSSessionScreenIsLocked"] as? Bool { return b }
+        if let n = dict["CGSSessionScreenIsLocked"] as? NSNumber { return n.boolValue }
+        return false
+    }
+
+    func lockScreenAndSleepDisplay() {
+        if !Self.isScreenLocked() {
+            if let fn = lockFn {
+                fn()
+            } else {
+                // Fallback: Ctrl + Cmd + Q (virtualKey 12)
+                let flags: CGEventFlags = [.maskCommand, .maskControl]
+                let down = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: true)
+                down?.flags = flags
+                down?.post(tap: .cghidEventTap)
+                usleep(35_000)
+                let up = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: false)
+                up?.flags = []
+                up?.post(tap: .cghidEventTap)
+            }
+        }
+        let pm = Process()
+        pm.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        pm.arguments = ["displaysleepnow"]
+        pm.standardOutput = FileHandle.nullDevice
+        pm.standardError = FileHandle.nullDevice
+        try? pm.run()
+    }
+
+    static func queryVncPortState() -> (listening: Bool, remoteEstablished: Bool) {
+        let proc = Process()
+        let pipe = Pipe()
+        proc.executableURL = URL(fileURLWithPath: "/usr/sbin/netstat")
+        proc.arguments = ["-an", "-p", "tcp"]
+        proc.standardOutput = pipe
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            let out = String(data: data, encoding: .utf8) ?? ""
+            var listening = false
+            var established = false
+            for line in out.components(separatedBy: .newlines) {
+                guard line.contains(".5900 ") else { continue }
+                if line.contains("LISTEN") {
+                    listening = true
+                } else if line.contains("ESTABLISHED") && !line.contains("127.0.0.1.5900") {
+                    established = true
+                }
+            }
+            return (listening, established)
+        } catch {
+            return (false, false)
+        }
+    }
+}
+
+// MARK: - Network Keep-Awake Supervisor (/usr/bin/caffeinate -i -s)
+// Keeps Seal VPN + TCP :5900 VNC + TCP :48020 Voice online 24/7 even when Mac is securely locked via Ctrl+Cmd+Q!
 
 final class CaffeinateSupervisor {
     private var proc: Process?
@@ -298,7 +369,7 @@ final class CaffeinateSupervisor {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/caffeinate") else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        p.arguments = ["-d", "-i"]
+        p.arguments = ["-i", "-s"]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         try? p.run()
@@ -310,313 +381,6 @@ final class CaffeinateSupervisor {
             p.terminate()
         }
         proc = nil
-    }
-}
-
-// MARK: - Native AXUIElement Feishu Auto-Meeting + Desktop Share + Auto-End Controller
-
-final class FeishuMeetingAutomator {
-    private let lock = NSLock()
-    private(set) var startedByPocketHud: Bool = false
-    let metaFilePath = "/tmp/pockethud-voice-meta.txt"
-
-    private struct AxHit {
-        let el: AXUIElement
-        let role: String
-        let title: String
-        let desc: String
-        var labels: [String] { [title, desc].filter { !$0.isEmpty } }
-    }
-
-    private static func findFeishuAppUrl() -> URL? {
-        let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let candidates = [
-            "/Applications/Lark.app",
-            "/Applications/Feishu.app",
-            "\(home)/Applications/Lark.app",
-            "\(home)/Applications/Feishu.app"
-        ]
-        for p in candidates where FileManager.default.fileExists(atPath: p) {
-            return URL(fileURLWithPath: p)
-        }
-        return nil
-    }
-
-    private static func preferredAppLinkScheme(for appUrl: URL) -> String {
-        let plistUrl = appUrl.appendingPathComponent("Contents/Info.plist")
-        if let dict = NSDictionary(contentsOf: plistUrl),
-           let types = dict["CFBundleURLTypes"] as? [[String: Any]] {
-            for t in types {
-                if let schemes = t["CFBundleURLSchemes"] as? [String],
-                   schemes.contains(where: { $0.lowercased() == "feishu" }) {
-                    return "feishu"
-                }
-            }
-        }
-        return "lark"
-    }
-
-    private static func runningFeishuApps() -> [NSRunningApplication] {
-        return NSWorkspace.shared.runningApplications.filter { app in
-            let bid = (app.bundleIdentifier ?? "").lowercased()
-            let name = (app.localizedName ?? "").lowercased()
-            return bid.contains("lark") || bid.contains("feishu") ||
-                   name.contains("飞书") || name.contains("lark") || name.contains("feishu")
-        }
-    }
-
-    private static func enableElectronAX(_ apps: [NSRunningApplication]) {
-        for app in apps {
-            let axApp = AXUIElementCreateApplication(app.processIdentifier)
-            AXUIElementSetAttributeValue(axApp, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-            AXUIElementSetAttributeValue(axApp, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-        }
-    }
-
-    private static func strAttr(_ el: AXUIElement, _ attr: String) -> String {
-        var ref: CFTypeRef?
-        if AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success, let s = ref as? String {
-            return s.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-        return ""
-    }
-
-    private static func collectNodes(_ apps: [NSRunningApplication], maxNodes: Int = 3200) -> [AxHit] {
-        var hits: [AxHit] = []
-        for app in apps {
-            let axApp = AXUIElementCreateApplication(app.processIdentifier)
-            var queue: [(AXUIElement, Int)] = [(axApp, 0)]
-            var visited = Set<CFHashCode>()
-            while !queue.isEmpty && hits.count < maxNodes {
-                let (cur, depth) = queue.removeFirst()
-                let h = CFHash(cur)
-                if visited.contains(h) || depth > 16 { continue }
-                visited.insert(h)
-
-                let role = strAttr(cur, kAXRoleAttribute as String)
-                let title = strAttr(cur, kAXTitleAttribute as String)
-                let desc = strAttr(cur, kAXDescriptionAttribute as String)
-                let val = strAttr(cur, kAXValueAttribute as String)
-                let mergedTitle = !title.isEmpty ? title : val
-                if (!mergedTitle.isEmpty || !desc.isEmpty) &&
-                   ["AXButton", "AXPopUpButton", "AXMenuButton", "AXRadioButton", "AXStaticText", "AXWindow"].contains(role) {
-                    hits.append(AxHit(el: cur, role: role, title: mergedTitle, desc: desc))
-                }
-
-                for childAttr in [kAXWindowsAttribute as String, kAXChildrenAttribute as String, kAXVisibleChildrenAttribute as String, kAXContentsAttribute as String] {
-                    var cRef: CFTypeRef?
-                    if AXUIElementCopyAttributeValue(cur, childAttr as CFString, &cRef) == .success,
-                       let arr = cRef as? [AXUIElement] {
-                        for child in arr {
-                            queue.append((child, depth + 1))
-                        }
-                    }
-                }
-            }
-        }
-        return hits
-    }
-
-    @discardableResult
-    private static func pressExactButton(_ nodes: [AxHit], exactLabels: [String]) -> Bool {
-        let buttonRoles: Set<String> = ["AXButton", "AXPopUpButton", "AXMenuButton", "AXRadioButton"]
-        for target in exactLabels {
-            if let hit = nodes.first(where: { n in
-                buttonRoles.contains(n.role) && n.labels.contains(where: { $0.caseInsensitiveCompare(target) == .orderedSame })
-            }) {
-                if AXUIElementPerformAction(hit.el, kAXPressAction as CFString) == .success {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    private static func isAlreadyInMeeting(_ nodes: [AxHit]) -> Bool {
-        if nodes.contains(where: { $0.role == "AXWindow" && ($0.title.contains("飞书会议") || $0.title.localizedCaseInsensitiveContains("Meeting")) }) {
-            return true
-        }
-        let inMtgExact = ["共享屏幕", "停止共享", "离开会议", "结束会议", "Share Screen", "Stop Sharing", "Leave Meeting", "End Meeting"]
-        return nodes.contains(where: { n in
-            n.labels.contains(where: { lbl in inMtgExact.contains(where: { lbl.caseInsensitiveCompare($0) == .orderedSame }) })
-        })
-    }
-
-    private static func isAlreadySharing(_ nodes: [AxHit]) -> Bool {
-        let stopLabels = ["停止共享", "结束共享", "Stop Sharing"]
-        return nodes.contains(where: { n in
-            n.labels.contains(where: { lbl in stopLabels.contains(where: { lbl.caseInsensitiveCompare($0) == .orderedSame }) })
-        })
-    }
-
-    static func extractMeetingJoinUrl(from text: String) -> String? {
-        if let urlRange = text.range(of: #"https?://vc\.(?:feishu\.cn|larkoffice\.com)/j/\d{9}"#, options: .regularExpression) {
-            return String(text[urlRange])
-        }
-        if let idRange = text.range(of: #"(?:会议号|ID|Meeting\s*ID)[:：\s]*(\d{3}[\s-]?\d{3}[\s-]?\d{3})"#, options: [.regularExpression, .caseInsensitive]) {
-            let digits = text[idRange].filter { $0.isNumber }
-            if digits.count == 9 {
-                return "https://vc.feishu.cn/j/\(digits)"
-            }
-        }
-        if let spacedRange = text.range(of: #"\b\d{3}\s\d{3}\s\d{3}\b"#, options: .regularExpression) {
-            let digits = text[spacedRange].filter { $0.isNumber }
-            if digits.count == 9 {
-                return "https://vc.feishu.cn/j/\(digits)"
-            }
-        }
-        return nil
-    }
-
-    private func writeMetaLine(_ content: String) {
-        let tmp = metaFilePath + ".tmp"
-        try? (content + "\n").write(toFile: tmp, atomically: true, encoding: .utf8)
-        _ = rename(tmp, metaFilePath)
-    }
-
-    func clearMetaFile() {
-        try? FileManager.default.removeItem(atPath: metaFilePath)
-    }
-
-    func launchMeetingAndShare(fixedMeetingUrl: String) {
-        lock.lock()
-        defer { lock.unlock() }
-
-        let wakeProc = Process()
-        wakeProc.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        wakeProc.arguments = ["-u", "-t", "4"]
-        try? wakeProc.run()
-
-        if !fixedMeetingUrl.isEmpty {
-            if let u = URL(string: fixedMeetingUrl) {
-                NSWorkspace.shared.open(u)
-                writeMetaLine("MEETING_URL:\(fixedMeetingUrl)")
-            }
-        }
-
-        guard AXIsProcessTrusted() else {
-            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
-            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
-            return
-        }
-
-        guard let appUrl = Self.findFeishuAppUrl() else { return }
-        let scheme = Self.preferredAppLinkScheme(for: appUrl)
-
-        NSWorkspace.shared.openApplication(at: appUrl, configuration: NSWorkspace.OpenConfiguration(), completionHandler: nil)
-        Thread.sleep(forTimeInterval: 0.7)
-        if fixedMeetingUrl.isEmpty, let deepUrl = URL(string: "\(scheme)://applink.feishu.cn/client/videochat/open") {
-            NSWorkspace.shared.open(deepUrl)
-            Thread.sleep(forTimeInterval: 1.1)
-        }
-
-        var apps = Self.runningFeishuApps()
-        for a in apps where (a.bundleIdentifier ?? "") == "com.electron.lark" || (a.bundleIdentifier ?? "") == "com.bytedance.feishu" {
-            a.activate(options: [.activateIgnoringOtherApps])
-        }
-        Self.enableElectronAX(apps)
-        Thread.sleep(forTimeInterval: 0.8)
-
-        var nodes = Self.collectNodes(apps)
-        if !Self.isAlreadyInMeeting(nodes) {
-            if !Self.pressExactButton(nodes, exactLabels: ["发起会议", "新会议", "New Meeting"]) {
-                if Self.pressExactButton(nodes, exactLabels: ["视频会议", "Meetings"]) {
-                    Thread.sleep(forTimeInterval: 1.0)
-                    Self.enableElectronAX(Self.runningFeishuApps())
-                    Thread.sleep(forTimeInterval: 0.5)
-                    nodes = Self.collectNodes(Self.runningFeishuApps())
-                    _ = Self.pressExactButton(nodes, exactLabels: ["发起会议", "新会议", "New Meeting"])
-                }
-            }
-            startedByPocketHud = true
-            Thread.sleep(forTimeInterval: 2.3)
-        }
-
-        apps = Self.runningFeishuApps()
-        Self.enableElectronAX(apps)
-        Thread.sleep(forTimeInterval: 0.7)
-        nodes = Self.collectNodes(apps)
-
-        if !Self.isAlreadyInMeeting(nodes) {
-            if Self.pressExactButton(nodes, exactLabels: ["开始会议", "立即开始", "Start Meeting"]) {
-                startedByPocketHud = true
-                Thread.sleep(forTimeInterval: 2.3)
-                Self.enableElectronAX(Self.runningFeishuApps())
-                Thread.sleep(forTimeInterval: 0.6)
-                nodes = Self.collectNodes(Self.runningFeishuApps())
-            }
-        }
-
-        guard Self.isAlreadyInMeeting(nodes) else { return }
-
-        // Extract meeting join URL for automatic mobile jump
-        var detectedUrl: String? = fixedMeetingUrl.isEmpty ? nil : fixedMeetingUrl
-        if detectedUrl == nil {
-            for n in nodes {
-                for lbl in n.labels {
-                    if let found = Self.extractMeetingJoinUrl(from: lbl) {
-                        detectedUrl = found
-                        break
-                    }
-                }
-                if detectedUrl != nil { break }
-            }
-        }
-        if detectedUrl == nil {
-            var savedClip: String? = nil
-            DispatchQueue.main.sync {
-                savedClip = NSPasteboard.general.string(forType: .string)
-            }
-            if Self.pressExactButton(nodes, exactLabels: ["复制会议信息", "复制入会信息", "复制链接", "Copy Joining Info"]) {
-                Thread.sleep(forTimeInterval: 0.3)
-                var copied: String? = nil
-                DispatchQueue.main.sync {
-                    copied = NSPasteboard.general.string(forType: .string)
-                    if let orig = savedClip {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(orig, forType: .string)
-                    }
-                }
-                if let c = copied, let found = Self.extractMeetingJoinUrl(from: c) {
-                    detectedUrl = found
-                }
-            }
-        }
-        if let url = detectedUrl {
-            writeMetaLine("MEETING_URL:\(url)")
-        }
-
-        // Automatically start whole-desktop screen share if not already sharing
-        if !Self.isAlreadySharing(nodes) {
-            if Self.pressExactButton(nodes, exactLabels: ["共享屏幕", "共享内容", "Share Screen"]) {
-                Thread.sleep(forTimeInterval: 1.1)
-                Self.enableElectronAX(Self.runningFeishuApps())
-                Thread.sleep(forTimeInterval: 0.4)
-                let shareNodes = Self.collectNodes(Self.runningFeishuApps())
-                _ = Self.pressExactButton(shareNodes, exactLabels: ["共享", "开始共享", "共享桌面", "Share"])
-            }
-        }
-    }
-
-    func endMeetingIfStartedByUs(force: Bool = false) {
-        lock.lock()
-        defer { lock.unlock() }
-        clearMetaFile()
-        guard startedByPocketHud || force else { return }
-        defer { startedByPocketHud = false }
-        guard AXIsProcessTrusted() else { return }
-
-        let apps = Self.runningFeishuApps()
-        guard !apps.isEmpty else { return }
-        Self.enableElectronAX(apps)
-        Thread.sleep(forTimeInterval: 0.4)
-        let nodes = Self.collectNodes(apps)
-        if Self.pressExactButton(nodes, exactLabels: ["结束会议", "离开会议", "离开", "End Meeting", "Leave Meeting"]) {
-            Thread.sleep(forTimeInterval: 0.7)
-            Self.enableElectronAX(Self.runningFeishuApps())
-            let confirmNodes = Self.collectNodes(Self.runningFeishuApps())
-            _ = Self.pressExactButton(confirmNodes, exactLabels: ["结束会议", "对所有人结束会议", "离开会议", "End for All", "Leave"])
-        }
     }
 }
 
@@ -714,7 +478,7 @@ final class HttpsVoiceGateway {
         p12Proc.waitUntilExit()
 
         guard let p12Data = try? Data(contentsOf: p12File),
-              let certPem = try? Data(contentsOf: certFile) else {
+               let certPem = try? Data(contentsOf: certFile) else {
             return nil
         }
 
@@ -1113,19 +877,19 @@ final class HttpsVoiceGateway {
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="theme-color" content="#000000">
-    <title>PocketHUD 语音 v1.3.0</title>
+    <title>PocketHUD 语音 v1.4.0</title>
     <style>
       * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
       html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #061217; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; overflow: hidden; }
       .wrap { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100%; padding: 18px; }
       .card { width: 100%; max-width: 406px; background: #0d2129; border: 1px solid rgba(52,211,153,0.35); border-radius: 22px; padding: 24px 20px; text-align: center; }
       h1 { margin: 0; font-size: 21px; }
-      .sub { color: #94a3b8; font-size: 12.5px; margin-top: 6px; line-height: 1.4; }
+      .sub { color: #94a3b8; font-size: 12.5px; margin-top: 6px; line-height: 1.45; }
       input { width: 100%; margin-top: 18px; padding: 13px; border-radius: 12px; border: 1px solid #1e3a44; background: #061217; color: #fff; font-size: 17px; font-family: ui-monospace, Menlo, monospace; text-align: center; text-transform: uppercase; }
       .btn { width: 100%; border: none; border-radius: 14px; color: #fff; font-weight: 700; font-size: 15.5px; padding: 14px; margin-top: 11px; cursor: pointer; display: block; text-decoration: none; }
       .btn-green { background: #10b981; }
       .btn-blue { background: #0ea5e9; padding: 22px 12px; font-size: 17.5px; }
-      .btn-feishu { background: #2563eb; display: none; }
+      .btn-vnc { background: #2563eb; }
       .btn-dark { background: #1e293b; font-size: 13.5px; }
       .btn-red { background: #7f1d1d; font-size: 13.5px; }
       .btn-blackout { background: #000; border: 1px solid #334155; font-size: 14px; color: #cbd5e1; }
@@ -1140,29 +904,24 @@ final class HttpsVoiceGateway {
     <body>
     <div class="wrap">
       <div class="card" id="setup">
-        <h1>🍎 PocketHUD 语音 v1.3.0</h1>
-        <div class="sub">连上即自动拉起电脑飞书投屏 + 自动关闭电脑屏幕背光<br>断开自动挂断会议并恢复电脑原亮度</div>
+        <h1>🕶️ PocketHUD 语音 v1.4.0</h1>
+        <div class="sub">极简一步直连：接通耳机全双工语音 + 自动拉起 VNC 桌面<br>解锁瞬间自动压黑电脑屏幕 · 断开自动重新锁屏</div>
         <input id="secInput" placeholder="输入 6 位密钥或完整连接码" autocomplete="off" />
-        <button class="btn btn-green" id="connectBtn">🎙️ 立即接通全双工并唤醒投屏</button>
+        <button class="btn btn-green" id="connectBtn">🚀 一键连接并打开 Mac 桌面</button>
         <div id="status"></div>
       </div>
 
       <div class="card" id="deck">
-        <div style="color:#34d399;font-weight:700;font-size:14.5px;" id="liveTitle">🟢 全双工在线 · 电脑屏幕已自动熄光</div>
-        <a class="btn btn-feishu" id="feishuJumpBtn" href="#">📺 一键跳入电脑飞书投屏会议</a>
-        <button class="btn btn-blue" onclick="sendCmd('WAKE_OPTION')">⌥ 唤醒 / 切换语音 (Right Option)</button>
+        <div style="color:#34d399;font-weight:700;font-size:14.5px;" id="liveTitle">🟢 全双工在线 · 电脑屏幕已压暗</div>
+        <a class="btn btn-vnc" id="vncJumpBtn" href="#">🖥️ 打开 Mac 桌面 (VNC)</a>
+        <button class="btn btn-blue" onclick="sendCmd('WAKE_OPTION')">⌥ 唤醒 AI 语音 (Right Option)</button>
         <div class="row">
-          <button class="btn btn-dark" onclick="sendCmd('OPT_SPACE')">⌥+Space 对话</button>
           <button class="btn btn-red" onclick="sendCmd('DOUBLE_ESC')">⏹ 双击 Esc 打断</button>
+          <button class="btn btn-blackout" style="margin-top:11px;" onclick="enterBlackout()">🌑 纯黑 OLED 揣兜防误触锁</button>
         </div>
-        <div class="row">
-          <button class="btn btn-dark" onclick="sendCmd('TOGGLE_MAC_BLACKOUT')">🌑 切换电脑黑屏</button>
-          <button class="btn btn-dark" onclick="sendCmd('LAUNCH_FEISHU_SHARE')">📺 重开飞书投屏</button>
-        </div>
-        <button class="btn btn-blackout" onclick="enterBlackout()">🌑 纯黑 OLED 揣兜防误触锁（长按 1.5s 解锁）</button>
         <div class="row">
           <button class="btn btn-green" id="muteBtn" onclick="toggleMute()">🎙️ 麦克风开启中</button>
-          <button class="btn btn-dark" style="flex:0.6" onclick="userDisconnect()">断开</button>
+          <button class="btn btn-dark" style="flex:0.75" onclick="userDisconnect()">🔒 断开并锁屏</button>
         </div>
       </div>
     </div>
@@ -1173,6 +932,8 @@ final class HttpsVoiceGateway {
 
     <script>
     let ws = null, audioCtx = null, mediaStream = null, procNode = null, muted = false, upSeq = 0, nextPlayTime = 0, superseded = false;
+    const vncHref = 'vnc://' + location.hostname + ':5900';
+    document.getElementById('vncJumpBtn').href = vncHref;
 
     (function initHash() {
       const h = (location.hash || '').replace(/^#/, '').trim();
@@ -1212,14 +973,9 @@ final class HttpsVoiceGateway {
         if (msg === 'SUPERSEDED') {
           superseded = true;
           disconnectAll('已在另一台手机接管语音，本机已自动释放');
-        } else if (msg.startsWith('MEETING_URL:')) {
-          const url = msg.slice('MEETING_URL:'.length).trim();
-          if (url) {
-            const btn = document.getElementById('feishuJumpBtn');
-            btn.href = url;
-            btn.style.display = 'block';
-            window.location.href = url;
-          }
+        } else if (msg.startsWith('VNC_USER:')) {
+          const u = msg.slice('VNC_USER:'.length).trim();
+          if (u) document.getElementById('vncJumpBtn').textContent = '🖥️ 打开 Mac 桌面 (VNC · 账号 ' + u + ')';
         }
         return;
       }
@@ -1245,7 +1001,7 @@ final class HttpsVoiceGateway {
       if (!sec) { st.textContent = '请先输入电脑显示的密钥'; return; }
       superseded = false;
       try {
-        st.textContent = '正在启动 AirPods 语音引擎...';
+        st.textContent = '正在启动耳机双工语音并拉起 VNC 桌面...';
         const AC = window.AudioContext || window.webkitAudioContext;
         audioCtx = new AC();
         await audioCtx.resume();
@@ -1259,10 +1015,11 @@ final class HttpsVoiceGateway {
           document.getElementById('setup').style.display = 'none';
           document.getElementById('deck').style.display = 'block';
           startMicPump();
+          setTimeout(() => { window.location.href = vncHref; }, 180);
         };
         ws.onmessage = (ev) => { if (ev.data instanceof ArrayBuffer) handleIncomingFrame(ev.data); };
-        ws.onclose = () => { if (!superseded) disconnectAll('已断开连接（电脑已自动恢复亮度）'); };
-        ws.onerror = () => { if (!superseded) disconnectAll('连接失败：请确认连接码正确且在飞连内网中'); };
+        ws.onclose = () => { if (!superseded) disconnectAll('已断开连接'); };
+        ws.onerror = () => { if (!superseded) disconnectAll('连接失败：请确认手机已开启飞连 VPN'); };
       } catch (e) {
         st.textContent = '麦克风或连接受阻: ' + e.message;
       }
@@ -1272,15 +1029,13 @@ final class HttpsVoiceGateway {
       const src = audioCtx.createMediaStreamSource(mediaStream);
       procNode = audioCtx.createScriptProcessor(2048, 1, 1);
       const inSr = audioCtx.sampleRate;
-      let carry = [];
-      let pos = 0;
+      let carry = [], pos = 0;
       const ratio = inSr / 16000;
       procNode.onaudioprocess = (e) => {
         if (muted || !ws || ws.readyState !== 1) return;
         const input = e.inputBuffer.getChannelData(0);
         while (pos < input.length) {
-          const idx = Math.floor(pos);
-          const s = Math.max(-1, Math.min(1, input[idx]));
+          const s = Math.max(-1, Math.min(1, input[Math.floor(pos)]));
           carry.push((s * 32767) | 0);
           pos += ratio;
           if (carry.length === 320) {
@@ -1310,7 +1065,7 @@ final class HttpsVoiceGateway {
 
     function userDisconnect() {
       sendCmd('END_SESSION');
-      setTimeout(() => disconnectAll('已断开，电脑已自动恢复亮度并挂断投屏'), 120);
+      setTimeout(() => disconnectAll('已断开，电脑已自动重新锁屏'), 120);
     }
 
     function toggleMute() {
@@ -1327,15 +1082,12 @@ final class HttpsVoiceGateway {
       try { if (audioCtx) audioCtx.close(); } catch (_) {}
       ws = null; audioCtx = null; mediaStream = null; procNode = null;
       document.getElementById('blackout').style.display = 'none';
-      document.getElementById('feishuJumpBtn').style.display = 'none';
       document.getElementById('deck').style.display = 'none';
       document.getElementById('setup').style.display = 'block';
       if (msg) document.getElementById('status').textContent = msg;
     }
 
-    function enterBlackout() {
-      document.getElementById('blackout').style.display = 'flex';
-    }
+    function enterBlackout() { document.getElementById('blackout').style.display = 'flex'; }
 
     (function setupBlackoutGestures() {
       const ov = document.getElementById('blackout');
@@ -1382,7 +1134,7 @@ final class VoiceBridgeSupervisor {
         stopBridge()
         _ = runCapture(executable: "/usr/bin/pkill", args: ["-x", "pockethud-voice-bridge"])
         try? FileManager.default.removeItem(atPath: statusFile)
-        try? FileManager.default.removeItem(atPath: metaFile)
+        writeVncUserMeta()
 
         guard FileManager.default.isExecutableFile(atPath: bridgeBinaryPath) else { return }
         _ = runAudioFlag("--configure-audio")
@@ -1400,6 +1152,13 @@ final class VoiceBridgeSupervisor {
         proc.standardError = FileHandle.nullDevice
         try? proc.run()
         bridgeProcess = proc
+    }
+
+    func writeVncUserMeta() {
+        let user = NSUserName()
+        let tmp = metaFile + ".tmp"
+        try? "VNC_USER:\(user)\n".write(toFile: tmp, atomically: true, encoding: .utf8)
+        _ = rename(tmp, metaFile)
     }
 
     func stopBridge() {
@@ -1476,14 +1235,6 @@ final class VoiceBridgeSupervisor {
         return (primary, combined)
     }
 
-    func enableSystemPmsetAntiSleep() {
-        let appleScript = "do shell script \"pmset -c sleep 0 disksleep 0 displaysleep 0 autorestart 1 womp 1\" with administrator privileges"
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        proc.arguments = ["-e", appleScript]
-        try? proc.run()
-    }
-
     private func runCapture(executable: String, args: [String]) -> String {
         let proc = Process()
         let pipe = Pipe()
@@ -1502,31 +1253,33 @@ final class VoiceBridgeSupervisor {
     }
 }
 
-// MARK: - Minimalist Corporate Pure-Voice Window (v1.3.0 Auto-Blackout + Auto-Feishu + Dual-Phone Preemption)
+// MARK: - Ultra-Minimalist Corporate Window (v1.4.0 VNC + Auto-Blackout + Auto-Relock)
 
 final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
     private let store = VoiceConfigStore()
     private let supervisor = VoiceBridgeSupervisor()
     private let httpsGateway = HttpsVoiceGateway()
     private lazy var backlight = MacBacklightController(persistenceFile: store.savedBrightnessFile)
+    private let lockController = MacSessionLockController()
     private let caffeinate = CaffeinateSupervisor()
-    private let feishuAutomator = FeishuMeetingAutomator()
-    private let automationQueue = DispatchQueue(label: "com.pockethud.voice.automation", qos: .userInitiated)
 
     private var config: PocketHudVoiceConfig!
     private var lastHandledSessionId: UInt64 = 0
     private var lastHandledCmdSeq: UInt64 = 0
     private var wasConnected: Bool = false
+    private var wasScreenLocked: Bool = false
+    private var manualRevealOverride: Bool = false
+    private var pendingAutoRelockAt: Date? = nil
 
     private var statusItem: NSStatusItem!
     private var settingsMenu: NSMenu!
     private var autoBlackoutItem: NSMenuItem!
-    private var autoFeishuItem: NSMenuItem!
-    private var autoEndFeishuItem: NSMenuItem!
+    private var autoRelockItem: NSMenuItem!
     private var keepAwakeItem: NSMenuItem!
     private var audioIsolatedItem: NSMenuItem!
 
     private var window: NSWindow!
+    private var hintLabel: NSTextField!
     private var codeLabel: NSTextField!
     private var copyIphoneButton: NSButton!
     private var copyAppCodeButton: NSButton!
@@ -1536,6 +1289,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         config = store.loadOrCreate()
+        wasScreenLocked = MacSessionLockController.isScreenLocked()
         setupMenus()
         setupMinimalWindow()
         caffeinate.setEnabled(config.isKeepAwakeEnabled)
@@ -1571,68 +1325,80 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
     private func pollSessionEventsAndStatus() {
         let snap = supervisor.readSessionSnapshot()
         let activeNow = snap.connected || httpsGateway.hasActiveWebClient
+        let lockedNow = MacSessionLockController.isScreenLocked()
 
+        var explicitEndRequested = false
         if snap.cmdSeq > lastHandledCmdSeq {
             lastHandledCmdSeq = snap.cmdSeq
             if snap.cmd == "TOGGLE_MAC_BLACKOUT" {
-                backlight.toggleManual()
-            } else if snap.cmd == "LAUNCH_FEISHU_SHARE" {
-                let fixedUrl = config.trimmedFixedMeetingUrl
-                let shouldDim = config.isAutoMacBlackoutEnabled
-                automationQueue.async { [weak self] in
-                    guard let self = self else { return }
-                    self.feishuAutomator.launchMeetingAndShare(fixedMeetingUrl: fixedUrl)
-                    if shouldDim {
-                        self.backlight.dimToZero()
-                    }
-                }
+                let nowDimmed = backlight.toggleManual()
+                manualRevealOverride = !nowDimmed
+            } else if snap.cmd == "LOCK_MAC_NOW" {
+                backlight.restoreOriginal()
+                lockController.lockScreenAndSleepDisplay()
+            } else if snap.cmd == "END_SESSION" {
+                explicitEndRequested = true
             }
         }
 
+        // Re-clamp physical MacBook screen to 0 brightness the instant VNC password unlock wakes WindowServer!
+        if activeNow && config.isAutoMacBlackoutEnabled && !manualRevealOverride {
+            if wasScreenLocked && !lockedNow {
+                backlight.dimToZero()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self = self, self.wasConnected, self.config.isAutoMacBlackoutEnabled, !self.manualRevealOverride else { return }
+                    self.backlight.dimToZero()
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+                    guard let self = self, self.wasConnected, self.config.isAutoMacBlackoutEnabled, !self.manualRevealOverride else { return }
+                    self.backlight.dimToZero()
+                }
+            }
+        }
+        wasScreenLocked = lockedNow
+
         if activeNow && (!wasConnected || (snap.sessionId > 0 && snap.sessionId != lastHandledSessionId)) {
-            let isFirstConnect = !wasConnected
             wasConnected = true
+            manualRevealOverride = false
+            pendingAutoRelockAt = nil
             if snap.sessionId > 0 { lastHandledSessionId = snap.sessionId }
-            onPhoneSessionConnected(shouldLaunchFeishu: isFirstConnect && config.isAutoFeishuMeetingEnabled)
+            if config.isAutoMacBlackoutEnabled {
+                backlight.dimToZero()
+            }
             refreshFullUiStatus()
             return
         } else if !activeNow && wasConnected {
             wasConnected = false
-            onPhoneSessionDisconnected()
+            manualRevealOverride = false
+            backlight.restoreOriginal()
+            if explicitEndRequested {
+                pendingAutoRelockAt = nil
+                if config.isAutoLockOnDisconnectEnabled {
+                    lockController.lockScreenAndSleepDisplay()
+                }
+            } else if config.isAutoLockOnDisconnectEnabled {
+                // Unexpected network drop / app kill: arm 10-second safety relock timer
+                pendingAutoRelockAt = Date().addingTimeInterval(10.0)
+            }
             refreshFullUiStatus()
             return
+        }
+
+        // Execute safety auto-relock after network drop once VNC (:5900) also has no active remote session
+        if !activeNow, let deadline = pendingAutoRelockAt, Date() >= deadline {
+            let vnc = MacSessionLockController.queryVncPortState()
+            if !vnc.remoteEstablished {
+                pendingAutoRelockAt = nil
+                if config.isAutoLockOnDisconnectEnabled {
+                    backlight.restoreOriginal()
+                    lockController.lockScreenAndSleepDisplay()
+                }
+            }
         }
 
         uiRefreshTicks += 1
         if uiRefreshTicks % 4 == 0 {
             refreshFullUiStatus()
-        }
-    }
-
-    private func onPhoneSessionConnected(shouldLaunchFeishu: Bool) {
-        let shouldDim = config.isAutoMacBlackoutEnabled
-        let fixedUrl = config.trimmedFixedMeetingUrl
-        if shouldLaunchFeishu {
-            automationQueue.async { [weak self] in
-                guard let self = self else { return }
-                self.feishuAutomator.launchMeetingAndShare(fixedMeetingUrl: fixedUrl)
-                if shouldDim {
-                    self.backlight.dimToZero()
-                }
-            }
-        } else if shouldDim {
-            backlight.dimToZero()
-        }
-    }
-
-    private func onPhoneSessionDisconnected() {
-        backlight.restoreOriginal()
-        if config.isAutoEndFeishuEnabled {
-            automationQueue.async { [weak self] in
-                self?.feishuAutomator.endMeetingIfStartedByUs()
-            }
-        } else {
-            feishuAutomator.clearMetaFile()
         }
     }
 
@@ -1643,35 +1409,23 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         showItem.target = self
         settingsMenu.addItem(showItem)
 
-        let copyIosItem = NSMenuItem(title: "复制 iPhone Safari 免签直连链接", action: #selector(copyIphoneWebLink), keyEquivalent: "i")
-        copyIosItem.target = self
-        settingsMenu.addItem(copyIosItem)
-
-        let copyCodeItem = NSMenuItem(title: "复制原生 App 语音连接码", action: #selector(copySmartLink), keyEquivalent: "c")
-        copyCodeItem.target = self
-        settingsMenu.addItem(copyCodeItem)
+        let vncPrefItem = NSMenuItem(title: "打开系统「屏幕共享 (VNC)」设置...", action: #selector(openSystemScreenSharingSettings), keyEquivalent: "")
+        vncPrefItem.target = self
+        settingsMenu.addItem(vncPrefItem)
 
         settingsMenu.addItem(.separator())
 
-        autoBlackoutItem = NSMenuItem(title: "连上自动将电脑屏幕调至 0 亮度（断开自动恢复）", action: #selector(toggleAutoBlackout), keyEquivalent: "")
+        autoBlackoutItem = NSMenuItem(title: "连接及远程解锁时自动把电脑压至 0 亮度", action: #selector(toggleAutoBlackout), keyEquivalent: "")
         autoBlackoutItem.target = self
         settingsMenu.addItem(autoBlackoutItem)
 
-        autoFeishuItem = NSMenuItem(title: "连上自动拉起飞书会议并共享桌面", action: #selector(toggleAutoFeishu), keyEquivalent: "")
-        autoFeishuItem.target = self
-        settingsMenu.addItem(autoFeishuItem)
+        autoRelockItem = NSMenuItem(title: "手机断开或断网失联时自动重新锁屏", action: #selector(toggleAutoRelock), keyEquivalent: "")
+        autoRelockItem.target = self
+        settingsMenu.addItem(autoRelockItem)
 
-        autoEndFeishuItem = NSMenuItem(title: "手机断开时自动挂断飞书会议", action: #selector(toggleAutoEndFeishu), keyEquivalent: "")
-        autoEndFeishuItem.target = self
-        settingsMenu.addItem(autoEndFeishuItem)
-
-        keepAwakeItem = NSMenuItem(title: "防屏保与防休眠待机 (caffeinate -d -i，免密码)", action: #selector(toggleKeepAwake), keyEquivalent: "")
+        keepAwakeItem = NSMenuItem(title: "锁屏不断网保活守护 (caffeinate -i -s)", action: #selector(toggleKeepAwake), keyEquivalent: "")
         keepAwakeItem.target = self
         settingsMenu.addItem(keepAwakeItem)
-
-        let fixedUrlItem = NSMenuItem(title: "设置固定飞书会议链接（可选）...", action: #selector(configureFixedMeetingUrl), keyEquivalent: "")
-        fixedUrlItem.target = self
-        settingsMenu.addItem(fixedUrlItem)
 
         settingsMenu.addItem(.separator())
 
@@ -1679,15 +1433,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         audioIsolatedItem.target = self
         settingsMenu.addItem(audioIsolatedItem)
 
-        let restoreItem = NSMenuItem(title: "恢复电脑内置扬声器与屏幕原亮度", action: #selector(restorePhysicalAudioAndBrightness), keyEquivalent: "")
+        let restoreItem = NSMenuItem(title: "恢复电脑外放与屏幕原亮度", action: #selector(restorePhysicalAudioAndBrightness), keyEquivalent: "")
         restoreItem.target = self
         settingsMenu.addItem(restoreItem)
-
-        let sleepItem = NSMenuItem(title: "系统级插电永不休眠 (pmset)...", action: #selector(enableSystemAntiSleep), keyEquivalent: "")
-        sleepItem.target = self
-        settingsMenu.addItem(sleepItem)
-
-        settingsMenu.addItem(.separator())
 
         let regenItem = NSMenuItem(title: "重新生成语音密钥", action: #selector(regenerateSecret), keyEquivalent: "")
         regenItem.target = self
@@ -1699,7 +1447,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
 
         settingsMenu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出并恢复电脑原声音与亮度", action: #selector(quitAndRestore), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出并恢复默认声卡与亮度", action: #selector(quitAndRestore), keyEquivalent: "q")
         quitItem.target = self
         settingsMenu.addItem(quitItem)
 
@@ -1710,32 +1458,34 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
 
     private func makeLabel(_ text: String, size: CGFloat, bold: Bool = false, mono: Bool = false, color: NSColor = .labelColor) -> NSTextField {
         let lbl = NSTextField(labelWithString: text)
-        lbl.font = mono
-            ? NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .bold : .medium)
-            : (bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size))
+        if mono {
+            lbl.font = NSFont.monospacedSystemFont(ofSize: size, weight: bold ? .bold : .medium)
+        } else {
+            lbl.font = bold ? NSFont.boldSystemFont(ofSize: size) : NSFont.systemFont(ofSize: size)
+        }
         lbl.textColor = color
         lbl.lineBreakMode = .byTruncatingTail
         return lbl
     }
 
     private func setupMinimalWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 472, height: 284)
+        let rect = NSRect(x: 0, y: 0, width: 456, height: 274)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "PocketHUD-Voice v1.3.0（飞连内网全自动投屏与双工安全版）"
+        window.title = "PocketHUD 语音 v1.4.0（极简 VNC 桌面 + 双工语音）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.09, blue: 0.14, alpha: 1.0)
+        window.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.09, blue: 0.11, alpha: 1.0)
         window.center()
 
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("PocketHUD-Voice v1.3.0 · 安全版", size: 15.5, bold: true, color: .white)
+        let titleLbl = makeLabel("PocketHUD 语音 · 极简安全版", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 
@@ -1747,18 +1497,17 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         let card = NSBox()
         card.boxType = .custom
         card.cornerRadius = 14
-        card.fillColor = NSColor(calibratedRed: 0.08, green: 0.15, blue: 0.23, alpha: 1.0)
-        card.borderColor = NSColor.systemGreen.withAlphaComponent(0.45)
+        card.fillColor = NSColor(calibratedRed: 0.07, green: 0.16, blue: 0.19, alpha: 1.0)
+        card.borderColor = NSColor.systemGreen.withAlphaComponent(0.42)
         card.borderWidth = 1.2
         card.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(card)
 
-        let hintLbl = makeLabel("连上自动拉起飞书投屏 + 自动灭电脑背光 · 安卓与苹果无缝切换", size: 11.5, color: NSColor(calibratedWhite: 0.78, alpha: 1.0))
-        hintLbl.alignment = .center
-        hintLbl.translatesAutoresizingMaskIntoConstraints = false
+        hintLabel = makeLabel("手机一点连接即通语音并跳 VNC 桌面 · VNC 用户名: \(NSUserName())", size: 11.5, color: NSColor(calibratedWhite: 0.78, alpha: 1.0))
+        hintLabel.alignment = .center
+        hintLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        let ips = supervisor.detectIntranetIpv4s()
-        codeLabel = makeLabel(config.displayCode(primaryIp: ips.primary), size: 26, bold: true, mono: true, color: .systemGreen)
+        codeLabel = makeLabel("-------", size: 26, bold: true, mono: true, color: .systemGreen)
         codeLabel.alignment = .center
         codeLabel.isSelectable = true
         codeLabel.translatesAutoresizingMaskIntoConstraints = false
@@ -1774,26 +1523,26 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         copyAppCodeButton.controlSize = .large
         copyAppCodeButton.translatesAutoresizingMaskIntoConstraints = false
 
-        let btnStack = NSStackView(views: [copyIphoneButton, copyAppCodeButton])
-        btnStack.orientation = .horizontal
-        btnStack.spacing = 10
-        btnStack.translatesAutoresizingMaskIntoConstraints = false
+        let btnRow = NSStackView(views: [copyIphoneButton, copyAppCodeButton])
+        btnRow.orientation = .horizontal
+        btnRow.spacing = 10
+        btnRow.translatesAutoresizingMaskIntoConstraints = false
 
         if let cv = card.contentView {
-            cv.addSubview(hintLbl)
+            cv.addSubview(hintLabel)
             cv.addSubview(codeLabel)
-            cv.addSubview(btnStack)
+            cv.addSubview(btnRow)
             NSLayoutConstraint.activate([
-                hintLbl.topAnchor.constraint(equalTo: cv.topAnchor, constant: 16),
-                hintLbl.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
-                codeLabel.topAnchor.constraint(equalTo: hintLbl.bottomAnchor, constant: 12),
+                hintLabel.topAnchor.constraint(equalTo: cv.topAnchor, constant: 15),
+                hintLabel.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
+                codeLabel.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 12),
                 codeLabel.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
-                btnStack.topAnchor.constraint(equalTo: codeLabel.bottomAnchor, constant: 14),
-                btnStack.centerXAnchor.constraint(equalTo: cv.centerXAnchor)
+                btnRow.topAnchor.constraint(equalTo: codeLabel.bottomAnchor, constant: 14),
+                btnRow.centerXAnchor.constraint(equalTo: cv.centerXAnchor)
             ])
         }
 
-        statusLabel = makeLabel("正在初始化飞连内网双工声卡桥与防屏保守护...", size: 12.5, color: .secondaryLabelColor)
+        statusLabel = makeLabel("正在检测飞连内网与屏幕共享状态...", size: 12.5, color: .secondaryLabelColor)
         statusLabel.alignment = .center
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(statusLabel)
@@ -1818,33 +1567,40 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         let webConnected = httpsGateway.hasActiveWebClient
         let keepAwakeOn = caffeinate.isRunning
         let dimmed = backlight.isDimmedByApp
+        let localUser = NSUserName()
 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
             let ips = self.supervisor.detectIntranetIpv4s()
             let running = self.supervisor.isBridgeRunning()
             let snap = self.supervisor.readSessionSnapshot()
+            let vnc = MacSessionLockController.queryVncPortState()
             let connected = webConnected || snap.connected
             let audioJson = self.supervisor.runAudioFlag("--status-json")
             let isolated = audioJson.contains("\"isolated\":true")
 
             DispatchQueue.main.async {
                 self.codeLabel.stringValue = cfgSnap.displayCode(primaryIp: ips.primary)
+                self.hintLabel.stringValue = "VNC 地址: \(ips.primary) · 用户名: \(localUser)（手机点连接自动跳转）"
                 self.autoBlackoutItem.state = cfgSnap.isAutoMacBlackoutEnabled ? .on : .off
-                self.autoFeishuItem.state = cfgSnap.isAutoFeishuMeetingEnabled ? .on : .off
-                self.autoEndFeishuItem.state = cfgSnap.isAutoEndFeishuEnabled ? .on : .off
+                self.autoRelockItem.state = cfgSnap.isAutoLockOnDisconnectEnabled ? .on : .off
                 self.keepAwakeItem.state = keepAwakeOn ? .on : .off
                 self.audioIsolatedItem.state = isolated ? .on : .off
 
                 if connected {
-                    let dimTag = dimmed ? "电脑屏幕已熄光" : "电脑外放已静音"
-                    self.statusLabel.stringValue = "🟢 手机已连全双工 · \(dimTag)（断开自动恢复原亮度）"
+                    let dimTag = dimmed ? "电脑屏幕已压至 0 亮度" : "电脑外放已静音"
+                    let lockTag = cfgSnap.isAutoLockOnDisconnectEnabled ? "断开自动回锁" : "断开自动恢复亮度"
+                    self.statusLabel.stringValue = "🟢 全双工在线 · \(dimTag)（\(lockTag)）"
                     self.statusLabel.textColor = .systemGreen
                     self.statusItem.button?.title = "🎙️🟢 HUD语音"
                 } else if running && ips.primary != "127.0.0.1" {
-                    let awakeTag = keepAwakeOn ? "防锁屏待机中" : "支持双机无缝切换"
-                    self.statusLabel.stringValue = "🔵 飞连内网已就绪 (\(ips.primary)) · \(awakeTag)"
-                    self.statusLabel.textColor = .systemCyan
+                    if vnc.listening {
+                        self.statusLabel.stringValue = "🔵 飞连与屏幕共享已就绪 (\(ips.primary)) · 下班可直接锁屏待命"
+                        self.statusLabel.textColor = .systemCyan
+                    } else {
+                        self.statusLabel.stringValue = "🟡 语音已就绪 (\(ips.primary)) · 请点 ⚙️ 开启系统「屏幕共享」"
+                        self.statusLabel.textColor = .systemYellow
+                    }
                     self.statusItem.button?.title = "🎙️ HUD语音"
                 } else if running {
                     self.statusLabel.stringValue = "🟡 语音服务已启动 · 请连接公司 Wi-Fi 或打开飞连 (Seal)"
@@ -1871,6 +1627,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         window.orderFrontRegardless()
     }
 
+    @objc private func openSystemScreenSharingSettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
+            NSWorkspace.shared.open(u)
+        }
+    }
+
     @objc private func toggleAutoBlackout() {
         config.autoMacBlackout = !config.isAutoMacBlackoutEnabled
         store.save(config)
@@ -1882,14 +1644,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         refreshFullUiStatus()
     }
 
-    @objc private func toggleAutoFeishu() {
-        config.autoFeishuMeeting = !config.isAutoFeishuMeetingEnabled
-        store.save(config)
-        refreshFullUiStatus()
-    }
-
-    @objc private func toggleAutoEndFeishu() {
-        config.autoEndFeishuOnDisconnect = !config.isAutoEndFeishuEnabled
+    @objc private func toggleAutoRelock() {
+        config.autoLockOnDisconnect = !config.isAutoLockOnDisconnectEnabled
         store.save(config)
         refreshFullUiStatus()
     }
@@ -1902,29 +1658,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         refreshFullUiStatus()
     }
 
-    @objc private func configureFixedMeetingUrl() {
-        let alert = NSAlert()
-        alert.messageText = "固定飞书会议链接（可选）"
-        alert.informativeText = "留空则连上手机时自动新建一场单人飞书会议并共享桌面；也可填入固定飞书会议链接（如 https://vc.feishu.cn/j/xxxxxxxxx）："
-        alert.addButton(withTitle: "保存")
-        alert.addButton(withTitle: "取消")
-        let tf = NSTextField(frame: NSRect(x: 0, y: 0, width: 340, height: 24))
-        tf.placeholderString = "留空自动发起新会议，或填 https://vc.feishu.cn/j/..."
-        tf.stringValue = config.trimmedFixedMeetingUrl
-        alert.accessoryView = tf
-        NSApp.activate(ignoringOtherApps: true)
-        if alert.runModal() == .alertFirstButtonReturn {
-            config.fixedMeetingUrl = tf.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            store.save(config)
-        }
-    }
-
     @objc private func copyIphoneWebLink() {
         let ips = supervisor.detectIntranetIpv4s()
         let link = config.buildIphoneWebLink(primaryIp: ips.primary)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(link, forType: .string)
-        copyIphoneButton.title = "✅ 已复制（iPhone Safari 直接粘贴）"
+        copyIphoneButton.title = "✅ 已复制（iPhone Safari 粘贴）"
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
             self?.copyIphoneButton.title = "🍎 复制 iPhone 直连链接"
         }
@@ -1952,10 +1691,6 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         refreshFullUiStatus()
     }
 
-    @objc private func enableSystemAntiSleep() {
-        supervisor.enableSystemPmsetAntiSleep()
-    }
-
     @objc private func regenerateSecret() {
         config.secret = PocketHudVoiceConfig.randomSecret(length: 6)
         store.save(config)
@@ -1977,7 +1712,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
-// MARK: - Self-Test (Intranet Codec + Meeting URL Parser + Live TLS HTTPS + WSS Binary PHV1 Bridge)
+// MARK: - Self-Test (Intranet Codec + VNC Inspector + Live TLS HTTPS + WSS Binary PHV1 Bridge)
 
 private final class SelfTestTrustDelegate: NSObject, URLSessionDelegate {
     func urlSession(
@@ -1994,7 +1729,7 @@ private final class SelfTestTrustDelegate: NSObject, URLSessionDelegate {
 }
 
 func runSelfTest() -> Int32 {
-    let testIps = ["10.37.115.130", "10.252.84.19", "100.64.12.8", "192.168.31.55"]
+    let testIps = ["10.37.115.130", "10.79.241.59", "100.64.12.8", "192.168.31.55"]
     for ip in testIps {
         guard let encoded = IntranetCodeCodec.encodeIpv4(ip),
               encoded.count == 7,
@@ -2004,18 +1739,15 @@ func runSelfTest() -> Int32 {
             return 1
         }
     }
-    guard IntranetCodeCodec.isIntranetIpv4("::ffff:10.37.115.130"),
+    guard IntranetCodeCodec.isIntranetIpv4("::ffff:10.79.241.59"),
           IntranetCodeCodec.isIntranetIpv4("::ffff:192.168.1.5"),
           !IntranetCodeCodec.isIntranetIpv4("::ffff:8.8.8.8") else {
         fputs("[FAIL] Dual-stack IPv4-mapped IPv6 ACL check failed\n", stderr)
         return 1
     }
 
-    guard FeishuMeetingAutomator.extractMeetingJoinUrl(from: "会议号：824 519 307") == "https://vc.feishu.cn/j/824519307",
-          FeishuMeetingAutomator.extractMeetingJoinUrl(from: "点击入会 https://vc.larkoffice.com/j/918273645") == "https://vc.larkoffice.com/j/918273645" else {
-        fputs("[FAIL] FeishuMeetingAutomator URL extractor check failed\n", stderr)
-        return 1
-    }
+    _ = MacSessionLockController.isScreenLocked()
+    _ = MacSessionLockController.queryVncPortState()
 
     let mockFd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
     guard mockFd >= 0 else { return 1 }
@@ -2091,7 +1823,7 @@ func runSelfTest() -> Int32 {
         htmlSem.signal()
     }.resume()
     _ = htmlSem.wait(timeout: .now() + 4.0)
-    guard htmlStr.contains("纯黑 OLED 揣兜防误触锁") else {
+    guard htmlStr.contains("纯黑 OLED 揣兜防误触锁") && htmlStr.contains("vnc://") else {
         fputs("[FAIL] HTTPS iPhone WebApp HTML verification failed\n", stderr)
         return 1
     }
@@ -2122,7 +1854,7 @@ func runSelfTest() -> Int32 {
         return 1
     }
 
-    print("[OK] PocketHUD-Voice v1.3.0 Swift + Auto-Blackout + Auto-Feishu + HTTPS/WSS Gateway self-test passed (httpsPort=\(gateway.boundPort)).")
+    print("[OK] PocketHUD-Voice v1.4.0 Minimalist VNC + Auto-Blackout + Auto-Relock + HTTPS/WSS Gateway self-test passed (httpsPort=\(gateway.boundPort)).")
     return 0
 }
 

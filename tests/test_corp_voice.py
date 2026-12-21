@@ -59,10 +59,11 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn('"PHUD-VOICE-V1:"', java_src)
         self.assertIn("纯黑 OLED 揣兜防误触锁", swift_src)
         self.assertIn("DisplayServicesSetBrightness", swift_src)
-        self.assertIn("FeishuMeetingAutomator", swift_src)
-        self.assertIn("AXManualAccessibility", swift_src)
+        self.assertIn("SACLockScreenImmediate", swift_src)
         self.assertIn("SUPERSEDED", swift_src)
-        self.assertIn("MEETING_URL:", swift_src)
+        self.assertIn("VNC_USER:", swift_src)
+        self.assertNotIn("feishumeetingautomator", swift_src.lower())
+        self.assertNotIn("meeting_url:", swift_src.lower())
         self.assertTrue((CORP_VOICE_DIR / "ios/PocketHUDVoiceiOS/AppMain.swift").exists())
         # Ensure zero EasyTier / Sunshine / ScreenCaptureKit in corporate pure-voice edition
         self.assertNotIn("easytier", swift_src.lower())
@@ -101,7 +102,6 @@ class CorpVoiceEditionTest(unittest.TestCase):
             CORP_VOICE_DIR / "macos/pkg-scripts/preinstall",
             CORP_VOICE_DIR / "macos/pkg-scripts/postinstall",
             CORP_VOICE_DIR / "ios/build-ios-ipa.sh",
-            REPO_ROOT / "scripts/test-feishu-automeeting.sh",
         ):
             self.assertTrue(script.exists(), f"Missing {script}")
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
