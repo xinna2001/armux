@@ -16,9 +16,10 @@
 
 #define PHV1_TYPE_AUDIO_UP   0x01u /* Phone Mic -> Mac BlackHole 2ch (16kHz mono PCM16) */
 #define PHV1_TYPE_AUDIO_DOWN 0x02u /* Mac BlackHole 16ch -> Phone Earphones (24kHz mono PCM16) */
-#define PHV1_TYPE_CMD_KEY    0x03u /* Wake / Interrupt key command ("WAKE_OPTION", "DOUBLE_ESC", "OPT_SPACE") */
+#define PHV1_TYPE_CMD_KEY    0x03u /* Wake / Interrupt / Session command ("WAKE_OPTION", "DOUBLE_ESC", "OPT_SPACE", "TOGGLE_MAC_BLACKOUT", "LAUNCH_FEISHU_SHARE", "END_SESSION") */
 #define PHV1_TYPE_PING       0x04u
 #define PHV1_TYPE_PONG       0x05u
+#define PHV1_TYPE_META       0x06u /* Server -> Client metadata ("SUPERSEDED", "MEETING_URL:https://...") */
 
 #define PHUD_RING_CAPACITY 32768u /* Power of 2 (~1.36s @ 24kHz) */
 #define PHUD_RING_MASK (PHUD_RING_CAPACITY - 1u)

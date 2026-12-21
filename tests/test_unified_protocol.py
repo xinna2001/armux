@@ -71,7 +71,13 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         self.assertIn("IphonePersonalGateway", swift_src)
         self.assertIn("pockethud-iphone", swift_src)
         self.assertIn("纯黑 OLED 揣兜防误触锁", swift_src)
+        self.assertIn("DisplayServicesSetBrightness", swift_src)
+        self.assertIn("CLIENT_DISCONNECT", swift_src)
+        self.assertIn("TOGGLE_MAC_BLACKOUT", swift_src)
         self.assertTrue((REPO_ROOT / "unified/ios/PocketHUDiOS/AppMain.swift").exists())
+        self.assertTrue(
+            (UNIFIED_ANDROID_DIR / "overlay/app/src/main/java/com/limelight/pockethud/PocketHudDisplayGuard.java").exists()
+        )
 
         import plistlib
         for plist_rel in (
@@ -82,7 +88,7 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         ):
             with (REPO_ROOT / plist_rel).open("rb") as pf:
                 pdata = plistlib.load(pf)
-                self.assertEqual(pdata["CFBundleShortVersionString"], "1.2.0", plist_rel)
+                self.assertEqual(pdata["CFBundleShortVersionString"], "1.3.0", plist_rel)
 
     def test_native_c_mic_bridge_self_test_and_ring_buffer_ffi(self) -> None:
         cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
@@ -330,12 +336,15 @@ public class Game {
             self.assertEqual(res.returncode, 0, f"apply-overlay.py failed:\n{res.stderr}")
             patched_gradle = (mock_root / "app/build.gradle").read_text(encoding="utf-8")
             patched_manifest = (mock_root / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
-            self.assertIn('versionName "1.2.0"', patched_gradle)
+            self.assertIn('versionName "1.3.0"', patched_gradle)
             self.assertIn('applicationId "com.pockethud.android"', patched_gradle)
             self.assertIn('.pockethud.PocketHudHomeActivity', patched_manifest)
             self.assertEqual(patched_manifest.count("android.intent.category.LAUNCHER"), 1)
             self.assertTrue(
                 (mock_root / "app/src/main/java/com/limelight/pockethud/PocketHudHomeActivity.java").exists()
+            )
+            self.assertTrue(
+                (mock_root / "app/src/main/java/com/limelight/pockethud/PocketHudDisplayGuard.java").exists()
             )
 
 

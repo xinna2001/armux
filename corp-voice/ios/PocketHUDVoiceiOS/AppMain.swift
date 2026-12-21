@@ -5,7 +5,7 @@ import Network
 import SwiftUI
 import UIKit
 
-// MARK: - iOS Native Base32 Intranet Code Parser & PHV1 Full-Duplex Engine
+// MARK: - iOS Native Base32 Intranet Code Parser & PHV1 v1.3.0 Full-Duplex + Auto-Brightness Engine
 
 enum IOSVoiceCodeParser {
     static let alphabet: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -68,6 +68,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     @Published var muted = false
     @Published var statusMessage = ""
     @Published var activeHost = ""
+    @Published var meetingJoinUrl = ""
 
     private var connection: NWConnection?
     private let audioEngine = AVAudioEngine()
@@ -75,10 +76,30 @@ final class IOSDuplexAudioEngine: ObservableObject {
     private var playerAttached = false
     private var upSeq: UInt32 = 0
     private var pingTimer: Timer?
+    private var savedBrightness: CGFloat?
+    private var didAutoOpenMeeting = false
+    private var screenDisconnectObserver: NSObjectProtocol?
     private let downFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
 
+    init() {
+        screenDisconnectObserver = NotificationCenter.default.addObserver(
+            forName: UIScreen.didDisconnectNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, self.connected else { return }
+            self.userDisconnect(reason: "检测到头显已拔出，已自动断开并恢复双端亮度")
+        }
+    }
+
+    deinit {
+        if let obs = screenDisconnectObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
     func connect(rawInput: String) {
-        guard let parsed = IOSVoiceCodeParser.parse(rawInput), let host = parsed.hosts.first else {
+        guard let parsed = IOSVoiceCodeParser.parse(rawInput), !parsed.hosts.isEmpty else {
             statusMessage = "请输入电脑端 PocketHUD-Voice 显示的 14 位连接码"
             return
         }
@@ -87,17 +108,24 @@ final class IOSDuplexAudioEngine: ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if !granted {
-                    self.statusMessage = "需要允许麦克风权限才能使用 AirPods 双工通话"
+                    self.statusMessage = "需要允许麦克风权限才能使用蓝牙耳机双工通话"
                     return
                 }
-                self.startTcpSession(host: host, port: parsed.port, secret: parsed.secret)
+                self.tryConnectCandidates(hosts: parsed.hosts, index: 0, port: parsed.port, secret: parsed.secret)
             }
         }
     }
 
-    private func startTcpSession(host: String, port: UInt16, secret: String) {
+    private func tryConnectCandidates(hosts: [String], index: Int, port: UInt16, secret: String) {
+        guard index < hosts.count else {
+            disconnect(message: "未连上电脑：请确认手机已开启飞连 VPN 且电脑已打开 PocketHUD-Voice")
+            return
+        }
+        let host = hosts[index]
         disconnect()
         connecting = true
+        didAutoOpenMeeting = false
+        meetingJoinUrl = ""
         statusMessage = "正在通过飞连内网连接 \(host):\(port)..."
 
         let tcpOpts = NWProtocolTCP.Options()
@@ -112,8 +140,12 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 switch state {
                 case .ready:
                     self.performHandshake(conn: conn, host: host, authHex: IOSVoiceCodeParser.authHex(secret: secret))
-                case .failed(let err):
-                    self.disconnect(message: "连接失败: \(err.localizedDescription)")
+                case .failed:
+                    if index + 1 < hosts.count {
+                        self.tryConnectCandidates(hosts: hosts, index: index + 1, port: port, secret: secret)
+                    } else {
+                        self.disconnect(message: "连接失败：请确认已开飞连 VPN 且连接码一致")
+                    }
                 default:
                     break
                 }
@@ -138,6 +170,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         self.connected = true
                         self.activeHost = host
                         self.statusMessage = ""
+                        self.dimPhoneScreenBrightness()
                         self.startAudioSessionAndLoops(conn: conn)
                     } else {
                         self.disconnect(message: "密钥校验未通过，请核对连接码")
@@ -145,6 +178,23 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 }
             }
         })
+    }
+
+    private func dimPhoneScreenBrightness() {
+        let cur = UIScreen.main.brightness
+        if savedBrightness == nil {
+            savedBrightness = cur > 0.03 ? cur : 0.55
+        }
+        UIScreen.main.brightness = 0.01
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    private func restorePhoneScreenBrightness() {
+        if let orig = savedBrightness {
+            UIScreen.main.brightness = orig
+            savedBrightness = nil
+        }
+        UIApplication.shared.isIdleTimerDisabled = false
     }
 
     private func startAudioSessionAndLoops(conn: NWConnection) {
@@ -207,7 +257,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         let seq = upSeq
         upSeq &+= 1
         pkt.append(contentsOf: [UInt8((seq >> 24) & 0xFF), UInt8((seq >> 16) & 0xFF), UInt8((seq >> 8) & 0xFF), UInt8(seq & 0xFF)])
-        pkt.append(contentsOf: [0x3E, 0x80, 0x00, 0x01]) // 16000 Hz, 1 ch
+        pkt.append(contentsOf: [0x3E, 0x80, 0x00, 0x01])
         for s in samples {
             let u = UInt16(bitPattern: s)
             pkt.append(UInt8(u & 0xFF))
@@ -237,9 +287,43 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 }
                 if ftype == 0x02 && p.count > 12 {
                     self.enqueueDownlinkPcm(p)
+                } else if ftype == 0x06, let meta = String(data: p, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    DispatchQueue.main.async {
+                        self.handleMetaMessage(meta)
+                    }
                 }
                 self.receiveNextFrameHeader(conn: conn)
             }
+        }
+    }
+
+    private func handleMetaMessage(_ meta: String) {
+        if meta == "SUPERSEDED" {
+            disconnect(message: "已在另一台手机接管语音，本机已自动释放")
+        } else if meta.hasPrefix("MEETING_URL:") {
+            let urlStr = String(meta.dropFirst("MEETING_URL:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !urlStr.isEmpty else { return }
+            meetingJoinUrl = urlStr
+            if !didAutoOpenMeeting {
+                didAutoOpenMeeting = true
+                openFeishuMeeting(urlStr)
+            }
+        }
+    }
+
+    func openFeishuMeeting(_ rawUrl: String) {
+        let digits = rawUrl.filter { $0.isNumber }
+        if digits.count == 9 {
+            for scheme in ["lark", "feishu"] {
+                if let deep = URL(string: "\(scheme)://applink.feishu.cn/client/videochat/open?action=join&id=\(digits)"),
+                   UIApplication.shared.canOpenURL(deep) {
+                    UIApplication.shared.open(deep)
+                    return
+                }
+            }
+        }
+        if let web = URL(string: rawUrl) {
+            UIApplication.shared.open(web)
         }
     }
 
@@ -268,6 +352,21 @@ final class IOSDuplexAudioEngine: ObservableObject {
         conn.send(content: frame, completion: .contentProcessed { _ in })
     }
 
+    func userDisconnect(reason: String = "已断开（电脑与手机已自动恢复原亮度）") {
+        if connected, let conn = connection {
+            let body = Array("END_SESSION".utf8)
+            var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(body.count)])
+            frame.append(contentsOf: body)
+            conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.disconnect(message: reason)
+                }
+            })
+        } else {
+            disconnect(message: reason)
+        }
+    }
+
     func disconnect(message: String = "") {
         pingTimer?.invalidate()
         pingTimer = nil
@@ -277,6 +376,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         connection = nil
         connecting = false
         connected = false
+        restorePhoneScreenBrightness()
         statusMessage = message
     }
 }
@@ -292,12 +392,13 @@ struct PocketHUDVoiceRootView: View {
 
             if !engine.connected {
                 VStack(spacing: 16) {
-                    Text("PocketHUD 语音")
-                        .font(.system(size: 24, weight: .bold))
+                    Text("PocketHUD 语音 v1.3.0")
+                        .font(.system(size: 23, weight: .bold))
                         .foregroundColor(.white)
-                    Text("iPhone 17 原生版 · 飞连内网 AirPods 全双工")
-                        .font(.system(size: 13))
+                    Text("连上自动拉起电脑飞书投屏 + 双端自动降亮度\n断开自动挂断会议并恢复原本亮度")
+                        .font(.system(size: 12.5))
                         .foregroundColor(.gray)
+                        .multilineTextAlignment(.center)
                     TextField("输入电脑 14 位语音连接码", text: $codeText)
                         .font(.system(size: 17, weight: .medium, design: .monospaced))
                         .multilineTextAlignment(.center)
@@ -311,8 +412,8 @@ struct PocketHUDVoiceRootView: View {
                         if engine.connecting { engine.disconnect() }
                         else { engine.connect(rawInput: codeText) }
                     }) {
-                        Text(engine.connecting ? "取消连接" : "🎙️ 立即连接双工语音")
-                            .font(.system(size: 17, weight: .bold))
+                        Text(engine.connecting ? "取消连接" : "🎙️ 立即连接双工语音并拉起投屏")
+                            .font(.system(size: 16.5, weight: .bold))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 15)
@@ -331,48 +432,81 @@ struct PocketHUDVoiceRootView: View {
                 .cornerRadius(22)
                 .padding(.horizontal, 20)
             } else {
-                VStack(spacing: 14) {
-                    Text("🟢 AirPods 双工在线 (\(engine.activeHost))")
-                        .font(.system(size: 15, weight: .bold))
+                VStack(spacing: 12) {
+                    Text("🟢 全双工在线 · 双端屏幕已自动调暗")
+                        .font(.system(size: 14.5, weight: .bold))
                         .foregroundColor(.green)
+
+                    if !engine.meetingJoinUrl.isEmpty {
+                        Button(action: { engine.openFeishuMeeting(engine.meetingJoinUrl) }) {
+                            Text("📺 一键跳入飞书投屏会议")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 13)
+                                .background(Color.blue.opacity(0.9))
+                                .cornerRadius(14)
+                        }
+                    }
 
                     Button(action: { engine.sendCommand("WAKE_OPTION") }) {
                         Text("⌥ 唤醒 / 切换语音 (Right Option)")
-                            .font(.system(size: 18, weight: .bold))
+                            .font(.system(size: 17.5, weight: .bold))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 28)
-                            .background(Color.blue)
+                            .padding(.vertical, 24)
+                            .background(Color.cyan.opacity(0.85))
                             .cornerRadius(16)
                     }
 
                     HStack(spacing: 10) {
                         Button(action: { engine.sendCommand("OPT_SPACE") }) {
-                            Text("⌥+Space 对话框")
-                                .font(.system(size: 14, weight: .bold))
+                            Text("⌥+Space 对话")
+                                .font(.system(size: 13.5, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 16)
+                                .padding(.vertical, 14)
                                 .background(Color.gray.opacity(0.35))
                                 .cornerRadius(14)
                         }
                         Button(action: { engine.sendCommand("DOUBLE_ESC") }) {
                             Text("⏹ 双击 Esc 打断")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 13.5, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 16)
+                                .padding(.vertical, 14)
                                 .background(Color.red.opacity(0.75))
                                 .cornerRadius(14)
                         }
                     }
 
+                    HStack(spacing: 10) {
+                        Button(action: { engine.sendCommand("TOGGLE_MAC_BLACKOUT") }) {
+                            Text("🌑 切换电脑黑屏")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Color.white.opacity(0.1))
+                                .cornerRadius(13)
+                        }
+                        Button(action: { engine.sendCommand("LAUNCH_FEISHU_SHARE") }) {
+                            Text("📺 重开飞书投屏")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Color.white.opacity(0.1))
+                                .cornerRadius(13)
+                        }
+                    }
+
                     Button(action: { blackoutLocked = true }) {
-                        Text("🌑 纯黑 OLED 揣兜防误触锁（省电不灭头显）")
-                            .font(.system(size: 14, weight: .semibold))
+                        Text("🌑 纯黑 OLED 揣兜防误触锁（长按 1.5s 解锁）")
+                            .font(.system(size: 13.5, weight: .semibold))
                             .foregroundColor(.white.opacity(0.85))
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 15)
+                            .padding(.vertical, 14)
                             .background(Color.black)
                             .cornerRadius(14)
                     }
@@ -380,28 +514,28 @@ struct PocketHUDVoiceRootView: View {
                     HStack(spacing: 10) {
                         Button(action: { engine.muted.toggle() }) {
                             Text(engine.muted ? "🔇 已静音（点此开麦）" : "🎙️ 麦克风开启中")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 13.5, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 14)
+                                .padding(.vertical, 13)
                                 .background(engine.muted ? Color.gray : Color.green.opacity(0.8))
                                 .cornerRadius(14)
                         }
-                        Button(action: { engine.disconnect() }) {
+                        Button(action: { engine.userDisconnect() }) {
                             Text("断开")
-                                .font(.system(size: 14, weight: .bold))
+                                .font(.system(size: 13.5, weight: .bold))
                                 .foregroundColor(.white)
                                 .padding(.horizontal, 22)
-                                .padding(.vertical, 14)
+                                .padding(.vertical, 13)
                                 .background(Color.gray.opacity(0.4))
                                 .cornerRadius(14)
                         }
                     }
                 }
-                .padding(22)
+                .padding(20)
                 .background(Color(red: 0.05, green: 0.13, blue: 0.16))
                 .cornerRadius(22)
-                .padding(.horizontal, 20)
+                .padding(.horizontal, 18)
             }
 
             if blackoutLocked {
@@ -428,6 +562,9 @@ struct PocketHUDVoiceRootView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: engine.connected) { isConn in
+            if !isConn { blackoutLocked = false }
+        }
         .onOpenURL { url in
             codeText = url.absoluteString
             engine.connect(rawInput: codeText)

@@ -221,7 +221,7 @@ public class PocketHudHomeActivity extends Activity {
         card.setLayoutParams(cardLp);
 
         TextView titleView = new TextView(this);
-        titleView.setText("PocketHUD");
+        titleView.setText("PocketHUD v1.3.0");
         titleView.setTextSize(24f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setTextColor(Color.WHITE);
@@ -1040,6 +1040,9 @@ public class PocketHudHomeActivity extends Activity {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
                         cancelConnectWorker();
+                        for (String h : current.getCandidateStreamHosts()) {
+                            PocketHudDisplayGuard.sendBrokerCommandAsync(h, current.getAuthToken(), "CLIENT_DISCONNECT");
+                        }
                         PocketHudTunnelManager.stopTunnel(PocketHudHomeActivity.this);
                         PocketHudConfig.clear(PocketHudHomeActivity.this);
                         codeInput.setText("");

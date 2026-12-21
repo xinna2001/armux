@@ -5,7 +5,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-// MARK: - Personal Edition iOS Companion (Works Alongside App Store Moonlight + EasyTier)
+// MARK: - Personal Edition iOS Companion v1.3.0 (Works Alongside App Store Moonlight + EasyTier)
 
 enum PersonalRoomParser {
     static let defaultPeers: [String] = [
@@ -98,6 +98,26 @@ final class IOSPersonalCompanionEngine: ObservableObject {
     private var upSeq: UInt32 = 0
     private var targetIp: String = ""
     private var authToken: String = ""
+    private var keepaliveTimer: Timer?
+    private var savedBrightness: CGFloat?
+    private var screenDisconnectObserver: NSObjectProtocol?
+
+    init() {
+        screenDisconnectObserver = NotificationCenter.default.addObserver(
+            forName: UIScreen.didDisconnectNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self = self, self.connected else { return }
+            self.disconnect(msg: "检测到头显已拔出，已自动断开并恢复电脑与手机亮度", notifyMac: true)
+        }
+    }
+
+    deinit {
+        if let obs = screenDisconnectObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
 
     func connect(rawCode: String) {
         guard let room = PersonalRoomParser.parse(rawCode) else {
@@ -209,8 +229,25 @@ final class IOSPersonalCompanionEngine: ObservableObject {
         return ok
     }
 
+    private func dimPhoneScreenBrightness() {
+        let cur = UIScreen.main.brightness
+        if savedBrightness == nil {
+            savedBrightness = cur > 0.03 ? cur : 0.55
+        }
+        UIScreen.main.brightness = 0.01
+        UIApplication.shared.isIdleTimerDisabled = true
+    }
+
+    private func restorePhoneScreenBrightness() {
+        if let orig = savedBrightness {
+            UIScreen.main.brightness = orig
+            savedBrightness = nil
+        }
+        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
     private func startBackgroundMicStreamer(host: String) {
-        disconnect()
+        disconnect(notifyMac: false)
         let fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard fd >= 0 else {
             connecting = false
@@ -256,9 +293,18 @@ final class IOSPersonalCompanionEngine: ObservableObject {
             connecting = false
             connected = true
             activeHost = host
-            statusText = "🟢 已连通 \(host) · 现在可切去 Moonlight 全屏看头显，AirPods 麦在后台持续工作"
+            dimPhoneScreenBrightness()
+            keepaliveTimer = Timer.scheduledTimer(withTimeInterval: 18.0, repeats: true) { [weak self] _ in
+                guard let self = self, self.connected, !self.activeHost.isEmpty else { return }
+                let h = self.activeHost
+                let tok = self.authToken
+                DispatchQueue.global(qos: .utility).async {
+                    _ = Self.probeBrokerPing(host: h, authToken: tok)
+                }
+            }
+            statusText = "🟢 已连通 \(host) · 双端已自动调暗，切去 Moonlight 即可看高刷桌面"
         } catch {
-            disconnect(msg: "音频引擎启动失败: \(error.localizedDescription)")
+            disconnect(msg: "音频引擎启动失败: \(error.localizedDescription)", notifyMac: false)
         }
     }
 
@@ -328,7 +374,13 @@ final class IOSPersonalCompanionEngine: ObservableObject {
         URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
     }
 
-    func disconnect(msg: String = "") {
+    func disconnect(msg: String = "", notifyMac: Bool = true) {
+        let wasConnected = connected
+        let prevHost = activeHost
+        let prevToken = authToken
+
+        keepaliveTimer?.invalidate()
+        keepaliveTimer = nil
         audioEngine.inputNode.removeTap(onBus: 0)
         if audioEngine.isRunning { audioEngine.stop() }
         if udpFd >= 0 {
@@ -337,7 +389,18 @@ final class IOSPersonalCompanionEngine: ObservableObject {
         }
         connecting = false
         connected = false
+        restorePhoneScreenBrightness()
         if !msg.isEmpty { statusText = msg }
+
+        if notifyMac && wasConnected && !prevHost.isEmpty,
+           let url = URL(string: "http://\(prevHost):48011/phud/key") {
+            var req = URLRequest(url: url, timeoutInterval: 2.0)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue(prevToken, forHTTPHeaderField: "X-PocketHUD-Auth")
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["cmd": "CLIENT_DISCONNECT"])
+            URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
+        }
     }
 }
 
@@ -353,10 +416,10 @@ struct PocketHUDPersonalRootView: View {
 
             if !engine.connected {
                 VStack(spacing: 14) {
-                    Text("🕶️ PocketHUD 个人版")
-                        .font(.system(size: 23, weight: .bold))
+                    Text("🕶️ PocketHUD 个人版 v1.3.0")
+                        .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
-                    Text("iPhone 17 原生伴侣 · 配合 Moonlight 高刷投头显 + 后台双工麦")
+                    Text("连上自动调暗电脑与手机屏幕 · 断开或拔头显自动恢复亮度")
                         .font(.system(size: 12.5))
                         .foregroundColor(.gray)
                         .multilineTextAlignment(.center)
@@ -411,8 +474,8 @@ struct PocketHUDPersonalRootView: View {
                 .padding(.horizontal, 18)
             } else {
                 VStack(spacing: 12) {
-                    Text("🟢 已连 \(engine.activeHost) · 后台 AirPods 麦保活中")
-                        .font(.system(size: 14.5, weight: .bold))
+                    Text("🟢 已连 \(engine.activeHost) · 双端已调暗 + 后台麦保活中")
+                        .font(.system(size: 14, weight: .bold))
                         .foregroundColor(.green)
 
                     HStack(spacing: 8) {
@@ -477,14 +540,25 @@ struct PocketHUDPersonalRootView: View {
                         }
                     }
 
-                    Button(action: { blackout = true }) {
-                        Text("🌑 纯黑 OLED 揣兜防误触锁")
-                            .font(.system(size: 14, weight: .semibold))
-                            .foregroundColor(.white.opacity(0.85))
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 13)
-                            .background(Color.black)
-                            .cornerRadius(13)
+                    HStack(spacing: 10) {
+                        Button(action: { engine.sendShortcut("TOGGLE_MAC_BLACKOUT") }) {
+                            Text("💻 切换电脑黑屏")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Color.white.opacity(0.1))
+                                .cornerRadius(13)
+                        }
+                        Button(action: { blackout = true }) {
+                            Text("🌑 纯黑揣兜锁")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(.white.opacity(0.9))
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(Color.black)
+                                .cornerRadius(13)
+                        }
                     }
 
                     HStack(spacing: 10) {
@@ -497,7 +571,7 @@ struct PocketHUDPersonalRootView: View {
                                 .background(engine.muted ? Color.gray : Color.green.opacity(0.8))
                                 .cornerRadius(13)
                         }
-                        Button(action: { engine.disconnect(msg: "已断开连接") }) {
+                        Button(action: { engine.disconnect(msg: "已断开（电脑与手机已自动恢复原亮度）", notifyMac: true) }) {
                             Text("断开")
                                 .font(.system(size: 13.5, weight: .bold))
                                 .foregroundColor(.white)
@@ -529,7 +603,7 @@ struct PocketHUDPersonalRootView: View {
                             .foregroundColor(Color.white.opacity(0.18))
                             .frame(width: 200, height: 200)
                             .overlay(
-                                Text("纯黑省电揣兜中\n双击 = ⌥ 唤醒 AI\n长按 1.5 秒 = 解锁")
+                                Text("纯黑 OLED 揣兜防误触锁\n双击 = ⌥ 唤醒 AI\n长按 1.5 秒 = 解锁")
                                     .font(.system(size: 12))
                                     .foregroundColor(Color.white.opacity(0.28))
                                     .multilineTextAlignment(.center)
@@ -545,6 +619,9 @@ struct PocketHUDPersonalRootView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: engine.connected) { isConn in
+            if !isConn { blackout = false }
+        }
         .onOpenURL { url in
             codeInput = url.absoluteString
             engine.connect(rawCode: codeInput)

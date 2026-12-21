@@ -14,9 +14,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading v (e.g. 1.2.0)'
+        description: 'Version number without leading v (e.g. 1.3.0)'
         required: false
-        default: '1.2.0'
+        default: '1.3.0'
       publish_release:
         description: 'Create/update GitHub Release v<version>'
         required: false
@@ -416,7 +416,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             V="${GITHUB_REF_NAME#v}"
           else
-            V="${{ inputs.version || '1.2.0' }}"
+            V="${{ inputs.version || '1.3.0' }}"
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
           REUSE="false"
@@ -644,7 +644,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             V="${GITHUB_REF_NAME#v}"
           else
-            V="${{ inputs.version || '1.2.0' }}"
+            V="${{ inputs.version || '1.3.0' }}"
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
 
@@ -706,7 +706,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="${{ inputs.version || '1.2.0' }}"
+            VER="${{ inputs.version || '1.3.0' }}"
           fi
           TAG="v${VER}"
           TITLE="PocketHUD v${VER} (Mac + iPhone 17 + Android Cross-Network Suite)"
