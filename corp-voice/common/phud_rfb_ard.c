@@ -1,3 +1,6 @@
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include "phud_rfb_ard.h"
 
@@ -18,13 +21,9 @@
 #include <zlib.h>
 
 /* =========================================================================
- * 1. CSPRNG Helper (macOS/iOS arc4random_buf or /dev/urandom on Linux)
+ * 1. CSPRNG Helper (POSIX /dev/urandom available on macOS, iOS, and Linux)
  * ========================================================================= */
 static int phud_random_bytes(uint8_t *buf, size_t len) {
-#if defined(__APPLE__)
-    arc4random_buf(buf, len);
-    return 0;
-#else
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd < 0) return -1;
     size_t off = 0;
@@ -39,7 +38,6 @@ static int phud_random_bytes(uint8_t *buf, size_t len) {
     }
     close(fd);
     return 0;
-#endif
 }
 
 /* =========================================================================
