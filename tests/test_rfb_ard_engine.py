@@ -162,10 +162,10 @@ class MockMacScreensharingdServer:
             conn.sendall(struct.pack(">I", 0))
             _shared = recv_exact(conn, 1)
 
-            # ServerInit: 64x32 desktop
+            # ServerInit: 1024x512 Retina-scale desktop (>2 MB uncompressed framebuffer!)
             name = b"FXJ97F6NXP-Mac"
             srv_pf = bytes([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
-            conn.sendall(struct.pack(">HH", 64, 32) + srv_pf + struct.pack(">I", len(name)) + name)
+            conn.sendall(struct.pack(">HH", 1024, 512) + srv_pf + struct.pack(">I", len(name)) + name)
 
             # Read SetPixelFormat (20), SetEncodings (24), FramebufferUpdateRequest (10)
             spf = recv_exact(conn, 20)
@@ -177,19 +177,25 @@ class MockMacScreensharingdServer:
             fur = recv_exact(conn, 10)
             assert fur[0] == 3
 
-            # Send 1 FramebufferUpdate with 2 rects:
-            # Rect 1: (0,0,32,32) ZRLE solid tile [B=0x44, G=0x88, R=0xCC] -> subencoding=1 + 3-byte CPIXEL
+            # Send 1 FramebufferUpdate with 3 rects:
+            # Rect 1: (0,0,64,64) ZRLE solid tile [B=0x44, G=0x88, R=0xCC] -> subencoding=1 + 3-byte CPIXEL
             zrle_comp = zlib.compressobj()
-            zrle_data = zrle_comp.compress(bytes([1, 0x44, 0x88, 0xCC])) + zrle_comp.flush(zlib.Z_SYNC_FLUSH)
-            rect1 = struct.pack(">HHHHiI", 0, 0, 32, 32, 16, len(zrle_data)) + zrle_data
+            zrle_tile1 = bytes([1, 0x44, 0x88, 0xCC])
+            zrle_data1 = zrle_comp.compress(zrle_tile1) + zrle_comp.flush(zlib.Z_SYNC_FLUSH)
+            rect1 = struct.pack(">HHHHiI", 0, 0, 64, 64, 16, len(zrle_data1)) + zrle_data1
 
-            # Rect 2: (32,0,32,32) Zlib [B=0x10, G=0xE0, R=0x20, X=0]
+            # Rect 2: (0,64,64,64) ZRLE 1-color palette RLE tile -> subencoding=129, CPIXEL=[0xAA,0x55,0x33], run=4096 (4095 = 255*16 + 15)
+            zrle_tile2 = bytes([129, 0xAA, 0x55, 0x33, 0x80]) + (bytes([255]) * 16) + bytes([15])
+            zrle_data2 = zrle_comp.compress(zrle_tile2) + zrle_comp.flush(zlib.Z_SYNC_FLUSH)
+            rect2 = struct.pack(">HHHHiI", 0, 64, 64, 64, 16, len(zrle_data2)) + zrle_data2
+
+            # Rect 3: (64,0,960,512) Multi-megabyte Zlib (~1.97 MB > 256 KB initial inflate buffer!) [B=0x10, G=0xE0, R=0x20, X=0]
             zlib_comp = zlib.compressobj()
-            raw_right = bytes([0x10, 0xE0, 0x20, 0x00]) * (32 * 32)
+            raw_right = bytes([0x10, 0xE0, 0x20, 0x00]) * (960 * 512)
             zlib_data = zlib_comp.compress(raw_right) + zlib_comp.flush(zlib.Z_SYNC_FLUSH)
-            rect2 = struct.pack(">HHHHiI", 32, 0, 32, 32, 6, len(zlib_data)) + zlib_data
+            rect3 = struct.pack(">HHHHiI", 64, 0, 960, 512, 6, len(zlib_data)) + zlib_data
 
-            conn.sendall(struct.pack(">BBH", 0, 0, 2) + rect1 + rect2)
+            conn.sendall(struct.pack(">BBH", 0, 0, 3) + rect1 + rect2 + rect3)
 
             # Collect incremental FUR + pointer + key events from client
             conn.settimeout(2.0)
@@ -235,12 +241,14 @@ class RfbArdEngineEndToEndTest(unittest.TestCase):
                 "  assert(phud_rfb_step(cli) == 1);\n"
                 "  int w = 0, h = 0;\n"
                 "  size_t need = phud_rfb_copy_bgra(cli, NULL, 0, &w, &h);\n"
-                "  assert(w == 64 && h == 32 && need == 64 * 32 * 4);\n"
+                "  assert(w == 1024 && h == 512 && need == 1024 * 512 * 4);\n"
                 "  uint8_t *buf = malloc(need);\n"
                 "  phud_rfb_copy_bgra(cli, buf, need, &w, &h);\n"
                 "  assert(buf[0] == 0x44 && buf[1] == 0x88 && buf[2] == 0xCC && buf[3] == 255);\n"
-                "  size_t r_idx = (0 * 64 + 40) * 4;\n"
-                "  assert(buf[r_idx] == 0x10 && buf[r_idx+1] == 0xE0 && buf[r_idx+2] == 0x20 && buf[r_idx+3] == 255);\n"
+                "  size_t p129_idx = (80 * 1024 + 10) * 4;\n"
+                "  assert(buf[p129_idx] == 0xAA && buf[p129_idx+1] == 0x55 && buf[p129_idx+2] == 0x33 && buf[p129_idx+3] == 255);\n"
+                "  size_t br_idx = (511 * 1024 + 1023) * 4;\n"
+                "  assert(buf[br_idx] == 0x10 && buf[br_idx+1] == 0xE0 && buf[br_idx+2] == 0x20 && buf[br_idx+3] == 255);\n"
                 "  assert(phud_rfb_send_pointer(cli, 1, 22, 15) == 0);\n"
                 "  assert(phud_rfb_send_ascii_text(cli, \"A\\n\") == 0);\n"
                 "  free(buf);\n"
@@ -320,15 +328,18 @@ public class JavaArdDriver {
         RfbArdCore core = new RfbArdCore();
         core.connect("127.0.0.1", port, args[1], args[2]);
         boolean updated = core.step(null);
-        if (!updated || core.getWidth() != 64 || core.getHeight() != 32) {
+        if (!updated || core.getWidth() != 1024 || core.getHeight() != 512) {
             throw new RuntimeException("Unexpected frame state");
         }
         int[] px = core.copyPixelsSnapshot();
         if (px[0] != 0xFFCC8844) {
             throw new RuntimeException(String.format("Left pixel mismatch: 0x%08x", px[0]));
         }
-        if (px[40] != 0xFF20E010) {
-            throw new RuntimeException(String.format("Right pixel mismatch: 0x%08x", px[40]));
+        if (px[80 * 1024 + 10] != 0xFF3355AA) {
+            throw new RuntimeException(String.format("Sub-129 pixel mismatch: 0x%08x", px[80 * 1024 + 10]));
+        }
+        if (px[511 * 1024 + 1023] != 0xFF20E010) {
+            throw new RuntimeException(String.format("Bottom-right Retina pixel mismatch: 0x%08x", px[511 * 1024 + 1023]));
         }
         core.sendPointer(1, 50, 12);
         core.sendText("Z\\n");

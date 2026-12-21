@@ -372,17 +372,20 @@ public final class RfbArdCore {
         inflatedPos = 0;
         if (comp.length == 0) return;
         inf.setInput(comp);
-        while (!inf.needsInput() && !inf.finished()) {
-            if (inflatedLen + 65536 > inflatedBuf.length) {
-                int newCap = inflatedBuf.length * 2;
-                if (newCap > 64 * 1024 * 1024) throw new IOException("Inflate overflow");
+        while (!inf.finished()) {
+            if (inflatedLen + 131072 > inflatedBuf.length) {
+                int newCap = Math.max(inflatedBuf.length * 2, inflatedLen + 262144);
+                if (newCap > 96 * 1024 * 1024) throw new IOException("Inflate overflow");
                 byte[] next = new byte[newCap];
                 System.arraycopy(inflatedBuf, 0, next, 0, inflatedLen);
                 inflatedBuf = next;
             }
-            int n = inf.inflate(inflatedBuf, inflatedLen, inflatedBuf.length - inflatedLen);
-            if (n == 0 && inf.needsInput()) break;
+            int space = inflatedBuf.length - inflatedLen;
+            int n = inf.inflate(inflatedBuf, inflatedLen, space);
             inflatedLen += n;
+            if (n == 0 && inf.needsInput()) {
+                break;
+            }
         }
     }
 
@@ -472,7 +475,7 @@ public final class RfbArdCore {
                                 done++;
                             }
                         }
-                    } else if (sub >= 130) {
+                    } else if (sub >= 129) {
                         int palSz = sub - 128;
                         int[] pal = new int[palSz];
                         for (int i = 0; i < palSz; i++) pal[i] = readInfCpixel();
@@ -480,6 +483,7 @@ public final class RfbArdCore {
                         while (done < tilePx) {
                             int idxByte = readInfU8();
                             int idx = idxByte & 0x7F;
+                            if (idx >= palSz) throw new IOException("ZRLE palette index out of range: " + idx);
                             int run = ((idxByte & 0x80) != 0) ? readInfRleLen() : 1;
                             int color = pal[idx];
                             for (int k = 0; k < run && done < tilePx; k++) {

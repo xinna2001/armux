@@ -4,7 +4,7 @@ set -euo pipefail
 # Native Apple Silicon (arm64) builder for PocketHUD.app + PocketHUD-1.1.0-macos-arm64.pkg
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VERSION:-1.5.0}"
+VERSION="${POCKETHUD_VERSION:-1.5.1}"
 OUT_PKG="${1:?Usage: build-pkg.sh <output-path/ARMux-1.5.0-macos-arm64.pkg>}"
 EASYTIER_TAG="${EASYTIER_TAG:-v2.6.4}"
 

@@ -877,7 +877,7 @@ final class HttpsVoiceGateway {
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="theme-color" content="#000000">
-    <title>ARMux 安全版 v1.5.0</title>
+    <title>ARMux 安全版 v1.5.1</title>
     <style>
       * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
       html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #061217; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; overflow: hidden; }
@@ -904,7 +904,7 @@ final class HttpsVoiceGateway {
     <body>
     <div class="wrap">
       <div class="card" id="setup">
-        <h1>🕶️ ARMux 安全版 v1.5.0</h1>
+        <h1>🕶️ ARMux 安全版 v1.5.1</h1>
         <div class="sub">极简一步直连：接通耳机全双工语音 + 自动拉起 VNC 桌面<br>解锁瞬间自动压黑电脑屏幕 · 断开自动重新锁屏</div>
         <input id="secInput" placeholder="输入 6 位密钥或完整连接码" autocomplete="off" />
         <button class="btn btn-green" id="connectBtn">🚀 一键连接并打开 Mac 桌面</button>
@@ -1270,6 +1270,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
     private var wasScreenLocked: Bool = false
     private var manualRevealOverride: Bool = false
     private var pendingAutoRelockAt: Date? = nil
+    private var pendingBrightnessRestoreAt: Date? = nil
 
     private var statusItem: NSStatusItem!
     private var settingsMenu: NSMenu!
@@ -1361,6 +1362,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
             wasConnected = true
             manualRevealOverride = false
             pendingAutoRelockAt = nil
+            pendingBrightnessRestoreAt = nil
             if snap.sessionId > 0 { lastHandledSessionId = snap.sessionId }
             if config.isAutoMacBlackoutEnabled {
                 backlight.dimToZero()
@@ -1370,18 +1372,27 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         } else if !activeNow && wasConnected {
             wasConnected = false
             manualRevealOverride = false
-            backlight.restoreOriginal()
             if explicitEndRequested {
+                pendingBrightnessRestoreAt = nil
                 pendingAutoRelockAt = nil
+                backlight.restoreOriginal()
                 if config.isAutoLockOnDisconnectEnabled {
                     lockController.lockScreenAndSleepDisplay()
                 }
-            } else if config.isAutoLockOnDisconnectEnabled {
-                // Unexpected network drop / app kill: arm 10-second safety relock timer
-                pendingAutoRelockAt = Date().addingTimeInterval(10.0)
+            } else {
+                // Debounce unexpected brief network/socket jitter by 3.0s so Mac screen never flashes on transient reconnect!
+                pendingBrightnessRestoreAt = Date().addingTimeInterval(3.0)
+                if config.isAutoLockOnDisconnectEnabled {
+                    pendingAutoRelockAt = Date().addingTimeInterval(10.0)
+                }
             }
             refreshFullUiStatus()
             return
+        }
+
+        if !activeNow, let restoreAt = pendingBrightnessRestoreAt, Date() >= restoreAt {
+            pendingBrightnessRestoreAt = nil
+            backlight.restoreOriginal()
         }
 
         // Execute safety auto-relock after network drop once VNC (:5900) also has no active remote session
@@ -1476,7 +1487,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "ARMux 安全版 v1.5.0（AR 头显桌面 + AI 全双工语音）"
+        window.title = "ARMux 安全版 v1.5.1（AR 头显桌面 + AI 全双工语音）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.09, blue: 0.11, alpha: 1.0)
@@ -1485,7 +1496,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("🕶️ ARMux 安全版 v1.5.0", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("🕶️ ARMux 安全版 v1.5.1", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 

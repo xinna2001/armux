@@ -760,17 +760,18 @@ static int inflate_chunk_into(z_stream *zs, const uint8_t *comp, size_t comp_len
     zs->next_in = (Bytef *)(uintptr_t)comp;
     zs->avail_in = (uInt)comp_len;
 
-    while (zs->avail_in > 0) {
-        if (cli->inflated_len + 65536 > cli->inflated_cap) {
+    for (;;) {
+        if (cli->inflated_len + 131072 > cli->inflated_cap) {
             size_t new_cap = cli->inflated_cap * 2;
-            if (new_cap > 64U * 1024U * 1024U) return -1;
+            if (new_cap < cli->inflated_len + 262144) new_cap = cli->inflated_len + 262144;
+            if (new_cap > 96U * 1024U * 1024U) return -1;
             uint8_t *nb = (uint8_t *)realloc(cli->inflated_buf, new_cap);
             if (!nb) return -1;
             cli->inflated_buf = nb;
             cli->inflated_cap = new_cap;
         }
-        zs->next_out = cli->inflated_buf + cli->inflated_len;
         uInt space = (uInt)(cli->inflated_cap - cli->inflated_len);
+        zs->next_out = cli->inflated_buf + cli->inflated_len;
         zs->avail_out = space;
         int ret = inflate(zs, Z_SYNC_FLUSH);
         if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) {
@@ -778,13 +779,14 @@ static int inflate_chunk_into(z_stream *zs, const uint8_t *comp, size_t comp_len
         }
         size_t produced = (size_t)(space - zs->avail_out);
         cli->inflated_len += produced;
-        if (produced == 0 && zs->avail_in > 0 && ret == Z_BUF_ERROR) {
-            size_t new_cap = cli->inflated_cap * 2;
-            uint8_t *nb = (uint8_t *)realloc(cli->inflated_buf, new_cap);
-            if (!nb) return -1;
-            cli->inflated_buf = nb;
-            cli->inflated_cap = new_cap;
-        } else if (ret == Z_STREAM_END) {
+        if (ret == Z_STREAM_END) {
+            break;
+        }
+        /* Stop only when all input is consumed AND zlib did not fill the output buffer */
+        if (zs->avail_in == 0 && zs->avail_out > 0) {
+            break;
+        }
+        if (produced == 0 && zs->avail_in == 0) {
             break;
         }
     }
@@ -905,7 +907,7 @@ static int decode_zrle_rect(phud_rfb_client_t *cli, int rx, int ry, int rw, int 
                         done++;
                     }
                 }
-            } else if (sub >= 130) {
+            } else if (sub >= 129) {
                 int pal_sz = (int)sub - 128;
                 if (pal_sz > 127) { ok = -1; break; }
                 uint8_t pal[128][4];

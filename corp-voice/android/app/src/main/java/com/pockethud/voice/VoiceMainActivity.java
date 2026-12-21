@@ -89,7 +89,6 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     protected void onResume() {
         super.onResume();
         VncDesktopController.get().attachUi(this, this);
-        VncDesktopController.get().bindPresentationWithActivity(this);
         uiHandler.post(pollUiRunnable);
     }
 
@@ -204,7 +203,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("🕶️ ARMux 安全版 v1.5.0");
+        title.setText("🕶️ ARMux 安全版 v1.5.1");
         title.setTextSize(20.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.WHITE);
@@ -649,19 +648,22 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         boolean vncConn = vnc.isConnected();
         boolean vncConnecting = vnc.isConnecting();
 
-        if (vncConn || voiceConn) {
+        if (vncConn || voiceConn || vncConnecting || voiceRun) {
             setupCard.setVisibility(View.GONE);
             workspaceLayer.setVisibility(View.VISIBLE);
 
-            boolean extHmd = vnc.isExternalDisplayActive();
-            boolean useBlackoutTrackpad = extHmd || manualPhoneBlackout;
+            boolean extHmd = vnc.isPresentationShowing();
+            boolean useBlackoutTrackpad = (extHmd && vnc.hasFirstFrame()) || manualPhoneBlackout;
             vncCanvas.setBlackoutTrackpadMode(useBlackoutTrackpad);
             applyWindowBrightness(useBlackoutTrackpad || inAppLockOverlay.getVisibility() == View.VISIBLE);
 
             String host = !VoiceDuplexService.getActiveHost().isEmpty()
                     ? VoiceDuplexService.getActiveHost()
                     : "Mac";
-            if (extHmd) {
+            if (!vncConn && !voiceConn) {
+                hudTopBadge.setText("🔵 正在连接办公 Mac 并验证锁屏密码...");
+                screenModeBtn.setText("🕶️ 黑屏板");
+            } else if (extHmd) {
                 hudTopBadge.setText("🕶️ 双屏头显在线 (" + host + ") · 眼镜亮桌面 + 手机黑屏触控");
                 screenModeBtn.setText("🕶️ 双屏中");
             } else if (manualPhoneBlackout) {
@@ -684,31 +686,20 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             setupCard.setVisibility(View.VISIBLE);
             applyWindowBrightness(false);
 
-            if (voiceRun || vncConnecting) {
-                primaryConnectBtn.setText("取消连接");
-                GradientDrawable cBg = new GradientDrawable();
-                cBg.setColor(0xFF475569);
-                cBg.setCornerRadius(dp(12));
-                primaryConnectBtn.setBackground(cBg);
-                statusView.setVisibility(View.VISIBLE);
-                statusView.setTextColor(0xFF38BDF8);
-                statusView.setText(vncConnecting ? "正在解锁 Mac 屏幕共享并接通全双工语音..." : VoiceDuplexService.getStatusText());
-            } else {
-                primaryConnectBtn.setText("🚀 一键连接（内置桌面 + 全双工语音）");
-                GradientDrawable pBg = new GradientDrawable();
-                pBg.setColor(0xFF10B981);
-                pBg.setCornerRadius(dp(12));
-                primaryConnectBtn.setBackground(pBg);
+            primaryConnectBtn.setText("🚀 一键连接（内置桌面 + 全双工语音）");
+            GradientDrawable pBg = new GradientDrawable();
+            pBg.setColor(0xFF10B981);
+            pBg.setCornerRadius(dp(12));
+            primaryConnectBtn.setBackground(pBg);
 
-                String vErr = vnc.getLastError();
-                String sMsg = !vErr.isEmpty() ? vErr : VoiceDuplexService.getStatusText();
-                if (sMsg != null && !sMsg.isEmpty() && !"未连接".equals(sMsg)) {
-                    statusView.setVisibility(View.VISIBLE);
-                    statusView.setTextColor(sMsg.contains("不正确") || sMsg.contains("无法") ? 0xFFF87171 : 0xFF34D399);
-                    statusView.setText(sMsg);
-                } else {
-                    statusView.setVisibility(View.GONE);
-                }
+            String vErr = vnc.getLastError();
+            String sMsg = !vErr.isEmpty() ? vErr : VoiceDuplexService.getStatusText();
+            if (sMsg != null && !sMsg.isEmpty() && !"未连接".equals(sMsg)) {
+                statusView.setVisibility(View.VISIBLE);
+                statusView.setTextColor(sMsg.contains("不正确") || sMsg.contains("无法") ? 0xFFF87171 : 0xFF34D399);
+                statusView.setText(sMsg);
+            } else {
+                statusView.setVisibility(View.GONE);
             }
         }
     }

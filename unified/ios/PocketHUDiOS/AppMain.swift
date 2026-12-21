@@ -450,7 +450,7 @@ struct PocketHUDPersonalRootView: View {
 
             if !engine.connected {
                 VStack(spacing: 14) {
-                    Text("🕶️ ARMux 个人版 v1.5.0")
+                    Text("🕶️ ARMux 个人版 v1.5.1")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
                     Text("120帧高刷桌面伴侣 · ARD 远程破锁屏 · 自动压黑与锁屏")

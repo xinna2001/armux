@@ -1,5 +1,6 @@
 package com.pockethud.voice;
 
+import android.app.Activity;
 import android.app.Presentation;
 import android.content.Context;
 import android.graphics.Bitmap;
@@ -8,6 +9,7 @@ import android.graphics.Color;
 import android.graphics.Paint;
 import android.graphics.RectF;
 import android.hardware.display.DisplayManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -19,8 +21,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Manages the built-in macOS ARD VNC desktop stream + Dual-Screen USB-C AR Glasses Presentation.
- * When USB-C AR glasses are plugged in, renders full-screen 16:9 Mac desktop exclusively on the
- * external glasses Display while keeping the phone screen as an independent #000000 OLED trackpad.
+ * Strictly avoids recursive notifyState loops and gracefully handles Samsung DeX vs DP Presentation displays.
  */
 public final class VncDesktopController {
     private static final VncDesktopController INSTANCE = new VncDesktopController();
@@ -48,24 +49,35 @@ public final class VncDesktopController {
 
     private volatile boolean connected = false;
     private volatile boolean connecting = false;
+    private volatile boolean hasFirstFrame = false;
     private volatile String lastError = "";
-    private volatile boolean externalDisplayActive = false;
+    private volatile boolean presentationShowing = false;
+    private int failedPresentationDisplayId = -1;
 
     private DisplayManager displayManager;
     private HmdPresentation activePresentation;
     private HmdSurfaceView presentationView;
     private UiListener uiListener;
-    private Context appContext;
+    private Activity boundActivity;
 
     private final DisplayManager.DisplayListener displayListener = new DisplayManager.DisplayListener() {
         @Override
         public void onDisplayAdded(int displayId) {
-            syncExternalPresentation();
+            if (displayId != Display.DEFAULT_DISPLAY) {
+                failedPresentationDisplayId = -1;
+                if (boundActivity != null) {
+                    bindPresentationWithActivity(boundActivity);
+                    notifyState();
+                }
+            }
         }
 
         @Override
         public void onDisplayRemoved(int displayId) {
-            syncExternalPresentation();
+            if (activePresentation != null && activePresentation.getDisplay().getDisplayId() == displayId) {
+                dismissPresentation();
+                notifyState();
+            }
         }
 
         @Override
@@ -78,28 +90,31 @@ public final class VncDesktopController {
 
     private VncDesktopController() {}
 
-    public void attachUi(Context context, UiListener listener) {
-        this.appContext = context.getApplicationContext();
+    public void attachUi(Activity activity, UiListener listener) {
+        this.boundActivity = activity;
         this.uiListener = listener;
         if (displayManager == null) {
-            displayManager = (DisplayManager) appContext.getSystemService(Context.DISPLAY_SERVICE);
+            displayManager = (DisplayManager) activity.getApplicationContext().getSystemService(Context.DISPLAY_SERVICE);
             if (displayManager != null) {
                 displayManager.registerDisplayListener(displayListener, mainHandler);
             }
         }
-        syncExternalPresentation();
+        bindPresentationWithActivity(activity);
     }
 
     public void detachUi(UiListener listener) {
         if (this.uiListener == listener) {
             this.uiListener = null;
         }
+        dismissPresentation();
+        this.boundActivity = null;
     }
 
     public boolean isConnected() { return connected; }
     public boolean isConnecting() { return connecting; }
+    public boolean hasFirstFrame() { return hasFirstFrame; }
     public String getLastError() { return lastError; }
-    public boolean isExternalDisplayActive() { return externalDisplayActive; }
+    public boolean isPresentationShowing() { return presentationShowing; }
     public int getFbWidth() { return fbWidth; }
     public int getFbHeight() { return fbHeight; }
     public float getCursorX() { return cursorX; }
@@ -112,78 +127,98 @@ public final class VncDesktopController {
             notifyState();
             return;
         }
-        if (appContext == null && ctx != null) {
-            appContext = ctx.getApplicationContext();
-        }
         running.set(true);
         connecting = true;
         connected = false;
+        hasFirstFrame = false;
         lastError = "";
+        failedPresentationDisplayId = -1;
         notifyState();
-
-        final RfbArdCore client = new RfbArdCore();
-        this.core = client;
 
         workerThread = new Thread(new Runnable() {
             @Override
             public void run() {
-                try {
-                    String u = (username == null || username.trim().isEmpty()) ? "bytedance" : username.trim();
-                    client.connect(host.trim(), 5900, u, password != null ? password : "");
-                    int w = client.getWidth();
-                    int h = client.getHeight();
-                    synchronized (bmpLock) {
-                        fbWidth = w;
-                        fbHeight = h;
-                        cursorX = w * 0.5f;
-                        cursorY = h * 0.5f;
-                        frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                    }
-                    connecting = false;
-                    connected = true;
-                    mainHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            syncExternalPresentation();
-                            notifyState();
-                        }
-                    });
+                String u = (username == null || username.trim().isEmpty()) ? "bytedance" : username.trim();
+                String p = (password != null) ? password : "";
 
-                    while (running.get() && !Thread.currentThread().isInterrupted()) {
-                        client.step(new RfbArdCore.FrameListener() {
+                while (running.get() && !Thread.currentThread().isInterrupted()) {
+                    final RfbArdCore client = new RfbArdCore();
+                    core = client;
+                    try {
+                        connecting = !connected;
+                        client.connect(host.trim(), 5900, u, p);
+                        int w = client.getWidth();
+                        int h = client.getHeight();
+                        synchronized (bmpLock) {
+                            fbWidth = w;
+                            fbHeight = h;
+                            cursorX = w * 0.5f;
+                            cursorY = h * 0.5f;
+                            if (frameBitmap == null || frameBitmap.getWidth() != w || frameBitmap.getHeight() != h) {
+                                frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                            }
+                        }
+                        connecting = false;
+                        connected = true;
+                        lastError = "";
+                        mainHandler.post(new Runnable() {
                             @Override
-                            public void onFrameUpdated(int width, int height, int[] argbPixels, long frameSeq) {
-                                synchronized (bmpLock) {
-                                    if (frameBitmap == null || frameBitmap.getWidth() != width || frameBitmap.getHeight() != height) {
-                                        fbWidth = width;
-                                        fbHeight = height;
-                                        frameBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                                    }
-                                    frameBitmap.setPixels(argbPixels, 0, width, 0, 0, width, height);
+                            public void run() {
+                                if (boundActivity != null) {
+                                    bindPresentationWithActivity(boundActivity);
                                 }
-                                notifyFrame();
+                                notifyState();
                             }
                         });
-                    }
-                } catch (Throwable t) {
-                    if (running.get()) {
-                        String msg = t.getMessage();
-                        lastError = (msg != null && !msg.isEmpty()) ? msg : "桌面画面连接已断开";
-                    }
-                } finally {
-                    connecting = false;
-                    connected = false;
-                    client.close();
-                    mainHandler.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            dismissPresentation();
-                            notifyState();
+
+                        while (running.get() && !Thread.currentThread().isInterrupted()) {
+                            client.step(new RfbArdCore.FrameListener() {
+                                @Override
+                                public void onFrameUpdated(int width, int height, int[] argbPixels, long frameSeq) {
+                                    synchronized (bmpLock) {
+                                        if (frameBitmap == null || frameBitmap.getWidth() != width || frameBitmap.getHeight() != height) {
+                                            fbWidth = width;
+                                            fbHeight = height;
+                                            frameBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                                        }
+                                        frameBitmap.setPixels(argbPixels, 0, width, 0, 0, width, height);
+                                        hasFirstFrame = true;
+                                    }
+                                    notifyFrame();
+                                }
+                            });
                         }
-                    });
+                    } catch (SecurityException authEx) {
+                        // Wrong Mac password — stop immediately and show clear message
+                        lastError = authEx.getMessage() != null ? authEx.getMessage() : "Mac 用户名或锁屏密码不正确";
+                        running.set(false);
+                        break;
+                    } catch (Throwable t) {
+                        if (!running.get()) break;
+                        String msg = t.getMessage();
+                        lastError = (msg != null && !msg.isEmpty()) ? msg : "正在重连桌面画面...";
+                        client.close();
+                        try {
+                            Thread.sleep(1800L);
+                        } catch (InterruptedException ie) {
+                            break;
+                        }
+                    } finally {
+                        client.close();
+                    }
                 }
+
+                connecting = false;
+                connected = false;
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        dismissPresentation();
+                        notifyState();
+                    }
+                });
             }
-        }, "PHUD-BuiltinVNC");
+        }, "ARMux-BuiltinVNC");
         workerThread.setDaemon(true);
         workerThread.start();
     }
@@ -192,6 +227,7 @@ public final class VncDesktopController {
         running.set(false);
         connecting = false;
         connected = false;
+        hasFirstFrame = false;
         RfbArdCore c = this.core;
         this.core = null;
         if (c != null) {
@@ -286,7 +322,6 @@ public final class VncDesktopController {
     }
 
     public void scrollAtCurrentCursor(final boolean up) {
-        // RFB button 4 (mask 8) = wheel up, button 5 (mask 16) = wheel down
         clickAtCurrentCursor(up ? 8 : 16);
     }
 
@@ -315,16 +350,31 @@ public final class VncDesktopController {
         }).start();
     }
 
-    private Display findExternalDisplay() {
-        if (displayManager == null) return null;
-        Display[] pres = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
-        if (pres != null && pres.length > 0) {
-            return pres[0];
+    private int getActivityDisplayId(Activity activity) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && activity.getDisplay() != null) {
+                return activity.getDisplay().getDisplayId();
+            }
+            return activity.getWindowManager().getDefaultDisplay().getDisplayId();
+        } catch (Throwable ignored) {
+            return Display.DEFAULT_DISPLAY;
         }
-        Display[] all = displayManager.getDisplays();
-        if (all != null) {
-            for (Display d : all) {
-                if (d.getDisplayId() != Display.DEFAULT_DISPLAY) {
+    }
+
+    private Display findPresentationDisplayForPhoneActivity(Activity activity) {
+        if (displayManager == null || activity == null) return null;
+        int myDisplayId = getActivityDisplayId(activity);
+        // If user launched ARMux directly inside Samsung DeX on the AR glasses, render directly in that window!
+        if (myDisplayId != Display.DEFAULT_DISPLAY) {
+            return null;
+        }
+        Display[] pres = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+        if (pres != null) {
+            for (Display d : pres) {
+                if (d.getDisplayId() != Display.DEFAULT_DISPLAY
+                        && d.getDisplayId() != myDisplayId
+                        && d.getDisplayId() != failedPresentationDisplayId
+                        && (d.getFlags() & Display.FLAG_PRESENTATION) != 0) {
                     return d;
                 }
             }
@@ -332,59 +382,37 @@ public final class VncDesktopController {
         return null;
     }
 
-    public void syncExternalPresentation() {
-        if (appContext == null) return;
-        Display ext = findExternalDisplay();
-        boolean hasExt = (ext != null);
-        externalDisplayActive = hasExt;
-
-        if (!connected || !hasExt) {
+    public void bindPresentationWithActivity(Activity activity) {
+        if (activity == null || activity.isFinishing()) {
             dismissPresentation();
-            notifyState();
             return;
         }
-
-        if (activePresentation != null && activePresentation.getDisplay().getDisplayId() == ext.getDisplayId()) {
-            notifyState();
-            return;
-        }
-        dismissPresentation();
-        try {
-            HmdPresentation p = new HmdPresentation(appContext, ext);
-            if (p.getWindow() != null) {
-                // Allow showing Presentation from application/activity context when external display is attached
-                try {
-                    p.show();
-                    activePresentation = p;
-                } catch (Throwable ignored) {
-                    // Fallback: VoiceMainActivity will re-bind with Activity context if needed
-                }
-            }
-        } catch (Throwable ignored) {}
-        notifyState();
-    }
-
-    public void bindPresentationWithActivity(Context activityContext) {
-        Display ext = findExternalDisplay();
-        externalDisplayActive = (ext != null);
+        Display ext = findPresentationDisplayForPhoneActivity(activity);
         if (!connected || ext == null) {
             dismissPresentation();
             return;
         }
         if (activePresentation != null && activePresentation.isShowing()
                 && activePresentation.getDisplay().getDisplayId() == ext.getDisplayId()) {
+            presentationShowing = true;
             return;
         }
         dismissPresentation();
         try {
-            HmdPresentation p = new HmdPresentation(activityContext, ext);
+            HmdPresentation p = new HmdPresentation(activity, ext);
             p.show();
             activePresentation = p;
-        } catch (Throwable ignored) {}
-        notifyState();
+            presentationShowing = true;
+        } catch (Throwable t) {
+            // Display does not allow secondary Presentation (e.g. Samsung DeX / restricted mirror) -> never loop!
+            failedPresentationDisplayId = ext.getDisplayId();
+            activePresentation = null;
+            presentationShowing = false;
+        }
     }
 
     private void dismissPresentation() {
+        presentationShowing = false;
         if (activePresentation != null) {
             try { activePresentation.dismiss(); } catch (Throwable ignored) {}
             activePresentation = null;
@@ -422,7 +450,10 @@ public final class VncDesktopController {
         protected void onCreate(Bundle savedInstanceState) {
             super.onCreate(savedInstanceState);
             if (getWindow() != null) {
-                getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                getWindow().addFlags(
+                        WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                        | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                        | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE);
             }
             presentationView = new HmdSurfaceView(getContext());
             setContentView(presentationView);

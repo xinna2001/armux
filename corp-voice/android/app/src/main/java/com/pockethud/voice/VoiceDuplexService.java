@@ -110,22 +110,40 @@ public class VoiceDuplexService extends Service {
     private Runnable longPressUnlockRunnable = null;
     private long lastTapMs = 0L;
     private DisplayManager displayManager = null;
-    private boolean hadExternalDisplay = false;
+    private int trackedHmdDisplayId = -1;
+
+    private int findPhysicalPresentationDisplayId() {
+        if (displayManager == null) return -1;
+        Display[] pres = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
+        if (pres != null) {
+            for (Display d : pres) {
+                if (d.getDisplayId() != Display.DEFAULT_DISPLAY) {
+                    return d.getDisplayId();
+                }
+            }
+        }
+        return -1;
+    }
 
     private final DisplayManager.DisplayListener hmdDisplayListener = new DisplayManager.DisplayListener() {
         @Override
         public void onDisplayAdded(int displayId) {
-            if (displayId != Display.DEFAULT_DISPLAY) {
-                hadExternalDisplay = true;
+            if (displayId != Display.DEFAULT_DISPLAY && trackedHmdDisplayId < 0) {
+                int pId = findPhysicalPresentationDisplayId();
+                if (pId == displayId) {
+                    trackedHmdDisplayId = displayId;
+                }
             }
         }
 
         @Override
         public void onDisplayRemoved(int displayId) {
-            if (displayId != Display.DEFAULT_DISPLAY && hadExternalDisplay && serviceRunning) {
-                hadExternalDisplay = false;
-                statusText = "检测到头显已拔出，已自动断开并把电脑重新锁屏";
-                gracefulUserStop();
+            if (displayId == trackedHmdDisplayId && trackedHmdDisplayId >= 0 && serviceRunning) {
+                if (findPhysicalPresentationDisplayId() < 0) {
+                    trackedHmdDisplayId = -1;
+                    statusText = "检测到头显已拔出，已自动断开并把电脑重新锁屏";
+                    gracefulUserStop();
+                }
             }
         }
 
@@ -181,8 +199,7 @@ public class VoiceDuplexService extends Service {
         createNotificationChannel();
         displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
         if (displayManager != null) {
-            Display[] displays = displayManager.getDisplays();
-            hadExternalDisplay = displays != null && displays.length > 1;
+            trackedHmdDisplayId = findPhysicalPresentationDisplayId();
             displayManager.registerDisplayListener(hmdDisplayListener, mainHandler);
         }
     }
@@ -516,7 +533,6 @@ public class VoiceDuplexService extends Service {
             mainHandler.post(new Runnable() {
                 @Override
                 public void run() {
-                    dimSystemBrightnessIfPermitted();
                     if (shouldAutoLaunchVnc && !VncDesktopController.get().isConnected() && !VncDesktopController.get().isConnecting()) {
                         VoiceCodeConfig c = VoiceCodeConfig.load(VoiceDuplexService.this);
                         String u = c.macUsername.isEmpty() ? activeMacUser : c.macUsername;
@@ -664,8 +680,7 @@ public class VoiceDuplexService extends Service {
                 } catch (Throwable ignored) {}
             }
             if (recorder == null) {
-                statusText = "无法打开麦克风（请检查录音权限）";
-                linkAlive.set(false);
+                Log.w(TAG, "Microphone unavailable; keeping voice socket open for downlink & shortcuts");
                 return;
             }
 
@@ -724,37 +739,56 @@ public class VoiceDuplexService extends Service {
         }
     }
 
+    private AudioTrack createResilientAudioTrack(int trackBufBytes) {
+        AudioFormat fmt = new AudioFormat.Builder()
+                .setSampleRate(DOWN_SAMPLE_RATE)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .build();
+
+        // Tier 1: Standard VOICE_COMMUNICATION without PERFORMANCE_MODE_LOW_LATENCY
+        // (USB-C DisplayPort AR glasses HDMI audio HALs reject LOW_LATENCY @ 24kHz with UnsupportedOperationException!)
+        try {
+            AudioAttributes voiceAttrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build();
+            AudioTrack t = new AudioTrack(
+                    voiceAttrs, fmt, trackBufBytes, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
+            if (t.getState() == AudioTrack.STATE_INITIALIZED) {
+                t.play();
+                return t;
+            }
+            t.release();
+        } catch (Throwable ignored) {}
+
+        // Tier 2: Standard USAGE_MEDIA fallback (guaranteed resampler path on all USB-C DP / HDMI HMD audio sinks)
+        try {
+            AudioAttributes mediaAttrs = new AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build();
+            AudioTrack t = new AudioTrack(
+                    mediaAttrs, fmt, trackBufBytes, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
+            if (t.getState() == AudioTrack.STATE_INITIALIZED) {
+                t.play();
+                return t;
+            }
+            t.release();
+        } catch (Throwable ignored) {}
+
+        return null;
+    }
+
     private void runSpeakerDownlinkLoop(Socket sock, AtomicBoolean linkAlive) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         int minTrackBuf = AudioTrack.getMinBufferSize(
                 DOWN_SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minTrackBuf <= 0) minTrackBuf = 4096;
-        int trackBufBytes = Math.max(minTrackBuf, (DOWN_SAMPLE_RATE * 2 * 80) / 1000);
+        int trackBufBytes = Math.max(minTrackBuf * 2, (DOWN_SAMPLE_RATE * 2 * 100) / 1000);
 
-        AudioTrack track = null;
+        AudioTrack track = createResilientAudioTrack(trackBufBytes);
         try {
-            AudioAttributes attrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build();
-            AudioFormat fmt = new AudioFormat.Builder()
-                    .setSampleRate(DOWN_SAMPLE_RATE)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .build();
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                track = new AudioTrack.Builder()
-                        .setAudioAttributes(attrs)
-                        .setAudioFormat(fmt)
-                        .setBufferSizeInBytes(trackBufBytes)
-                        .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                        .build();
-            } else {
-                track = new AudioTrack(attrs, fmt, trackBufBytes, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
-            }
-            track.play();
-
             InputStream is = sock.getInputStream();
             byte[] hdr = new byte[8];
             byte[] payload = new byte[4096];
@@ -774,8 +808,10 @@ public class VoiceDuplexService extends Service {
                 }
 
                 if (ftype == PHV1_TYPE_AUDIO_DOWN && flen > 12) {
-                    if (payload[0] == 'P' && payload[1] == 'H' && payload[2] == 'U' && payload[3] == 'D') {
-                        track.write(payload, 12, flen - 12);
+                    if (track != null && payload[0] == 'P' && payload[1] == 'H' && payload[2] == 'U' && payload[3] == 'D') {
+                        try {
+                            track.write(payload, 12, flen - 12);
+                        } catch (Throwable ignored) {}
                     }
                 } else if (ftype == PHV1_TYPE_META && flen > 0) {
                     String meta = new String(payload, 0, flen, StandardCharsets.UTF_8).trim();

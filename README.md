@@ -38,14 +38,14 @@ flowchart LR
 > [!IMPORTANT]
 > 所有打包好的 `.pkg`（Mac）、`.apk`（安卓）、`.ipa`（iPhone）安装包均发布在 **[GitHub Releases 页面](https://github.com/xinna2001/armux/releases)**（注：GitHub 右侧栏下方的 `Packages` 是容器镜像区，下载软件请点上方的 **`Releases`** 或下方直达链接）。
 
-| 维度 | 🏢 **ARMux 安全版**（`voice-v1.5.0` · 办公电脑推荐） | 🚀 **ARMux 个人版**（`v1.5.0` · 家里私人电脑推荐） |
+| 维度 | 🏢 **ARMux 安全版**（`voice-v1.5.1` · 办公电脑推荐） | 🚀 **ARMux 个人版**（`v1.5.1` · 家里私人电脑推荐） |
 | :--- | :--- | :--- |
 | **适用电脑** | **公司办公 Mac**（严格遵守企业安全红线） | **个人家里 Mac**（无企业网络限制，追求极致丝滑） |
 | **跨网方式** | **0 内网穿透组件**（同办公 Wi-Fi 直连，外出配合官方 **飞连 VPN**） | **内置跨网 P2P 组网**（无需飞连，5G 流量随时直连回家） |
 | **画面引擎** | **内置 Apple ARD 原生屏幕共享**（手机只装 1 个软件，无需第三方 VNC） | **Sunshine + Moonlight 硬件 H.265**（1080p **60~120fps** 超高刷）+ **ARD 破锁屏** |
 | **头显双屏黑屏** | ✅ iOS `.ipa` 与安卓 `.apk` 原生支持眼镜亮屏、手机纯黑触控板 | ✅ 支持手机自动最低亮度防误触锁 + 头显高刷全屏 |
 | **安全闭环** | ✅ 远程解锁秒压 **0 亮度** · 断开 / 拔头显 / 失联 **自动重新锁屏** | ✅ 连接自动压 **0 亮度** · 支持一键 **断开并锁屏** |
-| **最新版下载** | **[👉 下载 ARMux 安全版 v1.5.0](https://github.com/xinna2001/armux/releases/tag/voice-v1.5.0)** | **[👉 下载 ARMux 个人版 v1.5.0](https://github.com/xinna2001/armux/releases/tag/v1.5.0)** |
+| **最新版下载** | **[👉 下载 ARMux 安全版 v1.5.1](https://github.com/xinna2001/armux/releases/tag/voice-v1.5.1)** | **[👉 下载 ARMux 个人版 v1.5.1](https://github.com/xinna2001/armux/releases/tag/v1.5.1)** |
 
 ### ⚡ Mac 端一行命令安装
 
@@ -53,11 +53,11 @@ flowchart LR
   ```bash
   curl -fsSL https://github.com/xinna2001/armux/releases/latest/download/install-safe-mac.sh | bash
   ```
-  *(或从 [voice-v1.5.0 Release](https://github.com/xinna2001/armux/releases/tag/voice-v1.5.0) 下载 `ARMux-Safe-1.5.0-macos-arm64.pkg` 双击安装)*
+  *(或从 [voice-v1.5.1 Release](https://github.com/xinna2001/armux/releases/tag/voice-v1.5.1) 下载 `ARMux-Safe-1.5.1-macos-arm64.pkg` 双击安装)*
 
 - **安装个人高刷版（家里私人 Mac）**：
   ```bash
-  curl -fsSL https://github.com/xinna2001/armux/releases/download/v1.5.0/install-mac.sh | bash
+  curl -fsSL https://github.com/xinna2001/armux/releases/download/v1.5.1/install-mac.sh | bash
   ```
 
 ---
@@ -66,8 +66,8 @@ flowchart LR
 
 1. **电脑开启一次屏幕共享**：在办公 Mac 打开 `系统设置 -> 通用 -> 共享 -> 屏幕共享`，打开开关；平时离开工位直接按 `Ctrl + Cmd + Q` 锁屏即可（`ARMux` 后台自动保活网络不休眠）。
 2. **手机只装 `ARMux` 一个软件**：
-   - 安卓手机直接安装 `ARMux-Safe-1.5.0-android-arm64.apk`；
-   - iPhone 用 AltStore / Sideloadly 安装 `ARMux-Safe-1.5.0-ios-arm64.ipa`（或免安装直接用 Safari 打开电脑面板上的 `https://<内网IP>:48443`）。
+   - 安卓手机直接安装 `ARMux-Safe-1.5.1-android-arm64.apk`；
+   - iPhone 用 AltStore / Sideloadly 安装 `ARMux-Safe-1.5.1-ios-arm64.ipa`（或免安装直接用 Safari 打开电脑面板上的 `https://<内网IP>:48443`）。
    - *注：在公司办公 Wi-Fi 下可直接连；走出公司用 5G 时先打开手机上的「飞连」。*
 3. **一键连接，戴上头显开聊**：
    - 填入电脑显示的 **14 位连接码** 和 **Mac 锁屏密码**（本机自动记住，下次打开零输入），点击 **`🚀 一键连接`**；
