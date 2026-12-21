@@ -563,38 +563,7 @@ jobs:
 
             pushd /tmp/moonlight-android
             mkdir -p "$HOME/.gradle/init.d"
-            cat > "$HOME/.gradle/init.d/gcs-maven-mirror.gradle" <<'GRADLE'
-            initscript {
-                repositories {
-                    maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
-                }
-            }
-            beforeSettings { settings ->
-                settings.buildscript.repositories {
-                    maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
-                }
-                settings.pluginManagement.repositories {
-                    google()
-                    maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
-                    gradlePluginPortal()
-                    mavenCentral()
-                }
-            }
-            allprojects {
-                buildscript {
-                    repositories {
-                        google()
-                        maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
-                        mavenCentral()
-                    }
-                }
-                repositories {
-                    google()
-                    maven { url "https://maven-central.storage-download.googleapis.com/maven2/" }
-                    mavenCentral()
-                }
-            }
-            GRADLE
+            python3 -c 'import os,pathlib; m="maven { url \"https://maven-central.storage-download.googleapis.com/maven2/\" }"; pathlib.Path(os.environ["HOME"],".gradle/init.d/gcs-maven-mirror.gradle").write_text(f"initscript {{ repositories {{ {m} }} }}\nbeforeSettings {{ s -> s.buildscript.repositories {{ {m} }}; s.pluginManagement.repositories {{ google(); {m}; gradlePluginPortal(); mavenCentral() }} }}\nallprojects {{ buildscript {{ repositories {{ google(); {m}; mavenCentral() }} }}; repositories {{ google(); {m}; mavenCentral() }} }}\n")'
             chmod +x ./gradlew
             ./gradlew :app:assembleNonRootRelease --no-daemon --stacktrace
             popd
