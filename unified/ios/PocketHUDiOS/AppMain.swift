@@ -5,7 +5,7 @@ import Foundation
 import SwiftUI
 import UIKit
 
-// MARK: - Personal Edition iOS Companion v1.3.0 (Works Alongside App Store Moonlight + EasyTier)
+// MARK: - Personal Edition iOS Companion v1.4.0 (Works Alongside App Store Moonlight + EasyTier)
 
 enum PersonalRoomParser {
     static let defaultPeers: [String] = [
@@ -416,7 +416,7 @@ struct PocketHUDPersonalRootView: View {
 
             if !engine.connected {
                 VStack(spacing: 14) {
-                    Text("🕶️ PocketHUD 个人版 v1.3.0")
+                    Text("🕶️ PocketHUD 个人版 v1.4.0")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
                     Text("连上自动调暗电脑与手机屏幕 · 断开或拔头显自动恢复亮度")

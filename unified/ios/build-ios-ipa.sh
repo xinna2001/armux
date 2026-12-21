@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Native iOS ARM64 builder for PocketHUD-1.3.0-ios-arm64.ipa (Personal Cross-Network Companion)
+# Native iOS ARM64 builder for PocketHUD-1.4.0-ios-arm64.ipa (Personal Cross-Network Companion)
 # Compiles directly with Apple iPhoneOS SDK swiftc + ad-hoc codesign
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VERSION:-1.3.0}"
-OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/PocketHUD-1.3.0-ios-arm64.ipa>}"
+VERSION="${POCKETHUD_VERSION:-1.4.0}"
+OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/PocketHUD-1.4.0-ios-arm64.ipa>}"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 WORK="$(mktemp -d)"

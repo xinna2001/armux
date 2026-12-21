@@ -761,7 +761,7 @@ static void run_voice_session(voice_session_t *sess) {
                 strcmp(cmd_str, "OPT_SPACE") == 0) {
                 trigger_macos_shortcut(cmd_str);
             } else if (strcmp(cmd_str, "TOGGLE_MAC_BLACKOUT") == 0 ||
-                       strcmp(cmd_str, "LAUNCH_FEISHU_SHARE") == 0 ||
+                       strcmp(cmd_str, "LOCK_MAC_NOW") == 0 ||
                        strcmp(cmd_str, "END_SESSION") == 0) {
                 pthread_mutex_lock(&g_active_mu);
                 if (g_active_session == sess) {
@@ -948,7 +948,7 @@ static int run_self_test(void) {
     char meta_tmp[] = "/tmp/phud_selftest_meta_XXXXXX";
     int mfd = mkstemp(meta_tmp);
     if (mfd >= 0) {
-        const char *mcontent = "MEETING_URL:https://vc.feishu.cn/j/824519307\n";
+        const char *mcontent = "VNC_USER:bytedance\n";
         (void)write(mfd, mcontent, strlen(mcontent));
         close(mfd);
     }
@@ -1004,8 +1004,8 @@ static int run_self_test(void) {
         return 1;
     }
     payload[mlen] = '\0';
-    if (strncmp((const char *)payload, "MEETING_URL:https://vc.feishu.cn/j/", 35) != 0) {
-        fprintf(stderr, "[FAIL] Unexpected MEETING_URL meta payload: %s\n", payload);
+    if (strcmp((const char *)payload, "VNC_USER:bytedance") != 0) {
+        fprintf(stderr, "[FAIL] Unexpected VNC_USER meta payload: %s\n", payload);
         close(cfd_a); close(lfd); unlink(meta_tmp); free(ctx);
         return 1;
     }
@@ -1096,7 +1096,7 @@ static int run_self_test(void) {
         return 1;
     }
 
-    printf("[OK] pockethud-voice-bridge v1.3.0 (16kHz Up + 24kHz Down + Dual-Phone Preemption + Meta Push) self-test passed on port %u.\n", (unsigned)port);
+    printf("[OK] pockethud-voice-bridge v1.4.0 (16kHz Up + 24kHz Down + Dual-Phone Preemption + VNC Meta Push) self-test passed on port %u.\n", (unsigned)port);
     return 0;
 }
 
@@ -1201,7 +1201,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    fprintf(stdout, "[PocketHUD-Voice] Full-duplex corporate intranet audio bridge v1.3.0 listening on TCP/UDP :%u\n", (unsigned)port);
+    fprintf(stdout, "[PocketHUD-Voice] Full-duplex corporate intranet audio bridge v1.4.0 listening on TCP/UDP :%u\n", (unsigned)port);
     fflush(stdout);
 
     while (g_running) {

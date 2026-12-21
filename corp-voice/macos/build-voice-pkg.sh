@@ -5,8 +5,8 @@ set -euo pipefail
 # Zero EasyTier, Zero Sunshine, Zero screen capture, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.3.0}"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/PocketHUD-Voice-1.3.0-macos-arm64.pkg>}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.4.0}"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/PocketHUD-Voice-1.4.0-macos-arm64.pkg>}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
 BH2_SHA256="57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf"
@@ -161,11 +161,11 @@ mkdir -p "${RES_DIR}"
 cat > "${RES_DIR}/welcome.html" <<HTML
 <!DOCTYPE html>
 <html><body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 12px;">
-<h2>🎙️ 欢迎安装 PocketHUD-Voice v${VERSION}（飞连内网合规双工语音版）</h2>
-<p>专为办公 Mac 配合「飞书会议头显看屏」打造：</p>
+<h2>🎙️ 欢迎安装 PocketHUD-Voice v${VERSION}（极简 VNC 桌面 + 飞连双工语音版）</h2>
+<p>专为办公 Mac 配合 macOS 原生「屏幕共享 (VNC)」与头显打造：</p>
 <ul>
-  <li><b>零屏幕录制、零外网连接、零第三方远控</b>：仅走公司官方飞连（Seal）内网传输双向语音。</li>
-  <li><b>PocketHUD-Voice.app</b> + <b>BlackHole 2ch &amp; 16ch</b>：自动隔离进出声道，工位电脑静音零回声，支持手机揣兜盲按唤醒。</li>
+  <li><b>手机一点直连</b>：自动接通蓝牙耳机全双工语音并拉起手机端 VNC 解锁进桌面。</li>
+  <li><b>解锁秒黑屏 + 断连自动回锁</b>：远程输密解锁瞬间自动把电脑物理背光压至 0，断开或失联自动重新锁屏保护工位。</li>
 </ul>
 </body></html>
 HTML
