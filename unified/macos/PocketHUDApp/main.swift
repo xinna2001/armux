@@ -35,6 +35,7 @@ struct PocketHudAppConfig: Codable {
     var autoPairPort: Int?
     var iphoneHttpsPort: Int?
     var autoMacBlackout: Bool?
+    var autoLockOnDisconnect: Bool?
     var keepAwakeCaffeinate: Bool?
 
     var effectiveAutoPairPort: Int {
@@ -47,6 +48,10 @@ struct PocketHudAppConfig: Codable {
 
     var isAutoMacBlackoutEnabled: Bool {
         return autoMacBlackout ?? true
+    }
+
+    var isAutoLockOnDisconnectEnabled: Bool {
+        return autoLockOnDisconnect ?? false
     }
 
     var isKeepAwakeEnabled: Bool {
@@ -840,11 +845,11 @@ final class SunshineAutoPairBroker {
             }
             guard let jsonObj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
                   let cmd = (jsonObj["cmd"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
-                  ["WAKE_OPTION", "OPT_SPACE", "DOUBLE_ESC", "TOGGLE_MAC_BLACKOUT", "CLIENT_DISCONNECT"].contains(cmd) else {
+                  ["WAKE_OPTION", "OPT_SPACE", "DOUBLE_ESC", "TOGGLE_MAC_BLACKOUT", "LOCK_MAC_NOW", "CLIENT_DISCONNECT"].contains(cmd) else {
                 sendHttpResponse(fd: fd, status: 400, json: ["ok": false, "error": "invalid_cmd"])
                 return
             }
-            if cmd == "CLIENT_DISCONNECT" {
+            if cmd == "CLIENT_DISCONNECT" || cmd == "LOCK_MAC_NOW" {
                 clearClientSeen()
             } else {
                 markClientSeen()
@@ -2003,10 +2008,53 @@ final class DaemonSupervisor {
 
 // MARK: - Ultra-Minimalist macOS Control Window & Settings Menu (iPhone 17 + Android Dual Support)
 
+final class PersonalMacSessionLockController {
+    private typealias LockScreenFn = @convention(c) () -> Void
+    private var lockFn: LockScreenFn?
+
+    init() {
+        if let h = dlopen("/System/Library/PrivateFrameworks/login.framework/Versions/Current/login", RTLD_LAZY),
+           let sym = dlsym(h, "SACLockScreenImmediate") {
+            self.lockFn = unsafeBitCast(sym, to: LockScreenFn.self)
+        }
+    }
+
+    static func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        if let b = dict["CGSSessionScreenIsLocked"] as? Bool { return b }
+        if let n = dict["CGSSessionScreenIsLocked"] as? NSNumber { return n.boolValue }
+        return false
+    }
+
+    func lockScreenAndSleepDisplay() {
+        if !Self.isScreenLocked() {
+            if let fn = lockFn {
+                fn()
+            } else {
+                let flags: CGEventFlags = [.maskCommand, .maskControl]
+                let down = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: true)
+                down?.flags = flags
+                down?.post(tap: .cghidEventTap)
+                usleep(35_000)
+                let up = CGEvent(keyboardEventSource: nil, virtualKey: 12, keyDown: false)
+                up?.flags = []
+                up?.post(tap: .cghidEventTap)
+            }
+        }
+        let pm = Process()
+        pm.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
+        pm.arguments = ["displaysleepnow"]
+        pm.standardOutput = FileHandle.nullDevice
+        pm.standardError = FileHandle.nullDevice
+        try? pm.run()
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = ConfigStore()
     private let supervisor = DaemonSupervisor()
     private lazy var backlight = MacPersonalBacklightController(persistenceFile: store.savedBrightnessFile)
+    private let lockController = PersonalMacSessionLockController()
     private let caffeinate = PersonalCaffeinateSupervisor()
     private var autoPairBroker: SunshineAutoPairBroker!
     private var iphoneGateway: IphonePersonalGateway!
@@ -2014,10 +2062,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem!
     private var settingsMenu: NSMenu!
     private var autoBlackoutItem: NSMenuItem!
+    private var autoLockItem: NSMenuItem!
     private var keepAwakeItem: NSMenuItem!
     private var audioIsolatedItem: NSMenuItem!
     private var antiSleepItem: NSMenuItem!
     private var wasPhoneConnected = false
+    private var wasScreenLocked = PersonalMacSessionLockController.isScreenLocked()
 
     private var window: NSWindow!
     private var shortCodeLabel: NSTextField!
@@ -2031,12 +2081,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch cmd {
         case "TOGGLE_MAC_BLACKOUT":
             _ = backlight.toggleManual()
+        case "LOCK_MAC_NOW":
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.wasPhoneConnected = false
+                self.backlight.restoreOriginal()
+                self.lockController.lockScreenAndSleepDisplay()
+                self.refreshStatusAsync()
+            }
         case "CLIENT_DISCONNECT":
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
                 if self.wasPhoneConnected {
                     self.wasPhoneConnected = false
                     self.backlight.restoreOriginal()
+                    if self.config.isAutoLockOnDisconnectEnabled {
+                        self.lockController.lockScreenAndSleepDisplay()
+                    }
                 }
                 self.refreshStatusAsync()
             }
@@ -2132,9 +2193,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         settingsMenu.addItem(NSMenuItem.separator())
 
-        autoBlackoutItem = NSMenuItem(title: "手机连上自动把电脑屏幕调至 0 亮度（断开自动恢复）", action: #selector(toggleAutoBlackout), keyEquivalent: "")
+        autoBlackoutItem = NSMenuItem(title: "手机连上及解锁时自动把电脑调至 0 亮度", action: #selector(toggleAutoBlackout), keyEquivalent: "")
         autoBlackoutItem.target = self
         settingsMenu.addItem(autoBlackoutItem)
+
+        autoLockItem = NSMenuItem(title: "手机断开时自动将电脑重新锁屏", action: #selector(toggleAutoRelock), keyEquivalent: "")
+        autoLockItem.target = self
+        settingsMenu.addItem(autoLockItem)
 
         let manualDimItem = NSMenuItem(title: "立即切换电脑屏幕黑屏 / 恢复亮度", action: #selector(toggleManualBlackoutNow), keyEquivalent: "b")
         manualDimItem.target = self
@@ -2178,12 +2243,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         settingsMenu.addItem(NSMenuItem.separator())
 
-        let quitItem = NSMenuItem(title: "退出 PocketHUD", action: #selector(quitApp), keyEquivalent: "q")
+        let quitItem = NSMenuItem(title: "退出 ARMux", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         settingsMenu.addItem(quitItem)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "🕶️ PocketHUD"
+        statusItem.button?.title = "🕶️ ARMux"
         statusItem.menu = settingsMenu
     }
 
@@ -2207,7 +2272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "PocketHUD v1.4.0（个人跨网高刷版 · 自动灭屏恢复 · iPhone & 安卓）"
+        window.title = "ARMux v1.5.0（个人跨网高刷版 · ARD 破锁屏 · 自动黑屏）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.14, alpha: 1.0)
@@ -2216,7 +2281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("PocketHUD · 个人版", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("🕶️ ARMux v1.5.0 · 个人跨网高刷版", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 
@@ -2316,11 +2381,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             DispatchQueue.main.async {
                 self.shortCodeLabel.stringValue = cfgSnapshot.shortDisplayCode
                 self.autoBlackoutItem.state = cfgSnapshot.isAutoMacBlackoutEnabled ? .on : .off
+                self.autoLockItem.state = cfgSnapshot.isAutoLockOnDisconnectEnabled ? .on : .off
                 self.keepAwakeItem.state = cfgSnapshot.isKeepAwakeEnabled ? .on : .off
                 self.audioIsolatedItem.state = audioIsolated ? .on : .off
                 self.antiSleepItem.state = sleepOk ? .on : .off
 
+                let lockedNow = PersonalMacSessionLockController.isScreenLocked()
                 let sessionActive = webClientActive || recentClientHeartbeat
+                if sessionActive && cfgSnapshot.isAutoMacBlackoutEnabled && self.wasScreenLocked && !lockedNow {
+                    self.backlight.dimToZero()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+                        if let s = self, s.wasPhoneConnected, s.config.isAutoMacBlackoutEnabled { s.backlight.dimToZero() }
+                    }
+                }
+                self.wasScreenLocked = lockedNow
+
                 if sessionActive && !self.wasPhoneConnected {
                     self.wasPhoneConnected = true
                     if cfgSnapshot.isAutoMacBlackoutEnabled {
@@ -2329,32 +2404,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 } else if !sessionActive && self.wasPhoneConnected {
                     self.wasPhoneConnected = false
                     self.backlight.restoreOriginal()
+                    if cfgSnapshot.isAutoLockOnDisconnectEnabled {
+                        self.lockController.lockScreenAndSleepDisplay()
+                    }
                 }
 
                 if sessionActive && sunUp {
                     self.statusPillLabel.stringValue = "🟢 手机已连接 · 电脑已自动黑屏省电，头显高刷桌面与语音在线"
                     self.statusPillLabel.textColor = .systemGreen
-                    self.statusItem.button?.title = "🕶️🟢 PocketHUD"
+                    self.statusItem.button?.title = "🕶️🟢 ARMux"
                 } else if mesh.phonePeerConnected && sunUp {
                     self.statusPillLabel.stringValue = "🔵 跨网通道已连通手机 · 手机进入桌面后电脑将自动黑屏"
                     self.statusPillLabel.textColor = .systemCyan
-                    self.statusItem.button?.title = "🕶️ PocketHUD"
+                    self.statusItem.button?.title = "🕶️ ARMux"
                 } else if !sunUp {
                     self.statusPillLabel.stringValue = "🟡 正在启动桌面串流服务...（也可点右上角 ⚙️ 一键自检）"
                     self.statusPillLabel.textColor = .systemYellow
-                    self.statusItem.button?.title = "🕶️ PocketHUD"
+                    self.statusItem.button?.title = "🕶️ ARMux"
                 } else if mesh.daemonRunning && mesh.bootstrapConnectedCount > 0 {
-                    self.statusPillLabel.stringValue = "🔵 跨网直连已就绪 · 支持 iPhone 17 (Moonlight + 伴侣) 与安卓一键连"
+                    self.statusPillLabel.stringValue = "🔵 跨网直连已就绪 · 锁屏支持远程 ARD 解锁 (\(NSUserName()))"
                     self.statusPillLabel.textColor = .systemCyan
-                    self.statusItem.button?.title = "🕶️ PocketHUD"
+                    self.statusItem.button?.title = "🕶️ ARMux"
                 } else if mesh.daemonRunning {
                     self.statusPillLabel.stringValue = "🟡 局域网已就绪 (\(addrs.lanIpv4)) · 正在连接跨网节点..."
                     self.statusPillLabel.textColor = .systemYellow
-                    self.statusItem.button?.title = "🕶️ PocketHUD"
+                    self.statusItem.button?.title = "🕶️ ARMux"
                 } else {
                     self.statusPillLabel.stringValue = "🟠 跨网服务待授权 · 请点右上角 ⚙️ 选择「一键自检并重连」"
                     self.statusPillLabel.textColor = .systemOrange
-                    self.statusItem.button?.title = "🕶️ PocketHUD"
+                    self.statusItem.button?.title = "🕶️ ARMux"
                 }
             }
         }
@@ -2475,6 +2553,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else if wasPhoneConnected {
             backlight.dimToZero()
         }
+        refreshStatusAsync()
+    }
+
+    @objc private func toggleAutoRelock() {
+        config.autoLockOnDisconnect = !config.isAutoLockOnDisconnectEnabled
+        store.save(config)
         refreshStatusAsync()
     }
 

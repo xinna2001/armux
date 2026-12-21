@@ -34,6 +34,18 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
+    # 1b. Share verified Apple ARD Type-30 RFB unlock engine into com.limelight.pockethud.MacArdCore
+    rfb_src = unified_android_dir.parent.parent / "corp-voice/android/app/src/main/java/com/pockethud/voice/RfbArdCore.java"
+    if rfb_src.is_file():
+        ard_dst = moonlight_root / "app/src/main/java/com/limelight/pockethud/MacArdCore.java"
+        ard_code = (
+            rfb_src.read_text(encoding="utf-8")
+            .replace("package com.pockethud.voice;", "package com.limelight.pockethud;", 1)
+            .replace("public final class RfbArdCore", "public final class MacArdCore", 1)
+        )
+        ard_dst.parent.mkdir(parents=True, exist_ok=True)
+        ard_dst.write_text(ard_code, encoding="utf-8")
+
     # 2. Patch app/src/main/jni/Application.mk -> arm64-v8a & API 24+ (for Bionic getifaddrs)
     app_mk = moonlight_root / "app/src/main/jni/Application.mk"
     replace_once(
@@ -50,8 +62,8 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         build_gradle,
         """        versionName "12.2"
         versionCode = 315""",
-        """        versionName "1.4.0"
-        versionCode = 140
+        """        versionName "1.5.0"
+        versionCode = 150
 
         ndk {
             abiFilters 'arm64-v8a'
@@ -107,8 +119,8 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
     buildTypes {
         debug {
             applicationIdSuffix ".debug"
-            resValue "string", "app_label", "PocketHUD (Debug)"
-            resValue "string", "app_label_root", "PocketHUD (Root Debug)"
+            resValue "string", "app_label", "ARMux (Debug)"
+            resValue "string", "app_label_root", "ARMux (Root Debug)"
         }""",
     )
     replace_once(
@@ -118,8 +130,8 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
             resValue "string", "app_label_root", "Moonlight (Root)"
 
             minifyEnabled true""",
-        """            resValue "string", "app_label", "PocketHUD"
-            resValue "string", "app_label_root", "PocketHUD (Root)"
+        """            resValue "string", "app_label", "ARMux"
+            resValue "string", "app_label_root", "ARMux (Root)"
             if (System.getenv("POCKETHUD_KEYSTORE_PATH") != null) {
                 signingConfig signingConfigs.release
             }

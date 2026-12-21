@@ -5,8 +5,8 @@ set -euo pipefail
 # Zero EasyTier, Zero Sunshine, Zero screen capture, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.4.0}"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/PocketHUD-Voice-1.4.0-macos-arm64.pkg>}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.5.0}"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.5.0-macos-arm64.pkg>}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
 BH2_SHA256="57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf"
@@ -161,11 +161,11 @@ mkdir -p "${RES_DIR}"
 cat > "${RES_DIR}/welcome.html" <<HTML
 <!DOCTYPE html>
 <html><body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 12px;">
-<h2>🎙️ 欢迎安装 PocketHUD-Voice v${VERSION}（极简 VNC 桌面 + 飞连双工语音版）</h2>
-<p>专为办公 Mac 配合 macOS 原生「屏幕共享 (VNC)」与头显打造：</p>
+<h2>🕶️ 欢迎安装 ARMux 安全版 v${VERSION}（AR 头显桌面 + AI 全双工语音合流器）</h2>
+<p>专为办公 Mac + 飞连内网 + AR 头显打造的单软件全合一套件：</p>
 <ul>
-  <li><b>手机一点直连</b>：自动接通蓝牙耳机全双工语音并拉起手机端 VNC 解锁进桌面。</li>
-  <li><b>解锁秒黑屏 + 断连自动回锁</b>：远程输密解锁瞬间自动把电脑物理背光压至 0，断开或失联自动重新锁屏保护工位。</li>
+  <li><b>手机只装 1 个软件</b>：内置苹果 ARD 锁屏解锁与桌面画面 + 耳机双向实时语音 + 插头显自动开启手机纯黑 OLED 触控板。</li>
+  <li><b>解锁秒黑屏 + 断连自动回锁</b>：远程输密解锁瞬间自动把工位电脑屏幕压至 0 亮度，断开或拔头显自动重新锁屏。</li>
 </ul>
 </body></html>
 HTML
@@ -174,7 +174,7 @@ DIST_XML="${WORK}/Distribution.xml"
 cat > "${DIST_XML}" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>PocketHUD-Voice v${VERSION}</title>
+    <title>ARMux 安全版 v${VERSION}</title>
     <options customize="never" require-scripts="true" hostArchitectures="arm64"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <welcome file="welcome.html" mime-type="text/html"/>

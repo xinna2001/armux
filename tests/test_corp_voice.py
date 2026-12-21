@@ -65,7 +65,11 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertNotIn("feishumeetingautomator", swift_src.lower())
         self.assertNotIn("meeting_url:", swift_src.lower())
         self.assertTrue((CORP_VOICE_DIR / "ios/PocketHUDVoiceiOS/AppMain.swift").exists())
-        # Ensure zero EasyTier / Sunshine / ScreenCaptureKit in corporate pure-voice edition
+        self.assertTrue((CORP_VOICE_DIR / "common/phud_rfb_ard.c").exists())
+        self.assertTrue(
+            (CORP_VOICE_DIR / "android/app/src/main/java/com/pockethud/voice/RfbArdCore.java").exists()
+        )
+        # Ensure zero EasyTier / Sunshine / ScreenCaptureKit in corporate safe edition
         self.assertNotIn("easytier", swift_src.lower())
         self.assertNotIn("sunshine", swift_src.lower())
         self.assertNotIn("screencapturekit", swift_src.lower())

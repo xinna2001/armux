@@ -221,7 +221,7 @@ public class PocketHudHomeActivity extends Activity {
         card.setLayoutParams(cardLp);
 
         TextView titleView = new TextView(this);
-        titleView.setText("PocketHUD v1.4.0");
+        titleView.setText("🕶️ ARMux v1.5.0");
         titleView.setTextSize(24f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setTextColor(Color.WHITE);
@@ -558,6 +558,21 @@ public class PocketHudHomeActivity extends Activity {
 
             // Ping Mac AutoPair broker so Mac UI immediately lights up 🟢 Connected
             pingMacBrokerVerifyAuth(winningHost, cfg.getAuthToken());
+
+            // Optional Apple ARD remote loginwindow unlock if user configured Mac password in ⚙️
+            android.content.SharedPreferences ardSp = getSharedPreferences("PocketHudPrefs", Context.MODE_PRIVATE);
+            String ardUser = ardSp.getString("ard_mac_user", "").trim();
+            String ardPass = ardSp.getString("ard_mac_pass", "");
+            if (!ardUser.isEmpty() && !ardPass.isEmpty()) {
+                MacArdCore ard = new MacArdCore();
+                try {
+                    ard.connect(winningHost, 5900, ardUser, ardPass);
+                    ard.step(null);
+                } catch (Throwable ignored) {
+                } finally {
+                    ard.close();
+                }
+            }
 
             // 3. Resilient 3-attempt Sunshine handshake + Zero-PIN Auto-Pair + Desktop App fetch
             //    (Avoid calling binder.addComputerBlocking BEFORE pairing so ComputerManagerService's
@@ -995,6 +1010,25 @@ public class PocketHudHomeActivity extends Activity {
         relayInput.setText(current.relayPeer);
         layout.addView(relayInput);
 
+        final android.content.SharedPreferences ardSp = getSharedPreferences("PocketHudPrefs", Context.MODE_PRIVATE);
+        TextView ardLbl = new TextView(this);
+        ardLbl.setText("可选破锁屏账号密码（电脑锁屏时自动走 Apple ARD 解锁）：");
+        ardLbl.setPadding(0, dp(10), 0, dp(4));
+        layout.addView(ardLbl);
+
+        final EditText ardUserInput = new EditText(this);
+        ardUserInput.setSingleLine(true);
+        ardUserInput.setHint("Mac 用户名（选填）");
+        ardUserInput.setText(ardSp.getString("ard_mac_user", ""));
+        layout.addView(ardUserInput);
+
+        final EditText ardPassInput = new EditText(this);
+        ardPassInput.setSingleLine(true);
+        ardPassInput.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        ardPassInput.setHint("Mac 锁屏密码（选填，本机保存）");
+        ardPassInput.setText(ardSp.getString("ard_mac_pass", ""));
+        layout.addView(ardPassInput);
+
         LinearLayout navRow = new LinearLayout(this);
         navRow.setOrientation(LinearLayout.HORIZONTAL);
         navRow.setPadding(0, dp(10), 0, 0);
@@ -1028,6 +1062,10 @@ public class PocketHudHomeActivity extends Activity {
                 .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface dialog, int which) {
+                        ardSp.edit()
+                                .putString("ard_mac_user", ardUserInput.getText().toString().trim())
+                                .putString("ard_mac_pass", ardPassInput.getText().toString())
+                                .apply();
                         PocketHudConfig.save(
                                 PocketHudHomeActivity.this,
                                 codeInput.getText().toString().trim(),

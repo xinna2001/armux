@@ -1,54 +1,85 @@
-# PocketHUD v1.4.0 🕶️🍎💻
+<div align="center">
 
-[English](./README_EN.md) | **简体中文**
+# 🕶️ ARMux
 
-面向 **Apple Silicon Mac + iPhone / Android + AR 头显（XREAL 等）** 的极简口袋桌面与零回声全双工语音套件，同步提供 **飞连内网极简安全版** 与 **个人跨网高刷版** 双发行线：
+**手机 + AR 头显 + Mac = 戴在眼前的 AI 随身空间工作站**
+
+把完整 Mac 电脑桌面实时投射进 **80g AR 眼镜**，手机纯黑熄屏揣进兜里，直接戴着蓝牙耳机通过 **OpenAI / 豆包 实时全双工语音** 边走边操控电脑写代码、看终端、改文档。
+
+[![最新发布 Releases](https://img.shields.io/github/v/release/xinna2001/armux?include_prereleases&label=%F0%9F%93%A6%20%E7%82%B9%E6%AD%A4%E4%B8%8B%E8%BD%BD%E6%9C%80%E6%96%B0%E5%AE%89%E8%A3%85%E5%8C%85%20(Releases)&style=for-the-badge&color=10b981)](https://github.com/xinna2001/armux/releases)
+[![构建状态](https://img.shields.io/github/actions/workflow/status/xinna2001/armux/build-voice-release.yml?branch=main&label=%E5%AE%89%E5%85%A8%E7%89%88%20CI&style=for-the-badge)](https://github.com/xinna2001/armux/actions)
+[![个人版构建](https://img.shields.io/github/actions/workflow/status/xinna2001/armux/build-release.yml?branch=main&label=%E4%B8%AA%E4%BA%BA%E7%89%88%20CI&style=for-the-badge)](https://github.com/xinna2001/armux/actions)
+
+**[📦 立即前往 Releases 下载三端安装包](https://github.com/xinna2001/armux/releases)** · [English README](./README_EN.md)
+
+</div>
 
 ---
 
-## 一、`v1.4.0` 极简体验升级
+## ✨ ARMux 是什么？（为什么叫 ARMux）
 
-- **一点即连（废弃飞书会议绕路）**：安全版全面改走 **飞连（Seal）+ macOS 系统自带「屏幕共享（VNC `:5900`）」+ `PocketHUD-Voice` 全双工语音**。手机点一次「🚀 一键连接并打开 Mac 桌面」，后台自动接通蓝牙耳机全双工语音并直接拉起手机 VNC（`RealVNC Viewer` 等），即使办公 Mac 处于已息屏锁定状态，手机端输一次本机密码即可直接解锁看原桌面。
-- **解锁瞬间重压 0 亮度黑屏**：手机连上及远程输密码解锁唤醒 `WindowServer` 的瞬间，Mac 自动将内置屏幕背光重新压至 `0`（工位物理屏幕保持全黑，外放静音零回声）。
-- **断开 / 拔头显 / 断网失联自动回锁 Mac**：手机点「🔒 断开并锁屏」、直接拔下 AR 头显、或网络中断且 `:5900` 无活跃会话时，Mac 自动恢复预设亮度值并立即执行系统锁屏（`SACLockScreenImmediate`），守护工位安全。
-- **锁屏不断网保活（`caffeinate -i -s`）**：下班直接按 `Ctrl + Cmd + Q` 锁屏即可，后台保活防止 Mac 1 分钟系统休眠断网，确保飞连与 `:5900` / `:48020` 全天候在线。
+**`ARMux` = `AR`（增强现实头显）+ `Mux`（Multiplexer 多路合流器）** —— 将原本割裂的 **「电脑高清桌面画面」+「OpenAI 实时双向语音」+「手机纯黑防误触触控」** 三路信号合流进一副轻量化 AR 眼镜里：
+
+```mermaid
+flowchart LR
+    G["🕶️ AR 头显眼镜\n眼前百寸 16:9 Mac 桌面"] <-->|"USB-C 一线直连\n独立双屏渲染"| P["📱 手机（纯黑揣兜）\nARMux 单软件中枢"]
+    E["🎧 AirPods / 蓝牙耳机\n动嘴直接和 AI 对话"] <-->|"16kHz/24kHz\n零回声全双工"| P
+    P <-->|"🏢 企业版：飞连内网\n🏠 个人版：自带跨网 P2P"| M["💻 Mac 电脑（0 亮度黑屏）\nOpenAI / Cursor / 终端全速运行"]
+```
+
+- **👀 眼前即电脑**：插上 XREAL / Rokid / 雷鸟 / VITURE 等 USB-C 头显，眼镜独立全屏显示你的 Mac 桌面，**手机屏幕自动变成纯黑 OLED 触控板 + 最低亮度揣进裤兜**（苹果 iPhone 与普通 DP 安卓手机原生支持，无需依赖三星 DeX）。
+- **🎙️ 动嘴即操控**：内置 `BlackHole 2ch + 16ch` 零回声双声卡桥接，手机蓝牙耳机直接变身电脑上的远程麦克风与耳机，一键 `⌥ Right Option` 唤醒 **OpenAI Realtime / ChatGPT macOS / 豆包语音助手**，走路也能直接动嘴让 AI 写代码、跑测试。
+- **🔒 锁屏即破壁，断开即回锁**：支持 **Apple ARD 远程锁屏解锁** —— 电脑处于系统锁屏界面也能远程输密一键进桌面；解锁瞬间自动把现场 Mac 物理屏幕压至 **0 亮度全黑**，拔下头显或点击断开 **自动恢复原亮度并立即重新锁屏**。
 
 ---
 
-## 二、双版本矩阵与一键安装（v1.4.0）
+## 📦 一键下载安装（两套独立版本，按场景选择）
 
-### 1. 飞连内网安全版：`PocketHUD-Voice v1.4.0`（`corp-voice/`）
-适用办公电脑：配合 **macOS 系统屏幕共享（VNC `:5900`）看头显 + 飞连（Seal）内网纯语音全双工**，零内网穿透、零第三方远控服务端、严格白名单限制内网网段访问。
+> [!IMPORTANT]
+> 所有打包好的 `.pkg`（Mac）、`.apk`（安卓）、`.ipa`（iPhone）安装包均发布在 **[GitHub Releases 页面](https://github.com/xinna2001/armux/releases)**（注：GitHub 右侧栏下方的 `Packages` 是容器镜像区，下载软件请点上方的 **`Releases`** 或下方直达链接）。
 
-- **macOS 一键安装**：
+| 维度 | 🏢 **ARMux 安全版**（`voice-v1.5.0` · 办公电脑推荐） | 🚀 **ARMux 个人版**（`v1.5.0` · 家里私人电脑推荐） |
+| :--- | :--- | :--- |
+| **适用电脑** | **公司办公 Mac**（严格遵守企业安全红线） | **个人家里 Mac**（无企业网络限制，追求极致丝滑） |
+| **跨网方式** | **0 内网穿透组件**（同办公 Wi-Fi 直连，外出配合官方 **飞连 VPN**） | **内置跨网 P2P 组网**（无需飞连，5G 流量随时直连回家） |
+| **画面引擎** | **内置 Apple ARD 原生屏幕共享**（手机只装 1 个软件，无需第三方 VNC） | **Sunshine + Moonlight 硬件 H.265**（1080p **60~120fps** 超高刷）+ **ARD 破锁屏** |
+| **头显双屏黑屏** | ✅ iOS `.ipa` 与安卓 `.apk` 原生支持眼镜亮屏、手机纯黑触控板 | ✅ 支持手机自动最低亮度防误触锁 + 头显高刷全屏 |
+| **安全闭环** | ✅ 远程解锁秒压 **0 亮度** · 断开 / 拔头显 / 失联 **自动重新锁屏** | ✅ 连接自动压 **0 亮度** · 支持一键 **断开并锁屏** |
+| **最新版下载** | **[👉 下载 ARMux 安全版 v1.5.0](https://github.com/xinna2001/armux/releases/tag/voice-v1.5.0)** | **[👉 下载 ARMux 个人版 v1.5.0](https://github.com/xinna2001/armux/releases/tag/v1.5.0)** |
+
+### ⚡ Mac 端一行命令安装
+
+- **安装企业安全版（办公 Mac）**：
   ```bash
-  curl -fsSL https://github.com/xinna2001/pocket-mac-hud/releases/download/voice-v1.4.0/install-voice-mac.sh | bash
+  curl -fsSL https://github.com/xinna2001/armux/releases/latest/download/install-safe-mac.sh | bash
   ```
-- **Release 下载（[voice-v1.4.0](https://github.com/xinna2001/pocket-mac-hud/releases/tag/voice-v1.4.0)）**：
-  - **macOS (Apple Silicon)**：`PocketHUD-Voice-1.4.0-macos-arm64.pkg`
-  - **Android 原生极简端**：`PocketHUD-Voice-1.4.0-android-arm64.apk`
-  - **iPhone / iOS 原生极简端**：`PocketHUD-Voice-1.4.0-ios-arm64.ipa`（同时内置 `:48443` Safari 免签网页端）
+  *(或从 [voice-v1.5.0 Release](https://github.com/xinna2001/armux/releases/tag/voice-v1.5.0) 下载 `ARMux-Safe-1.5.0-macos-arm64.pkg` 双击安装)*
 
-### 2. 个人跨网高刷版：`PocketHUD v1.4.0`（`unified/`）
-适用个人电脑：内置 **Sunshine 高刷桌面串流 + EasyTier 跨网直连（MTU 1200）+ BlackHole 2ch/16ch 物理防回声双声卡 + iPhone 专属伴侣网关（`:48444`）**。
-
-- **macOS 一键安装（免 Gatekeeper 拦截）**：
+- **安装个人高刷版（家里私人 Mac）**：
   ```bash
-  curl -fsSL https://github.com/xinna2001/pocket-mac-hud/releases/download/v1.4.0/install-mac.sh | bash
+  curl -fsSL https://github.com/xinna2001/armux/releases/download/v1.5.0/install-mac.sh | bash
   ```
-- **Release 下载（[v1.4.0](https://github.com/xinna2001/pocket-mac-hud/releases/tag/v1.4.0)）**：
-  - **macOS (Apple Silicon)**：`PocketHUD-1.4.0-macos-arm64.pkg`
-  - **Android / Beam Pro 一体端**：`PocketHUD-1.4.0-android-arm64.apk`
-  - **iPhone / iOS 原生伴侣**：`PocketHUD-1.4.0-ios-arm64.ipa`
 
 ---
 
-## 三、协议与构建验证
+## 🚀 极简三步上手（以 ARMux 安全版为例）
+
+1. **电脑开启一次屏幕共享**：在办公 Mac 打开 `系统设置 -> 通用 -> 共享 -> 屏幕共享`，打开开关；平时离开工位直接按 `Ctrl + Cmd + Q` 锁屏即可（`ARMux` 后台自动保活网络不休眠）。
+2. **手机只装 `ARMux` 一个软件**：
+   - 安卓手机直接安装 `ARMux-Safe-1.5.0-android-arm64.apk`；
+   - iPhone 用 AltStore / Sideloadly 安装 `ARMux-Safe-1.5.0-ios-arm64.ipa`（或免安装直接用 Safari 打开电脑面板上的 `https://<内网IP>:48443`）。
+   - *注：在公司办公 Wi-Fi 下可直接连；走出公司用 5G 时先打开手机上的「飞连」。*
+3. **一键连接，戴上头显开聊**：
+   - 填入电脑显示的 **14 位连接码** 和 **Mac 锁屏密码**（本机自动记住，下次打开零输入），点击 **`🚀 一键连接`**；
+   - 插上 AR 眼镜 -> **眼前秒出 Mac 桌面、手机变纯黑触控板、耳机接通 AI 语音、工位电脑屏幕瞬间 0 亮度黑屏**；
+   - 收工拔掉眼镜或点 **`🔒 断开`** -> **工位电脑自动恢复预设亮度并立即锁屏**！
+
+---
+
+## 🧪 本地开发与自动化测试
 
 ```bash
 python3 -m unittest discover -s tests -v
 ```
 
-## License
-
-[MIT](./LICENSE)
+涵盖 C11 全双工环形缓冲重采样、Apple ARD Security Type 30（Diffie-Hellman + MD5 + AES-128-ECB）锁屏认证、ZRLE / Zlib 帧缓冲解码（C11 & Java 双引擎）、内网 IPv4/IPv6 ACL 校验以及双节点 P2P 端到端测试。

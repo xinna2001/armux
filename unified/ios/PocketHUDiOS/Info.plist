@@ -5,7 +5,7 @@
     <key>CFBundleDevelopmentRegion</key>
     <string>zh_CN</string>
     <key>CFBundleDisplayName</key>
-    <string>PocketHUD</string>
+    <string>ARMux</string>
     <key>CFBundleExecutable</key>
     <string>PocketHUDiOS</string>
     <key>CFBundleIdentifier</key>
@@ -13,13 +13,13 @@
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>PocketHUDiOS</string>
+    <string>ARMuxiOS</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.4.0</string>
+    <string>1.5.0</string>
     <key>CFBundleVersion</key>
-    <string>140</string>
+    <string>150</string>
     <key>LSApplicationQueriesSchemes</key>
     <array>
         <string>moonlight</string>
@@ -27,9 +27,9 @@
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>PocketHUD 需要本地网络权限，以自动发现您的 Mac、完成免碰电脑 Moonlight 配对并将 AirPods 语音实时回传至 BlackHole 2ch。</string>
+    <string>ARMux 需要本地网络权限，以自动发现您的 Mac、远程解锁锁屏并将 AirPods 语音实时回传至 BlackHole 2ch。</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>PocketHUD 需要麦克风权限，以便在您使用 Moonlight 投屏头显时后台持续将 AirPods 语音实时回传至个人 Mac。</string>
+    <string>ARMux 需要麦克风权限，以便在您使用头显看高刷桌面时后台持续将 AirPods 语音实时回传至个人 Mac。</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsArbitraryLoads</key>

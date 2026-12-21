@@ -1,4 +1,4 @@
-name: Build and Release PocketHUD (Personal Cross-Network Suite)
+name: Build and Release ARMux (Personal Cross-Network Suite)
 
 on:
   pull_request:
@@ -6,6 +6,8 @@ on:
       - main
     paths:
       - 'unified/**'
+      - 'corp-voice/common/**'
+      - 'corp-voice/android/app/src/main/java/com/pockethud/voice/RfbArdCore.java'
       - 'tests/**'
       - '.github/workflows/build-release.yml'
   push:
@@ -14,9 +16,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading v (e.g. 1.4.0)'
+        description: 'Version number without leading v (e.g. 1.5.0)'
         required: false
-        default: '1.4.0'
+        default: '1.5.0'
       publish_release:
         description: 'Create/update GitHub Release v<version>'
         required: false
@@ -416,22 +418,10 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             V="${GITHUB_REF_NAME#v}"
           else
-            V="${{ inputs.version || '1.4.0' }}"
+            V="${{ inputs.version || '1.5.0' }}"
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
-          REUSE="false"
-          if git rev-parse 4f86cf5 >/dev/null 2>&1 && git diff --quiet 4f86cf5 HEAD -- unified/android/; then
-            mkdir -p dist-artifacts /tmp/reuse-apk
-            if gh run download 50502452399 -n pockethud-android-apk -D /tmp/reuse-apk >/dev/null 2>&1; then
-              FOUND_REUSE="$(find /tmp/reuse-apk -name '*.apk' | head -n 1)"
-              if [[ -n "$FOUND_REUSE" ]]; then
-                cp "$FOUND_REUSE" "dist-artifacts/PocketHUD-${V}-android-arm64.apk"
-                REUSE="true"
-                echo "✓ Reusing byte-identical verified v1.2.0 Android build from Run 50502452399"
-              fi
-            fi
-          fi
-          echo "reuse=${REUSE}" >> "$GITHUB_OUTPUT"
+          echo "reuse=false" >> "$GITHUB_OUTPUT"
 
       - name: Install Protobuf Compiler & Tools
         if: steps.ver.outputs.reuse != 'true'
@@ -576,7 +566,7 @@ jobs:
             fi
 
             mkdir -p dist-artifacts
-            OUT_APK="dist-artifacts/PocketHUD-${{ steps.ver.outputs.version }}-android-arm64.apk"
+            OUT_APK="dist-artifacts/ARMux-${{ steps.ver.outputs.version }}-android-arm64.apk"
             cp "$APK_FOUND" "$OUT_APK"
 
             echo "=== Verifying APK Signature, Minimalist Launcher Activity & Native Libs ==="
@@ -586,7 +576,7 @@ jobs:
             echo "$BADGE" | grep -q "com.limelight.pockethud.PocketHudHomeActivity"
             unzip -l "$OUT_APK" | grep -E "lib/arm64-v8a/lib(easytier_android_jni|moonlight-core)\.so"
             SIZE_BYTES="$(stat -c '%s' "$OUT_APK")"
-            echo "::notice title=Android APK Verified::PocketHUD-${{ steps.ver.outputs.version }}-android-arm64.apk (${SIZE_BYTES} bytes)"
+            echo "::notice title=Android APK Verified::ARMux-${{ steps.ver.outputs.version }}-android-arm64.apk (${SIZE_BYTES} bytes)"
           } 2>&1 | tee /tmp/android-apk.log || {
             MSG="$(tail -c 3500 /tmp/android-apk.log | python3 -c 'import sys; print(sys.stdin.read().replace("%","%25").replace("\r","%0D").replace("\n","%0A"))')"
             echo "::error title=Android APK Build Failed::${MSG}"
@@ -596,12 +586,12 @@ jobs:
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: pockethud-android-apk
-          path: dist-artifacts/PocketHUD-*-android-arm64.apk
+          name: armux-android-apk
+          path: dist-artifacts/ARMux-*-android-arm64.apk
           if-no-files-found: error
 
   build-macos:
-    name: Build macOS PKG & Native iOS IPA (arm64)
+    name: Build ARMux macOS PKG & Native iOS IPA (arm64)
     runs-on: macos-15
     needs: unit-tests
     steps:
@@ -613,17 +603,17 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             V="${GITHUB_REF_NAME#v}"
           else
-            V="${{ inputs.version || '1.4.0' }}"
+            V="${{ inputs.version || '1.5.0' }}"
           fi
           echo "version=${V}" >> "$GITHUB_OUTPUT"
 
-      - name: Build & Real-Install Verify PocketHUD-macos-arm64.pkg + Native iOS IPA
+      - name: Build & Real-Install Verify ARMux-macos-arm64.pkg + Native iOS IPA
         env:
           POCKETHUD_VERSION: ${{ steps.ver.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p dist-artifacts
-          OUT_PKG="dist-artifacts/PocketHUD-${POCKETHUD_VERSION}-macos-arm64.pkg"
+          OUT_PKG="dist-artifacts/ARMux-${POCKETHUD_VERSION}-macos-arm64.pkg"
           bash -x unified/macos/build-pkg.sh "$OUT_PKG"
           test -s "$OUT_PKG"
 
@@ -634,7 +624,7 @@ jobs:
           /Applications/PocketHUD.app/Contents/MacOS/PocketHUD --self-test
           pkill -9 -x PocketHUD >/dev/null 2>&1 || true
 
-          OUT_IPA="dist-artifacts/PocketHUD-${POCKETHUD_VERSION}-ios-arm64.ipa"
+          OUT_IPA="dist-artifacts/ARMux-${POCKETHUD_VERSION}-ios-arm64.ipa"
           chmod +x unified/ios/build-ios-ipa.sh
           bash -x unified/ios/build-ios-ipa.sh "$OUT_IPA"
           test -s "$OUT_IPA"
@@ -642,19 +632,19 @@ jobs:
 
           SIZE_BYTES="$(stat -f '%z' "$OUT_PKG")"
           IPA_BYTES="$(stat -f '%z' "$OUT_IPA")"
-          echo "::notice title=Apple Personal Suite Verified::PocketHUD-${POCKETHUD_VERSION}-macos-arm64.pkg (${SIZE_BYTES}B) + iOS IPA (${IPA_BYTES}B)"
+          echo "::notice title=Apple Personal Suite Verified::ARMux-${POCKETHUD_VERSION}-macos-arm64.pkg (${SIZE_BYTES}B) + iOS IPA (${IPA_BYTES}B)"
 
       - name: Upload Apple Personal Artifacts (macOS PKG + iOS IPA)
         uses: actions/upload-artifact@v4
         with:
-          name: pockethud-macos-pkg
+          name: armux-macos-pkg
           path: |
-            dist-artifacts/PocketHUD-*-macos-arm64.pkg
-            dist-artifacts/PocketHUD-*-ios-arm64.ipa
+            dist-artifacts/ARMux-*-macos-arm64.pkg
+            dist-artifacts/ARMux-*-ios-arm64.ipa
           if-no-files-found: error
 
   publish-release:
-    name: Publish GitHub Release
+    name: Publish ARMux GitHub Release
     runs-on: ubuntu-24.04
     needs: [unit-tests, live-e2e-retest, build-android, build-macos]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true)
@@ -667,7 +657,7 @@ jobs:
           path: release-assets
           merge-multiple: true
 
-      - name: Publish Release PocketHUD & Verify Asset URLs
+      - name: Publish Release ARMux & Verify Asset URLs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -675,13 +665,13 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="${{ inputs.version || '1.4.0' }}"
+            VER="${{ inputs.version || '1.5.0' }}"
           fi
           TAG="v${VER}"
-          TITLE="PocketHUD v${VER} (Mac + iPhone 17 + Android Cross-Network Suite)"
-          MAC_PKG="release-assets/PocketHUD-${VER}-macos-arm64.pkg"
-          IOS_IPA="release-assets/PocketHUD-${VER}-ios-arm64.ipa"
-          AND_APK="release-assets/PocketHUD-${VER}-android-arm64.apk"
+          TITLE="🚀 ARMux 个人版 v${VER}（120帧跨网高刷空间桌面 + ARD 远程破锁屏 + AI 实时语音）"
+          MAC_PKG="release-assets/ARMux-${VER}-macos-arm64.pkg"
+          IOS_IPA="release-assets/ARMux-${VER}-ios-arm64.ipa"
+          AND_APK="release-assets/ARMux-${VER}-android-arm64.apk"
           MAC_SH="release-assets/install-mac.sh"
 
           python3 - "$MAC_SH" "$VER" "$GITHUB_REPOSITORY" "$TAG" <<'PY'
@@ -690,16 +680,16 @@ jobs:
           script = "\n".join([
               "#!/bin/bash",
               "set -euo pipefail",
-              'TMP_PKG="$(mktemp -t PocketHUD).pkg"',
+              'TMP_PKG="$(mktemp -t ARMux).pkg"',
               'trap \'rm -f "$TMP_PKG"\' EXIT',
-              f'echo "⬇️  正在下载 PocketHUD v{ver} (个人跨网高刷版 · Mac + iPhone 17 + 安卓)..."',
-              f'curl -fL --progress-bar "https://github.com/{repo}/releases/download/{tag}/PocketHUD-{ver}-macos-arm64.pkg" -o "$TMP_PKG"',
+              f'echo "⬇️  正在下载 ARMux 个人跨网高刷版 v{ver}（Mac + iPhone + 安卓）..."',
+              f'curl -fL --progress-bar "https://github.com/{repo}/releases/download/{tag}/ARMux-{ver}-macos-arm64.pkg" -o "$TMP_PKG"',
               'xattr -dr com.apple.quarantine "$TMP_PKG" 2>/dev/null || true',
               'killall -9 PocketHUD pockethud-mic-bridge 2>/dev/null || true',
               'echo "🔧 请输入 Mac 开机密码完成一键升级安装..."',
               'sudo installer -pkg "$TMP_PKG" -target /',
               'open -a /Applications/PocketHUD.app',
-              f'echo "✅ PocketHUD v{ver} 已安装并打开！"',
+              f'echo "✅ ARMux v{ver} 已安装并启动！"',
               "",
           ])
           pathlib.Path(out).write_text(script, encoding="utf-8")
@@ -724,23 +714,26 @@ jobs:
           python3 - "$VER" "$SIZE_MAC" "$SIZE_IOS" "$SIZE_AND" "$SHA_MAC" "$SHA_IOS" "$SHA_AND" > /tmp/release-notes.md <<'PY'
           import sys
           ver, sz_mac, sz_ios, sz_and, sha_mac, sha_ios, sha_and = sys.argv[1:8]
-          print(f"""Personal cross-network 1080p/120fps desktop HUD & full-duplex BlackHole voice suite for **Apple Silicon Mac + iPhone 17 (Safari Zero-Sign Companion + Native iOS Background-Audio Companion IPA alongside App Store Moonlight & EasyTier) + Android**.
+          print(f"""**ARMux 个人跨网高刷版 v{ver}** —— 专为个人家里 Mac 打造的 **1080p 60~120fps 高刷 AR 头显桌面 + 免飞连 5G 跨网 P2P + AI 双向语音合流套件**：
 
-          ### Quick One-Line macOS Install (Bypasses Safari Gatekeeper Prompt)
+          - **高刷画面 + 破锁屏双擎**：日常走 `Sunshine + Moonlight` 硬件 H.265 超低延迟高刷串流；新增 **Apple ARD 远程破锁屏能力** —— 家里 Mac 处于系统锁屏界面也能远程输密一键捅开再进高刷桌面。
+          - **自动黑屏与远程锁屏闭环**：手机连接或远程解锁瞬间自动把电脑屏幕压至 **0 亮度**，支持一键 **断开并锁屏** 或拔掉头显自动恢复原亮度。
+
+          ### ⚡ Mac 端一行命令极速安装
           ```bash
-          curl -fsSL https://github.com/xinna2001/pocket-mac-hud/releases/download/v{ver}/install-mac.sh | bash
+          curl -fsSL https://github.com/xinna2001/armux/releases/download/v{ver}/install-mac.sh | bash
           ```
 
-          ### Downloads
-          - **macOS (Apple Silicon — Sunshine + EasyTier + BlackHole 2ch/16ch + iPhone HTTPS/WSS Companion)**: `PocketHUD-{ver}-macos-arm64.pkg` ({sz_mac})
-          - **iOS Native Companion (iPhone 17 / ARM64 — Background AirPods Mic + Zero-PIN + OLED Pocket Lock)**: `PocketHUD-{ver}-ios-arm64.ipa` ({sz_ios})
-          - **Android All-in-One Client (ARM64)**: `PocketHUD-{ver}-android-arm64.apk` ({sz_and})
+          ### 📦 安装包下载
+          - **Mac 个人电脑端（Apple Silicon · 内置 Sunshine + EasyTier + BlackHole 双声卡）**：`ARMux-{ver}-macos-arm64.pkg` ({sz_mac})
+          - **iPhone 原生伴侣端（ARM64 · 后台 AirPods 麦克风 + 免碰电脑秒过 PIN + ARD 破锁屏）**：`ARMux-{ver}-ios-arm64.ipa` ({sz_ios})
+          - **Android 全合一高刷客户端（ARM64 · 内置 Moonlight + EasyTier P2P + ARD 破锁屏）**：`ARMux-{ver}-android-arm64.apk` ({sz_and})
 
-          ### SHA-256 Checksums
+          ### 🔐 SHA-256 校验值
           ```text
-          {sha_mac}  PocketHUD-{ver}-macos-arm64.pkg
-          {sha_ios}  PocketHUD-{ver}-ios-arm64.ipa
-          {sha_and}  PocketHUD-{ver}-android-arm64.apk
+          {sha_mac}  ARMux-{ver}-macos-arm64.pkg
+          {sha_ios}  ARMux-{ver}-ios-arm64.ipa
+          {sha_and}  ARMux-{ver}-android-arm64.apk
           ```""")
           PY
 
@@ -755,7 +748,7 @@ jobs:
           fi
 
           echo "=== Verifying Public Download URLs via HTTP HEAD ==="
-          for asset in "PocketHUD-${VER}-macos-arm64.pkg" "PocketHUD-${VER}-ios-arm64.ipa" "PocketHUD-${VER}-android-arm64.apk" "install-mac.sh"; do
+          for asset in "ARMux-${VER}-macos-arm64.pkg" "ARMux-${VER}-ios-arm64.ipa" "ARMux-${VER}-android-arm64.apk" "install-mac.sh"; do
             URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
             echo "Checking $URL ..."
             curl -fsSLI "$URL" | grep -iE "^HTTP/|^content-length:"

@@ -374,7 +374,37 @@ final class IOSPersonalCompanionEngine: ObservableObject {
         URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
     }
 
-    func disconnect(msg: String = "", notifyMac: Bool = true) {
+    func unlockLockedMacViaArd(username: String, password: String) {
+        let host = activeHost.isEmpty ? "10.144.144.1" : activeHost
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanUser.isEmpty, !password.isEmpty else {
+            statusText = "请填写 Mac 用户名与锁屏密码以执行远程破锁屏"
+            return
+        }
+        UserDefaults.standard.set(cleanUser, forKey: "saved_personal_mac_user")
+        UserDefaults.standard.set(password, forKey: "saved_personal_mac_pass")
+        statusText = "正在通过 Apple ARD 远程解锁 \(host) 锁屏..."
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            var errBuf = [CChar](repeating: 0, count: 256)
+            let rc = host.withCString { hPtr in
+                cleanUser.withCString { uPtr in
+                    password.withCString { pPtr in
+                        phud_rfb_unlock_only(hPtr, 5900, uPtr, pPtr, &errBuf, errBuf.count)
+                    }
+                }
+            }
+            let errMsg = String(cString: errBuf)
+            DispatchQueue.main.async {
+                if rc == 0 {
+                    self?.statusText = "✅ Mac 锁屏已远程解锁！切去 Moonlight 即可享 60/120 帧丝滑桌面"
+                } else {
+                    self?.statusText = "⚠️ 远程解锁未成功: \(errMsg)"
+                }
+            }
+        }
+    }
+
+    func disconnect(msg: String = "", notifyMac: Bool = true, lockMac: Bool = false) {
         let wasConnected = connected
         let prevHost = activeHost
         let prevToken = authToken
@@ -398,7 +428,8 @@ final class IOSPersonalCompanionEngine: ObservableObject {
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
             req.setValue(prevToken, forHTTPHeaderField: "X-PocketHUD-Auth")
-            req.httpBody = try? JSONSerialization.data(withJSONObject: ["cmd": "CLIENT_DISCONNECT"])
+            let finalCmd = lockMac ? "LOCK_MAC_NOW" : "CLIENT_DISCONNECT"
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["cmd": finalCmd])
             URLSession.shared.dataTask(with: req) { _, _, _ in }.resume()
         }
     }
@@ -409,6 +440,9 @@ struct PocketHUDPersonalRootView: View {
     @State private var codeInput: String = UserDefaults.standard.string(forKey: "saved_personal_code") ?? ""
     @State private var pinInput: String = ""
     @State private var blackout = false
+    @State private var showArdSheet = false
+    @State private var ardUser: String = UserDefaults.standard.string(forKey: "saved_personal_mac_user") ?? ""
+    @State private var ardPass: String = UserDefaults.standard.string(forKey: "saved_personal_mac_pass") ?? ""
 
     var body: some View {
         ZStack {
@@ -416,10 +450,10 @@ struct PocketHUDPersonalRootView: View {
 
             if !engine.connected {
                 VStack(spacing: 14) {
-                    Text("🕶️ PocketHUD 个人版 v1.4.0")
+                    Text("🕶️ ARMux 个人版 v1.5.0")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
-                    Text("连上自动调暗电脑与手机屏幕 · 断开或拔头显自动恢复亮度")
+                    Text("120帧高刷桌面伴侣 · ARD 远程破锁屏 · 自动压黑与锁屏")
                         .font(.system(size: 12.5))
                         .foregroundColor(.gray)
                         .multilineTextAlignment(.center)
@@ -541,10 +575,10 @@ struct PocketHUDPersonalRootView: View {
                     }
 
                     HStack(spacing: 10) {
-                        Button(action: { engine.sendShortcut("TOGGLE_MAC_BLACKOUT") }) {
-                            Text("💻 切换电脑黑屏")
+                        Button(action: { showArdSheet = true }) {
+                            Text("🔓 远程破锁屏")
                                 .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.white)
+                                .foregroundColor(.cyan)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 12)
                                 .background(Color.white.opacity(0.1))
@@ -561,23 +595,32 @@ struct PocketHUDPersonalRootView: View {
                         }
                     }
 
-                    HStack(spacing: 10) {
+                    HStack(spacing: 8) {
                         Button(action: { engine.muted.toggle() }) {
-                            Text(engine.muted ? "🔇 麦已静音" : "🎙️ 后台麦开启中")
-                                .font(.system(size: 13.5, weight: .bold))
+                            Text(engine.muted ? "🔇 麦静音" : "🎙️ 开麦中")
+                                .font(.system(size: 13, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 13)
                                 .background(engine.muted ? Color.gray : Color.green.opacity(0.8))
                                 .cornerRadius(13)
                         }
-                        Button(action: { engine.disconnect(msg: "已断开（电脑与手机已自动恢复原亮度）", notifyMac: true) }) {
-                            Text("断开")
-                                .font(.system(size: 13.5, weight: .bold))
+                        Button(action: { engine.disconnect(msg: "已断开并自动把电脑锁屏", notifyMac: true, lockMac: true) }) {
+                            Text("🔒 断开锁屏")
+                                .font(.system(size: 13, weight: .bold))
                                 .foregroundColor(.white)
-                                .padding(.horizontal, 20)
+                                .padding(.horizontal, 12)
                                 .padding(.vertical, 13)
-                                .background(Color.gray.opacity(0.4))
+                                .background(Color.gray.opacity(0.45))
+                                .cornerRadius(13)
+                        }
+                        Button(action: { engine.disconnect(msg: "已断开（双端恢复原亮度）", notifyMac: true, lockMac: false) }) {
+                            Text("断开")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 13)
+                                .background(Color.gray.opacity(0.3))
                                 .cornerRadius(13)
                         }
                     }
@@ -619,6 +662,32 @@ struct PocketHUDPersonalRootView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .sheet(isPresented: $showArdSheet) {
+            VStack(spacing: 14) {
+                Text("🔓 Apple ARD 远程破锁屏")
+                    .font(.headline)
+                Text("当家里 Mac 处于锁屏界面无法被 Moonlight 抓屏时，一键远程输密捅开锁屏：")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+                    .multilineTextAlignment(.center)
+                TextField("Mac 登录用户名", text: $ardUser)
+                    .textInputAutocapitalization(.never)
+                    .disableAutocorrection(true)
+                    .textFieldStyle(.roundedBorder)
+                SecureField("Mac 锁屏密码", text: $ardPass)
+                    .textFieldStyle(.roundedBorder)
+                HStack(spacing: 12) {
+                    Button("立即远程解锁") {
+                        engine.unlockLockedMacViaArd(username: ardUser, password: ardPass)
+                        showArdSheet = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    Button("取消") { showArdSheet = false }
+                        .buttonStyle(.bordered)
+                }
+            }
+            .padding(22)
+        }
         .onChange(of: engine.connected) { isConn in
             if !isConn { blackout = false }
         }

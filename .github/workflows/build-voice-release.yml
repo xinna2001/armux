@@ -1,4 +1,4 @@
-name: Build and Release PocketHUD-Voice (Corp & iPhone Suite)
+name: Build and Release ARMux Safe (Corp & iPhone Suite)
 
 on:
   pull_request:
@@ -14,24 +14,24 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading prefix (e.g. 1.4.0)'
+        description: 'Version number without leading prefix (e.g. 1.5.0)'
         required: false
-        default: '1.4.0'
+        default: '1.5.0'
 
 permissions:
   contents: write
 
 jobs:
   unit-and-duplex-tests:
-    name: Full-Duplex Protocol & Intranet ACL Tests
+    name: Full-Duplex Protocol & ARD VNC Engine Tests
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v5
-      - name: Run full Python & C11 full-duplex test suite
+      - name: Run full Python, C11 & Java ARD VNC test suite
         run: python3 -m unittest discover -s tests -v
 
   build-voice-android:
-    name: Build PocketHUD-Voice Android APK
+    name: Build ARMux Safe Android APK
     runs-on: ubuntu-24.04
     needs: unit-and-duplex-tests
     steps:
@@ -54,7 +54,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.4.0' }}"
+            VER="${{ inputs.version || '1.5.0' }}"
           fi
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -80,7 +80,7 @@ jobs:
           export ANDROID_HOME="$SDK_ROOT"
           export ANDROID_SDK_ROOT="$SDK_ROOT"
 
-          KEYSTORE_FILE="$RUNNER_TEMP/pockethud-voice.p12"
+          KEYSTORE_FILE="$RUNNER_TEMP/armux-safe.p12"
           keytool -genkeypair -noprompt \
             -keystore "$KEYSTORE_FILE" \
             -storetype PKCS12 \
@@ -88,7 +88,7 @@ jobs:
             -alias pockethudvoice \
             -storepass PocketHudVoiceKey2026 \
             -keypass PocketHudVoiceKey2026 \
-            -dname "CN=PocketHUDVoice, OU=CorpCompliant, O=PocketHUD, L=Beijing, ST=Beijing, C=CN"
+            -dname "CN=ARMuxSafe, OU=CorpCompliant, O=ARMux, L=Beijing, ST=Beijing, C=CN"
 
           export POCKETHUD_KEYSTORE_PATH="$KEYSTORE_FILE"
           export POCKETHUD_KEYSTORE_PASSWORD="PocketHudVoiceKey2026"
@@ -104,22 +104,22 @@ jobs:
           APK_FOUND="$(find corp-voice/android/app/build/outputs/apk/release -name '*.apk' ! -name '*-unsigned.apk' | head -n 1)"
           test -s "$APK_FOUND"
           mkdir -p voice-artifacts
-          OUT_APK="voice-artifacts/PocketHUD-Voice-${VER}-android-arm64.apk"
+          OUT_APK="voice-artifacts/ARMux-Safe-${VER}-android-arm64.apk"
           cp "$APK_FOUND" "$OUT_APK"
 
           "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$OUT_APK"
           "$SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$OUT_APK" | grep -E "^package:|^application-label:|^launchable-activity:"
           ls -lh "$OUT_APK"
 
-      - name: Upload Voice Android APK
+      - name: Upload ARMux Safe Android APK
         uses: actions/upload-artifact@v4
         with:
-          name: pockethud-voice-apk
-          path: voice-artifacts/PocketHUD-Voice-*-android-arm64.apk
+          name: armux-safe-apk
+          path: voice-artifacts/ARMux-Safe-*-android-arm64.apk
           if-no-files-found: error
 
   build-voice-apple:
-    name: Build macOS PKG & Native iOS IPA (arm64)
+    name: Build ARMux Safe macOS PKG & iOS IPA (arm64)
     runs-on: macos-15
     needs: unit-and-duplex-tests
     steps:
@@ -131,12 +131,12 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.4.0' }}"
+            VER="${{ inputs.version || '1.5.0' }}"
           fi
           export POCKETHUD_VOICE_VERSION="$VER"
           mkdir -p voice-artifacts
 
-          OUT_PKG="voice-artifacts/PocketHUD-Voice-${VER}-macos-arm64.pkg"
+          OUT_PKG="voice-artifacts/ARMux-Safe-${VER}-macos-arm64.pkg"
           bash -x corp-voice/macos/build-voice-pkg.sh "$OUT_PKG"
 
           sudo installer -pkg "$OUT_PKG" -target /
@@ -148,23 +148,23 @@ jobs:
           pkill -9 -x PocketHUDVoice >/dev/null 2>&1 || true
           pkill -9 -x pockethud-voice-bridge >/dev/null 2>&1 || true
 
-          OUT_IPA="voice-artifacts/PocketHUD-Voice-${VER}-ios-arm64.ipa"
+          OUT_IPA="voice-artifacts/ARMux-Safe-${VER}-ios-arm64.ipa"
           chmod +x corp-voice/ios/build-ios-ipa.sh
           bash -x corp-voice/ios/build-ios-ipa.sh "$OUT_IPA"
           unzip -l "$OUT_IPA" | grep -q "Payload/PocketHUDVoiceiOS.app/PocketHUDVoiceiOS"
           ls -lh "$OUT_PKG" "$OUT_IPA"
 
-      - name: Upload Apple Voice Artifacts (macOS PKG + iOS IPA)
+      - name: Upload ARMux Safe Apple Artifacts (macOS PKG + iOS IPA)
         uses: actions/upload-artifact@v4
         with:
-          name: pockethud-voice-apple
+          name: armux-safe-apple
           path: |
-            voice-artifacts/PocketHUD-Voice-*-macos-arm64.pkg
-            voice-artifacts/PocketHUD-Voice-*-ios-arm64.ipa
+            voice-artifacts/ARMux-Safe-*-macos-arm64.pkg
+            voice-artifacts/ARMux-Safe-*-ios-arm64.ipa
           if-no-files-found: error
 
   publish-voice-release:
-    name: Publish PocketHUD-Voice GitHub Release
+    name: Publish ARMux Safe GitHub Release
     runs-on: ubuntu-24.04
     needs: [unit-and-duplex-tests, build-voice-android, build-voice-apple]
     if: startsWith(github.ref, 'refs/tags/voice-v') || github.event_name == 'workflow_dispatch'
@@ -185,14 +185,14 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.4.0' }}"
+            VER="${{ inputs.version || '1.5.0' }}"
           fi
           TAG="voice-v${VER}"
-          TITLE="PocketHUD-Voice v${VER} (Mac + iPhone 17 + Android Intranet Suite)"
-          MAC_PKG="voice-release/PocketHUD-Voice-${VER}-macos-arm64.pkg"
-          IOS_IPA="voice-release/PocketHUD-Voice-${VER}-ios-arm64.ipa"
-          AND_APK="voice-release/PocketHUD-Voice-${VER}-android-arm64.apk"
-          MAC_SH="voice-release/install-voice-mac.sh"
+          TITLE="🕶️ ARMux 安全版 v${VER}（企业飞连单软件全合一 · AR 头显桌面 + AI 实时语音）"
+          MAC_PKG="voice-release/ARMux-Safe-${VER}-macos-arm64.pkg"
+          IOS_IPA="voice-release/ARMux-Safe-${VER}-ios-arm64.ipa"
+          AND_APK="voice-release/ARMux-Safe-${VER}-android-arm64.apk"
+          MAC_SH="voice-release/install-safe-mac.sh"
 
           python3 - "$MAC_SH" "$VER" "$GITHUB_REPOSITORY" "$TAG" <<'PY'
           import pathlib, sys
@@ -200,16 +200,16 @@ jobs:
           lines = [
               "#!/bin/bash",
               "set -euo pipefail",
-              'TMP_PKG="$(mktemp -t PocketHUDVoice).pkg"',
+              'TMP_PKG="$(mktemp -t ARMuxSafe).pkg"',
               'trap \'rm -f "$TMP_PKG"\' EXIT',
-              f'echo "⬇️  正在下载 PocketHUD-Voice v{ver} (iPhone 17 & 安卓双模内网语音版)..."',
-              f'curl -fL --progress-bar "https://github.com/{repo}/releases/download/{tag}/PocketHUD-Voice-{ver}-macos-arm64.pkg" -o "$TMP_PKG"',
+              f'echo "⬇️  正在下载 ARMux 安全版 v{ver}（企业内网 AR 头显桌面 + AI 语音合流版）..."',
+              f'curl -fL --progress-bar "https://github.com/{repo}/releases/download/{tag}/ARMux-Safe-{ver}-macos-arm64.pkg" -o "$TMP_PKG"',
               'xattr -dr com.apple.quarantine "$TMP_PKG" 2>/dev/null || true',
               'killall -9 PocketHUDVoice pockethud-voice-bridge 2>/dev/null || true',
               'echo "🔧 请输入 Mac 开机密码完成一键安装..."',
               'sudo installer -pkg "$TMP_PKG" -target /',
               'open -a /Applications/PocketHUD-Voice.app',
-              f'echo "✅ PocketHUD-Voice v{ver} 已安装并打开！"',
+              f'echo "✅ ARMux 安全版 v{ver} 已安装并启动！"',
               "",
           ]
           pathlib.Path(out).write_text("\n".join(lines), encoding="utf-8")
@@ -229,23 +229,27 @@ jobs:
           python3 - "$VER" "$TAG" "$SZ_MAC" "$SZ_IOS" "$SZ_AND" "$SHA_MAC" "$SHA_IOS" "$SHA_AND" > /tmp/voice-notes.md <<'PY'
           import sys
           ver, tag, sz_mac, sz_ios, sz_and, sha_mac, sha_ios, sha_and = sys.argv[1:9]
-          print(f"""Ultra-minimalist corporate intranet full-duplex voice & auto-relock companion for **Mac + iPhone (Zero-Sign HTTPS/WSS Safari + Native iOS IPA) + Android** — designed to pair in one tap with **macOS Built-in Screen Sharing (VNC :5900)** + **Seal (飞连) VPN**.
+          print(f"""**ARMux 安全版 v{ver}** —— 专为企业办公电脑（0 内网穿透、100% 飞连内网闭环）打造的 **手机 + AR 头显 + Mac 随身空间计算合流套件**：
 
-          ### Quick One-Line macOS Install
+          - **单软件全合一**：手机端直接内置 **Apple ARD 锁屏远程解锁 + VNC 桌面渲染 + 蓝牙耳机 AI 全双工语音**，无需额外下载任何第三方 VNC 客户端。
+          - **插头显自动双屏黑屏**：iPhone（`.ipa` 原生包）与安卓手机插入 USB-C AR 眼镜后，自动开启 **眼镜独立全屏显示 16:9 Mac 桌面 + 手机屏幕独立变纯黑 OLED 触控板**，无需依赖三星 DeX。
+          - **离席锁屏全闭环**：下班直接 `Ctrl+Cmd+Q` 锁屏，远程输密解锁瞬间自动把工位电脑屏幕压回 **0 亮度全黑**；点击断开、拔下头显或断网失联，自动恢复原亮度并立即重新锁屏。
+
+          ### ⚡ Mac 端一行命令极速安装
           ```bash
-          curl -fsSL https://github.com/xinna2001/pocket-mac-hud/releases/download/{tag}/install-voice-mac.sh | bash
+          curl -fsSL https://github.com/xinna2001/armux/releases/download/{tag}/install-safe-mac.sh | bash
           ```
 
-          ### Downloads
-          - **macOS (Apple Silicon — includes Zero-Sign iPhone HTTPS/WSS Gateway)**: `PocketHUD-Voice-{ver}-macos-arm64.pkg` ({sz_mac})
-          - **iOS Native App (iPhone 17 / ARM64 — SideStore / AltStore / Sideloadly)**: `PocketHUD-Voice-{ver}-ios-arm64.ipa` ({sz_ios})
-          - **Android Native App**: `PocketHUD-Voice-{ver}-android-arm64.apk` ({sz_and})
+          ### 📦 安装包下载
+          - **Mac 办公电脑端（Apple Silicon）**：`ARMux-Safe-{ver}-macos-arm64.pkg` ({sz_mac})
+          - **iPhone 原生双屏端（ARM64 · 支持 AltStore / SideStore / Sideloadly 自签）**：`ARMux-Safe-{ver}-ios-arm64.ipa` ({sz_ios})
+          - **Android 原生双屏端（ARM64）**：`ARMux-Safe-{ver}-android-arm64.apk` ({sz_and})
 
-          ### SHA-256 Checksums
+          ### 🔐 SHA-256 校验值
           ```text
-          {sha_mac}  PocketHUD-Voice-{ver}-macos-arm64.pkg
-          {sha_ios}  PocketHUD-Voice-{ver}-ios-arm64.ipa
-          {sha_and}  PocketHUD-Voice-{ver}-android-arm64.apk
+          {sha_mac}  ARMux-Safe-{ver}-macos-arm64.pkg
+          {sha_ios}  ARMux-Safe-{ver}-ios-arm64.ipa
+          {sha_and}  ARMux-Safe-{ver}-android-arm64.apk
           ```""")
           PY
 
@@ -258,7 +262,3 @@ jobs:
               --title "$TITLE" \
               --notes-file /tmp/voice-notes.md
           fi
-
-          for asset in "PocketHUD-Voice-${VER}-macos-arm64.pkg" "PocketHUD-Voice-${VER}-ios-arm64.ipa" "PocketHUD-Voice-${VER}-android-arm64.apk" "install-voice-mac.sh"; do
-            curl -fsSLI "https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}" | grep -iE "^HTTP/|^content-length:"
-          done

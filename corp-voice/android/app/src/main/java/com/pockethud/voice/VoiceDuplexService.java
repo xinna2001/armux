@@ -219,6 +219,7 @@ public class VoiceDuplexService extends Service {
     }
 
     private void gracefulUserStop() {
+        VncDesktopController.get().stop();
         new Thread(new Runnable() {
             @Override
             public void run() {
@@ -516,11 +517,12 @@ public class VoiceDuplexService extends Service {
                 @Override
                 public void run() {
                     dimSystemBrightnessIfPermitted();
-                    if (shouldAutoLaunchVnc) {
-                        if (Settings.canDrawOverlays(VoiceDuplexService.this)) {
-                            showTransparentTouchGuard();
+                    if (shouldAutoLaunchVnc && !VncDesktopController.get().isConnected() && !VncDesktopController.get().isConnecting()) {
+                        VoiceCodeConfig c = VoiceCodeConfig.load(VoiceDuplexService.this);
+                        String u = c.macUsername.isEmpty() ? activeMacUser : c.macUsername;
+                        if (!c.macPassword.isEmpty()) {
+                            VncDesktopController.get().start(VoiceDuplexService.this, vncHost, u, c.macPassword);
                         }
-                        launchVncDesktop(VoiceDuplexService.this, vncHost, activeMacUser);
                     }
                 }
             });
@@ -536,6 +538,7 @@ public class VoiceDuplexService extends Service {
                 statusText = "已在另一台手机接管语音，本机已自动释放";
                 workerRunning.set(false);
                 serviceRunning = false;
+                VncDesktopController.get().stop();
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -554,39 +557,6 @@ public class VoiceDuplexService extends Service {
                 try { Thread.sleep(600); } catch (InterruptedException e) { break; }
             }
         }
-    }
-
-    public static void launchVncDesktop(Context ctx, String host, String macUser) {
-        if (host == null || host.isEmpty()) return;
-        try {
-            android.content.ClipboardManager cm =
-                    (android.content.ClipboardManager) ctx.getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm != null) {
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("Mac VNC IP", host));
-            }
-        } catch (Throwable ignored) {}
-
-        try {
-            Intent vnc = new Intent(Intent.ACTION_VIEW, Uri.parse("vnc://" + host + ":5900"));
-            vnc.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            ctx.startActivity(vnc);
-            return;
-        } catch (Throwable ignored) {}
-
-        try {
-            Intent rvnc = ctx.getPackageManager().getLaunchIntentForPackage("com.realvnc.viewer.android");
-            if (rvnc != null) {
-                rvnc.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                ctx.startActivity(rvnc);
-                return;
-            }
-        } catch (Throwable ignored) {}
-
-        android.widget.Toast.makeText(
-                ctx,
-                "已复制电脑地址 " + host + "，请打开 RVNC Viewer 连接（账号 " + macUser + "）",
-                android.widget.Toast.LENGTH_LONG
-        ).show();
     }
 
     private Socket tryConnectAndAuthenticate(String host, int port, String authHex) {
