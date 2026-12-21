@@ -90,6 +90,9 @@ public class VoiceDuplexService extends Service {
     private static volatile String statusText = "未连接";
     private static volatile String activeHost = "";
     private static volatile String activeMacUser = "bytedance";
+    private static volatile String activeFeishuMeetingUrl = "";
+    private static volatile String activeFeishuStateText = "";
+    private static volatile long feishuEventSeq = 0L;
     private static volatile VoiceDuplexService activeInstance = null;
 
     private final AtomicBoolean workerRunning = new AtomicBoolean(false);
@@ -158,6 +161,9 @@ public class VoiceDuplexService extends Service {
     public static String getStatusText() { return statusText; }
     public static String getActiveHost() { return activeHost; }
     public static String getActiveMacUser() { return activeMacUser; }
+    public static String getActiveFeishuMeetingUrl() { return activeFeishuMeetingUrl; }
+    public static String getActiveFeishuStateText() { return activeFeishuStateText; }
+    public static long getFeishuEventSeq() { return feishuEventSeq; }
 
     public static void setMicMuted(boolean muted) {
         micMuted = muted;
@@ -445,6 +451,8 @@ public class VoiceDuplexService extends Service {
         serviceRunning = true;
         micMuted = false;
         activeMacUser = "bytedance";
+        activeFeishuMeetingUrl = "";
+        activeFeishuStateText = "";
         supersededByPeer.set(false);
         workerRunning.set(true);
         statusText = "正在连接飞连内网语音桥...";
@@ -463,6 +471,8 @@ public class VoiceDuplexService extends Service {
         serviceRunning = false;
         sessionConnected = false;
         activeHost = "";
+        activeFeishuMeetingUrl = "";
+        activeFeishuStateText = "";
         closeActiveSocket();
         if (sessionThread != null && sessionThread != Thread.currentThread()) {
             sessionThread.interrupt();
@@ -514,7 +524,7 @@ public class VoiceDuplexService extends Service {
             if (connectedSock == null) {
                 sessionConnected = false;
                 statusText = attempt >= 2
-                        ? "暂未连上电脑：请确认手机已开启飞连 VPN 且电脑已打开 PocketHUD-Voice"
+                        ? "暂未连上电脑：请确认手机已开启飞连 VPN 且电脑已打开 ARMux"
                         : "正在寻址办公电脑语音桥 (" + attempt + ")...";
                 updateNotification(statusText);
                 try { Thread.sleep(1200); } catch (InterruptedException e) { break; }
@@ -533,11 +543,15 @@ public class VoiceDuplexService extends Service {
             mainHandler.post(new Runnable() {
                 @Override
                 public void run() {
+                    VncDesktopController.get().promoteVerifiedVoiceHost(vncHost);
                     if (shouldAutoLaunchVnc && !VncDesktopController.get().isConnected() && !VncDesktopController.get().isConnecting()) {
                         VoiceCodeConfig c = VoiceCodeConfig.load(VoiceDuplexService.this);
                         String u = c.macUsername.isEmpty() ? activeMacUser : c.macUsername;
                         if (!c.macPassword.isEmpty()) {
-                            VncDesktopController.get().start(VoiceDuplexService.this, vncHost, u, c.macPassword);
+                            List<String> hosts = new ArrayList<>();
+                            hosts.add(vncHost);
+                            hosts.addAll(c.candidateHosts);
+                            VncDesktopController.get().startWithCandidates(VoiceDuplexService.this, hosts, u, c.macPassword);
                         }
                     }
                 }
@@ -824,6 +838,18 @@ public class VoiceDuplexService extends Service {
                         if (!u.isEmpty()) {
                             activeMacUser = u;
                         }
+                    } else if (meta.startsWith("MEETING_URL:")) {
+                        String url = meta.substring("MEETING_URL:".length()).trim();
+                        if (!url.isEmpty()) {
+                            activeFeishuMeetingUrl = url;
+                            activeFeishuStateText = "🟢 Mac 飞书会议共享已开启，正在跳转飞书...";
+                            feishuEventSeq++;
+                        }
+                    } else if (meta.startsWith("FEISHU_STATE:")) {
+                        String rest = meta.substring("FEISHU_STATE:".length()).trim();
+                        int sep = rest.indexOf(':');
+                        activeFeishuStateText = sep >= 0 ? rest.substring(sep + 1).trim() : rest;
+                        feishuEventSeq++;
                     }
                 }
             }
@@ -1006,7 +1032,7 @@ public class VoiceDuplexService extends Service {
                 : new Notification.Builder(this);
 
         b.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("PocketHUD 飞连双工语音 v1.4.0")
+                .setContentTitle("ARMux 全双工语音与远程触控 v1.6.0")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)

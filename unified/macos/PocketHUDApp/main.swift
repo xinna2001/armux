@@ -1672,6 +1672,9 @@ final class DaemonSupervisor {
         if FileManager.default.isExecutableFile(atPath: bundled) {
             return bundled
         }
+        if FileManager.default.isExecutableFile(atPath: "/Applications/ARMux.app/Contents/Resources/bin/easytier-core") {
+            return "/Applications/ARMux.app/Contents/Resources/bin/easytier-core"
+        }
         return "/Applications/PocketHUD.app/Contents/Resources/bin/easytier-core"
     }
 
@@ -1679,6 +1682,9 @@ final class DaemonSupervisor {
         let bundled = bundleBinDir.appendingPathComponent("easytier-cli").path
         if FileManager.default.isExecutableFile(atPath: bundled) {
             return bundled
+        }
+        if FileManager.default.isExecutableFile(atPath: "/Applications/ARMux.app/Contents/Resources/bin/easytier-cli") {
+            return "/Applications/ARMux.app/Contents/Resources/bin/easytier-cli"
         }
         return "/Applications/PocketHUD.app/Contents/Resources/bin/easytier-cli"
     }
@@ -2241,6 +2247,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         webItem.target = self
         settingsMenu.addItem(webItem)
 
+        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.0)...", action: #selector(openGithubReleases), keyEquivalent: "u")
+        updateItem.target = self
+        settingsMenu.addItem(updateItem)
+
         settingsMenu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(title: "退出 ARMux", action: #selector(quitApp), keyEquivalent: "q")
@@ -2272,7 +2282,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "ARMux v1.5.1（个人跨网高刷版 · ARD 破锁屏 · 自动黑屏）"
+        window.title = "ARMux v1.6.0（个人跨网高刷版 · ARD 破锁屏 · 自动黑屏）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.14, alpha: 1.0)
@@ -2281,7 +2291,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("🕶️ ARMux v1.5.1 · 个人跨网高刷版", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("🕶️ ARMux v1.6.0 · 个人跨网高刷版", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 
@@ -2608,6 +2618,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openSunshineWeb() {
         if let url = URL(string: "https://localhost:47990") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func openGithubReleases() {
+        if let url = URL(string: "https://github.com/xinna2001/armux/releases") {
             NSWorkspace.shared.open(url)
         }
     }

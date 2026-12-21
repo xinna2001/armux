@@ -1,7 +1,9 @@
 #!/bin/bash
 set -e
 
+/usr/bin/pkill -9 -x "ARMuxSafe" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -x "PocketHUDVoice" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
+rm -rf "/Applications/PocketHUD-Voice.app" >/dev/null 2>&1 || true
 
 exit 0

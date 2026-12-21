@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builder for PocketHUD-Voice-1.1.2-macos-arm64.pkg (ByteDance Corporate Compliant Pure-Voice Edition)
-# Zero EasyTier, Zero Sunshine, Zero screen capture, Zero root LaunchDaemons.
+# Builder for ARMux-Safe-1.6.0-macos-arm64.pkg (ByteDance Corporate Compliant Edition)
+# Zero EasyTier, Zero Sunshine, Zero screen capture SDKs, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.5.1}"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.5.0-macos-arm64.pkg>}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.6.0}"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.6.0-macos-arm64.pkg>}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
 BH2_SHA256="57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf"
@@ -16,10 +16,12 @@ BH16_SHA256="57254e2f76cd40db7f3f715238b1a2cb2bd08819d38abf4087f2944f71a3641a"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-APP_BUNDLE="${WORK}/pkgroot/Applications/PocketHUD-Voice.app"
+APP_BUNDLE="${WORK}/pkgroot/Applications/ARMux-Safe.app"
 mkdir -p \
   "${APP_BUNDLE}/Contents/MacOS" \
-  "${APP_BUNDLE}/Contents/Resources" \
+  "${APP_BUNDLE}/Contents/Resources/zh-Hans.lproj" \
+  "${APP_BUNDLE}/Contents/Resources/zh_CN.lproj" \
+  "${APP_BUNDLE}/Contents/Resources/en.lproj" \
   "${WORK}/pkgroot/Library/Audio/Plug-Ins/HAL" \
   "${WORK}/dl"
 
@@ -33,70 +35,28 @@ clang -O2 -Wall -Wextra -std=c11 \
 chmod 755 "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
 "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge" --self-test
 
-echo "[2/5] Compiling native Swift minimalist app (PocketHUD-Voice.app)..."
+echo "[2/5] Compiling native Swift minimalist app (ARMux-Safe.app)..."
 cp "${SCRIPT_DIR}/PocketHUDVoiceApp/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_BUNDLE}/Contents/Info.plist" || true
+for lproj in "zh-Hans.lproj" "zh_CN.lproj" "en.lproj"; do
+  cat > "${APP_BUNDLE}/Contents/Resources/${lproj}/InfoPlist.strings" <<'STRINGS'
+"CFBundleDisplayName" = "ARMux";
+"CFBundleName" = "ARMux";
+STRINGS
+done
+
 swiftc -O \
   -target arm64-apple-macos13.0 \
   -framework Cocoa -framework Foundation -framework CryptoKit -framework Network -framework Security -framework ApplicationServices -framework CoreGraphics \
   "${SCRIPT_DIR}/PocketHUDVoiceApp/main.swift" \
-  -o "${APP_BUNDLE}/Contents/MacOS/PocketHUDVoice"
-chmod 755 "${APP_BUNDLE}/Contents/MacOS/PocketHUDVoice"
-"${APP_BUNDLE}/Contents/MacOS/PocketHUDVoice" --self-test
+  -o "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
+chmod 755 "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
+"${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" --self-test
 
-echo "[3/5] Generating emerald corporate edition AppIcon.icns..."
+echo "[3/5] Generating spatial AR visor AppIcon.icns..."
 ICONSET="${WORK}/AppIcon.iconset"
 mkdir -p "${ICONSET}"
-cat > "${WORK}/gen_icon.swift" <<'SWIFT'
-import AppKit
-import CoreGraphics
-
-let outDir = CommandLine.arguments[1]
-let sizes = [16, 32, 64, 128, 256, 512, 1024]
-
-for sz in sizes {
-    let rep = NSBitmapImageRep(
-        bitmapDataPlanes: nil,
-        pixelsWide: sz,
-        pixelsHigh: sz,
-        bitsPerSample: 8,
-        samplesPerPixel: 4,
-        hasAlpha: true,
-        isPlanar: false,
-        colorSpaceName: .deviceRGB,
-        bytesPerRow: 0,
-        bitsPerPixel: 0
-    )!
-    NSGraphicsContext.saveGraphicsState()
-    NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
-    let ctx = NSGraphicsContext.current!.cgContext
-    let rect = CGRect(x: 0, y: 0, width: sz, height: sz)
-    let radius = CGFloat(sz) * 0.22
-    let path = CGPath(roundedRect: rect.insetBy(dx: CGFloat(sz) * 0.04, dy: CGFloat(sz) * 0.04),
-                      cornerWidth: radius, cornerHeight: radius, transform: nil)
-    ctx.addPath(path)
-    ctx.clip()
-
-    let colors = [
-        CGColor(red: 0.04, green: 0.12, blue: 0.16, alpha: 1.0),
-        CGColor(red: 0.04, green: 0.42, blue: 0.34, alpha: 1.0)
-    ] as CFArray
-    let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors, locations: [0.0, 1.0])!
-    ctx.drawLinearGradient(grad, start: CGPoint(x: 0, y: CGFloat(sz)), end: CGPoint(x: CGFloat(sz), y: 0), options: [])
-
-    ctx.setStrokeColor(CGColor(red: 0.29, green: 0.87, blue: 0.50, alpha: 1.0))
-    ctx.setLineWidth(max(2.0, CGFloat(sz) * 0.075))
-    let micRect = CGRect(x: CGFloat(sz) * 0.34, y: CGFloat(sz) * 0.34, width: CGFloat(sz) * 0.32, height: CGFloat(sz) * 0.42)
-    let micPath = CGPath(roundedRect: micRect, cornerWidth: CGFloat(sz) * 0.16, cornerHeight: CGFloat(sz) * 0.16, transform: nil)
-    ctx.addPath(micPath)
-    ctx.strokePath()
-
-    NSGraphicsContext.restoreGraphicsState()
-    let png = rep.representation(using: .png, properties: [:])!
-    try! png.write(to: URL(fileURLWithPath: "\(outDir)/icon_\(sz)x\(sz).png"))
-}
-SWIFT
-swift "${WORK}/gen_icon.swift" "${ICONSET}"
+swift "${SCRIPT_DIR}/../../scripts/gen_armux_icon.swift" safe macos-iconset "${ICONSET}"
 cp "${ICONSET}/icon_32x32.png" "${ICONSET}/icon_16x16@2x.png"
 cp "${ICONSET}/icon_64x64.png" "${ICONSET}/icon_32x32@2x.png"
 cp "${ICONSET}/icon_256x256.png" "${ICONSET}/icon_128x128@2x.png"
@@ -124,7 +84,7 @@ codesign --force --sign - "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
 codesign --force --deep --sign - "${APP_BUNDLE}"
 codesign --verify --deep "${APP_BUNDLE}"
 
-echo "[5/5] Building Apple Installer package (PocketHUD-Voice-${VERSION}-macos-arm64.pkg)..."
+echo "[5/5] Building Apple Installer package (ARMux-Safe-${VERSION}-macos-arm64.pkg)..."
 SCRIPTS_STAGE="${WORK}/scripts"
 mkdir -p "${SCRIPTS_STAGE}"
 cp "${SCRIPT_DIR}/pkg-scripts/preinstall" "${SCRIPTS_STAGE}/preinstall"
@@ -146,7 +106,7 @@ with open(p, "wb") as f:
     plistlib.dump(items, f)
 PY
 
-COMP_PKG="${WORK}/PocketHUD-Voice-component.pkg"
+COMP_PKG="${WORK}/ARMux-Safe-component.pkg"
 pkgbuild \
   --root "${WORK}/pkgroot" \
   --component-plist "${COMP_PLIST}" \
@@ -160,14 +120,21 @@ RES_DIR="${WORK}/resources"
 mkdir -p "${RES_DIR}"
 cat > "${RES_DIR}/welcome.html" <<HTML
 <!DOCTYPE html>
-<html><body style="font-family: -apple-system, BlinkMacSystemFont, sans-serif; padding: 12px;">
-<h2>🕶️ 欢迎安装 ARMux 安全版 v${VERSION}（AR 头显桌面 + AI 全双工语音合流器）</h2>
-<p>专为办公 Mac + 飞连内网 + AR 头显打造的单软件全合一套件：</p>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+</head>
+<body style="font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; padding: 14px; line-height: 1.55;">
+<h2>🕶️ 欢迎安装 ARMux 安全版 v${VERSION}</h2>
+<p>专为办公 Mac + 飞连内网 + AR 头显打造的企业安全合规空间工作站套件：</p>
 <ul>
-  <li><b>手机只装 1 个软件</b>：内置苹果 ARD 锁屏解锁与桌面画面 + 耳机双向实时语音 + 插头显自动开启手机纯黑 OLED 触控板。</li>
-  <li><b>解锁秒黑屏 + 断连自动回锁</b>：远程输密解锁瞬间自动把工位电脑屏幕压至 0 亮度，断开或拔头显自动重新锁屏。</li>
+  <li><b>同网段原生 VNC + 跨飞连一键飞书投屏回退</b>：同 Wi-Fi / 热点直连内置 Apple ARD 桌面与锁屏远程解锁；居家连公司跨飞连遇到 5900 端口受限时，手机一键自动拉起工位 Mac 飞书单人会议共享桌面，同时保持手机纯黑触控板操控电脑鼠标键盘。</li>
+  <li><b>零回声 AI 双向全双工语音</b>：自动配置 BlackHole 2ch / 16ch 双声卡隔离，手机蓝牙耳机直接对话电脑端 OpenAI / 豆包语音助手。</li>
+  <li><b>0 亮度黑屏与断连自动锁屏</b>：连接瞬间自动把工位电脑屏幕压至 0 亮度，断开或拔下头显自动恢复亮度并锁屏。</li>
 </ul>
-</body></html>
+</body>
+</html>
 HTML
 
 DIST_XML="${WORK}/Distribution.xml"
@@ -187,7 +154,7 @@ cat > "${DIST_XML}" <<XML
     <choice id="com.pockethud.voice.macos.installer" visible="false">
         <pkg-ref id="com.pockethud.voice.macos.installer"/>
     </choice>
-    <pkg-ref id="com.pockethud.voice.macos.installer" version="${VERSION}" onConclusion="none">PocketHUD-Voice-component.pkg</pkg-ref>
+    <pkg-ref id="com.pockethud.voice.macos.installer" version="${VERSION}" onConclusion="none">ARMux-Safe-component.pkg</pkg-ref>
 </installer-gui-script>
 XML
 
@@ -198,5 +165,5 @@ productbuild \
   --package-path "${WORK}" \
   "${OUT_PKG}"
 
-pkgutil --payload-files "${OUT_PKG}" | grep -E "^\./Applications/PocketHUD-Voice\.app$|^\./Library/Audio/Plug-Ins/HAL/BlackHole(2|16)ch\.driver$"
+pkgutil --payload-files "${OUT_PKG}" | grep -E "^\./Applications/ARMux-Safe\.app$|^\./Library/Audio/Plug-Ins/HAL/BlackHole(2|16)ch\.driver$"
 ls -lh "${OUT_PKG}"

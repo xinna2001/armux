@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Native iOS ARM64 builder for PocketHUD-Voice v1.5.0 (All-in-One Built-in ARD VNC + Dual-Screen AR HUD + Full-Duplex Voice)
-# Compiles ANSI C11 Apple ARD/RFB engine + SwiftUI Dual-Screen ExternalDisplay UI directly with Apple iPhoneOS SDK!
+# Native iOS ARM64 builder for ARMux-Safe v1.6.0 (All-in-One Built-in ARD VNC + Feishu Share Fallback + Dual-Screen AR HUD + Full-Duplex Voice)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMMON_DIR="${SCRIPT_DIR}/../common"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.5.1}"
-OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/PocketHUD-Voice-1.5.0-ios-arm64.ipa>}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.6.0}"
+OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.6.0-ios-arm64.ipa>}"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 WORK="$(mktemp -d)"
@@ -19,6 +18,7 @@ mkdir -p "${APP_DIR}"
 cp "${SCRIPT_DIR}/PocketHUDVoiceiOS/Info.plist" "${APP_DIR}/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_DIR}/Info.plist" || true
 echo -n "APPL????" > "${APP_DIR}/PkgInfo"
+swift "${SCRIPT_DIR}/../../scripts/gen_armux_icon.swift" safe ios-appdir "${APP_DIR}"
 
 echo "[1/3] Compiling C11 Apple ARD Type-30 + ZRLE/Zlib VNC engine (arm64-apple-ios16.0)..."
 xcrun --sdk iphoneos clang -O2 -std=c11 -Wall -Wextra \

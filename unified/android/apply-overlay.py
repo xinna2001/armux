@@ -34,8 +34,9 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(src, dst)
 
-    # 1b. Share verified Apple ARD Type-30 RFB unlock engine into com.limelight.pockethud.MacArdCore
-    rfb_src = unified_android_dir.parent.parent / "corp-voice/android/app/src/main/java/com/pockethud/voice/RfbArdCore.java"
+    # 1b. Share verified Apple ARD Type-30 RFB unlock engine & GitHub Self-Updater into com.limelight.pockethud
+    corp_pkg_dir = unified_android_dir.parent.parent / "corp-voice/android/app/src/main/java/com/pockethud/voice"
+    rfb_src = corp_pkg_dir / "RfbArdCore.java"
     if rfb_src.is_file():
         ard_dst = moonlight_root / "app/src/main/java/com/limelight/pockethud/MacArdCore.java"
         ard_code = (
@@ -45,6 +46,18 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         )
         ard_dst.parent.mkdir(parents=True, exist_ok=True)
         ard_dst.write_text(ard_code, encoding="utf-8")
+
+    for shared_cls in ("ApkUpdateProvider.java", "AppUpdateManager.java"):
+        cls_src = corp_pkg_dir / shared_cls
+        if cls_src.is_file():
+            cls_dst = moonlight_root / f"app/src/main/java/com/limelight/pockethud/{shared_cls}"
+            cls_dst.parent.mkdir(parents=True, exist_ok=True)
+            cls_dst.write_text(
+                cls_src.read_text(encoding="utf-8").replace(
+                    "package com.pockethud.voice;", "package com.limelight.pockethud;", 1
+                ),
+                encoding="utf-8",
+            )
 
     # 2. Patch app/src/main/jni/Application.mk -> arm64-v8a & API 24+ (for Bionic getifaddrs)
     app_mk = moonlight_root / "app/src/main/jni/Application.mk"
@@ -62,8 +75,8 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         build_gradle,
         """        versionName "12.2"
         versionCode = 315""",
-        """        versionName "1.5.1"
-        versionCode = 151
+        """        versionName "1.6.0"
+        versionCode = 160
 
         ndk {
             abiFilters 'arm64-v8a'
@@ -153,10 +166,20 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
     #    - Add VPN & Microphone permissions + PocketHudVpnService
     #    - Promote PocketHudHomeActivity as ultra-minimal MAIN/LAUNCHER + pockethud:// deep-link activity
     manifest = moonlight_root / "app/src/main/AndroidManifest.xml"
+    manifest_txt = manifest.read_text(encoding="utf-8")
+    if 'android:icon="@mipmap/ic_launcher"' in manifest_txt:
+        manifest_txt = manifest_txt.replace('android:icon="@mipmap/ic_launcher"', 'android:icon="@drawable/ic_armux_launcher"')
+    if 'android:roundIcon="@mipmap/ic_launcher"' in manifest_txt:
+        manifest_txt = manifest_txt.replace('android:roundIcon="@mipmap/ic_launcher"', 'android:roundIcon="@drawable/ic_armux_launcher"')
+    if 'android:roundIcon="@mipmap/ic_launcher_round"' in manifest_txt:
+        manifest_txt = manifest_txt.replace('android:roundIcon="@mipmap/ic_launcher_round"', 'android:roundIcon="@drawable/ic_armux_launcher"')
+    manifest.write_text(manifest_txt, encoding="utf-8")
+
     replace_once(
         manifest,
         '    <uses-permission android:name="android.permission.INTERNET" />',
         """    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -184,6 +207,7 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
             android:label="Computer Management Service" />""",
         """        <activity
             android:name=".pockethud.PocketHudHomeActivity"
+            android:icon="@drawable/ic_armux_launcher"
             android:exported="true"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize|stateHidden"
@@ -202,6 +226,11 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
                 <data android:scheme="pockethud" />
             </intent-filter>
         </activity>
+        <provider
+            android:name=".pockethud.ApkUpdateProvider"
+            android:authorities="${applicationId}.apkprovider"
+            android:exported="false"
+            android:grantUriPermissions="true" />
         <service
             android:name=".computers.ComputerManagerService"
             android:label="Computer Management Service" />

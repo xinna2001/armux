@@ -17,6 +17,11 @@ import android.view.Display;
 import android.view.View;
 import android.view.WindowManager;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -50,6 +55,8 @@ public final class VncDesktopController {
     private volatile boolean connected = false;
     private volatile boolean connecting = false;
     private volatile boolean hasFirstFrame = false;
+    private volatile boolean port5900Blocked = false;
+    private volatile String preferredVoiceHost = "";
     private volatile String lastError = "";
     private volatile boolean presentationShowing = false;
     private int failedPresentationDisplayId = -1;
@@ -113,6 +120,7 @@ public final class VncDesktopController {
     public boolean isConnected() { return connected; }
     public boolean isConnecting() { return connecting; }
     public boolean hasFirstFrame() { return hasFirstFrame; }
+    public boolean isPort5900Blocked() { return port5900Blocked; }
     public String getLastError() { return lastError; }
     public boolean isPresentationShowing() { return presentationShowing; }
     public int getFbWidth() { return fbWidth; }
@@ -120,9 +128,29 @@ public final class VncDesktopController {
     public float getCursorX() { return cursorX; }
     public float getCursorY() { return cursorY; }
 
+    public void promoteVerifiedVoiceHost(String host) {
+        if (host != null && !host.trim().isEmpty()) {
+            this.preferredVoiceHost = host.trim();
+        }
+    }
+
     public void start(final Context ctx, final String host, final String username, final String password) {
+        List<String> single = new ArrayList<>();
+        if (host != null && !host.trim().isEmpty()) single.add(host.trim());
+        startWithCandidates(ctx, single, username, password);
+    }
+
+    public void startWithCandidates(final Context ctx, final List<String> initialHosts, final String username, final String password) {
         stop();
-        if (host == null || host.trim().isEmpty()) {
+        final List<String> baseHosts = new ArrayList<>();
+        if (initialHosts != null) {
+            for (String h : initialHosts) {
+                if (h != null && !h.trim().isEmpty() && !baseHosts.contains(h.trim())) {
+                    baseHosts.add(h.trim());
+                }
+            }
+        }
+        if (baseHosts.isEmpty()) {
             lastError = "未获取到办公电脑 IP";
             notifyState();
             return;
@@ -131,6 +159,7 @@ public final class VncDesktopController {
         connecting = true;
         connected = false;
         hasFirstFrame = false;
+        port5900Blocked = false;
         lastError = "";
         failedPresentationDisplayId = -1;
         notifyState();
@@ -140,71 +169,96 @@ public final class VncDesktopController {
             public void run() {
                 String u = (username == null || username.trim().isEmpty()) ? "bytedance" : username.trim();
                 String p = (password != null) ? password : "";
+                int passCount = 0;
 
                 while (running.get() && !Thread.currentThread().isInterrupted()) {
-                    final RfbArdCore client = new RfbArdCore();
-                    core = client;
-                    try {
-                        connecting = !connected;
-                        client.connect(host.trim(), 5900, u, p);
-                        int w = client.getWidth();
-                        int h = client.getHeight();
-                        synchronized (bmpLock) {
-                            fbWidth = w;
-                            fbHeight = h;
-                            cursorX = w * 0.5f;
-                            cursorY = h * 0.5f;
-                            if (frameBitmap == null || frameBitmap.getWidth() != w || frameBitmap.getHeight() != h) {
-                                frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                    passCount++;
+                    Set<String> ordered = new LinkedHashSet<>();
+                    String vHost = !VoiceDuplexService.getActiveHost().isEmpty()
+                            ? VoiceDuplexService.getActiveHost()
+                            : preferredVoiceHost;
+                    if (vHost != null && !vHost.isEmpty()) ordered.add(vHost);
+                    ordered.addAll(baseHosts);
+
+                    boolean connectedAny = false;
+                    for (String targetHost : ordered) {
+                        if (!running.get() || Thread.currentThread().isInterrupted()) break;
+                        final RfbArdCore client = new RfbArdCore();
+                        core = client;
+                        try {
+                            client.connect(targetHost, 5900, u, p);
+                            int w = client.getWidth();
+                            int h = client.getHeight();
+                            synchronized (bmpLock) {
+                                fbWidth = w;
+                                fbHeight = h;
+                                cursorX = w * 0.5f;
+                                cursorY = h * 0.5f;
+                                if (frameBitmap == null || frameBitmap.getWidth() != w || frameBitmap.getHeight() != h) {
+                                    frameBitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                                }
                             }
+                            connecting = false;
+                            connected = true;
+                            port5900Blocked = false;
+                            connectedAny = true;
+                            lastError = "";
+                            mainHandler.post(new Runnable() {
+                                @Override
+                                public void run() {
+                                    if (boundActivity != null) {
+                                        bindPresentationWithActivity(boundActivity);
+                                    }
+                                    notifyState();
+                                }
+                            });
+
+                            while (running.get() && !Thread.currentThread().isInterrupted()) {
+                                client.step(new RfbArdCore.FrameListener() {
+                                    @Override
+                                    public void onFrameUpdated(int width, int height, int[] argbPixels, long frameSeq) {
+                                        synchronized (bmpLock) {
+                                            if (frameBitmap == null || frameBitmap.getWidth() != width || frameBitmap.getHeight() != height) {
+                                                fbWidth = width;
+                                                fbHeight = height;
+                                                frameBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
+                                            }
+                                            frameBitmap.setPixels(argbPixels, 0, width, 0, 0, width, height);
+                                            hasFirstFrame = true;
+                                        }
+                                        notifyFrame();
+                                    }
+                                });
+                            }
+                        } catch (SecurityException authEx) {
+                            lastError = authEx.getMessage() != null ? authEx.getMessage() : "Mac 用户名或锁屏密码不正确";
+                            running.set(false);
+                            break;
+                        } catch (Throwable t) {
+                            client.close();
+                        } finally {
+                            client.close();
                         }
-                        connecting = false;
-                        connected = true;
-                        lastError = "";
+                        if (connectedAny || !running.get()) break;
+                    }
+
+                    if (!running.get()) break;
+                    connected = false;
+                    connecting = false;
+                    if (!port5900Blocked) {
+                        port5900Blocked = true;
+                        lastError = "跨网段 :5900 屏幕共享受限，可一键拉起飞书会议投屏";
                         mainHandler.post(new Runnable() {
                             @Override
                             public void run() {
-                                if (boundActivity != null) {
-                                    bindPresentationWithActivity(boundActivity);
-                                }
                                 notifyState();
                             }
                         });
-
-                        while (running.get() && !Thread.currentThread().isInterrupted()) {
-                            client.step(new RfbArdCore.FrameListener() {
-                                @Override
-                                public void onFrameUpdated(int width, int height, int[] argbPixels, long frameSeq) {
-                                    synchronized (bmpLock) {
-                                        if (frameBitmap == null || frameBitmap.getWidth() != width || frameBitmap.getHeight() != height) {
-                                            fbWidth = width;
-                                            fbHeight = height;
-                                            frameBitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
-                                        }
-                                        frameBitmap.setPixels(argbPixels, 0, width, 0, 0, width, height);
-                                        hasFirstFrame = true;
-                                    }
-                                    notifyFrame();
-                                }
-                            });
-                        }
-                    } catch (SecurityException authEx) {
-                        // Wrong Mac password — stop immediately and show clear message
-                        lastError = authEx.getMessage() != null ? authEx.getMessage() : "Mac 用户名或锁屏密码不正确";
-                        running.set(false);
+                    }
+                    try {
+                        Thread.sleep(passCount == 1 ? 3500L : 6000L);
+                    } catch (InterruptedException ie) {
                         break;
-                    } catch (Throwable t) {
-                        if (!running.get()) break;
-                        String msg = t.getMessage();
-                        lastError = (msg != null && !msg.isEmpty()) ? msg : "正在重连桌面画面...";
-                        client.close();
-                        try {
-                            Thread.sleep(1800L);
-                        } catch (InterruptedException ie) {
-                            break;
-                        }
-                    } finally {
-                        client.close();
                     }
                 }
 
@@ -228,6 +282,7 @@ public final class VncDesktopController {
         connecting = false;
         connected = false;
         hasFirstFrame = false;
+        port5900Blocked = false;
         RfbArdCore c = this.core;
         this.core = null;
         if (c != null) {

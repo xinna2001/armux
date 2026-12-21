@@ -7,12 +7,14 @@ if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -d "/Users/$CONSOLE_USE
   CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || echo "")"
 fi
 
+/usr/bin/pkill -9 -x "ARMuxSafe" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -x "PocketHUDVoice" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
+rm -rf "/Applications/PocketHUD-Voice.app" >/dev/null 2>&1 || true
 
-# Remove quarantine flags from pure-voice corporate app & Apple-notarized BlackHole drivers
+# Remove quarantine flags from ARMux-Safe.app & Apple-notarized BlackHole drivers
 for target in \
-  "/Applications/PocketHUD-Voice.app" \
+  "/Applications/ARMux-Safe.app" \
   "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver" \
   "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver"; do
   if [[ -e "$target" ]]; then
@@ -22,15 +24,15 @@ done
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [[ -x "$LSREGISTER" ]]; then
-  "$LSREGISTER" -f "/Applications/PocketHUD-Voice.app" >/dev/null 2>&1 || true
+  "$LSREGISTER" -f "/Applications/ARMux-Safe.app" >/dev/null 2>&1 || true
 fi
 
 # Reload CoreAudio HAL so BlackHole 2ch & BlackHole 16ch appear immediately without reboot
 /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall coreaudiod >/dev/null 2>&1 || true
 
-# Auto-launch PocketHUD-Voice.app in the active user session
+# Auto-launch ARMux-Safe.app in the active user session
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
-  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -a "/Applications/PocketHUD-Voice.app" >/dev/null 2>&1 || true
+  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -a "/Applications/ARMux-Safe.app" >/dev/null 2>&1 || true
 fi
 
 exit 0

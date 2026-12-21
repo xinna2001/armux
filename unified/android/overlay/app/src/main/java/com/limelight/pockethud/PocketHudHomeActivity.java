@@ -87,6 +87,8 @@ public class PocketHudHomeActivity extends Activity {
     private EditText codeInput;
     private Button connectButton;
     private TextView statusLabel;
+    private TextView updateBannerBtn;
+    private AppUpdateManager.ReleaseInfo latestReleaseInfo;
 
     private ComputerManagerService.ComputerManagerBinder managerBinder;
     private final AtomicBoolean connecting = new AtomicBoolean(false);
@@ -120,6 +122,7 @@ public class PocketHudHomeActivity extends Activity {
         bindService(new Intent(this, ComputerManagerService.class), serviceConnection, Service.BIND_AUTO_CREATE);
         buildMinimalUi();
         handleDeepLinkIntent(getIntent());
+        checkGithubUpdate(false);
     }
 
     @Override
@@ -221,12 +224,36 @@ public class PocketHudHomeActivity extends Activity {
         card.setLayoutParams(cardLp);
 
         TextView titleView = new TextView(this);
-        titleView.setText("🕶️ ARMux v1.5.1");
+        titleView.setText("🕶️ ARMux v1.6.0");
         titleView.setTextSize(24f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setTextColor(Color.WHITE);
         titleView.setGravity(Gravity.CENTER);
         card.addView(titleView);
+
+        updateBannerBtn = new TextView(this);
+        updateBannerBtn.setText("⬆️ 发现新版本 · 点击一键更新");
+        updateBannerBtn.setTextSize(12.5f);
+        updateBannerBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        updateBannerBtn.setTextColor(Color.WHITE);
+        updateBannerBtn.setGravity(Gravity.CENTER);
+        updateBannerBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+        GradientDrawable upBg = new GradientDrawable();
+        upBg.setColor(0xFF0284C7);
+        upBg.setCornerRadius(dp(10));
+        updateBannerBtn.setBackground(upBg);
+        updateBannerBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        upLp.topMargin = dp(8);
+        updateBannerBtn.setLayoutParams(upLp);
+        updateBannerBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                triggerInPlaceUpdate();
+            }
+        });
+        card.addView(updateBannerBtn);
 
         TextView subView = new TextView(this);
         subView.setText("输入电脑端显示的连接码或粘贴连接链接");
@@ -1054,6 +1081,16 @@ public class PocketHudHomeActivity extends Activity {
             }
         });
         navRow.addView(classicPcBtn);
+        Button updateCheckBtn = new Button(this);
+        updateCheckBtn.setText("🔄 检查更新");
+        updateCheckBtn.setAllCaps(false);
+        updateCheckBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                checkGithubUpdate(true);
+            }
+        });
+        navRow.addView(updateCheckBtn);
         layout.addView(navRow);
 
         AlertDialog.Builder builder = new AlertDialog.Builder(this)
@@ -1091,5 +1128,63 @@ public class PocketHudHomeActivity extends Activity {
                 .setNegativeButton("取消", null);
 
         builder.create().show();
+    }
+
+    private void checkGithubUpdate(final boolean userInitiated) {
+        if (userInitiated) {
+            Toast.makeText(this, "正在检查 GitHub 最新版本...", Toast.LENGTH_SHORT).show();
+        }
+        AppUpdateManager.checkForUpdates(false, new AppUpdateManager.CheckCallback() {
+            @Override
+            public void onResult(AppUpdateManager.ReleaseInfo info, String error) {
+                if (isFinishing()) return;
+                if (info != null && info.hasUpdate) {
+                    latestReleaseInfo = info;
+                    if (updateBannerBtn != null) {
+                        updateBannerBtn.setText("⬆️ 发现新版本 v" + info.latestVersion + " · 点击一键下载更新");
+                        updateBannerBtn.setVisibility(View.VISIBLE);
+                    }
+                    if (userInitiated) {
+                        triggerInPlaceUpdate();
+                    }
+                } else if (userInitiated) {
+                    String tip = error != null
+                            ? ("检查更新失败: " + error)
+                            : ("当前已是最新版本 (v" + AppUpdateManager.CURRENT_VERSION + ")");
+                    Toast.makeText(PocketHudHomeActivity.this, tip, Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+    }
+
+    private void triggerInPlaceUpdate() {
+        if (latestReleaseInfo == null) return;
+        if (updateBannerBtn != null) {
+            updateBannerBtn.setEnabled(false);
+            updateBannerBtn.setText("⏳ 正在下载 ARMux v" + latestReleaseInfo.latestVersion + " (0%)...");
+        }
+        AppUpdateManager.downloadAndInstall(
+                this,
+                latestReleaseInfo,
+                getPackageName() + ".apkprovider",
+                new AppUpdateManager.DownloadCallback() {
+                    @Override
+                    public void onProgress(int percent) {
+                        if (updateBannerBtn != null) {
+                            updateBannerBtn.setText("⏳ 正在下载 ARMux v" + latestReleaseInfo.latestVersion + " (" + percent + "%)...");
+                        }
+                    }
+
+                    @Override
+                    public void onFinished(boolean launchedInstaller, String message) {
+                        if (updateBannerBtn != null) {
+                            updateBannerBtn.setEnabled(true);
+                            updateBannerBtn.setText("⬆️ 发现新版本 v" + latestReleaseInfo.latestVersion + " · 点击一键下载更新");
+                        }
+                        if (message != null && !message.isEmpty()) {
+                            Toast.makeText(PocketHudHomeActivity.this, message, Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
     }
 }

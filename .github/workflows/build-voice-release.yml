@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'corp-voice/**'
+      - 'scripts/**'
       - 'tests/**'
       - '.github/workflows/build-voice-release.yml'
   push:
@@ -14,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading prefix (e.g. 1.5.1)'
+        description: 'Version number without leading prefix (e.g. 1.6.0)'
         required: false
-        default: '1.5.1'
+        default: '1.6.0'
 
 permissions:
   contents: write
@@ -54,7 +55,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.5.1' }}"
+            VER="${{ inputs.version || '1.6.0' }}"
           fi
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -131,7 +132,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.5.1' }}"
+            VER="${{ inputs.version || '1.6.0' }}"
           fi
           export POCKETHUD_VOICE_VERSION="$VER"
           mkdir -p voice-artifacts
@@ -140,12 +141,12 @@ jobs:
           bash -x corp-voice/macos/build-voice-pkg.sh "$OUT_PKG"
 
           sudo installer -pkg "$OUT_PKG" -target /
-          test -x /Applications/PocketHUD-Voice.app/Contents/MacOS/PocketHUDVoice
-          test -x /Applications/PocketHUD-Voice.app/Contents/MacOS/pockethud-voice-bridge
-          codesign --verify --deep /Applications/PocketHUD-Voice.app
-          /Applications/PocketHUD-Voice.app/Contents/MacOS/pockethud-voice-bridge --self-test
-          /Applications/PocketHUD-Voice.app/Contents/MacOS/PocketHUDVoice --self-test
-          pkill -9 -x PocketHUDVoice >/dev/null 2>&1 || true
+          test -x /Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe
+          test -x /Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge
+          codesign --verify --deep /Applications/ARMux-Safe.app
+          /Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge --self-test
+          /Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe --self-test
+          pkill -9 -x ARMuxSafe >/dev/null 2>&1 || true
           pkill -9 -x pockethud-voice-bridge >/dev/null 2>&1 || true
 
           OUT_IPA="voice-artifacts/ARMux-Safe-${VER}-ios-arm64.ipa"
@@ -185,7 +186,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.5.1' }}"
+            VER="${{ inputs.version || '1.6.0' }}"
           fi
           TAG="voice-v${VER}"
           TITLE="🕶️ ARMux 安全版 v${VER}（企业飞连单软件全合一 · AR 头显桌面 + AI 实时语音）"
@@ -205,10 +206,10 @@ jobs:
               f'echo "⬇️  正在下载 ARMux 安全版 v{ver}（企业内网 AR 头显桌面 + AI 语音合流版）..."',
               f'curl -fL --progress-bar "https://github.com/{repo}/releases/download/{tag}/ARMux-Safe-{ver}-macos-arm64.pkg" -o "$TMP_PKG"',
               'xattr -dr com.apple.quarantine "$TMP_PKG" 2>/dev/null || true',
-              'killall -9 PocketHUDVoice pockethud-voice-bridge 2>/dev/null || true',
+              'killall -9 ARMuxSafe PocketHUDVoice pockethud-voice-bridge 2>/dev/null || true',
               'echo "🔧 请输入 Mac 开机密码完成一键安装..."',
               'sudo installer -pkg "$TMP_PKG" -target /',
-              'open -a /Applications/PocketHUD-Voice.app',
+              'open -a /Applications/ARMux-Safe.app',
               f'echo "✅ ARMux 安全版 v{ver} 已安装并启动！"',
               "",
           ]
@@ -231,9 +232,9 @@ jobs:
           ver, tag, sz_mac, sz_ios, sz_and, sha_mac, sha_ios, sha_and = sys.argv[1:9]
           print(f"""**ARMux 安全版 v{ver}** —— 专为企业办公电脑（0 内网穿透、100% 飞连内网闭环）打造的 **手机 + AR 头显 + Mac 随身空间计算合流套件**：
 
-          - **单软件全合一**：手机端直接内置 **Apple ARD 锁屏远程解锁 + VNC 桌面渲染 + 蓝牙耳机 AI 全双工语音**，无需额外下载任何第三方 VNC 客户端。
-          - **插头显自动双屏黑屏**：iPhone（`.ipa` 原生包）与安卓手机插入 USB-C AR 眼镜后，自动开启 **眼镜独立全屏显示 16:9 Mac 桌面 + 手机屏幕独立变纯黑 OLED 触控板**，无需依赖三星 DeX。
-          - **离席锁屏全闭环**：下班直接 `Ctrl+Cmd+Q` 锁屏，远程输密解锁瞬间自动把工位电脑屏幕压回 **0 亮度全黑**；点击断开、拔下头显或断网失联，自动恢复原亮度并立即重新锁屏。
+          - **同网段原生 VNC + 跨飞连一键飞书投屏双模自适应**：办公 Wi-Fi / 热点同网段直连内置 **Apple ARD 锁屏远程解锁 + VNC 桌面渲染**；居家跨飞连遇到企业防火墙限制 `:5900` 端口时，手机端一键自动拉起工位 Mac **飞书单人会议共享桌面** 并自动跳入观看，同时 `ARMux` 黑色画布继续作为远程鼠标触控板与键盘操控电脑。
+          - **全新品牌应用名、空间头显图标与手机端一键自更新**：安装欢迎页 UTF-8 中文零乱码，应用名称统一为 **`ARMux`**，内置 GitHub 新版本检测与安卓一键下载覆盖升级。
+          - **插头显自动双屏黑屏 + 离席锁屏闭环**：插入 USB-C AR 眼镜自动开启 **眼镜亮桌面 · 手机纯黑触控板**；连接瞬间自动把工位电脑屏幕压至 **0 亮度全黑**，断开自动结束飞书会议、恢复原亮度并重新锁屏。
 
           ### ⚡ Mac 端一行命令极速安装
           ```bash

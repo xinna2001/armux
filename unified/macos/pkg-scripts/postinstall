@@ -9,17 +9,18 @@ if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -d "/Users/$CONSOLE_USE
   CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || echo "")"
 fi
 
-# Ensure any lingering old process is stopped before registering & launching the fresh bundle
+/usr/bin/pkill -9 -x "ARMux" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -x "PocketHUD" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -x "pockethud-mic-bridge" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -x "easytier-core" >/dev/null 2>&1 || true
+rm -rf "/Applications/PocketHUD.app" >/dev/null 2>&1 || true
 
 # 1. Enable AC anti-sleep so Mac stays reachable when plugged in with lid closed + dummy plug
 /usr/bin/pmset -c sleep 0 disksleep 0 displaysleep 0 autorestart 1 womp 1 >/dev/null 2>&1 || true
 
-# 2. Remove quarantine flags & refresh LaunchServices registration so Finder/Dock opens without Gatekeeper/cache issues
+# 2. Remove quarantine flags & refresh LaunchServices registration
 for target in \
-  "/Applications/PocketHUD.app" \
+  "/Applications/ARMux.app" \
   "/Applications/Sunshine.app" \
   "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver" \
   "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver"; do
@@ -30,22 +31,21 @@ done
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 if [[ -x "$LSREGISTER" ]]; then
-  "$LSREGISTER" -f "/Applications/PocketHUD.app" >/dev/null 2>&1 || true
+  "$LSREGISTER" -f "/Applications/ARMux.app" >/dev/null 2>&1 || true
 fi
 
-# 3. Prepare shared config directory & LaunchDaemons so EasyTier utun comes up & reloads automatically without password prompts
+# 3. Prepare shared config directory & LaunchDaemons
 mkdir -p /Users/Shared/PocketHUD
 chmod 1777 /Users/Shared/PocketHUD
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" ]]; then
   chown "$CONSOLE_USER":staff /Users/Shared/PocketHUD >/dev/null 2>&1 || true
 fi
 
-# Purge pre-v1.1.2 stale easytier.toml so PocketHUD.app writes fresh MTU-1200 + relay-enabled config immediately
 if [[ -f /Users/Shared/PocketHUD/easytier.toml ]] && ! grep -q "mtu = 1200" /Users/Shared/PocketHUD/easytier.toml; then
   rm -f /Users/Shared/PocketHUD/easytier.toml
 fi
 
-ET_BIN="/Applications/PocketHUD.app/Contents/Resources/bin/easytier-core"
+ET_BIN="/Applications/ARMux.app/Contents/Resources/bin/easytier-core"
 PLIST_PATH="/Library/LaunchDaemons/com.pockethud.easytier.plist"
 WATCHER_PLIST="/Library/LaunchDaemons/com.pockethud.easytier.watcher.plist"
 
@@ -110,7 +110,7 @@ chmod 644 "$PLIST_PATH" "$WATCHER_PLIST"
 /bin/launchctl bootstrap system "$PLIST_PATH" >/dev/null 2>&1 || true
 /bin/launchctl bootstrap system "$WATCHER_PLIST" >/dev/null 2>&1 || true
 
-# 4. Pre-configure Sunshine audio sink -> BlackHole 16ch for zero-echo speaker isolation
+# 4. Pre-configure Sunshine audio sink -> BlackHole 16ch
 if [[ -n "$CONSOLE_HOME" ]]; then
   SUN_CONF_DIR="${CONSOLE_HOME}/.config/sunshine"
   SUN_CONF="${SUN_CONF_DIR}/sunshine.conf"
@@ -121,12 +121,12 @@ if [[ -n "$CONSOLE_HOME" ]]; then
   chown -R "$CONSOLE_USER":staff "${CONSOLE_HOME}/.config" >/dev/null 2>&1 || true
 fi
 
-# 5. Reload CoreAudio HAL so BlackHole 2ch & BlackHole 16ch appear immediately without reboot
+# 5. Reload CoreAudio HAL
 /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall coreaudiod >/dev/null 2>&1 || true
 
-# 6. Automatically launch PocketHUD.app in the active user GUI session and ensure EasyTier tunnel starts immediately!
+# 6. Automatically launch ARMux.app in the active user GUI session
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
-  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -a "/Applications/PocketHUD.app" >/dev/null 2>&1 || true
+  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -a "/Applications/ARMux.app" >/dev/null 2>&1 || true
   for _ in 1 2 3 4 5 6; do
     if [[ -f /Users/Shared/PocketHUD/easytier.toml ]]; then
       /bin/launchctl kickstart -kp system/com.pockethud.easytier >/dev/null 2>&1 || true

@@ -120,8 +120,112 @@ static void trigger_macos_shortcut(const char *cmd) {
         if (up) CFRelease(up);
     }
 }
+
+static void handle_remote_input_cmd(const char *cmd) {
+    if (!cmd) return;
+    if (strncmp(cmd, "MOUSE_REL:", 10) == 0) {
+        int dx = 0, dy = 0;
+        if (sscanf(cmd + 10, "%d,%d", &dx, &dy) == 2) {
+            CGEventRef probe = CGEventCreate(NULL);
+            CGPoint cur = probe ? CGEventGetLocation(probe) : CGPointMake(640, 400);
+            if (probe) CFRelease(probe);
+            CGDirectDisplayID main_id = CGMainDisplayID();
+            double max_w = (double)CGDisplayPixelsWide(main_id);
+            double max_h = (double)CGDisplayPixelsHigh(main_id);
+            if (max_w < 100.0) max_w = 1920.0;
+            if (max_h < 100.0) max_h = 1080.0;
+            double nx = cur.x + (double)dx;
+            double ny = cur.y + (double)dy;
+            if (nx < 0.0) nx = 0.0;
+            if (ny < 0.0) ny = 0.0;
+            if (nx >= max_w) nx = max_w - 1.0;
+            if (ny >= max_h) ny = max_h - 1.0;
+            CGEventRef mv = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(nx, ny), kCGMouseButtonLeft);
+            if (mv) {
+                CGEventPost(kCGHIDEventTap, mv);
+                CFRelease(mv);
+            }
+        }
+    } else if (strncmp(cmd, "MOUSE_CLICK:", 12) == 0) {
+        int btn = atoi(cmd + 12);
+        CGEventRef probe = CGEventCreate(NULL);
+        CGPoint cur = probe ? CGEventGetLocation(probe) : CGPointMake(640, 400);
+        if (probe) CFRelease(probe);
+        if (btn == 1 || btn == 2) {
+            CGEventType down_t = (btn == 2) ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
+            CGEventType up_t = (btn == 2) ? kCGEventRightMouseUp : kCGEventLeftMouseUp;
+            CGMouseButton mb = (btn == 2) ? kCGMouseButtonRight : kCGMouseButtonLeft;
+            CGEventRef d = CGEventCreateMouseEvent(NULL, down_t, cur, mb);
+            CGEventRef u = CGEventCreateMouseEvent(NULL, up_t, cur, mb);
+            if (d && u) {
+                CGEventPost(kCGHIDEventTap, d);
+                usleep(22000);
+                CGEventPost(kCGHIDEventTap, u);
+            }
+            if (d) CFRelease(d);
+            if (u) CFRelease(u);
+        } else if (btn == 4 || btn == 5) {
+            int32_t lines = (btn == 4) ? 4 : -4;
+            CGEventRef sc = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitLine, 1, lines);
+            if (sc) {
+                CGEventPost(kCGHIDEventTap, sc);
+                CFRelease(sc);
+            }
+        }
+    } else if (strncmp(cmd, "KEY_SPECIAL:", 12) == 0) {
+        const char *k = cmd + 12;
+        CGKeyCode kc = 0xFFFF;
+        if (strcmp(k, "RETURN") == 0) kc = 36;
+        else if (strcmp(k, "BACKSPACE") == 0) kc = 51;
+        else if (strcmp(k, "TAB") == 0) kc = 48;
+        else if (strcmp(k, "SPACE") == 0) kc = 49;
+        else if (strcmp(k, "ESC") == 0) kc = 53;
+        else if (strcmp(k, "UP") == 0) kc = 126;
+        else if (strcmp(k, "DOWN") == 0) kc = 125;
+        else if (strcmp(k, "LEFT") == 0) kc = 123;
+        else if (strcmp(k, "RIGHT") == 0) kc = 124;
+        if (kc != 0xFFFF) {
+            CGEventRef d = CGEventCreateKeyboardEvent(NULL, kc, true);
+            CGEventRef u = CGEventCreateKeyboardEvent(NULL, kc, false);
+            if (d && u) {
+                CGEventPost(kCGHIDEventTap, d);
+                usleep(20000);
+                CGEventPost(kCGHIDEventTap, u);
+            }
+            if (d) CFRelease(d);
+            if (u) CFRelease(u);
+        }
+    } else if (strncmp(cmd, "KEY_TEXT:", 9) == 0) {
+        const char *txt = cmd + 9;
+        if (*txt) {
+            CFStringRef cfs = CFStringCreateWithCString(kCFAllocatorDefault, txt, kCFStringEncodingUTF8);
+            if (cfs) {
+                CFIndex len = CFStringGetLength(cfs);
+                if (len > 0 && len <= 256) {
+                    UniChar ubuf[256];
+                    CFStringGetCharacters(cfs, CFRangeMake(0, len), ubuf);
+                    CGEventRef d = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0, true);
+                    CGEventRef u = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0, false);
+                    if (d && u) {
+                        CGEventKeyboardSetUnicodeString(d, (UniCharCount)len, ubuf);
+                        CGEventKeyboardSetUnicodeString(u, (UniCharCount)len, ubuf);
+                        CGEventPost(kCGHIDEventTap, d);
+                        usleep(18000);
+                        CGEventPost(kCGHIDEventTap, u);
+                    }
+                    if (d) CFRelease(d);
+                    if (u) CFRelease(u);
+                }
+                CFRelease(cfs);
+            }
+        }
+    }
+}
 #else
 static void trigger_macos_shortcut(const char *cmd) {
+    (void)cmd;
+}
+static void handle_remote_input_cmd(const char *cmd) {
     (void)cmd;
 }
 #endif
@@ -640,7 +744,7 @@ static void *downlink_sender_thread(void *arg) {
     unsigned int poll_ticks = 0;
 
     while (g_running && sess->alive) {
-        if ((poll_ticks++ % 45u) == 0u) {
+        if ((poll_ticks++ % 12u) == 0u) {
             maybe_push_meta_file(sess);
         }
 
@@ -760,8 +864,15 @@ static void run_voice_session(voice_session_t *sess) {
                 strcmp(cmd_str, "DOUBLE_ESC") == 0 ||
                 strcmp(cmd_str, "OPT_SPACE") == 0) {
                 trigger_macos_shortcut(cmd_str);
+            } else if (strncmp(cmd_str, "MOUSE_REL:", 10) == 0 ||
+                       strncmp(cmd_str, "MOUSE_CLICK:", 12) == 0 ||
+                       strncmp(cmd_str, "KEY_SPECIAL:", 12) == 0 ||
+                       strncmp(cmd_str, "KEY_TEXT:", 9) == 0) {
+                handle_remote_input_cmd(cmd_str);
             } else if (strcmp(cmd_str, "TOGGLE_MAC_BLACKOUT") == 0 ||
                        strcmp(cmd_str, "LOCK_MAC_NOW") == 0 ||
+                       strcmp(cmd_str, "START_FEISHU_SHARE") == 0 ||
+                       strcmp(cmd_str, "STOP_FEISHU_SHARE") == 0 ||
                        strcmp(cmd_str, "END_SESSION") == 0) {
                 pthread_mutex_lock(&g_active_mu);
                 if (g_active_session == sess) {
