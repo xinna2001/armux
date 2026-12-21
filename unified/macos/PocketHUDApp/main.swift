@@ -1,12 +1,13 @@
 import ApplicationServices
 import Cocoa
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
 import Network
 import Security
 
-// MARK: - Configuration & Multi-Node Live Bootstrap (v1.2.0 iPhone 17 + Android + Mac Suite)
+// MARK: - Configuration & Multi-Node Live Bootstrap (v1.3.0 Auto-Blackout + iPhone 17 + Android + Mac Suite)
 
 struct PocketHudAppConfig: Codable {
     static let defaultBootstrapPeers: [String] = [
@@ -33,6 +34,8 @@ struct PocketHudAppConfig: Codable {
     var micUdpPort: Int
     var autoPairPort: Int?
     var iphoneHttpsPort: Int?
+    var autoMacBlackout: Bool?
+    var keepAwakeCaffeinate: Bool?
 
     var effectiveAutoPairPort: Int {
         return autoPairPort ?? 48011
@@ -40,6 +43,14 @@ struct PocketHudAppConfig: Codable {
 
     var effectiveIphoneHttpsPort: Int {
         return iphoneHttpsPort ?? 48444
+    }
+
+    var isAutoMacBlackoutEnabled: Bool {
+        return autoMacBlackout ?? true
+    }
+
+    var isKeepAwakeEnabled: Bool {
+        return keepAwakeCaffeinate ?? true
     }
 
     var shortDisplayCode: String {
@@ -116,7 +127,9 @@ struct PocketHudAppConfig: Codable {
             virtualIpv4: "10.144.144.1/24",
             micUdpPort: 48010,
             autoPairPort: 48011,
-            iphoneHttpsPort: 48444
+            iphoneHttpsPort: 48444,
+            autoMacBlackout: true,
+            keepAwakeCaffeinate: true
         )
     }
 
@@ -250,6 +263,7 @@ final class ConfigStore {
     let credsFile: URL
     let tlsDir: URL
     let sharedDir: URL
+    let savedBrightnessFile: URL
 
     init(baseDir: URL? = nil, sharedOverride: URL? = nil) {
         let home = FileManager.default.homeDirectoryForCurrentUser
@@ -258,6 +272,7 @@ final class ConfigStore {
         self.credsFile = self.configDir.appendingPathComponent("sunshine_creds.json")
         self.tlsDir = self.configDir.appendingPathComponent("tls", isDirectory: true)
         self.sharedDir = sharedOverride ?? URL(fileURLWithPath: "/Users/Shared/PocketHUD", isDirectory: true)
+        self.savedBrightnessFile = self.configDir.appendingPathComponent("saved_brightness.txt")
     }
 
     func loadOrCreate() -> PocketHudAppConfig {
@@ -320,6 +335,136 @@ final class ConfigStore {
             try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: credsFile.path)
         }
         return (u, p)
+    }
+}
+
+// MARK: - Apple Silicon Hardware Backlight Controller & Zero-Password Caffeinate Supervisor
+
+final class MacPersonalBacklightController {
+    private typealias GetBrightnessFn = @convention(c) (CGDirectDisplayID, UnsafeMutablePointer<Float>) -> Int32
+    private typealias SetBrightnessFn = @convention(c) (CGDirectDisplayID, Float) -> Int32
+
+    private let lock = NSLock()
+    private var dlHandle: UnsafeMutableRawPointer?
+    private var getFn: GetBrightnessFn?
+    private var setFn: SetBrightnessFn?
+    private let persistenceFile: URL
+    private(set) var isDimmedByApp: Bool = false
+    private var savedBrightness: Float = 0.65
+
+    init(persistenceFile: URL) {
+        self.persistenceFile = persistenceFile
+        if let h = dlopen("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices", RTLD_LAZY) {
+            self.dlHandle = h
+            if let g = dlsym(h, "DisplayServicesGetBrightness") {
+                self.getFn = unsafeBitCast(g, to: GetBrightnessFn.self)
+            }
+            if let s = dlsym(h, "DisplayServicesSetBrightness") {
+                self.setFn = unsafeBitCast(s, to: SetBrightnessFn.self)
+            }
+        }
+        recoverIfCrashedWhileDimmed()
+    }
+
+    private func readCurrentBrightness() -> Float? {
+        guard let g = getFn else { return nil }
+        var val: Float = 0.0
+        let rc = g(CGMainDisplayID(), &val)
+        return rc == 0 ? val : nil
+    }
+
+    @discardableResult
+    private func writeHardwareBrightness(_ value: Float) -> Bool {
+        guard let s = setFn else { return false }
+        let clamped = max(0.0, min(1.0, value))
+        return s(CGMainDisplayID(), clamped) == 0
+    }
+
+    private func recoverIfCrashedWhileDimmed() {
+        guard let raw = try? String(contentsOf: persistenceFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+              let prev = Float(raw), prev > 0.02 else {
+            return
+        }
+        savedBrightness = prev
+        if let cur = readCurrentBrightness(), cur < 0.02 {
+            _ = writeHardwareBrightness(prev)
+        }
+        try? FileManager.default.removeItem(at: persistenceFile)
+    }
+
+    func dimToZero() {
+        lock.lock()
+        defer { lock.unlock() }
+        if !isDimmedByApp {
+            if let cur = readCurrentBrightness(), cur > 0.02 {
+                savedBrightness = cur
+            } else if let raw = try? String(contentsOf: persistenceFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                      let prev = Float(raw), prev > 0.02 {
+                savedBrightness = prev
+            } else if savedBrightness <= 0.02 {
+                savedBrightness = 0.65
+            }
+            try? String(format: "%.4f\n", savedBrightness).write(to: persistenceFile, atomically: true, encoding: .utf8)
+        }
+        if writeHardwareBrightness(0.0) {
+            isDimmedByApp = true
+        }
+    }
+
+    func restoreOriginal() {
+        lock.lock()
+        defer { lock.unlock() }
+        var target = savedBrightness
+        if let raw = try? String(contentsOf: persistenceFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+           let prev = Float(raw), prev > 0.02 {
+            target = prev
+        }
+        if isDimmedByApp || (readCurrentBrightness() ?? 1.0) < 0.02 {
+            _ = writeHardwareBrightness(max(0.08, target))
+        }
+        isDimmedByApp = false
+        try? FileManager.default.removeItem(at: persistenceFile)
+    }
+
+    @discardableResult
+    func toggleManual() -> Bool {
+        if isDimmedByApp || (readCurrentBrightness() ?? 1.0) < 0.02 {
+            restoreOriginal()
+            return false
+        } else {
+            dimToZero()
+            return true
+        }
+    }
+}
+
+final class PersonalCaffeinateSupervisor {
+    private var proc: Process?
+
+    var isRunning: Bool {
+        return proc?.isRunning ?? false
+    }
+
+    func sync(enabled: Bool) {
+        if enabled {
+            if let p = proc, p.isRunning { return }
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+            p.arguments = ["-d", "-i"]
+            p.standardOutput = FileHandle.nullDevice
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            proc = p
+        } else {
+            stop()
+        }
+    }
+
+    func stop() {
+        if let p = proc, p.isRunning {
+            p.terminate()
+        }
+        proc = nil
     }
 }
 
@@ -388,6 +533,12 @@ final class SunshineAutoPairBroker {
     func markClientSeen() {
         lock.lock()
         _lastClientSeenAt = Date()
+        lock.unlock()
+    }
+
+    func clearClientSeen() {
+        lock.lock()
+        _lastClientSeenAt = nil
         lock.unlock()
     }
 
@@ -689,11 +840,15 @@ final class SunshineAutoPairBroker {
             }
             guard let jsonObj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any],
                   let cmd = (jsonObj["cmd"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased(),
-                  ["WAKE_OPTION", "OPT_SPACE", "DOUBLE_ESC"].contains(cmd) else {
+                  ["WAKE_OPTION", "OPT_SPACE", "DOUBLE_ESC", "TOGGLE_MAC_BLACKOUT", "CLIENT_DISCONNECT"].contains(cmd) else {
                 sendHttpResponse(fd: fd, status: 400, json: ["ok": false, "error": "invalid_cmd"])
                 return
             }
-            markClientSeen()
+            if cmd == "CLIENT_DISCONNECT" {
+                clearClientSeen()
+            } else {
+                markClientSeen()
+            }
             keyHandler(cmd)
             sendHttpResponse(fd: fd, status: 200, json: ["ok": true, "cmd": cmd])
             return
@@ -1179,6 +1334,13 @@ final class IphonePersonalGateway {
                 } else if parsed.opcode == 0x01, let txt = String(data: parsed.payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
                     if txt.hasPrefix("CMD:") {
                         let cmd = String(txt.dropFirst(4)).uppercased()
+                        if cmd == "CLIENT_DISCONNECT" {
+                            broker?.clearClientSeen()
+                            keyHandler("CLIENT_DISCONNECT")
+                            sendWsText("ACK:CLIENT_DISCONNECT")
+                            cleanup()
+                            return
+                        }
                         keyHandler(cmd)
                         sendWsText("ACK:\(cmd)")
                     } else if txt.hasPrefix("PIN:") {
@@ -1324,7 +1486,10 @@ final class IphonePersonalGateway {
           <button class="btn btn-dark" onclick="sendCmd('OPT_SPACE')">⌥+Space 对话</button>
           <button class="btn btn-red" onclick="sendCmd('DOUBLE_ESC')">⏹ 双击 Esc 打断</button>
         </div>
-        <button class="btn btn-blackout" onclick="enterBlackout()">🌑 纯黑 OLED 揣兜防误触锁（省电不灭头显）</button>
+        <div class="row">
+          <button class="btn btn-dark" onclick="sendCmd('TOGGLE_MAC_BLACKOUT')">💻 切换电脑黑屏</button>
+          <button class="btn btn-blackout" onclick="enterBlackout()">🌑 纯黑 OLED 揣兜防误触锁</button>
+        </div>
         <div class="row">
           <button class="btn btn-green" id="muteBtn" onclick="toggleMute()">🎙️ 麦回传开启中</button>
           <button class="btn btn-dark" style="flex:0.55" onclick="disconnectAll()">断开</button>
@@ -1442,6 +1607,7 @@ final class IphonePersonalGateway {
       b.style.background = muted ? '#475569' : '#10b981';
     }
     function disconnectAll(msg) {
+      try { if (ws && ws.readyState === 1) ws.send('CMD:CLIENT_DISCONNECT'); } catch (_) {}
       try { if (procNode) procNode.disconnect(); } catch (_) {}
       try { if (mediaStream) mediaStream.getTracks().forEach(t => t.stop()); } catch (_) {}
       try { if (ws) ws.close(); } catch (_) {}
@@ -1840,13 +2006,18 @@ final class DaemonSupervisor {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let store = ConfigStore()
     private let supervisor = DaemonSupervisor()
+    private lazy var backlight = MacPersonalBacklightController(persistenceFile: store.savedBrightnessFile)
+    private let caffeinate = PersonalCaffeinateSupervisor()
     private var autoPairBroker: SunshineAutoPairBroker!
     private var iphoneGateway: IphonePersonalGateway!
     private var config: PocketHudAppConfig!
     private var statusItem: NSStatusItem!
     private var settingsMenu: NSMenu!
+    private var autoBlackoutItem: NSMenuItem!
+    private var keepAwakeItem: NSMenuItem!
     private var audioIsolatedItem: NSMenuItem!
     private var antiSleepItem: NSMenuItem!
+    private var wasPhoneConnected = false
 
     private var window: NSWindow!
     private var shortCodeLabel: NSTextField!
@@ -1856,9 +2027,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var settingsButton: NSButton!
     private var refreshTimer: Timer?
 
+    private func handleRemoteCommand(_ cmd: String) {
+        switch cmd {
+        case "TOGGLE_MAC_BLACKOUT":
+            _ = backlight.toggleManual()
+        case "CLIENT_DISCONNECT":
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if self.wasPhoneConnected {
+                    self.wasPhoneConnected = false
+                    self.backlight.restoreOriginal()
+                }
+                self.refreshStatusAsync()
+            }
+        default:
+            MacKeyInjector.trigger(cmd)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         let previousSharedToml = (try? String(contentsOfFile: "/Users/Shared/PocketHUD/easytier.toml", encoding: .utf8)) ?? ""
         config = store.loadOrCreate()
+        caffeinate.sync(enabled: config.isKeepAwakeEnabled)
+
         autoPairBroker = SunshineAutoPairBroker(
             credsProvider: { [weak self] in
                 guard let self = self else { return ("pockethud", "") }
@@ -1867,12 +2058,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ensureCredsReady: { [weak self] in
                 guard let self = self else { return }
                 self.supervisor.ensureSunshineCredentials(store: self.store, broker: self.autoPairBroker, allowRestartOnAuthMismatch: false)
+            },
+            keyHandler: { [weak self] cmd in
+                self?.handleRemoteCommand(cmd)
             }
         )
         autoPairBroker.updateRoom(roomId: config.roomId, roomSecret: config.roomSecret)
         _ = autoPairBroker.start(port: UInt16(config.effectiveAutoPairPort))
 
-        iphoneGateway = IphonePersonalGateway(broker: autoPairBroker)
+        iphoneGateway = IphonePersonalGateway(
+            broker: autoPairBroker,
+            keyHandler: { [weak self] cmd in
+                self?.handleRemoteCommand(cmd)
+            }
+        )
         iphoneGateway.updateConfig(config)
         let addrs = supervisor.detectNetworkAddresses()
         _ = iphoneGateway.start(port: UInt16(config.effectiveIphoneHttpsPort), tlsDir: store.tlsDir, sanIps: addrs.allLanIpv4s)
@@ -1883,7 +2082,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         refreshStatusAsync()
         showControlWindow()
 
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
             self?.refreshStatusAsync()
         }
     }
@@ -1893,6 +2092,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         iphoneGateway?.stop()
         autoPairBroker?.stop()
         supervisor.stopManagedChildren()
+        caffeinate.stop()
+        backlight.restoreOriginal()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -1928,6 +2129,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let iosGuideItem = NSMenuItem(title: "查看「iPhone 17 个人版高刷投头显 + 双声卡」步骤", action: #selector(showIphonePersonalGuide), keyEquivalent: "")
         iosGuideItem.target = self
         settingsMenu.addItem(iosGuideItem)
+
+        settingsMenu.addItem(NSMenuItem.separator())
+
+        autoBlackoutItem = NSMenuItem(title: "手机连上自动把电脑屏幕调至 0 亮度（断开自动恢复）", action: #selector(toggleAutoBlackout), keyEquivalent: "")
+        autoBlackoutItem.target = self
+        settingsMenu.addItem(autoBlackoutItem)
+
+        let manualDimItem = NSMenuItem(title: "立即切换电脑屏幕黑屏 / 恢复亮度", action: #selector(toggleManualBlackoutNow), keyEquivalent: "b")
+        manualDimItem.target = self
+        settingsMenu.addItem(manualDimItem)
+
+        keepAwakeItem = NSMenuItem(title: "免密防屏保常亮守护 (caffeinate -d -i)", action: #selector(toggleKeepAwake), keyEquivalent: "")
+        keepAwakeItem.target = self
+        settingsMenu.addItem(keepAwakeItem)
 
         settingsMenu.addItem(NSMenuItem.separator())
 
@@ -1992,7 +2207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "PocketHUD v1.2.0（个人跨网高刷版 · iPhone 17 & 安卓通用）"
+        window.title = "PocketHUD v1.3.0（个人跨网高刷版 · 自动灭屏恢复 · iPhone & 安卓）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.14, alpha: 1.0)
@@ -2100,14 +2315,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
             DispatchQueue.main.async {
                 self.shortCodeLabel.stringValue = cfgSnapshot.shortDisplayCode
+                self.autoBlackoutItem.state = cfgSnapshot.isAutoMacBlackoutEnabled ? .on : .off
+                self.keepAwakeItem.state = cfgSnapshot.isKeepAwakeEnabled ? .on : .off
                 self.audioIsolatedItem.state = audioIsolated ? .on : .off
                 self.antiSleepItem.state = sleepOk ? .on : .off
 
-                let phoneOnline = webClientActive || mesh.phonePeerConnected || recentClientHeartbeat
-                if phoneOnline && sunUp {
-                    self.statusPillLabel.stringValue = "🟢 手机已连接 · 高刷桌面投屏与 AirPods 双向语音在线"
+                let sessionActive = webClientActive || recentClientHeartbeat
+                if sessionActive && !self.wasPhoneConnected {
+                    self.wasPhoneConnected = true
+                    if cfgSnapshot.isAutoMacBlackoutEnabled {
+                        self.backlight.dimToZero()
+                    }
+                } else if !sessionActive && self.wasPhoneConnected {
+                    self.wasPhoneConnected = false
+                    self.backlight.restoreOriginal()
+                }
+
+                if sessionActive && sunUp {
+                    self.statusPillLabel.stringValue = "🟢 手机已连接 · 电脑已自动黑屏省电，头显高刷桌面与语音在线"
                     self.statusPillLabel.textColor = .systemGreen
                     self.statusItem.button?.title = "🕶️🟢 PocketHUD"
+                } else if mesh.phonePeerConnected && sunUp {
+                    self.statusPillLabel.stringValue = "🔵 跨网通道已连通手机 · 手机进入桌面后电脑将自动黑屏"
+                    self.statusPillLabel.textColor = .systemCyan
+                    self.statusItem.button?.title = "🕶️ PocketHUD"
                 } else if !sunUp {
                     self.statusPillLabel.stringValue = "🟡 正在启动桌面串流服务...（也可点右上角 ⚙️ 一键自检）"
                     self.statusPillLabel.textColor = .systemYellow
@@ -2186,7 +2417,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         2. 免碰电脑过 PIN + AirPods 麦克风回传（二选一）：
            · 免签网页版：点主窗口「🍎 复制 iPhone 伴侣链接」在 Safari 打开（跨网把地址改成 https://10.144.144.1:48444/#\(config.shortDisplayCode)），可一键秒过 Moonlight 4 位 PIN，并把 AirPods 语音传回电脑 BlackHole 2ch。
-           · 原生 iOS 伴侣（推荐）：用 AltStore / SideStore 安装 PocketHUD-1.2.0-ios-arm64.ipa，开启后台麦克风保活后切到 Moonlight 前台插头显，即可边满屏高刷看桌面，边用 AirPods 后台双工对话！
+           · 原生 iOS 伴侣（推荐）：用 AltStore / SideStore 安装 PocketHUD-1.3.0-ios-arm64.ipa，连上即自动把电脑与手机调暗，断开或拔下头显自动恢复双端原本亮度！
         """
         alert.addButton(withTitle: "知道了")
         alert.runModal()
@@ -2233,6 +2464,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         } else {
             supervisor.authorizeAndRestartEasyTier(tomlPath: tomlURL.path)
         }
+        refreshStatusAsync()
+    }
+
+    @objc private func toggleAutoBlackout() {
+        config.autoMacBlackout = !config.isAutoMacBlackoutEnabled
+        store.save(config)
+        if !config.isAutoMacBlackoutEnabled {
+            backlight.restoreOriginal()
+        } else if wasPhoneConnected {
+            backlight.dimToZero()
+        }
+        refreshStatusAsync()
+    }
+
+    @objc private func toggleManualBlackoutNow() {
+        _ = backlight.toggleManual()
+    }
+
+    @objc private func toggleKeepAwake() {
+        config.keepAwakeCaffeinate = !config.isKeepAwakeEnabled
+        store.save(config)
+        caffeinate.sync(enabled: config.isKeepAwakeEnabled)
         refreshStatusAsync()
     }
 
@@ -2552,6 +2805,29 @@ func runHeadlessSelfTest() -> Int32 {
         return 1
     }
 
+    // Verify /phud/key TOGGLE_MAC_BLACKOUT & CLIENT_DISCONNECT session clearing
+    var dimReq = URLRequest(url: URL(string: "http://127.0.0.1:\(broker.boundPort)/phud/key")!)
+    dimReq.httpMethod = "POST"
+    dimReq.setValue(authToken, forHTTPHeaderField: "X-PocketHUD-Auth")
+    dimReq.httpBody = Data("{\"cmd\":\"TOGGLE_MAC_BLACKOUT\"}".utf8)
+    let dimSem = DispatchSemaphore(value: 0)
+    URLSession.shared.dataTask(with: dimReq) { _, _, _ in dimSem.signal() }.resume()
+    _ = dimSem.wait(timeout: .now() + 3.0)
+
+    var discReq = URLRequest(url: URL(string: "http://127.0.0.1:\(broker.boundPort)/phud/key")!)
+    discReq.httpMethod = "POST"
+    discReq.setValue(authToken, forHTTPHeaderField: "X-PocketHUD-Auth")
+    discReq.httpBody = Data("{\"cmd\":\"CLIENT_DISCONNECT\"}".utf8)
+    let discSem = DispatchSemaphore(value: 0)
+    URLSession.shared.dataTask(with: discReq) { _, _, _ in discSem.signal() }.resume()
+    _ = discSem.wait(timeout: .now() + 3.0)
+    guard triggeredKeys.contains("TOGGLE_MAC_BLACKOUT"),
+          triggeredKeys.contains("CLIENT_DISCONNECT"),
+          broker.lastClientSeenAt == nil else {
+        fputs("[FAIL] /phud/key v1.3.0 blackout/disconnect check failed: keys=\(triggeredKeys)\n", stderr)
+        return 1
+    }
+
     // Verify UDP same-LAN room discovery responder on broker.boundPort
     let ufd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
     guard ufd >= 0 else { return 1 }
@@ -2656,7 +2932,7 @@ func runHeadlessSelfTest() -> Int32 {
         return 1
     }
 
-    print("[OK] PocketHUD v1.2.0 headless E2E self-test passed (code=\(cfg.shortDisplayCode), autoPair=\(broker.boundPort), iosHttps=\(iosGateway.boundPort)).")
+    print("[OK] PocketHUD v1.3.0 headless E2E self-test passed (code=\(cfg.shortDisplayCode), autoPair=\(broker.boundPort), iosHttps=\(iosGateway.boundPort)).")
     return 0
 }
 

@@ -50,8 +50,8 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         build_gradle,
         """        versionName "12.2"
         versionCode = 315""",
-        """        versionName "1.2.0"
-        versionCode = 120
+        """        versionName "1.3.0"
+        versionCode = 130
 
         ndk {
             abiFilters 'arm64-v8a'
@@ -404,6 +404,34 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
             android:textSize="12sp"
             android:clickable="true"
             android:focusable="false" />
+
+        <TextView
+            android:id="@+id/pocketHudMacDimBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:text="💻 电脑黑屏"
+            android:textColor="#CBD5E1"
+            android:textSize="12sp"
+            android:clickable="true"
+            android:focusable="false" />
+
+        <TextView
+            android:id="@+id/pocketHudLockBtn"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:paddingLeft="10dp"
+            android:paddingRight="10dp"
+            android:paddingTop="4dp"
+            android:paddingBottom="4dp"
+            android:text="🛡️ 揣兜锁"
+            android:textColor="#FBBF24"
+            android:textSize="12sp"
+            android:clickable="true"
+            android:focusable="false" />
     </LinearLayout>
 
 </merge>""",
@@ -414,13 +442,14 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
     replace_once(
         game_java,
         "import com.limelight.utils.UiHelper;",
-        "import com.limelight.pockethud.PocketHudConfig;\nimport com.limelight.pockethud.PocketHudMicStreamer;\nimport com.limelight.utils.UiHelper;\nimport android.Manifest;\nimport android.widget.LinearLayout;",
+        "import com.limelight.pockethud.PocketHudConfig;\nimport com.limelight.pockethud.PocketHudDisplayGuard;\nimport com.limelight.pockethud.PocketHudMicStreamer;\nimport com.limelight.utils.UiHelper;\nimport android.Manifest;\nimport android.widget.LinearLayout;",
     )
     replace_once(
         game_java,
         "    private MediaCodecDecoderRenderer decoderRenderer;",
         """    private static final int POCKETHUD_MIC_PERM_REQ = 19411;
     private PocketHudMicStreamer pocketHudMicStreamer;
+    private PocketHudDisplayGuard pocketHudDisplayGuard;
     private String pocketHudStreamHost;
     private LinearLayout pocketHudBarView;
     private TextView pocketHudMicBtnView;
@@ -432,6 +461,7 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         "        String host = Game.this.getIntent().getStringExtra(EXTRA_HOST);",
         """        String host = Game.this.getIntent().getStringExtra(EXTRA_HOST);
         this.pocketHudStreamHost = host;
+        this.pocketHudDisplayGuard = new PocketHudDisplayGuard(Game.this, host);
         setupPocketHudOverlayAndPermissions();""",
     )
     replace_once(
@@ -444,6 +474,9 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
                 UiHelper.notifyStreamConnected(Game.this);
 
                 startPocketHudMicIfPermitted();
+                if (pocketHudDisplayGuard != null) {
+                    pocketHudDisplayGuard.onStreamStarted();
+                }
                 if (pocketHudBarView != null && PocketHudConfig.load(Game.this).hudBarEnabled) {
                     pocketHudBarView.setVisibility(View.VISIBLE);
                 }
@@ -510,6 +543,33 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
                 }
             });
         }
+        TextView macDimBtn = findViewById(R.id.pocketHudMacDimBtn);
+        if (macDimBtn != null) {
+            macDimBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (pocketHudDisplayGuard != null) {
+                        pocketHudDisplayGuard.toggleRemoteMacBlackout();
+                    }
+                }
+            });
+        }
+        TextView lockBtn = findViewById(R.id.pocketHudLockBtn);
+        if (lockBtn != null) {
+            lockBtn.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    if (pocketHudDisplayGuard != null) {
+                        pocketHudDisplayGuard.engageTouchLock(new Runnable() {
+                            @Override
+                            public void run() {
+                                sendPocketHudRightOption();
+                            }
+                        });
+                    }
+                }
+            });
+        }
 
         PocketHudConfig cfg = PocketHudConfig.load(this);
         if (cfg.autoMicEnabled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
@@ -558,6 +618,9 @@ def apply_overlay(moonlight_root: Path, unified_android_dir: Path) -> None:
         if (pocketHudMicStreamer != null) {
             pocketHudMicStreamer.stop();
             pocketHudMicStreamer = null;
+        }
+        if (pocketHudDisplayGuard != null) {
+            pocketHudDisplayGuard.onStreamStopped();
         }
     }
 

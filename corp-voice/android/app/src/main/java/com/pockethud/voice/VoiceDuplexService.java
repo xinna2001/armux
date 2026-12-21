@@ -6,8 +6,12 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.hardware.display.DisplayManager;
 import android.media.AudioAttributes;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
@@ -17,12 +21,25 @@ import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.NoiseSuppressor;
+import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.provider.Settings;
 import android.util.Log;
+import android.view.Display;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -42,7 +59,6 @@ import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -54,12 +70,14 @@ public class VoiceDuplexService extends Service {
     public static final String ACTION_START = "com.pockethud.voice.START";
     public static final String ACTION_STOP = "com.pockethud.voice.STOP";
     public static final String ACTION_WAKE_AI = "com.pockethud.voice.WAKE_AI";
+    public static final String ACTION_TOGGLE_TOUCH_LOCK = "com.pockethud.voice.TOGGLE_TOUCH_LOCK";
 
     private static final byte PHV1_TYPE_AUDIO_UP = 0x01;
     private static final byte PHV1_TYPE_AUDIO_DOWN = 0x02;
     private static final byte PHV1_TYPE_CMD_KEY = 0x03;
     private static final byte PHV1_TYPE_PING = 0x04;
     private static final byte PHV1_TYPE_PONG = 0x05;
+    private static final byte PHV1_TYPE_META = 0x06;
 
     private static final int UP_SAMPLE_RATE = 16000;
     private static final int UP_SAMPLES_20MS = 320;
@@ -68,12 +86,16 @@ public class VoiceDuplexService extends Service {
     private static volatile boolean serviceRunning = false;
     private static volatile boolean sessionConnected = false;
     private static volatile boolean micMuted = false;
+    private static volatile boolean touchGuardActive = false;
     private static volatile String statusText = "未连接";
     private static volatile String activeHost = "";
+    private static volatile String activeMeetingUrl = "";
     private static volatile VoiceDuplexService activeInstance = null;
 
     private final AtomicBoolean workerRunning = new AtomicBoolean(false);
+    private final AtomicBoolean supersededByPeer = new AtomicBoolean(false);
     private final Object sendLock = new Object();
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile Socket activeSocket = null;
     private volatile OutputStream activeOut = null;
     private Thread sessionThread;
@@ -81,11 +103,43 @@ public class VoiceDuplexService extends Service {
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
 
+    private int savedSysBrightness = -1;
+    private int savedSysBrightnessMode = -1;
+    private boolean didModifySysBrightness = false;
+    private View overlayGuardView = null;
+    private Runnable longPressUnlockRunnable = null;
+    private long lastTapMs = 0L;
+    private DisplayManager displayManager = null;
+    private boolean hadExternalDisplay = false;
+
+    private final DisplayManager.DisplayListener hmdDisplayListener = new DisplayManager.DisplayListener() {
+        @Override
+        public void onDisplayAdded(int displayId) {
+            if (displayId != Display.DEFAULT_DISPLAY) {
+                hadExternalDisplay = true;
+            }
+        }
+
+        @Override
+        public void onDisplayRemoved(int displayId) {
+            if (displayId != Display.DEFAULT_DISPLAY && hadExternalDisplay && serviceRunning) {
+                hadExternalDisplay = false;
+                statusText = "检测到头显已拔出，已自动断开并恢复双端亮度";
+                gracefulUserStop();
+            }
+        }
+
+        @Override
+        public void onDisplayChanged(int displayId) {}
+    };
+
     public static boolean isServiceRunning() { return serviceRunning; }
     public static boolean isSessionConnected() { return sessionConnected; }
     public static boolean isMicMuted() { return micMuted; }
+    public static boolean isTouchGuardActive() { return touchGuardActive; }
     public static String getStatusText() { return statusText; }
     public static String getActiveHost() { return activeHost; }
+    public static String getActiveMeetingUrl() { return activeMeetingUrl; }
 
     public static void setMicMuted(boolean muted) {
         micMuted = muted;
@@ -103,6 +157,18 @@ public class VoiceDuplexService extends Service {
         return true;
     }
 
+    public static void requestOverlayTouchLock(boolean enable) {
+        final VoiceDuplexService inst = activeInstance;
+        if (inst == null) return;
+        inst.mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (enable) inst.showTransparentTouchGuard();
+                else inst.hideTransparentTouchGuard();
+            }
+        });
+    }
+
     @Override
     public IBinder onBind(Intent intent) {
         return null;
@@ -113,19 +179,29 @@ public class VoiceDuplexService extends Service {
         super.onCreate();
         activeInstance = this;
         createNotificationChannel();
+        displayManager = (DisplayManager) getSystemService(Context.DISPLAY_SERVICE);
+        if (displayManager != null) {
+            Display[] displays = displayManager.getDisplays();
+            hadExternalDisplay = displays != null && displays.length > 1;
+            displayManager.registerDisplayListener(hmdDisplayListener, mainHandler);
+        }
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
         if (ACTION_STOP.equals(action)) {
-            stopDuplexEngine();
-            stopForeground(true);
-            stopSelf();
+            statusText = "已断开（电脑与手机已自动恢复原亮度）";
+            gracefulUserStop();
             return START_NOT_STICKY;
         }
         if (ACTION_WAKE_AI.equals(action)) {
             sendShortcutToMac("WAKE_OPTION");
+            return START_STICKY;
+        }
+        if (ACTION_TOGGLE_TOUCH_LOCK.equals(action)) {
+            if (touchGuardActive) hideTransparentTouchGuard();
+            else showTransparentTouchGuard();
             return START_STICKY;
         }
 
@@ -142,14 +218,182 @@ public class VoiceDuplexService extends Service {
         return START_STICKY;
     }
 
+    private void gracefulUserStop() {
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                if (sessionConnected) {
+                    writeControlCommand("END_SESSION");
+                    try { Thread.sleep(80); } catch (InterruptedException ignored) {}
+                }
+                stopDuplexEngine();
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        hideTransparentTouchGuard();
+                        restoreSystemBrightnessIfModified();
+                        stopForeground(true);
+                        stopSelf();
+                    }
+                });
+            }
+        }, "PHUD-GracefulStop").start();
+    }
+
     @Override
     public void onDestroy() {
+        if (displayManager != null) {
+            try { displayManager.unregisterDisplayListener(hmdDisplayListener); } catch (Throwable ignored) {}
+        }
+        hideTransparentTouchGuard();
+        restoreSystemBrightnessIfModified();
         stopDuplexEngine();
         releaseLocks();
         if (activeInstance == this) {
             activeInstance = null;
         }
         super.onDestroy();
+    }
+
+    private void dimSystemBrightnessIfPermitted() {
+        try {
+            if (!Settings.System.canWrite(this)) return;
+            ContentResolver cr = getContentResolver();
+            if (!didModifySysBrightness) {
+                savedSysBrightnessMode = Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC);
+                savedSysBrightness = Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS, 128);
+                didModifySysBrightness = true;
+            }
+            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
+            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, 1);
+        } catch (Throwable t) {
+            Log.w(TAG, "System brightness dim note: " + t);
+        }
+    }
+
+    private void restoreSystemBrightnessIfModified() {
+        if (!didModifySysBrightness) return;
+        try {
+            if (Settings.System.canWrite(this)) {
+                ContentResolver cr = getContentResolver();
+                if (savedSysBrightness > 1) {
+                    Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, savedSysBrightness);
+                }
+                if (savedSysBrightnessMode >= 0) {
+                    Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, savedSysBrightnessMode);
+                }
+            }
+        } catch (Throwable ignored) {}
+        didModifySysBrightness = false;
+    }
+
+    @SuppressWarnings("deprecation")
+    private void showTransparentTouchGuard() {
+        if (overlayGuardView != null || !Settings.canDrawOverlays(this)) return;
+        try {
+            final WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+            if (wm == null) return;
+
+            int winType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                    : WindowManager.LayoutParams.TYPE_PHONE;
+
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    WindowManager.LayoutParams.MATCH_PARENT,
+                    winType,
+                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_FULLSCREEN
+                            | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                    PixelFormat.TRANSLUCENT);
+            lp.screenBrightness = 0.01f; // Dims phone hardware backlight to 1% without darkening mirrored AR glasses!
+            lp.gravity = Gravity.TOP | Gravity.START;
+
+            FrameLayout guard = new FrameLayout(this);
+            // 100% transparent over Feishu so mirrored AR glasses stay crisp & bright; Samsung DeX independent phone display can still absorb all touches!
+            guard.setBackgroundColor(Color.TRANSPARENT);
+
+            TextView hintPill = new TextView(this);
+            hintPill.setText("🛡️ 防误触已锁（长按 1.5s 解锁 · 双击唤醒AI）");
+            hintPill.setTextSize(10.5f);
+            hintPill.setTextColor(0x55FFFFFF);
+            hintPill.setPadding(24, 10, 24, 10);
+            FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+            hp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
+            hp.bottomMargin = 36;
+            guard.addView(hintPill, hp);
+
+            guard.setOnTouchListener(new View.OnTouchListener() {
+                @Override
+                public boolean onTouch(View v, MotionEvent ev) {
+                    int act = ev.getActionMasked();
+                    if (act == MotionEvent.ACTION_DOWN) {
+                        longPressUnlockRunnable = new Runnable() {
+                            @Override
+                            public void run() {
+                                vibrateShort();
+                                hideTransparentTouchGuard();
+                            }
+                        };
+                        mainHandler.postDelayed(longPressUnlockRunnable, 1450L);
+                    } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                        if (longPressUnlockRunnable != null) {
+                            mainHandler.removeCallbacks(longPressUnlockRunnable);
+                            longPressUnlockRunnable = null;
+                        }
+                        if (act == MotionEvent.ACTION_UP) {
+                            long now = System.currentTimeMillis();
+                            if (now - lastTapMs < 350L) {
+                                vibrateShort();
+                                sendShortcutToMac("WAKE_OPTION");
+                                lastTapMs = 0L;
+                            } else {
+                                lastTapMs = now;
+                            }
+                        }
+                    }
+                    return true; // Consume all pocket touches
+                }
+            });
+
+            wm.addView(guard, lp);
+            overlayGuardView = guard;
+            touchGuardActive = true;
+            updateNotification("🛡️ 透明防误触已锁 · 长按屏幕 1.5s 或点此断开");
+        } catch (Throwable t) {
+            Log.w(TAG, "Overlay guard warning: " + t);
+        }
+    }
+
+    private void hideTransparentTouchGuard() {
+        if (longPressUnlockRunnable != null) {
+            mainHandler.removeCallbacks(longPressUnlockRunnable);
+            longPressUnlockRunnable = null;
+        }
+        if (overlayGuardView != null) {
+            try {
+                WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+                if (wm != null) wm.removeView(overlayGuardView);
+            } catch (Throwable ignored) {}
+            overlayGuardView = null;
+        }
+        touchGuardActive = false;
+        if (sessionConnected) {
+            updateNotification("🟢 双工语音在线 · 可点通知栏唤醒或断开");
+        }
+    }
+
+    private void vibrateShort() {
+        try {
+            Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
+            if (vib == null) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib.vibrate(VibrationEffect.createOneShot(45, VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                vib.vibrate(45);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void acquireLocks() {
@@ -182,6 +426,8 @@ public class VoiceDuplexService extends Service {
         stopDuplexEngine();
         serviceRunning = true;
         micMuted = false;
+        activeMeetingUrl = "";
+        supersededByPeer.set(false);
         workerRunning.set(true);
         statusText = "正在连接飞连内网语音桥...";
 
@@ -199,9 +445,9 @@ public class VoiceDuplexService extends Service {
         serviceRunning = false;
         sessionConnected = false;
         activeHost = "";
-        statusText = "已断开";
+        activeMeetingUrl = "";
         closeActiveSocket();
-        if (sessionThread != null) {
+        if (sessionThread != null && sessionThread != Thread.currentThread()) {
             sessionThread.interrupt();
             try { sessionThread.join(700); } catch (InterruptedException ignored) {}
             sessionThread = null;
@@ -220,7 +466,9 @@ public class VoiceDuplexService extends Service {
 
     private void runSupervisorLoop(VoiceCodeConfig cfg) {
         int attempt = 0;
-        while (workerRunning.get() && !Thread.currentThread().isInterrupted()) {
+        boolean autoLaunchedFeishuOnce = false;
+
+        while (workerRunning.get() && !supersededByPeer.get() && !Thread.currentThread().isInterrupted()) {
             attempt++;
             Set<String> candidates = new LinkedHashSet<>(cfg.candidateHosts);
             List<String> discovered = discoverSameLanHosts(cfg.getDiscoveryTag(), cfg.port);
@@ -260,20 +508,75 @@ public class VoiceDuplexService extends Service {
             activeSocket = connectedSock;
             activeHost = wonHost;
             sessionConnected = true;
-            statusText = "双工语音在线 (" + wonHost + ") · 蓝牙耳机已接通";
-            updateNotification("🟢 双工语音在线 · 可锁屏揣兜使用");
+            statusText = "双工语音在线 (" + wonHost + ") · 双端已自动调暗";
+            updateNotification("🟢 双工语音在线 · 长按 1.5s 解锁或点此断开");
+
+            final boolean shouldAutoOverlay = !autoLaunchedFeishuOnce;
+            mainHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    dimSystemBrightnessIfPermitted();
+                    if (shouldAutoOverlay && Settings.canDrawOverlays(VoiceDuplexService.this)) {
+                        showTransparentTouchGuard();
+                    }
+                }
+            });
 
             routeAudioToBluetoothHeadset();
-            runActiveDuplexStreaming(connectedSock);
+            runActiveDuplexStreaming(connectedSock, !autoLaunchedFeishuOnce);
+            autoLaunchedFeishuOnce = true;
 
             sessionConnected = false;
             closeActiveSocket();
+
+            if (supersededByPeer.get()) {
+                statusText = "已在另一台手机接管语音，本机已自动释放";
+                workerRunning.set(false);
+                serviceRunning = false;
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        hideTransparentTouchGuard();
+                        restoreSystemBrightnessIfModified();
+                        stopForeground(true);
+                        stopSelf();
+                    }
+                });
+                return;
+            }
+
             if (workerRunning.get()) {
                 statusText = "网络切换，正在秒级自动重连...";
                 updateNotification(statusText);
                 try { Thread.sleep(600); } catch (InterruptedException e) { break; }
             }
         }
+    }
+
+    public static void launchFeishuMeetingUrl(Context ctx, String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty()) return;
+        StringBuilder digits = new StringBuilder();
+        for (int i = 0; i < rawUrl.length(); i++) {
+            char c = rawUrl.charAt(i);
+            if (c >= '0' && c <= '9') digits.append(c);
+        }
+        if (digits.length() == 9) {
+            String[] schemes = new String[] { "lark", "feishu" };
+            for (String sc : schemes) {
+                try {
+                    Intent deep = new Intent(Intent.ACTION_VIEW,
+                            Uri.parse(sc + "://applink.feishu.cn/client/videochat/open?action=join&id=" + digits));
+                    deep.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    ctx.startActivity(deep);
+                    return;
+                } catch (Throwable ignored) {}
+            }
+        }
+        try {
+            Intent web = new Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl));
+            web.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            ctx.startActivity(web);
+        } catch (Throwable ignored) {}
     }
 
     private Socket tryConnectAndAuthenticate(String host, int port, String authHex) {
@@ -308,7 +611,7 @@ public class VoiceDuplexService extends Service {
         return null;
     }
 
-    private void runActiveDuplexStreaming(final Socket sock) {
+    private void runActiveDuplexStreaming(final Socket sock, final boolean allowAutoJumpMeeting) {
         final AtomicBoolean linkAlive = new AtomicBoolean(true);
 
         Thread uplinkThread = new Thread(new Runnable() {
@@ -343,7 +646,7 @@ public class VoiceDuplexService extends Service {
         uplinkThread.start();
         keepaliveThread.start();
 
-        runSpeakerDownlinkLoop(sock, linkAlive);
+        runSpeakerDownlinkLoop(sock, linkAlive, allowAutoJumpMeeting);
 
         linkAlive.set(false);
         closeActiveSocket();
@@ -403,7 +706,7 @@ public class VoiceDuplexService extends Service {
             recorder.startRecording();
 
             short[] pcm = new short[UP_SAMPLES_20MS];
-            int phudLen = 12 + UP_SAMPLES_20MS * 2; // 652 bytes
+            int phudLen = 12 + UP_SAMPLES_20MS * 2;
             byte[] wire = new byte[8 + phudLen];
             writePhv1Header(wire, PHV1_TYPE_AUDIO_UP, (byte) 0, phudLen);
             ByteBuffer leBuf = ByteBuffer.wrap(wire, 8 + 12, UP_SAMPLES_20MS * 2).order(ByteOrder.LITTLE_ENDIAN);
@@ -441,15 +744,15 @@ public class VoiceDuplexService extends Service {
         }
     }
 
-    private void runSpeakerDownlinkLoop(Socket sock, AtomicBoolean linkAlive) {
+    private void runSpeakerDownlinkLoop(Socket sock, AtomicBoolean linkAlive, boolean allowAutoJumpMeeting) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         int minTrackBuf = AudioTrack.getMinBufferSize(
                 DOWN_SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minTrackBuf <= 0) minTrackBuf = 4096;
-        // Keep buffer tight (~80ms max) so ChatGPT voice feels instantaneous
         int trackBufBytes = Math.max(minTrackBuf, (DOWN_SAMPLE_RATE * 2 * 80) / 1000);
 
         AudioTrack track = null;
+        boolean jumpedThisStream = false;
         try {
             AudioAttributes attrs = new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -494,6 +797,27 @@ public class VoiceDuplexService extends Service {
                 if (ftype == PHV1_TYPE_AUDIO_DOWN && flen > 12) {
                     if (payload[0] == 'P' && payload[1] == 'H' && payload[2] == 'U' && payload[3] == 'D') {
                         track.write(payload, 12, flen - 12);
+                    }
+                } else if (ftype == PHV1_TYPE_META && flen > 0) {
+                    String meta = new String(payload, 0, flen, StandardCharsets.UTF_8).trim();
+                    if ("SUPERSEDED".equals(meta)) {
+                        supersededByPeer.set(true);
+                        linkAlive.set(false);
+                        break;
+                    } else if (meta.startsWith("MEETING_URL:")) {
+                        final String url = meta.substring("MEETING_URL:".length()).trim();
+                        if (!url.isEmpty()) {
+                            activeMeetingUrl = url;
+                            if (allowAutoJumpMeeting && !jumpedThisStream) {
+                                jumpedThisStream = true;
+                                mainHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        launchFeishuMeetingUrl(VoiceDuplexService.this, url);
+                                    }
+                                });
+                            }
+                        }
                     }
                 }
             }
@@ -650,7 +974,7 @@ public class VoiceDuplexService extends Service {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             NotificationChannel ch = new NotificationChannel(
                     CHANNEL_ID, "PocketHUD 双工语音通道", NotificationManager.IMPORTANCE_LOW);
-            ch.setDescription("保持锁屏揣兜状态下与办公电脑的双向实时语音连接");
+            ch.setDescription("保持揣兜状态下与办公电脑的双向实时语音连接");
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.createNotificationChannel(ch);
         }
@@ -665,6 +989,9 @@ public class VoiceDuplexService extends Service {
         Intent wakeIntent = new Intent(this, VoiceDuplexService.class).setAction(ACTION_WAKE_AI);
         PendingIntent wakePi = PendingIntent.getService(this, 2, wakeIntent, piFlags);
 
+        Intent lockIntent = new Intent(this, VoiceDuplexService.class).setAction(ACTION_TOGGLE_TOUCH_LOCK);
+        PendingIntent lockPi = PendingIntent.getService(this, 4, lockIntent, piFlags);
+
         Intent stopIntent = new Intent(this, VoiceDuplexService.class).setAction(ACTION_STOP);
         PendingIntent stopPi = PendingIntent.getService(this, 3, stopIntent, piFlags);
 
@@ -673,11 +1000,12 @@ public class VoiceDuplexService extends Service {
                 : new Notification.Builder(this);
 
         b.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("PocketHUD 飞连双工语音")
+                .setContentTitle("PocketHUD 飞连双工语音 v1.3.0")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)
                 .addAction(android.R.drawable.ic_media_play, "⌥ 唤醒 AI", wakePi)
+                .addAction(android.R.drawable.ic_lock_idle_lock, touchGuardActive ? "解锁触摸" : "防误触", lockPi)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "断开", stopPi);
 
         return b.build();

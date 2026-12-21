@@ -5,8 +5,8 @@ set -euo pipefail
 # Zero EasyTier, Zero Sunshine, Zero screen capture, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.2.0}"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/PocketHUD-Voice-1.2.0-macos-arm64.pkg>}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.3.0}"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/PocketHUD-Voice-1.3.0-macos-arm64.pkg>}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
 BH2_SHA256="57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf"
@@ -38,7 +38,7 @@ cp "${SCRIPT_DIR}/PocketHUDVoiceApp/Info.plist" "${APP_BUNDLE}/Contents/Info.pli
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_BUNDLE}/Contents/Info.plist" || true
 swiftc -O \
   -target arm64-apple-macos13.0 \
-  -framework Cocoa -framework Foundation -framework CryptoKit -framework Network -framework Security \
+  -framework Cocoa -framework Foundation -framework CryptoKit -framework Network -framework Security -framework ApplicationServices -framework CoreGraphics \
   "${SCRIPT_DIR}/PocketHUDVoiceApp/main.swift" \
   -o "${APP_BUNDLE}/Contents/MacOS/PocketHUDVoice"
 chmod 755 "${APP_BUNDLE}/Contents/MacOS/PocketHUDVoice"
