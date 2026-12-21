@@ -435,8 +435,54 @@ final class IOSPersonalCompanionEngine: ObservableObject {
     }
 }
 
+final class IOSPersonalGitHubUpdater: ObservableObject {
+    static let currentVersion = "1.6.0"
+    @Published var hasUpdate = false
+    @Published var latestVersion = ""
+    @Published var releaseUrl = "https://github.com/xinna2001/armux/releases"
+
+    private static func compareSemver(_ a: String, _ b: String) -> Int {
+        let pa = a.replacingOccurrences(of: "v", with: "").split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        let pb = b.replacingOccurrences(of: "v", with: "").split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        let n = max(pa.count, pb.count)
+        for i in 0..<n {
+            let va = i < pa.count ? pa[i] : 0
+            let vb = i < pb.count ? pb[i] : 0
+            if va != vb { return va > vb ? 1 : -1 }
+        }
+        return 0
+    }
+
+    func check() {
+        guard let url = URL(string: "https://api.github.com/repos/xinna2001/armux/releases?per_page=10") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 6.0)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("ARMux-Personal-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let d = data,
+                  let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return }
+            for item in arr {
+                if (item["draft"] as? Bool) == true { continue }
+                let tag = (item["tag_name"] as? String) ?? ""
+                guard tag.hasPrefix("v"), let first = tag.dropFirst().first, first.isNumber else { continue }
+                let ver = String(tag.dropFirst())
+                let htmlUrl = (item["html_url"] as? String) ?? "https://github.com/xinna2001/armux/releases"
+                let newer = Self.compareSemver(ver, Self.currentVersion) > 0
+                DispatchQueue.main.async {
+                    self?.hasUpdate = newer
+                    self?.latestVersion = ver
+                    self?.releaseUrl = htmlUrl
+                }
+                break
+            }
+        }.resume()
+    }
+}
+
 struct PocketHUDPersonalRootView: View {
     @StateObject private var engine = IOSPersonalCompanionEngine()
+    @StateObject private var updater = IOSPersonalGitHubUpdater()
     @State private var codeInput: String = UserDefaults.standard.string(forKey: "saved_personal_code") ?? ""
     @State private var pinInput: String = ""
     @State private var blackout = false
@@ -450,7 +496,20 @@ struct PocketHUDPersonalRootView: View {
 
             if !engine.connected {
                 VStack(spacing: 14) {
-                    Text("🕶️ ARMux 个人版 v1.5.1")
+                    if updater.hasUpdate {
+                        Button(action: {
+                            if let u = URL(string: updater.releaseUrl) { UIApplication.shared.open(u) }
+                        }) {
+                            Text("⬆️ 发现新版本 v\(updater.latestVersion) · 点击下载更新")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(Color.cyan.opacity(0.85))
+                                .cornerRadius(10)
+                        }
+                    }
+                    Text("🕶️ ARMux 个人版 v1.6.0")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
                     Text("120帧高刷桌面伴侣 · ARD 远程破锁屏 · 自动压黑与锁屏")
@@ -687,6 +746,9 @@ struct PocketHUDPersonalRootView: View {
                 }
             }
             .padding(22)
+        }
+        .onAppear {
+            updater.check()
         }
         .onChange(of: engine.connected) { isConn in
             if !isConn { blackout = false }

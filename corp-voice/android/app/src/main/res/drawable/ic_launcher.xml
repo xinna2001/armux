@@ -4,10 +4,28 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Deep Obsidian Spatial Base -->
     <path
-        android:fillColor="#082F2C"
+        android:fillColor="#06101B"
         android:pathData="M0,0h108v108h-108z" />
+    <!-- Subtle Inner Cyber Glow Disc -->
     <path
-        android:fillColor="#34D399"
-        android:pathData="M54,24c-6.6,0 -12,5.4 -12,12v18c0,6.6 5.4,12 12,12s12,-5.4 12,-12V36C66,29.4 60.6,24 54,24zM73,54c0,10.5 -8.5,19 -19,19s-19,-8.5 -19,-19h-6c0,12.8 9.6,23.3 22,24.8V86h6v-7.2c12.4,-1.5 22,-12 22,-24.8H73z" />
+        android:fillColor="#0C2938"
+        android:pathData="M54,14C76.1,14 94,31.9 94,54C94,76.1 76.1,94 54,94C31.9,94 14,76.1 14,54C14,31.9 31.9,14 54,14Z" />
+    <!-- Futuristic Wrap-Around AR Glasses Visor Outer Neon Frame -->
+    <path
+        android:fillColor="#10B981"
+        android:pathData="M21,37C17.1,37 14,40.1 14,44V58C14,65.7 20.3,72 28,72H39.5C43.2,72 46.5,69.8 48.1,66.4L50.4,61.6C51.1,60.1 52.5,59.2 54,59.2C55.5,59.2 56.9,60.1 57.6,61.6L59.9,66.4C61.5,69.8 64.8,72 68.5,72H80C87.7,72 94,65.7 94,58V44C94,40.1 90.9,37 87,37H21ZM22,42H86C87.7,42 89,43.3 89,45V57.5C89,62.7 84.7,67 79.5,67H69C66.9,67 65,65.8 64.1,63.9L61.7,58.9C60.3,55.9 57.3,54 54,54C50.7,54 47.7,55.9 46.3,58.9L43.9,63.9C43,65.8 41.1,67 39,67H28.5C23.3,67 19,62.7 19,57.5V45C19,43.3 20.3,42 22,42Z" />
+    <!-- Left & Right HUD Lens Glass Tint -->
+    <path
+        android:fillColor="#164E63"
+        android:pathData="M22,43.5H45V62.5H28.5C24.1,62.5 20.5,58.9 20.5,54.5V45C20.5,44.2 21.2,43.5 22,43.5ZM63,43.5H86C86.8,43.5 87.5,44.2 87.5,45V54.5C87.5,58.9 83.9,62.5 79.5,62.5H63V43.5Z" />
+    <!-- Central AI Voice Multiplexer (Mux) 3-Bar Cyan-Emerald Signal Prism -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M52,30H56V49H52V30ZM45,35H48.5V47H45V35ZM59.5,35H63V47H59.5V35Z" />
+    <!-- Left & Right Spatial HUD Reticle Accents -->
+    <path
+        android:fillColor="#6EE7B7"
+        android:pathData="M25,48H35V51H25V48ZM25,53.5H31V56H25V53.5ZM73,48H83V51H73V48ZM77,53.5H83V56H77V53.5Z" />
 </vector>

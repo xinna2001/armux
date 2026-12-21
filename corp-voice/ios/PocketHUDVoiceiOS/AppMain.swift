@@ -49,10 +49,18 @@ enum IOSVoiceCodeParser {
             }
         }
 
-        let compact = trimmed.replacingOccurrences(of: " ", with: "").uppercased()
+        let compact = trimmed.replacingOccurrences(of: " ", with: "")
         let parts = compact.split(separator: "-")
-        if parts.count == 2, parts[0].count == 7, let ip = decodeIpv4(String(parts[0])) {
-            return ([ip], 48020, String(parts[1]))
+        if parts.count == 2 {
+            let left = String(parts[0])
+            let right = String(parts[1]).uppercased()
+            if left.count == 7, let ip = decodeIpv4(left.uppercased()) {
+                return ([ip], 48020, right)
+            }
+            let octets = left.split(separator: ".").compactMap { UInt8($0) }
+            if octets.count == 4 && right.count >= 4 {
+                return ([left], 48020, right)
+            }
         }
         return nil
     }
@@ -374,6 +382,58 @@ final class ExternalDisplayAppDelegate: NSObject, UIApplicationDelegate {
     }
 }
 
+// MARK: - GitHub Release Version Checker (v1.6.0)
+
+final class IOSGitHubUpdater: ObservableObject {
+    static let currentVersion = "1.6.0"
+    @Published var hasUpdate = false
+    @Published var latestVersion = ""
+    @Published var releaseUrl = "https://github.com/xinna2001/armux/releases"
+
+    private static func compareSemver(_ a: String, _ b: String) -> Int {
+        let pa = a.replacingOccurrences(of: "v", with: "").split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        let pb = b.replacingOccurrences(of: "v", with: "").split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        let n = max(pa.count, pb.count)
+        for i in 0..<n {
+            let va = i < pa.count ? pa[i] : 0
+            let vb = i < pb.count ? pb[i] : 0
+            if va != vb { return va > vb ? 1 : -1 }
+        }
+        return 0
+    }
+
+    func check(safeEdition: Bool = true) {
+        guard let url = URL(string: "https://api.github.com/repos/xinna2001/armux/releases?per_page=10") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 6.0)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let d = data,
+                  let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return }
+            for item in arr {
+                if (item["draft"] as? Bool) == true { continue }
+                let tag = (item["tag_name"] as? String) ?? ""
+                var ver = ""
+                if safeEdition && tag.hasPrefix("voice-v") {
+                    ver = String(tag.dropFirst("voice-v".count))
+                } else if !safeEdition && tag.hasPrefix("v"), let first = tag.dropFirst().first, first.isNumber {
+                    ver = String(tag.dropFirst())
+                }
+                if ver.isEmpty { continue }
+                let htmlUrl = (item["html_url"] as? String) ?? "https://github.com/xinna2001/armux/releases"
+                let newer = Self.compareSemver(ver, Self.currentVersion) > 0
+                DispatchQueue.main.async {
+                    self?.hasUpdate = newer
+                    self?.latestVersion = ver
+                    self?.releaseUrl = htmlUrl
+                }
+                break
+            }
+        }.resume()
+    }
+}
+
 // MARK: - Full-Duplex Intranet Voice Engine (:48020)
 
 final class IOSDuplexAudioEngine: ObservableObject {
@@ -382,6 +442,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
     @Published var muted = false
     @Published var statusMessage = ""
     @Published var activeHost = ""
+    @Published var feishuStatusMessage = ""
+    @Published var lastMeetingUrl = ""
     @Published var macVncUser = UserDefaults.standard.string(forKey: "saved_mac_user") ?? "bytedance"
 
     private var connection: NWConnection?
@@ -395,11 +457,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
     func connectAllInOne(rawInput: String, macUser: String, macPassword: String) {
         guard let parsed = IOSVoiceCodeParser.parse(rawInput), !parsed.hosts.isEmpty else {
-            statusMessage = "请输入电脑端显示的 14 位连接码"
-            return
-        }
-        guard !macPassword.isEmpty else {
-            statusMessage = "请输入一次 Mac 锁屏密码（用于解锁屏幕共享，本机自动保存）"
+            statusMessage = "请输入电脑端显示的 14 位连接码或 IP-密钥"
             return
         }
         let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "bytedance" : macUser.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -407,9 +465,12 @@ final class IOSDuplexAudioEngine: ObservableObject {
         UserDefaults.standard.set(cleanUser, forKey: "saved_mac_user")
         UserDefaults.standard.set(macPassword, forKey: "saved_mac_pass")
         macVncUser = cleanUser
+        feishuStatusMessage = ""
+        lastMeetingUrl = ""
 
-        // Start built-in ARD VNC immediately (unlocks Mac loginwindow even if asleep/locked!)
-        SharedVoiceDesktopHub.shared.vnc.start(host: parsed.hosts[0], username: cleanUser, password: macPassword)
+        if !macPassword.isEmpty {
+            SharedVoiceDesktopHub.shared.vnc.start(host: parsed.hosts[0], username: cleanUser, password: macPassword)
+        }
 
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
@@ -476,7 +537,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         self.activeHost = host
                         self.statusMessage = ""
                         let vnc = SharedVoiceDesktopHub.shared.vnc
-                        if !vnc.connected && !vnc.connecting {
+                        if !macPass.isEmpty && !vnc.connected && !vnc.connecting {
                             vnc.start(host: host, username: macUser, password: macPass)
                         }
                         if SharedVoiceDesktopHub.shared.externalGlassesConnected {
@@ -615,6 +676,20 @@ final class IOSDuplexAudioEngine: ObservableObject {
         } else if meta.hasPrefix("VNC_USER:") {
             let u = String(meta.dropFirst("VNC_USER:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             if !u.isEmpty { macVncUser = u }
+        } else if meta.hasPrefix("MEETING_URL:") {
+            let murl = String(meta.dropFirst("MEETING_URL:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !murl.isEmpty, let u = URL(string: murl) {
+                lastMeetingUrl = murl
+                feishuStatusMessage = "✅ Mac 飞书会议已开启共享桌面，正在自动跳入飞书..."
+                UIApplication.shared.open(u)
+            }
+        } else if meta.hasPrefix("FEISHU_STATE:") {
+            let rest = String(meta.dropFirst("FEISHU_STATE:".count))
+            if let colon = rest.firstIndex(of: ":") {
+                feishuStatusMessage = String(rest[rest.index(after: colon)...])
+            } else {
+                feishuStatusMessage = rest
+            }
         }
     }
 
@@ -634,11 +709,12 @@ final class IOSDuplexAudioEngine: ObservableObject {
         playerNode.scheduleBuffer(pcmBuf, completionHandler: nil)
     }
 
-    func sendCommand(_ name: String) {
+    func sendCommand(_ name: String, haptic: Bool = true) {
         guard connected, let conn = connection else { return }
-        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        if haptic { UIImpactFeedbackGenerator(style: .heavy).impactOccurred() }
         let body = Array(name.utf8)
-        var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(body.count)])
+        guard body.count <= 1024 else { return }
+        var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, UInt8((body.count >> 8) & 0xFF), UInt8(body.count & 0xFF)])
         frame.append(contentsOf: body)
         conn.send(content: frame, completion: .contentProcessed { _ in })
     }
@@ -677,6 +753,7 @@ struct PocketHUDVoiceRootView: View {
     @ObservedObject private var hub = SharedVoiceDesktopHub.shared
     @ObservedObject private var voice = SharedVoiceDesktopHub.shared.voice
     @ObservedObject private var vnc = SharedVoiceDesktopHub.shared.vnc
+    @StateObject private var updater = IOSGitHubUpdater()
 
     @State private var codeText: String = UserDefaults.standard.string(forKey: "saved_voice_code") ?? ""
     @State private var macUserText: String = UserDefaults.standard.string(forKey: "saved_mac_user") ?? "bytedance"
@@ -701,9 +778,23 @@ struct PocketHUDVoiceRootView: View {
             Color.black.ignoresSafeArea()
 
             if !isWorkspaceActive {
-                VStack(spacing: 14) {
+                VStack(spacing: 13) {
+                    if updater.hasUpdate {
+                        Button(action: {
+                            if let u = URL(string: updater.releaseUrl) { UIApplication.shared.open(u) }
+                        }) {
+                            Text("⬆️ 发现新版本 v\(updater.latestVersion) · 点击下载更新")
+                                .font(.system(size: 12.5, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(Color.cyan.opacity(0.85))
+                                .cornerRadius(10)
+                        }
+                    }
+
                     HStack {
-                        Text("🕶️ ARMux 安全版 v1.5.1")
+                        Text("🕶️ ARMux 安全版 v1.6.0")
                             .font(.system(size: 20.5, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()
@@ -713,12 +804,12 @@ struct PocketHUDVoiceRootView: View {
                         }
                     }
 
-                    Text("单软件全合一：内置 Mac 桌面 + 锁屏远程解锁 + 全双工语音\n插 USB-C 头显自动开启「眼镜亮桌面 · 手机纯黑触控板」")
+                    Text("同网段内置 VNC 桌面 · 跨飞连自动支持一键飞书投屏回退\n插 USB-C 头显自动开启「眼镜亮桌面 · 手机纯黑触控板」")
                         .font(.system(size: 12))
                         .foregroundColor(.gray)
                         .multilineTextAlignment(.center)
 
-                    TextField("输入电脑 14 位连接码", text: $codeText)
+                    TextField("输入电脑 14 位连接码或 IP-密钥", text: $codeText)
                         .font(.system(size: 16.5, weight: .medium, design: .monospaced))
                         .multilineTextAlignment(.center)
                         .textInputAutocapitalization(.characters)
@@ -738,10 +829,16 @@ struct PocketHUDVoiceRootView: View {
                             .background(Color.black.opacity(0.5))
                             .cornerRadius(12)
                             .foregroundColor(.cyan)
+
+                        Button(action: { updater.check(safeEdition: true) }) {
+                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.0)")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundColor(.cyan)
+                        }
                     }
 
-                    SecureField("Mac 锁屏密码（账号 \(macUserText)，本机自动记住）", text: $macPassText)
-                        .font(.system(size: 15.5, design: .monospaced))
+                    SecureField("Mac 锁屏密码（同网段解锁 VNC 用，跨飞连可留空）", text: $macPassText)
+                        .font(.system(size: 14.5, design: .monospaced))
                         .multilineTextAlignment(.center)
                         .padding(13)
                         .background(Color.black.opacity(0.5))
@@ -755,8 +852,8 @@ struct PocketHUDVoiceRootView: View {
                             voice.connectAllInOne(rawInput: codeText, macUser: macUserText, macPassword: macPassText)
                         }
                     }) {
-                        Text((voice.connecting || vnc.connecting) ? "取消连接" : "🚀 一键连接（内置桌面 + 全双工语音）")
-                            .font(.system(size: 16, weight: .bold))
+                        Text((voice.connecting || vnc.connecting) ? "取消连接" : "🚀 一键连接（桌面 + 飞书回退 + 全双工语音）")
+                            .font(.system(size: 15.5, weight: .bold))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
@@ -814,6 +911,38 @@ struct PocketHUDVoiceRootView: View {
                                     x: ox + (vnc.cursorPos.x / fw) * dw,
                                     y: oy + (vnc.cursorPos.y / fh) * dh
                                 )
+                        } else if voice.connected && !vnc.connecting {
+                            VStack(spacing: 12) {
+                                Text("🟢 全双工 AI 语音与远程触控已接通")
+                                    .font(.system(size: 16, weight: .bold))
+                                    .foregroundColor(.green)
+                                Text(voice.feishuStatusMessage.isEmpty
+                                     ? "检测到当前跨飞连网段限制了 5900 VNC 端口\n可一键拉起工位 Mac 飞书会议看桌面，本页黑色区域继续当 Mac 触控板"
+                                     : voice.feishuStatusMessage)
+                                    .font(.system(size: 12.5))
+                                    .foregroundColor(.gray)
+                                    .multilineTextAlignment(.center)
+                                    .padding(.horizontal, 18)
+                                Button(action: {
+                                    if !voice.lastMeetingUrl.isEmpty, let u = URL(string: voice.lastMeetingUrl) {
+                                        UIApplication.shared.open(u)
+                                    } else {
+                                        voice.sendCommand("START_FEISHU_SHARE")
+                                    }
+                                }) {
+                                    Text(voice.lastMeetingUrl.isEmpty ? "📹 一键拉起 Mac 飞书会议投屏" : "🎥 重新跳回飞书会议看桌面")
+                                        .font(.system(size: 15, weight: .bold))
+                                        .foregroundColor(.white)
+                                        .padding(.horizontal, 22)
+                                        .padding(.vertical, 13)
+                                        .background(Color.green.opacity(0.86))
+                                        .cornerRadius(13)
+                                }
+                            }
+                            .padding(20)
+                            .background(Color(red: 0.05, green: 0.13, blue: 0.16))
+                            .cornerRadius(18)
+                            .padding(.horizontal, 24)
                         } else {
                             Text("正在解锁并加载 Mac 桌面画面...")
                                 .font(.system(size: 14))
@@ -827,7 +956,15 @@ struct PocketHUDVoiceRootView: View {
                                 if let prev = lastDragPos {
                                     let dx = (val.location.x - prev.x) * 1.85
                                     let dy = (val.location.y - prev.y) * 1.85
-                                    vnc.moveRelative(dx: dx, dy: dy)
+                                    if vnc.connected {
+                                        vnc.moveRelative(dx: dx, dy: dy)
+                                    } else if voice.connected {
+                                        let ix = Int(dx.rounded())
+                                        let iy = Int(dy.rounded())
+                                        if ix != 0 || iy != 0 {
+                                            voice.sendCommand("MOUSE_REL:\(ix),\(iy)", haptic: false)
+                                        }
+                                    }
                                 }
                                 lastDragPos = val.location
                             }
@@ -835,33 +972,43 @@ struct PocketHUDVoiceRootView: View {
                                 lastDragPos = nil
                                 let dist = hypot(val.translation.width, val.translation.height)
                                 if dist < 8 {
-                                    if !useBlackoutTrackpad {
-                                        let fw = max(1, vnc.fbSize.width)
-                                        let fh = max(1, vnc.fbSize.height)
-                                        let scale = min(geo.size.width / fw, geo.size.height / fh)
-                                        let dw = fw * scale
-                                        let dh = fh * scale
-                                        let ox = (geo.size.width - dw) * 0.5
-                                        let oy = (geo.size.height - dh) * 0.5
-                                        if val.location.x >= ox && val.location.x <= ox + dw && val.location.y >= oy && val.location.y <= oy + dh {
-                                            vnc.click(buttonMask: 1, at: CGPoint(x: (val.location.x - ox) / dw, y: (val.location.y - oy) / dh))
-                                            return
+                                    if vnc.connected {
+                                        if !useBlackoutTrackpad {
+                                            let fw = max(1, vnc.fbSize.width)
+                                            let fh = max(1, vnc.fbSize.height)
+                                            let scale = min(geo.size.width / fw, geo.size.height / fh)
+                                            let dw = fw * scale
+                                            let dh = fh * scale
+                                            let ox = (geo.size.width - dw) * 0.5
+                                            let oy = (geo.size.height - dh) * 0.5
+                                            if val.location.x >= ox && val.location.x <= ox + dw && val.location.y >= oy && val.location.y <= oy + dh {
+                                                vnc.click(buttonMask: 1, at: CGPoint(x: (val.location.x - ox) / dw, y: (val.location.y - oy) / dh))
+                                                return
+                                            }
                                         }
+                                        vnc.click(buttonMask: 1)
+                                    } else if voice.connected {
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        voice.sendCommand("MOUSE_CLICK:1", haptic: false)
                                     }
-                                    vnc.click(buttonMask: 1)
                                 }
                             }
                     )
                     .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.55).onEnded { _ in
-                            vnc.click(buttonMask: 4)
+                            if vnc.connected {
+                                vnc.click(buttonMask: 4)
+                            } else if voice.connected {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                voice.sendCommand("MOUSE_CLICK:2", haptic: false)
+                            }
                         }
                     )
                 }
 
                 // Floating Compact HUD Controls
                 VStack {
-                    Text(hub.externalGlassesConnected ? "🕶️ 双屏头显在线 (\(voice.activeHost))" : "🟢 桌面+全双工在线 (\(voice.activeHost))")
+                    Text(hub.externalGlassesConnected ? "🕶️ 双屏头显在线 (\(voice.activeHost))" : "🟢 全双工在线 (\(voice.activeHost))")
                         .font(.system(size: 11.5, weight: .bold))
                         .foregroundColor(.green.opacity(0.85))
                         .padding(.horizontal, 12)
@@ -872,9 +1019,10 @@ struct PocketHUDVoiceRootView: View {
 
                     Spacer()
 
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
                         hudButton("⌥ AI", Color.cyan.opacity(0.85)) { voice.sendCommand("WAKE_OPTION") }
                         hudButton("⏹ Esc", Color.red.opacity(0.75)) { voice.sendCommand("DOUBLE_ESC") }
+                        hudButton("📹 飞书", Color.green.opacity(0.78)) { voice.sendCommand("START_FEISHU_SHARE") }
                         hudButton("⌨️ 键盘", Color.gray.opacity(0.45)) { showKeyboardSheet = true }
                         hudButton(useBlackoutTrackpad ? "🖥️ 画面" : "🕶️ 黑屏", Color.blue.opacity(0.65)) {
                             manualBlackoutPad.toggle()
@@ -886,10 +1034,6 @@ struct PocketHUDVoiceRootView: View {
                         }
                         hudButton(voice.muted ? "🔇 静音" : "🎙️ 开麦", voice.muted ? Color.gray : Color.green.opacity(0.8)) {
                             voice.muted.toggle()
-                        }
-                        hudButton("🌑 揣兜", Color.black) {
-                            pocketLocked = true
-                            voice.dimPhoneScreenBrightness()
                         }
                         hudButton("🔒 断开", Color.gray.opacity(0.4)) {
                             manualBlackoutPad = false
@@ -937,17 +1081,31 @@ struct PocketHUDVoiceRootView: View {
                     .padding(.horizontal)
                 HStack(spacing: 10) {
                     Button("发送并回车 ⏎") {
-                        vnc.sendText(keyboardInput + "\n")
+                        if vnc.connected {
+                            vnc.sendText(keyboardInput + "\n")
+                        } else if voice.connected {
+                            if !keyboardInput.isEmpty { voice.sendCommand("KEY_TEXT:" + keyboardInput, haptic: false) }
+                            voice.sendCommand("KEY_SPECIAL:ENTER", haptic: false)
+                        }
                         keyboardInput = ""
                         showKeyboardSheet = false
                     }
                     .buttonStyle(.borderedProminent)
-                    Button("退格 ⌫") { vnc.sendKeysym(0xFF08) }.buttonStyle(.bordered)
-                    Button("回车 ⏎") { vnc.sendKeysym(0xFF0D) }.buttonStyle(.bordered)
+                    Button("退格 ⌫") {
+                        if vnc.connected { vnc.sendKeysym(0xFF08) }
+                        else { voice.sendCommand("KEY_SPECIAL:BACKSPACE", haptic: false) }
+                    }.buttonStyle(.bordered)
+                    Button("回车 ⏎") {
+                        if vnc.connected { vnc.sendKeysym(0xFF0D) }
+                        else { voice.sendCommand("KEY_SPECIAL:ENTER", haptic: false) }
+                    }.buttonStyle(.bordered)
                     Button("关闭") { showKeyboardSheet = false }.buttonStyle(.bordered)
                 }
             }
             .padding()
+        }
+        .onAppear {
+            updater.check(safeEdition: true)
         }
         .onChange(of: hub.externalGlassesConnected) { ext in
             if ext && isWorkspaceActive {

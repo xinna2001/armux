@@ -1,13 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Native iOS ARM64 builder for ARMux-1.5.0-ios-arm64.ipa (Personal Cross-Network Companion + Apple ARD Lock-Screen Unlocker)
-# Compiles C11 Apple ARD Type-30 engine + SwiftUI companion directly with Apple iPhoneOS SDK
+# Native iOS ARM64 builder for ARMux-1.6.0-ios-arm64.ipa (Personal Cross-Network Companion + Apple ARD Lock-Screen Unlocker)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMMON_DIR="${SCRIPT_DIR}/../../corp-voice/common"
-VERSION="${POCKETHUD_VERSION:-1.5.1}"
-OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-1.5.0-ios-arm64.ipa>}"
+VERSION="${POCKETHUD_VERSION:-1.6.0}"
+OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-1.6.0-ios-arm64.ipa>}"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 WORK="$(mktemp -d)"
@@ -19,6 +18,7 @@ mkdir -p "${APP_DIR}"
 cp "${SCRIPT_DIR}/PocketHUDiOS/Info.plist" "${APP_DIR}/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_DIR}/Info.plist" || true
 echo -n "APPL????" > "${APP_DIR}/PkgInfo"
+swift "${SCRIPT_DIR}/../../scripts/gen_armux_icon.swift" personal ios-appdir "${APP_DIR}"
 
 echo "[1/3] Compiling C11 Apple ARD Type-30 lock-screen unlock engine..."
 xcrun --sdk iphoneos clang -O2 -std=c11 -Wall -Wextra \

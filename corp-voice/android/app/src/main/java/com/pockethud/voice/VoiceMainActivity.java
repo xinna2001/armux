@@ -43,18 +43,26 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     private EditText codeInput;
     private EditText macPassInput;
     private Button primaryConnectBtn;
+    private Button updateBannerBtn;
     private TextView statusView;
     private LinearLayout setupCard;
 
     private FrameLayout workspaceLayer;
     private VncCanvasView vncCanvas;
     private TextView hudTopBadge;
+    private LinearLayout feishuFallbackCard;
+    private TextView feishuFallbackStatus;
+    private Button feishuLaunchBtn;
     private Button screenModeBtn;
     private Button muteToggleBtn;
     private FrameLayout inAppLockOverlay;
 
     private boolean windowDimmed = false;
     private boolean manualPhoneBlackout = false;
+    private boolean hideFeishuCardManually = false;
+    private long lastAutoJumpedFeishuSeq = 0L;
+    private String lastAutoJumpedUrl = "";
+    private AppUpdateManager.ReleaseInfo pendingReleaseInfo = null;
     private String customMacUser = "bytedance";
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
@@ -76,6 +84,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         buildUi();
         handleIntentLink(getIntent());
+        checkGithubUpdateSilently(false);
     }
 
     @Override
@@ -203,7 +212,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("🕶️ ARMux 安全版 v1.5.1");
+        title.setText("🕶️ ARMux 安全版 v1.6.0");
         title.setTextSize(20.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.WHITE);
@@ -223,8 +232,21 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         setupCard.addView(headerRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        updateBannerBtn = styledButton("⬆️ 发现新版本 · 点击一键下载更新", 0xFF0284C7, 13f, 10);
+        updateBannerBtn.setVisibility(View.GONE);
+        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        upLp.topMargin = dp(10);
+        updateBannerBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startOneTapUpdate();
+            }
+        });
+        setupCard.addView(updateBannerBtn, upLp);
+
         TextView subtitle = new TextView(this);
-        subtitle.setText("单软件全合一：内置 Mac 桌面 + 锁屏远程解锁 + 全双工语音\n插头显自动双屏（眼镜亮桌面 · 手机纯黑触控板）");
+        subtitle.setText("同网段内置原生 VNC 桌面 · 跨飞连自动支持飞书会议投屏回退\n插头显自动双屏（眼镜亮桌面 · 手机纯黑触控板 + OpenAI 双向语音）");
         subtitle.setTextSize(12f);
         subtitle.setTextColor(0xFF94A3B8);
         subtitle.setGravity(Gravity.CENTER);
@@ -312,6 +334,82 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         topLp.topMargin = statusBarTopInset() + dp(4);
         workspaceLayer.addView(hudTopBadge, topLp);
 
+        // 2b. Cross-Subnet Port 5900 Blocked -> One-Tap Feishu Meeting Share Fallback Card
+        feishuFallbackCard = new LinearLayout(this);
+        feishuFallbackCard.setOrientation(LinearLayout.VERTICAL);
+        feishuFallbackCard.setGravity(Gravity.CENTER_HORIZONTAL);
+        feishuFallbackCard.setPadding(dp(18), dp(16), dp(18), dp(16));
+        GradientDrawable fbBg = new GradientDrawable();
+        fbBg.setColor(0xEE0B1D26);
+        fbBg.setCornerRadius(dp(18));
+        fbBg.setStroke(dp(1), 0x6638BDF8);
+        feishuFallbackCard.setBackground(fbBg);
+        feishuFallbackCard.setVisibility(View.GONE);
+
+        TextView fbTitle = new TextView(this);
+        fbTitle.setText("📹 跨网段飞书会议投屏模式");
+        fbTitle.setTextSize(15.5f);
+        fbTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        fbTitle.setTextColor(Color.WHITE);
+        feishuFallbackCard.addView(fbTitle);
+
+        feishuFallbackStatus = new TextView(this);
+        feishuFallbackStatus.setText("跨网段 :5900 画面被网关拦截，但全双工语音与远程触控板已接通！点击下方一键让 Mac 拉起飞书共享桌面：");
+        feishuFallbackStatus.setTextSize(12f);
+        feishuFallbackStatus.setTextColor(0xFFCBD5E1);
+        feishuFallbackStatus.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams fbStLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fbStLp.topMargin = dp(8);
+        feishuFallbackCard.addView(feishuFallbackStatus, fbStLp);
+
+        feishuLaunchBtn = styledButton("📹 一键拉起 Mac 飞书会议投屏", 0xFF10B981, 14.5f, 12);
+        LinearLayout.LayoutParams fbBtnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fbBtnLp.topMargin = dp(12);
+        feishuLaunchBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                triggerOrOpenFeishuMeeting();
+            }
+        });
+        feishuFallbackCard.addView(feishuLaunchBtn, fbBtnLp);
+
+        LinearLayout fbSubRow = new LinearLayout(this);
+        fbSubRow.setOrientation(LinearLayout.HORIZONTAL);
+        Button retryVncBtn = styledButton("🔄 重试内置桌面", 0xFF1E293B, 11.5f, 8);
+        retryVncBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                VoiceCodeConfig savedCfg = VoiceCodeConfig.load(VoiceMainActivity.this);
+                List<String> hosts = new ArrayList<>();
+                if (!VoiceDuplexService.getActiveHost().isEmpty()) hosts.add(VoiceDuplexService.getActiveHost());
+                hosts.addAll(savedCfg.candidateHosts);
+                VncDesktopController.get().startWithCandidates(VoiceMainActivity.this, hosts, savedCfg.macUsername, savedCfg.macPassword);
+            }
+        });
+        Button hideCardBtn = styledButton("🕹️ 纯黑全屏触控板", 0xFF0F172A, 11.5f, 8);
+        hideCardBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideFeishuCardManually = true;
+                refreshUiState();
+            }
+        });
+        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        r2Lp.leftMargin = dp(8);
+        fbSubRow.addView(retryVncBtn, r1Lp);
+        fbSubRow.addView(hideCardBtn, r2Lp);
+        LinearLayout.LayoutParams subRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        subRowLp.topMargin = dp(8);
+        feishuFallbackCard.addView(fbSubRow, subRowLp);
+
+        FrameLayout.LayoutParams fbCardLp = new FrameLayout.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT);
+        fbCardLp.gravity = Gravity.CENTER;
+        workspaceLayer.addView(feishuFallbackCard, fbCardLp);
+
         LinearLayout bottomBar = new LinearLayout(this);
         bottomBar.setOrientation(LinearLayout.HORIZONTAL);
         bottomBar.setGravity(Gravity.CENTER);
@@ -375,6 +473,16 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
         });
 
+        Button feishuQuickBtn = styledButton("📹 飞书", 0xFF0284C7, 12f, 9);
+        feishuQuickBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                hideFeishuCardManually = false;
+                feishuFallbackCard.setVisibility(View.VISIBLE);
+                triggerOrOpenFeishuMeeting();
+            }
+        });
+
         Button stopBtn = styledButton("🔒 断开", 0xFF334155, 12f, 9);
         stopBtn.setOnClickListener(new View.OnClickListener() {
             @Override
@@ -383,7 +491,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
         });
 
-        View[] btns = new View[]{wakeBtn, escBtn, kbdBtn, screenModeBtn, muteToggleBtn, pocketBtn, stopBtn};
+        View[] btns = new View[]{wakeBtn, escBtn, kbdBtn, feishuQuickBtn, screenModeBtn, muteToggleBtn, pocketBtn, stopBtn};
         for (int i = 0; i < btns.length; i++) {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             if (i > 0) lp.leftMargin = dp(4);
@@ -452,13 +560,109 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         setContentView(root);
     }
 
+    private void checkGithubUpdateSilently(final boolean manualToast) {
+        AppUpdateManager.checkForUpdates(true, new AppUpdateManager.CheckCallback() {
+            @Override
+            public void onResult(AppUpdateManager.ReleaseInfo info, String error) {
+                if (info != null && info.hasUpdate) {
+                    pendingReleaseInfo = info;
+                    if (updateBannerBtn != null) {
+                        updateBannerBtn.setText("⬆️ 发现新版本 v" + info.latestVersion + " · 点击一键更新");
+                        updateBannerBtn.setVisibility(View.VISIBLE);
+                    }
+                    if (manualToast) {
+                        Toast.makeText(VoiceMainActivity.this, "发现新版本 v" + info.latestVersion + "，正在开始下载更新...", Toast.LENGTH_SHORT).show();
+                        startOneTapUpdate();
+                    }
+                } else if (manualToast) {
+                    String msg = (error != null)
+                            ? ("检查更新失败: " + error)
+                            : ("当前已是最新版本 v" + AppUpdateManager.CURRENT_VERSION);
+                    Toast.makeText(VoiceMainActivity.this, msg, Toast.LENGTH_SHORT).show();
+                }
+            }
+        });
+    }
+
+    private void startOneTapUpdate() {
+        if (pendingReleaseInfo == null) {
+            checkGithubUpdateSilently(true);
+            return;
+        }
+        updateBannerBtn.setEnabled(false);
+        updateBannerBtn.setText("⬇️ 正在下载更新 0%...");
+        AppUpdateManager.downloadAndInstall(
+                this,
+                pendingReleaseInfo,
+                "com.pockethud.voice.apkprovider",
+                new AppUpdateManager.DownloadCallback() {
+                    @Override
+                    public void onProgress(int percent) {
+                        updateBannerBtn.setText("⬇️ 正在下载更新 " + percent + "%...");
+                    }
+
+                    @Override
+                    public void onFinished(boolean launchedInstaller, String message) {
+                        updateBannerBtn.setEnabled(true);
+                        updateBannerBtn.setText("⬆️ 发现新版本 v" + pendingReleaseInfo.latestVersion + " · 点击一键更新");
+                        if (message != null && !message.isEmpty()) {
+                            Toast.makeText(VoiceMainActivity.this, message, Toast.LENGTH_LONG).show();
+                        }
+                    }
+                });
+    }
+
+    private void triggerOrOpenFeishuMeeting() {
+        String existingUrl = VoiceDuplexService.getActiveFeishuMeetingUrl();
+        if (existingUrl != null && !existingUrl.isEmpty()) {
+            openFeishuDeepLink(existingUrl);
+            return;
+        }
+        if (feishuFallbackStatus != null) {
+            feishuFallbackStatus.setText("⏳ 正在通知办公 Mac 自动拉起飞书会议并开启桌面共享...");
+        }
+        VoiceDuplexService.sendShortcutToMac("START_FEISHU_SHARE");
+    }
+
+    private void openFeishuDeepLink(String rawUrl) {
+        try {
+            Intent it = new Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl));
+            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(it);
+        } catch (Throwable t) {
+            try {
+                Intent fallback = new Intent(Intent.ACTION_VIEW, Uri.parse("https://vc.feishu.cn/"));
+                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(fallback);
+            } catch (Throwable ignored) {}
+        }
+    }
+
     private void showMacUserSettingsDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(10), dp(18), dp(4));
+
         final EditText userEd = styledInput("Mac 登录用户名（默认 bytedance）", false);
         userEd.setText(customMacUser);
+        box.addView(userEd);
+
+        Button chkBtn = styledButton("🔄 检查 GitHub 新版本 (当前 v" + AppUpdateManager.CURRENT_VERSION + ")", 0xFF0284C7, 13.5f, 11);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cLp.topMargin = dp(12);
+        chkBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                checkGithubUpdateSilently(true);
+            }
+        });
+        box.addView(chkBtn, cLp);
+
         new AlertDialog.Builder(this)
-                .setTitle("Mac 屏幕共享账号设置")
+                .setTitle("ARMux 设置与更新")
                 .setMessage("默认使用你电脑的用户名 bytedance，如需修改可在下方填写：")
-                .setView(userEd)
+                .setView(box)
                 .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int w) {
@@ -491,19 +695,37 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         retBtn.setText("回车 ⏎");
         retBtn.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) { VncDesktopController.get().sendSpecialKeysym(0xFF0D); }
+            public void onClick(View v) {
+                if (VncDesktopController.get().isConnected()) {
+                    VncDesktopController.get().sendSpecialKeysym(0xFF0D);
+                } else {
+                    VoiceDuplexService.sendShortcutToMac("KEY_SPECIAL:RETURN");
+                }
+            }
         });
         Button bkspBtn = new Button(this);
         bkspBtn.setText("退格 ⌫");
         bkspBtn.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) { VncDesktopController.get().sendSpecialKeysym(0xFF08); }
+            public void onClick(View v) {
+                if (VncDesktopController.get().isConnected()) {
+                    VncDesktopController.get().sendSpecialKeysym(0xFF08);
+                } else {
+                    VoiceDuplexService.sendShortcutToMac("KEY_SPECIAL:BACKSPACE");
+                }
+            }
         });
         Button tabBtn = new Button(this);
         tabBtn.setText("Tab ⇥");
         tabBtn.setOnClickListener(new View.OnClickListener() {
             @Override
-            public void onClick(View v) { VncDesktopController.get().sendSpecialKeysym(0xFF09); }
+            public void onClick(View v) {
+                if (VncDesktopController.get().isConnected()) {
+                    VncDesktopController.get().sendSpecialKeysym(0xFF09);
+                } else {
+                    VoiceDuplexService.sendShortcutToMac("KEY_SPECIAL:TAB");
+                }
+            }
         });
         keysRow.addView(retBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         keysRow.addView(bkspBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
@@ -517,15 +739,26 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                     @Override
                     public void onClick(DialogInterface d, int w) {
                         String t = input.getText().toString();
-                        if (!t.isEmpty()) VncDesktopController.get().sendTextToMac(t + "\n");
-                        else VncDesktopController.get().sendSpecialKeysym(0xFF0D);
+                        if (VncDesktopController.get().isConnected()) {
+                            if (!t.isEmpty()) VncDesktopController.get().sendTextToMac(t + "\n");
+                            else VncDesktopController.get().sendSpecialKeysym(0xFF0D);
+                        } else {
+                            if (!t.isEmpty()) VoiceDuplexService.sendShortcutToMac("KEY_TEXT:" + t);
+                            VoiceDuplexService.sendShortcutToMac("KEY_SPECIAL:RETURN");
+                        }
                     }
                 })
                 .setNeutralButton("仅发送文字", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int w) {
                         String t = input.getText().toString();
-                        if (!t.isEmpty()) VncDesktopController.get().sendTextToMac(t);
+                        if (!t.isEmpty()) {
+                            if (VncDesktopController.get().isConnected()) {
+                                VncDesktopController.get().sendTextToMac(t);
+                            } else {
+                                VoiceDuplexService.sendShortcutToMac("KEY_TEXT:" + t);
+                            }
+                        }
                     }
                 })
                 .setNegativeButton("关闭", null)
@@ -584,13 +817,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         if (!parsed.valid || parsed.candidateHosts.isEmpty()) {
             statusView.setVisibility(View.VISIBLE);
             statusView.setTextColor(0xFFF87171);
-            statusView.setText("请输入电脑端显示的 14 位连接码");
-            return;
-        }
-        if (pass.isEmpty()) {
-            statusView.setVisibility(View.VISIBLE);
-            statusView.setTextColor(0xFFF87171);
-            statusView.setText("请输入一次 Mac 锁屏密码（用于远程解锁屏幕共享，本机自动记住）");
+            statusView.setText("请输入电脑端显示的 14 位连接码或 IP-密钥");
             return;
         }
 
@@ -612,12 +839,16 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 return;
             }
         }
-
         VoiceCodeConfig.saveAll(this, raw, customMacUser, pass);
+        hideFeishuCardManually = false;
+        lastAutoJumpedUrl = "";
 
-        // Launch built-in Apple ARD VNC desktop (:5900 -> unlocks locked Mac!) + Full-Duplex Voice (:48020) simultaneously
-        String primaryHost = parsed.candidateHosts.get(0);
-        VncDesktopController.get().start(this, primaryHost, customMacUser, pass);
+        if (!pass.isEmpty()) {
+            // Launch built-in Apple ARD VNC desktop (:5900 -> unlocks locked Mac!) on same LAN
+            VncDesktopController.get().startWithCandidates(this, parsed.candidateHosts, customMacUser, pass);
+        } else {
+            VncDesktopController.get().stop();
+        }
 
         Intent start = new Intent(this, VoiceDuplexService.class).setAction(VoiceDuplexService.ACTION_START);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -660,9 +891,34 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             String host = !VoiceDuplexService.getActiveHost().isEmpty()
                     ? VoiceDuplexService.getActiveHost()
                     : "Mac";
+
+            String fUrl = VoiceDuplexService.getActiveFeishuMeetingUrl();
+            String fState = VoiceDuplexService.getActiveFeishuStateText();
+            long fSeq = VoiceDuplexService.getFeishuEventSeq();
+            if (!fUrl.isEmpty() && (fSeq != lastAutoJumpedFeishuSeq || !fUrl.equals(lastAutoJumpedUrl))) {
+                lastAutoJumpedFeishuSeq = fSeq;
+                lastAutoJumpedUrl = fUrl;
+                openFeishuDeepLink(fUrl);
+            }
+
+            if (vncConn) {
+                feishuFallbackCard.setVisibility(View.GONE);
+            } else if (voiceConn && (vnc.isPort5900Blocked() || !vncConnecting) && !hideFeishuCardManually) {
+                feishuFallbackCard.setVisibility(View.VISIBLE);
+                if (!fState.isEmpty()) {
+                    feishuFallbackStatus.setText(fState);
+                }
+                feishuLaunchBtn.setText(!fUrl.isEmpty() ? "🎥 打开飞书观看桌面画面" : "📹 一键拉起 Mac 飞书会议投屏");
+            } else if (!voiceConn) {
+                feishuFallbackCard.setVisibility(View.GONE);
+            }
+
             if (!vncConn && !voiceConn) {
                 hudTopBadge.setText("🔵 正在连接办公 Mac 并验证锁屏密码...");
                 screenModeBtn.setText("🕶️ 黑屏板");
+            } else if (!vncConn && voiceConn) {
+                hudTopBadge.setText("🟢 语音与触控在线 (" + host + ") · 点「📹 飞书」看桌面");
+                screenModeBtn.setText(manualPhoneBlackout ? "🖥️ 面板" : "🕶️ 黑屏板");
             } else if (extHmd) {
                 hudTopBadge.setText("🕶️ 双屏头显在线 (" + host + ") · 眼镜亮桌面 + 手机黑屏触控");
                 screenModeBtn.setText("🕶️ 双屏中");
@@ -682,6 +938,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             muteToggleBtn.setBackground(mBg);
         } else {
             workspaceLayer.setVisibility(View.GONE);
+            feishuFallbackCard.setVisibility(View.GONE);
             inAppLockOverlay.setVisibility(View.GONE);
             setupCard.setVisibility(View.VISIBLE);
             applyWindowBrightness(false);

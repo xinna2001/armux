@@ -1,5 +1,6 @@
 #!/bin/bash
-# Terminate any running older PocketHUD processes cleanly before replacing the bundle on disk
+/usr/bin/pkill -9 -x "ARMux" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -x "PocketHUD" >/dev/null 2>&1 || true
 /usr/bin/pkill -9 -x "pockethud-mic-bridge" >/dev/null 2>&1 || true
+rm -rf "/Applications/PocketHUD.app" >/dev/null 2>&1 || true
 exit 0

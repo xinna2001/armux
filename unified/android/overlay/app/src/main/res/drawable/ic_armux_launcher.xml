@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Deep Spatial Obsidian Squircle Base -->
+    <path
+        android:fillColor="#060D1F"
+        android:pathData="M24,6 L84,6 Q102,6 102,24 L102,84 Q102,102 84,102 L24,102 Q6,102 6,84 L6,24 Q6,6 24,6 Z" />
+
+    <!-- Subtle Cyan-Indigo Ambient Inner Panel -->
+    <path
+        android:fillColor="#0C1E3E"
+        android:strokeColor="#3338BDF8"
+        android:strokeWidth="1.4"
+        android:pathData="M25,9 L83,9 Q99,9 99,25 L99,83 Q99,99 83,99 L25,99 Q9,99 9,83 L9,25 Q9,9 25,9 Z" />
+
+    <!-- Futuristic Wrap-Around AR Glasses Visor -->
+    <path
+        android:fillColor="#E6103663"
+        android:strokeColor="#38BDF8"
+        android:strokeWidth="4.0"
+        android:strokeLineJoin="round"
+        android:pathData="M20,42 L88,42 Q95,42 95,49 L95,62 Q95,74 82,74 L68,74 Q63,74 59,65 Q54,58 49,65 Q45,74 40,74 L26,74 Q13,74 13,62 L13,49 Q13,42 20,42 Z" />
+
+    <!-- HUD Spatial Reticle Bars inside Left & Right Lenses -->
+    <path
+        android:fillColor="#93C5FD"
+        android:pathData="M22,52 L36,52 L36,55.2 L22,55.2 Z M22,59 L31,59 L31,62.2 L22,62.2 Z M72,52 L86,52 L86,55.2 L72,55.2 Z M77,59 L86,59 L86,62.2 L77,62.2 Z" />
+
+    <!-- Central AI Mux 3-Bar Wave Prism -->
+    <path
+        android:fillColor="#A78BFA"
+        android:pathData="M52,24 L56,24 L56,48 L52,48 Z M43.5,29 L47.5,29 L47.5,45 L43.5,45 Z M60.5,29 L64.5,29 L64.5,45 L60.5,45 Z" />
+</vector>

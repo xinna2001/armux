@@ -98,9 +98,16 @@ public final class VncCanvasView extends View {
 
         VncDesktopController ctrl = VncDesktopController.get();
         if (!ctrl.isConnected()) {
-            String msg = ctrl.isConnecting() ? "正在连接 Mac 屏幕共享并自动验证锁屏密码..." : ctrl.getLastError();
-            if (msg != null && !msg.isEmpty()) {
-                canvas.drawText(msg, getWidth() * 0.5f, getHeight() * 0.5f, hintPaint);
+            if (VoiceDuplexService.isSessionConnected()) {
+                float d = getResources().getDisplayMetrics().density;
+                float by = getHeight() - 96f * d;
+                canvas.drawText("🕹️ 远程触控板已接通 (:48020) · 配合飞书会议投屏使用", getWidth() * 0.5f, by, hintPaint);
+                canvas.drawText("单指滑动移鼠标 · 单击左键 · 双指轻点右键 · 双指上下滚轮", getWidth() * 0.5f, by + 22f * d, hintPaint);
+            } else {
+                String msg = ctrl.isConnecting() ? "正在连接 Mac 屏幕共享并自动验证锁屏密码..." : ctrl.getLastError();
+                if (msg != null && !msg.isEmpty()) {
+                    canvas.drawText(msg, getWidth() * 0.5f, getHeight() * 0.5f, hintPaint);
+                }
             }
             return;
         }
@@ -126,7 +133,9 @@ public final class VncCanvasView extends View {
     public boolean onTouchEvent(MotionEvent ev) {
         scaleDetector.onTouchEvent(ev);
         VncDesktopController ctrl = VncDesktopController.get();
-        if (!ctrl.isConnected()) return true;
+        boolean vncReady = ctrl.isConnected();
+        boolean voiceBridgeTrackpad = !vncReady && VoiceDuplexService.isSessionConnected();
+        if (!vncReady && !voiceBridgeTrackpad) return true;
 
         int action = ev.getActionMasked();
         int pCount = ev.getPointerCount();
@@ -158,7 +167,7 @@ public final class VncCanvasView extends View {
                 lastTouchX = mx;
                 lastTouchY = my;
 
-                if (!blackoutTrackpadMode && zoomScale > 1.03f && !scaleDetector.isInProgress()) {
+                if (vncReady && !blackoutTrackpadMode && zoomScale > 1.03f && !scaleDetector.isInProgress()) {
                     panX += dx;
                     panY += dy;
                     invalidate();
@@ -166,8 +175,13 @@ public final class VncCanvasView extends View {
                     scrollAccumY += dy;
                     float stepPx = 26f * getResources().getDisplayMetrics().density;
                     while (Math.abs(scrollAccumY) >= stepPx) {
-                        ctrl.scrollAtCurrentCursor(scrollAccumY > 0);
-                        scrollAccumY += (scrollAccumY > 0) ? -stepPx : stepPx;
+                        boolean up = scrollAccumY > 0;
+                        if (vncReady) {
+                            ctrl.scrollAtCurrentCursor(up);
+                        } else {
+                            VoiceDuplexService.sendShortcutToMac(up ? "MOUSE_CLICK:4" : "MOUSE_CLICK:5");
+                        }
+                        scrollAccumY += up ? -stepPx : stepPx;
                     }
                 }
             } else if (pCount == 1 && maxPointersInGesture == 1) {
@@ -179,8 +193,16 @@ public final class VncCanvasView extends View {
                 lastTouchY = y;
                 float density = getResources().getDisplayMetrics().density;
                 float sens = 1.65f / Math.max(1f, density * 0.55f);
-                ctrl.moveCursorRelative(dx, dy, sens);
-                if (!blackoutTrackpadMode) invalidate();
+                if (vncReady) {
+                    ctrl.moveCursorRelative(dx, dy, sens);
+                    if (!blackoutTrackpadMode) invalidate();
+                } else {
+                    int mdx = Math.round(dx * sens * 1.35f);
+                    int mdy = Math.round(dy * sens * 1.35f);
+                    if (mdx != 0 || mdy != 0) {
+                        VoiceDuplexService.sendShortcutToMac("MOUSE_REL:" + mdx + "," + mdy);
+                    }
+                }
             }
             return true;
         }
@@ -193,20 +215,27 @@ public final class VncCanvasView extends View {
             if (elapsed < 280L && moveDist < tapSlop) {
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 if (maxPointersInGesture == 2) {
-                    // Two-finger tap -> Right Click (buttonMask = 4)
-                    ctrl.clickAtCurrentCursor(4);
-                } else if (maxPointersInGesture == 1) {
-                    if (!blackoutTrackpadMode) {
-                        computeDestRect(getWidth(), getHeight());
-                        if (dstRect.contains(ev.getX(), ev.getY()) && dstRect.width() > 1f && dstRect.height() > 1f) {
-                            float nx = (ev.getX() - dstRect.left) / dstRect.width();
-                            float ny = (ev.getY() - dstRect.top) / dstRect.height();
-                            ctrl.moveCursorAbsoluteAndClick(nx, ny, 1);
-                            maxPointersInGesture = 0;
-                            return true;
-                        }
+                    if (vncReady) {
+                        ctrl.clickAtCurrentCursor(4);
+                    } else {
+                        VoiceDuplexService.sendShortcutToMac("MOUSE_CLICK:2");
                     }
-                    ctrl.clickAtCurrentCursor(1);
+                } else if (maxPointersInGesture == 1) {
+                    if (vncReady) {
+                        if (!blackoutTrackpadMode) {
+                            computeDestRect(getWidth(), getHeight());
+                            if (dstRect.contains(ev.getX(), ev.getY()) && dstRect.width() > 1f && dstRect.height() > 1f) {
+                                float nx = (ev.getX() - dstRect.left) / dstRect.width();
+                                float ny = (ev.getY() - dstRect.top) / dstRect.height();
+                                ctrl.moveCursorAbsoluteAndClick(nx, ny, 1);
+                                maxPointersInGesture = 0;
+                                return true;
+                            }
+                        }
+                        ctrl.clickAtCurrentCursor(1);
+                    } else {
+                        VoiceDuplexService.sendShortcutToMac("MOUSE_CLICK:1");
+                    }
                 }
             }
             maxPointersInGesture = 0;
