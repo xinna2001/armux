@@ -113,6 +113,11 @@ public final class VncCanvasView extends View {
             return;
         }
 
+        if (!ctrl.hasFirstFrame()) {
+            canvas.drawText("🟢 已通过认证，正在加载 Mac 高清桌面首帧...", getWidth() * 0.5f, getHeight() * 0.5f, hintPaint);
+            return;
+        }
+
         computeDestRect(getWidth(), getHeight());
         ctrl.drawCurrentFrame(canvas, dstRect, bmpPaint, cursorPaint);
     }

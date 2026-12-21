@@ -703,7 +703,7 @@ struct PocketHUDVoiceRootView: View {
             if !isWorkspaceActive {
                 VStack(spacing: 14) {
                     HStack {
-                        Text("🕶️ ARMux 安全版 v1.5.0")
+                        Text("🕶️ ARMux 安全版 v1.5.1")
                             .font(.system(size: 20.5, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()

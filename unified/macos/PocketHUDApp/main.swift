@@ -2272,7 +2272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "ARMux v1.5.0（个人跨网高刷版 · ARD 破锁屏 · 自动黑屏）"
+        window.title = "ARMux v1.5.1（个人跨网高刷版 · ARD 破锁屏 · 自动黑屏）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.14, alpha: 1.0)
@@ -2281,7 +2281,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("🕶️ ARMux v1.5.0 · 个人跨网高刷版", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("🕶️ ARMux v1.5.1 · 个人跨网高刷版", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 
