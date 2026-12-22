@@ -6,7 +6,7 @@ import Network
 import SwiftUI
 import UIKit
 
-// MARK: - PocketHUD-Voice iOS v1.5.0 All-in-One (Built-in Apple ARD VNC + Dual-Screen AR Glasses Blackout Trackpad + Full-Duplex Voice)
+// MARK: - PocketHUD-Voice iOS v1.6.2 All-in-One (Spatial Obsidian Glass + Built-in ARD VNC + Dual-Screen AR Blackout Trackpad + Same-Spot Pocket Lock)
 
 enum IOSVoiceCodeParser {
     static let alphabet: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -385,10 +385,12 @@ final class ExternalDisplayAppDelegate: NSObject, UIApplicationDelegate {
 // MARK: - GitHub Release Version Checker (v1.6.0)
 
 final class IOSGitHubUpdater: ObservableObject {
-    static let currentVersion = "1.6.1"
+    static let currentVersion = "1.6.2"
     @Published var hasUpdate = false
     @Published var latestVersion = ""
+    @Published var ipaDownloadUrl = ""
     @Published var releaseUrl = "https://github.com/xinna2001/armux/releases"
+    @Published var manualCheckFeedback = ""
 
     private static func compareSemver(_ a: String, _ b: String) -> Int {
         let pa = a.replacingOccurrences(of: "v", with: "").split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
@@ -402,15 +404,25 @@ final class IOSGitHubUpdater: ObservableObject {
         return 0
     }
 
-    func check(safeEdition: Bool = true) {
+    func check(safeEdition: Bool = true, userInitiated: Bool = false) {
+        if userInitiated {
+            manualCheckFeedback = "正在检查 GitHub 最新版本..."
+        }
         guard let url = URL(string: "https://api.github.com/repos/xinna2001/armux/releases?per_page=10") else { return }
         var req = URLRequest(url: url, timeoutInterval: 6.0)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let d = data,
-                  let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else { return }
+                  let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else {
+                if userInitiated {
+                    DispatchQueue.main.async {
+                        self?.manualCheckFeedback = "检查失败：\(err?.localizedDescription ?? "请检查网络")"
+                    }
+                }
+                return
+            }
             for item in arr {
                 if (item["draft"] as? Bool) == true { continue }
                 let tag = (item["tag_name"] as? String) ?? ""
@@ -422,15 +434,59 @@ final class IOSGitHubUpdater: ObservableObject {
                 }
                 if ver.isEmpty { continue }
                 let htmlUrl = (item["html_url"] as? String) ?? "https://github.com/xinna2001/armux/releases"
+                var foundIpa = ""
+                if let assets = item["assets"] as? [[String: Any]] {
+                    for asset in assets {
+                        let aname = (asset["name"] as? String) ?? ""
+                        if aname.hasSuffix("-ios-arm64.ipa") {
+                            foundIpa = (asset["browser_download_url"] as? String) ?? ""
+                            break
+                        }
+                    }
+                }
                 let newer = Self.compareSemver(ver, Self.currentVersion) > 0
                 DispatchQueue.main.async {
                     self?.hasUpdate = newer
                     self?.latestVersion = ver
+                    self?.ipaDownloadUrl = foundIpa
                     self?.releaseUrl = htmlUrl
+                    if userInitiated {
+                        self?.manualCheckFeedback = newer
+                            ? "发现新版本 v\(ver)！点击上方横幅即可用 SideStore 一键覆盖更新"
+                            : "✅ 当前已是最新版本 v\(Self.currentVersion)"
+                    }
                 }
                 break
             }
         }.resume()
+    }
+
+    func openOneTapUpdate() {
+        if !ipaDownloadUrl.isEmpty {
+            var comps = URLComponents()
+            comps.queryItems = [URLQueryItem(name: "url", value: ipaDownloadUrl)]
+            if let encodedQuery = comps.percentEncodedQuery {
+                if let sideProbe = URL(string: "sidestore://"),
+                   UIApplication.shared.canOpenURL(sideProbe),
+                   let sideInstall = URL(string: "sidestore://install?\(encodedQuery)") {
+                    UIApplication.shared.open(sideInstall)
+                    return
+                }
+                if let altProbe = URL(string: "altstore://"),
+                   UIApplication.shared.canOpenURL(altProbe),
+                   let altInstall = URL(string: "altstore://install?\(encodedQuery)") {
+                    UIApplication.shared.open(altInstall)
+                    return
+                }
+            }
+            if let directIpa = URL(string: ipaDownloadUrl) {
+                UIApplication.shared.open(directIpa)
+                return
+            }
+        }
+        if let u = URL(string: releaseUrl) {
+            UIApplication.shared.open(u)
+        }
     }
 }
 
@@ -719,6 +775,13 @@ final class IOSDuplexAudioEngine: ObservableObject {
         conn.send(content: frame, completion: .contentProcessed { _ in })
     }
 
+    func wakeAiEnsuringUnmuted() {
+        if muted {
+            muted = false
+        }
+        sendCommand("WAKE_OPTION")
+    }
+
     func userDisconnect(reason: String = "已断开（电脑已自动重新锁屏，双端恢复原亮度）") {
         SharedVoiceDesktopHub.shared.vnc.stop()
         if connected, let conn = connection {
@@ -747,7 +810,39 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 }
 
-// MARK: - Phone Main UI (Setup Card + Interactive Desktop OR Pure Black OLED Dual-Screen Trackpad)
+// MARK: - Phone Main UI (Setup Card + Spatial Obsidian Glass Pure-Black OLED Trackpad & Same-Spot Pocket Lock)
+
+private struct SpatialCornerBracketsShape: Shape {
+    var length: CGFloat = 18
+    var radius: CGFloat = 8
+
+    func path(in rect: CGRect) -> Path {
+        var p = Path()
+        let l = min(length, min(rect.width, rect.height) * 0.25)
+        let r = min(radius, l * 0.5)
+        // Top-Left
+        p.move(to: CGPoint(x: rect.minX, y: rect.minY + l))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.minY + r))
+        p.addQuadCurve(to: CGPoint(x: rect.minX + r, y: rect.minY), control: CGPoint(x: rect.minX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.minX + l, y: rect.minY))
+        // Top-Right
+        p.move(to: CGPoint(x: rect.maxX - l, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX - r, y: rect.minY))
+        p.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.minY + r), control: CGPoint(x: rect.maxX, y: rect.minY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.minY + l))
+        // Bottom-Left
+        p.move(to: CGPoint(x: rect.minX, y: rect.maxY - l))
+        p.addLine(to: CGPoint(x: rect.minX, y: rect.maxY - r))
+        p.addQuadCurve(to: CGPoint(x: rect.minX + r, y: rect.maxY), control: CGPoint(x: rect.minX, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.minX + l, y: rect.maxY))
+        // Bottom-Right
+        p.move(to: CGPoint(x: rect.maxX - l, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.maxX - r, y: rect.maxY))
+        p.addQuadCurve(to: CGPoint(x: rect.maxX, y: rect.maxY - r), control: CGPoint(x: rect.maxX, y: rect.maxY))
+        p.addLine(to: CGPoint(x: rect.maxX, y: rect.maxY - l))
+        return p
+    }
+}
 
 struct PocketHUDVoiceRootView: View {
     @ObservedObject private var hub = SharedVoiceDesktopHub.shared
@@ -760,10 +855,12 @@ struct PocketHUDVoiceRootView: View {
     @State private var macPassText: String = UserDefaults.standard.string(forKey: "saved_mac_pass") ?? ""
     @State private var showUserEditor = false
     @State private var manualBlackoutPad = false
+    @State private var dismissFeishuCard = false
     @State private var pocketLocked = false
     @State private var showKeyboardSheet = false
     @State private var keyboardInput = ""
     @State private var lastDragPos: CGPoint?
+    @State private var glidePos: CGPoint?
 
     private var isWorkspaceActive: Bool {
         voice.connected || vnc.connected
@@ -781,20 +878,20 @@ struct PocketHUDVoiceRootView: View {
                 VStack(spacing: 13) {
                     if updater.hasUpdate {
                         Button(action: {
-                            if let u = URL(string: updater.releaseUrl) { UIApplication.shared.open(u) }
+                            updater.openOneTapUpdate()
                         }) {
-                            Text("⬆️ 发现新版本 v\(updater.latestVersion) · 点击下载更新")
+                            Text("⬆️ 发现新版本 v\(updater.latestVersion) · 点击用 SideStore 一键更新")
                                 .font(.system(size: 12.5, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 8)
-                                .background(Color.cyan.opacity(0.85))
+                                .padding(.vertical, 9)
+                                .background(Color.cyan.opacity(0.86))
                                 .cornerRadius(10)
                         }
                     }
 
                     HStack {
-                        Text("🕶️ ARMux 安全版 v1.6.1")
+                        Text("🕶️ ARMux 安全版 v1.6.2")
                             .font(.system(size: 20.5, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()
@@ -830,10 +927,16 @@ struct PocketHUDVoiceRootView: View {
                             .cornerRadius(12)
                             .foregroundColor(.cyan)
 
-                        Button(action: { updater.check(safeEdition: true) }) {
-                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.1)")
+                        Button(action: { updater.check(safeEdition: true, userInitiated: true) }) {
+                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.2)")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(.cyan)
+                        }
+                        if !updater.manualCheckFeedback.isEmpty {
+                            Text(updater.manualCheckFeedback)
+                                .font(.system(size: 11.5))
+                                .foregroundColor(.cyan.opacity(0.9))
+                                .multilineTextAlignment(.center)
                         }
                     }
 
@@ -849,6 +952,7 @@ struct PocketHUDVoiceRootView: View {
                         if voice.connecting || vnc.connecting {
                             voice.userDisconnect(reason: "已取消连接")
                         } else {
+                            dismissFeishuCard = false
                             voice.connectAllInOne(rawInput: codeText, macUser: macUserText, macPassword: macPassText)
                         }
                     }) {
@@ -874,20 +978,33 @@ struct PocketHUDVoiceRootView: View {
                 .cornerRadius(22)
                 .padding(.horizontal, 18)
             } else {
-                // Active Full-Screen Built-in Desktop OR Dual-Screen Pure Black OLED Trackpad
+                // Active Full-Screen Built-in Desktop OR Spatial Obsidian Pure-Black OLED Trackpad
                 GeometryReader { geo in
                     ZStack {
                         Color.black.ignoresSafeArea()
 
                         if useBlackoutTrackpad {
+                            SpatialCornerBracketsShape(length: 18, radius: 8)
+                                .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.18), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                                .padding(.horizontal, 18)
+                                .padding(.top, 58)
+                                .padding(.bottom, 82)
+                                .allowsHitTesting(false)
+
                             VStack(spacing: 8) {
-                                Text(hub.externalGlassesConnected ? "🕶️ 眼镜独立显示桌面中 · 手机纯黑触控板" : "🌑 手机纯黑触控板模式")
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundColor(Color.white.opacity(0.28))
-                                Text("单指滑动移鼠标 · 轻点左键 · 长按右键")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(Color.white.opacity(0.2))
+                                Text("SPATIAL OLED TRACKPAD")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                                    .tracking(1.6)
+                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
+                                Text(hub.externalGlassesConnected
+                                     ? "眼镜独立显示桌面 · 纯黑无背光触控板\n单指滑动移鼠标 · 轻点左键 · 长按右键"
+                                     : "纯黑无背光 · 单指滑动移鼠标\n轻点左键 · 长按右键")
+                                    .font(.system(size: 11.5))
+                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.19))
+                                    .multilineTextAlignment(.center)
+                                    .lineSpacing(3)
                             }
+                            .allowsHitTesting(false)
                         } else if let cgImg = vnc.desktopImage {
                             let fw = max(1, vnc.fbSize.width)
                             let fh = max(1, vnc.fbSize.height)
@@ -912,47 +1029,120 @@ struct PocketHUDVoiceRootView: View {
                                     y: oy + (vnc.cursorPos.y / fh) * dh
                                 )
                         } else if voice.connected && !vnc.connecting {
-                            VStack(spacing: 12) {
-                                Text("🟢 全双工 AI 语音与远程触控已接通")
-                                    .font(.system(size: 16, weight: .bold))
-                                    .foregroundColor(.green)
-                                Text(voice.feishuStatusMessage.isEmpty
-                                     ? "检测到当前跨飞连网段限制了 5900 VNC 端口\n可一键拉起工位 Mac 飞书会议看桌面，本页黑色区域继续当 Mac 触控板"
-                                     : voice.feishuStatusMessage)
-                                    .font(.system(size: 12.5))
-                                    .foregroundColor(.gray)
-                                    .multilineTextAlignment(.center)
-                                    .padding(.horizontal, 18)
-                                Button(action: {
-                                    if !voice.lastMeetingUrl.isEmpty, let u = URL(string: voice.lastMeetingUrl) {
-                                        UIApplication.shared.open(u)
-                                    } else {
-                                        voice.sendCommand("START_FEISHU_SHARE")
+                            SpatialCornerBracketsShape(length: 18, radius: 8)
+                                .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.18), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
+                                .padding(.horizontal, 18)
+                                .padding(.top, 58)
+                                .padding(.bottom, 82)
+                                .allowsHitTesting(false)
+
+                            if !dismissFeishuCard {
+                                VStack(spacing: 12) {
+                                    Text("🟢 全双工 AI 语音与纯黑触控已接通")
+                                        .font(.system(size: 15.5, weight: .bold))
+                                        .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                                    Text(voice.feishuStatusMessage.isEmpty
+                                         ? "跨飞连网段下可一键拉起工位 Mac 飞书会议看桌面\n本页黑色背景已作为远程鼠标触控板实时生效"
+                                         : voice.feishuStatusMessage)
+                                        .font(.system(size: 12))
+                                        .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
+                                        .multilineTextAlignment(.center)
+                                        .lineSpacing(2)
+                                    HStack(spacing: 8) {
+                                        Button(action: {
+                                            if !voice.lastMeetingUrl.isEmpty, let u = URL(string: voice.lastMeetingUrl) {
+                                                UIApplication.shared.open(u)
+                                            } else {
+                                                voice.sendCommand("START_FEISHU_SHARE")
+                                            }
+                                        }) {
+                                            Text(voice.lastMeetingUrl.isEmpty ? "📹 拉起飞书投屏" : "🎥 返回飞书看桌面")
+                                                .font(.system(size: 13.5, weight: .bold))
+                                                .foregroundColor(.white)
+                                                .padding(.horizontal, 16)
+                                                .padding(.vertical, 11)
+                                                .background(Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.88))
+                                                .cornerRadius(12)
+                                        }
+                                        Button(action: {
+                                            dismissFeishuCard = true
+                                            manualBlackoutPad = true
+                                            voice.dimPhoneScreenBrightness()
+                                        }) {
+                                            Text("🕶️ 纯黑全屏触控")
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
+                                                .padding(.horizontal, 14)
+                                                .padding(.vertical, 11)
+                                                .background(Color.white.opacity(0.08))
+                                                .cornerRadius(12)
+                                        }
                                     }
-                                }) {
-                                    Text(voice.lastMeetingUrl.isEmpty ? "📹 一键拉起 Mac 飞书会议投屏" : "🎥 重新跳回飞书会议看桌面")
-                                        .font(.system(size: 15, weight: .bold))
-                                        .foregroundColor(.white)
-                                        .padding(.horizontal, 22)
-                                        .padding(.vertical, 13)
-                                        .background(Color.green.opacity(0.86))
-                                        .cornerRadius(13)
                                 }
+                                .padding(18)
+                                .background(Color(red: 0.05, green: 0.11, blue: 0.15).opacity(0.92))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                                        .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.28), lineWidth: 1)
+                                )
+                                .cornerRadius(18)
+                                .padding(.horizontal, 24)
+                            } else {
+                                VStack(spacing: 8) {
+                                    Text("SPATIAL OLED TRACKPAD")
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .tracking(1.6)
+                                        .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
+                                    Text("纯黑无背光 · 单指滑动移鼠标\n轻点左键 · 长按右键")
+                                        .font(.system(size: 11.5))
+                                        .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.19))
+                                        .multilineTextAlignment(.center)
+                                        .lineSpacing(3)
+                                }
+                                .allowsHitTesting(false)
                             }
-                            .padding(20)
-                            .background(Color(red: 0.05, green: 0.13, blue: 0.16))
-                            .cornerRadius(18)
-                            .padding(.horizontal, 24)
                         } else {
                             Text("正在解锁并加载 Mac 桌面画面...")
                                 .font(.system(size: 14))
                                 .foregroundColor(.gray)
+                                .allowsHitTesting(false)
+                        }
+
+                        // Real-time fingertip cyan-emerald micro-glow ripple while gliding on pure black pad
+                        if let gp = glidePos, (useBlackoutTrackpad || vnc.desktopImage == nil) {
+                            ZStack {
+                                Circle()
+                                    .fill(
+                                        RadialGradient(
+                                            colors: [
+                                                Color(red: 0.18, green: 0.83, blue: 0.75).opacity(0.28),
+                                                Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.07),
+                                                Color.clear
+                                            ],
+                                            center: .center,
+                                            startRadius: 2,
+                                            endRadius: 22
+                                        )
+                                    )
+                                    .overlay(
+                                        Circle()
+                                            .stroke(Color(red: 0.37, green: 0.92, blue: 0.83).opacity(0.36), lineWidth: 1)
+                                    )
+                                    .frame(width: 44, height: 44)
+                                Circle()
+                                    .fill(Color(red: 0.37, green: 0.92, blue: 0.83))
+                                    .shadow(color: Color(red: 0.37, green: 0.92, blue: 0.83).opacity(0.85), radius: 5)
+                                    .frame(width: 8, height: 8)
+                            }
+                            .position(gp)
+                            .allowsHitTesting(false)
                         }
                     }
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { val in
+                                guard !pocketLocked else { return }
                                 if let prev = lastDragPos {
                                     let dx = (val.location.x - prev.x) * 1.85
                                     let dy = (val.location.y - prev.y) * 1.85
@@ -967,9 +1157,12 @@ struct PocketHUDVoiceRootView: View {
                                     }
                                 }
                                 lastDragPos = val.location
+                                glidePos = val.location
                             }
                             .onEnded { val in
                                 lastDragPos = nil
+                                glidePos = nil
+                                guard !pocketLocked else { return }
                                 let dist = hypot(val.translation.width, val.translation.height)
                                 if dist < 8 {
                                     if vnc.connected {
@@ -996,6 +1189,7 @@ struct PocketHUDVoiceRootView: View {
                     )
                     .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.55).onEnded { _ in
+                            guard !pocketLocked else { return }
                             if vnc.connected {
                                 vnc.click(buttonMask: 4)
                             } else if voice.connected {
@@ -1005,101 +1199,326 @@ struct PocketHUDVoiceRootView: View {
                         }
                     )
                 }
+                .allowsHitTesting(!pocketLocked)
 
-                // Floating Compact HUD Controls
-                VStack {
-                    Text(hub.externalGlassesConnected ? "🕶️ 双屏头显在线 (\(voice.activeHost))" : "🟢 全双工在线 (\(voice.activeHost))")
-                        .font(.system(size: 11.5, weight: .bold))
-                        .foregroundColor(.green.opacity(0.85))
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
-                        .background(Color.black.opacity(0.7))
-                        .cornerRadius(99)
-                        .padding(.top, 6)
+                // Top Spatial Bar + Bottom Frosted Obsidian Spatial Dock (Hidden while Pocket-Locked)
+                if !pocketLocked {
+                    VStack(spacing: 0) {
+                        HStack(spacing: 6) {
+                            HStack(spacing: 6) {
+                                Circle()
+                                    .fill(Color(red: 0.06, green: 0.73, blue: 0.51))
+                                    .shadow(color: Color(red: 0.06, green: 0.73, blue: 0.51), radius: 4)
+                                    .frame(width: 7, height: 7)
+                                Text(hub.externalGlassesConnected ? "双屏头显在线" : "全双工在线")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                                    .lineLimit(1)
+                                if !voice.activeHost.isEmpty {
+                                    Text("· \(voice.activeHost)")
+                                        .font(.system(size: 11, weight: .regular))
+                                        .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72))
+                                        .lineLimit(1)
+                                }
+                            }
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill(Color(red: 0.05, green: 0.10, blue: 0.13).opacity(0.82))
+                            )
+                            .overlay(
+                                Capsule()
+                                    .stroke(Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.28), lineWidth: 1)
+                            )
 
-                    Spacer()
+                            Spacer(minLength: 4)
 
-                    HStack(spacing: 5) {
-                        hudButton("⌥ AI", Color.cyan.opacity(0.85)) { voice.sendCommand("WAKE_OPTION") }
-                        hudButton("⏹ Esc", Color.red.opacity(0.75)) { voice.sendCommand("DOUBLE_ESC") }
-                        hudButton("📹 飞书", Color.green.opacity(0.78)) { voice.sendCommand("START_FEISHU_SHARE") }
-                        hudButton("⌨️ 键盘", Color.gray.opacity(0.45)) { showKeyboardSheet = true }
-                        hudButton(useBlackoutTrackpad ? "🖥️ 画面" : "🕶️ 黑屏", Color.blue.opacity(0.65)) {
-                            manualBlackoutPad.toggle()
-                            if manualBlackoutPad || hub.externalGlassesConnected {
-                                voice.dimPhoneScreenBrightness()
-                            } else {
-                                voice.restorePhoneScreenBrightness()
+                            if !hub.externalGlassesConnected {
+                                topMiniPill(useBlackoutTrackpad ? "🖥️ 画面" : "🕶️ 黑屏", danger: false) {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    manualBlackoutPad.toggle()
+                                    if manualBlackoutPad || hub.externalGlassesConnected {
+                                        voice.dimPhoneScreenBrightness()
+                                    } else {
+                                        voice.restorePhoneScreenBrightness()
+                                    }
+                                }
+                            }
+
+                            topMiniPill("📹 飞书", danger: false) {
+                                dismissFeishuCard = false
+                                voice.sendCommand("START_FEISHU_SHARE")
+                            }
+
+                            topMiniPill("✕ 断开", danger: true) {
+                                manualBlackoutPad = false
+                                pocketLocked = false
+                                glidePos = nil
+                                lastDragPos = nil
+                                voice.userDisconnect()
                             }
                         }
-                        hudButton(voice.muted ? "🔇 静音" : "🎙️ 开麦", voice.muted ? Color.gray : Color.green.opacity(0.8)) {
-                            voice.muted.toggle()
+                        .padding(.horizontal, 14)
+                        .padding(.top, 6)
+
+                        Spacer()
+
+                        // Frosted Obsidian Spatial Dock (5 spacious buttons; rightmost 🔒 揣兜 is fixed 64x46)
+                        HStack(spacing: 6) {
+                            dockTileButton(
+                                icon: voice.muted ? "🔇" : "🎙️",
+                                label: voice.muted ? "静音" : "开麦",
+                                fg: voice.muted ? Color(red: 0.58, green: 0.64, blue: 0.72) : Color(red: 0.43, green: 0.91, blue: 0.72),
+                                bg: voice.muted ? Color.white.opacity(0.04) : Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.13),
+                                border: voice.muted ? Color.white.opacity(0.08) : Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.30)
+                            ) {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                voice.muted.toggle()
+                            }
+
+                            Button(action: {
+                                voice.wakeAiEnsuringUnmuted()
+                            }) {
+                                VStack(spacing: 2) {
+                                    Text("⌥")
+                                        .font(.system(size: 14.5, weight: .bold))
+                                    Text("唤醒 AI")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                }
+                                .foregroundColor(Color(red: 0.94, green: 0.99, blue: 0.98))
+                                .frame(minWidth: 78, maxWidth: .infinity)
+                                .frame(height: 46)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [
+                                                    Color(red: 0.05, green: 0.65, blue: 0.91).opacity(0.36),
+                                                    Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.36)
+                                                ],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.50), lineWidth: 1)
+                                )
+                                .shadow(color: Color(red: 0.05, green: 0.65, blue: 0.91).opacity(0.20), radius: 8)
+                            }
+                            .buttonStyle(.plain)
+
+                            dockTileButton(
+                                icon: "⏹",
+                                label: "打断",
+                                fg: Color(red: 0.80, green: 0.84, blue: 0.88),
+                                bg: Color.white.opacity(0.04),
+                                border: Color.white.opacity(0.07)
+                            ) {
+                                voice.sendCommand("DOUBLE_ESC")
+                            }
+
+                            dockTileButton(
+                                icon: "⌨️",
+                                label: "键盘",
+                                fg: Color(red: 0.80, green: 0.84, blue: 0.88),
+                                bg: Color.white.opacity(0.04),
+                                border: Color.white.opacity(0.07)
+                            ) {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                showKeyboardSheet = true
+                            }
+
+                            // Fixed Bottom-Right Pocket Lock Target (64x46 — matches 🔓 解锁 1:1!)
+                            Button(action: {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                glidePos = nil
+                                lastDragPos = nil
+                                pocketLocked = true
+                                voice.dimPhoneScreenBrightness()
+                            }) {
+                                VStack(spacing: 2) {
+                                    Text("🔒")
+                                        .font(.system(size: 13.5))
+                                    Text("揣兜")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundColor(Color(red: 0.99, green: 0.90, blue: 0.54))
+                                .frame(width: 64, height: 46)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .fill(Color(red: 0.96, green: 0.62, blue: 0.04).opacity(0.13))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .stroke(Color(red: 0.98, green: 0.75, blue: 0.14).opacity(0.44), lineWidth: 1.2)
+                                )
+                            }
+                            .buttonStyle(.plain)
                         }
-                        hudButton("🔒 断开", Color.gray.opacity(0.4)) {
-                            manualBlackoutPad = false
-                            pocketLocked = false
-                            voice.userDisconnect()
-                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                .fill(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(red: 0.07, green: 0.12, blue: 0.15).opacity(0.88),
+                                            Color(red: 0.04, green: 0.06, blue: 0.09).opacity(0.94)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                )
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                                .stroke(Color.white.opacity(0.09), lineWidth: 1)
+                        )
+                        .shadow(color: Color.black.opacity(0.7), radius: 14, x: 0, y: 8)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
                     }
-                    .padding(8)
-                    .background(Color(red: 0.04, green: 0.10, blue: 0.13).opacity(0.9))
-                    .cornerRadius(16)
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 8)
                 }
             }
 
             if pocketLocked {
-                Color.black.ignoresSafeArea()
-                    .overlay(
-                        Circle()
-                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [6]))
-                            .foregroundColor(Color.white.opacity(0.18))
-                            .frame(width: 200, height: 200)
-                            .overlay(
-                                Text("纯黑省电揣兜中\n双击 = ⌥ 唤醒 AI\n长按 1.5 秒 = 解锁")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(Color.white.opacity(0.28))
+                ZStack {
+                    // Full-screen pure #000000 OLED absorber: blocks all stray pocket drags & clicks
+                    Color.black
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { }
+
+                    Circle()
+                        .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
+                        .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.18))
+                        .frame(width: 184, height: 184)
+                        .contentShape(Circle())
+                        .overlay(
+                            VStack(spacing: 6) {
+                                Text("🌑")
+                                    .font(.system(size: 20))
+                                    .opacity(0.34)
+                                Text("揣兜防误触已锁定")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.28))
+                                Text("触控板已冻结不乱动鼠标\n双击圆圈 = 盲按 ⌥ 唤醒 AI")
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.19))
                                     .multilineTextAlignment(.center)
-                            )
-                    )
-                    .onTapGesture(count: 2) { voice.sendCommand("WAKE_OPTION") }
-                    .onLongPressGesture(minimumDuration: 1.4) {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        pocketLocked = false
-                        if !useBlackoutTrackpad { voice.restorePhoneScreenBrightness() }
+                                    .lineSpacing(2)
+                            }
+                            .padding(14)
+                        )
+                        .onTapGesture(count: 2) {
+                            voice.wakeAiEnsuringUnmuted()
+                        }
+                        .onLongPressGesture(minimumDuration: 1.4) {
+                            unlockPocketMode()
+                        }
+
+                    // Bottom-Right EXACT SAME SPOT Unlock Pill (identical 64x46 + 8/7 + 12/8 insets as 🔒 揣兜!)
+                    VStack(spacing: 0) {
+                        Spacer()
+                        HStack(spacing: 6) {
+                            Spacer()
+                            Button(action: {
+                                unlockPocketMode()
+                            }) {
+                                VStack(spacing: 2) {
+                                    Text("🔓")
+                                        .font(.system(size: 13.5))
+                                    Text("解锁")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .lineLimit(1)
+                                }
+                                .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72).opacity(0.76))
+                                .frame(width: 64, height: 46)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .fill(Color(red: 0.08, green: 0.11, blue: 0.14).opacity(0.56))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .stroke(Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.34), lineWidth: 1.2)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 7)
+                        .padding(.horizontal, 12)
+                        .padding(.bottom, 8)
                     }
+                }
             }
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showKeyboardSheet) {
             VStack(spacing: 14) {
-                Text("⌨️ 发送文字或按键到 Mac")
+                Text("⌨️ 无线虚拟键盘 & 滚轮操控")
                     .font(.headline)
-                TextField("输入文字或终端指令...", text: $keyboardInput)
+                TextField("输入中英文或终端命令发送到 Mac...", text: $keyboardInput)
                     .textFieldStyle(.roundedBorder)
                     .padding(.horizontal)
                 HStack(spacing: 10) {
+                    Button("发送文字") {
+                        guard !keyboardInput.isEmpty else { return }
+                        if vnc.connected {
+                            vnc.sendText(keyboardInput)
+                        } else if voice.connected {
+                            voice.sendCommand("KEY_TEXT:" + keyboardInput, haptic: false)
+                        }
+                        keyboardInput = ""
+                    }
+                    .buttonStyle(.bordered)
+
                     Button("发送并回车 ⏎") {
                         if vnc.connected {
                             vnc.sendText(keyboardInput + "\n")
                         } else if voice.connected {
                             if !keyboardInput.isEmpty { voice.sendCommand("KEY_TEXT:" + keyboardInput, haptic: false) }
-                            voice.sendCommand("KEY_SPECIAL:ENTER", haptic: false)
+                            voice.sendCommand("KEY_SPECIAL:RETURN", haptic: false)
                         }
                         keyboardInput = ""
                         showKeyboardSheet = false
                     }
                     .buttonStyle(.borderedProminent)
+                }
+                HStack(spacing: 8) {
                     Button("退格 ⌫") {
                         if vnc.connected { vnc.sendKeysym(0xFF08) }
                         else { voice.sendCommand("KEY_SPECIAL:BACKSPACE", haptic: false) }
                     }.buttonStyle(.bordered)
                     Button("回车 ⏎") {
                         if vnc.connected { vnc.sendKeysym(0xFF0D) }
-                        else { voice.sendCommand("KEY_SPECIAL:ENTER", haptic: false) }
+                        else { voice.sendCommand("KEY_SPECIAL:RETURN", haptic: false) }
                     }.buttonStyle(.bordered)
-                    Button("关闭") { showKeyboardSheet = false }.buttonStyle(.bordered)
+                    Button("Tab ⇥") {
+                        if vnc.connected { vnc.sendKeysym(0xFF09) }
+                        else { voice.sendCommand("KEY_SPECIAL:TAB", haptic: false) }
+                    }.buttonStyle(.bordered)
+                    Button("Esc") {
+                        if vnc.connected { vnc.sendKeysym(0xFF1B) }
+                        else { voice.sendCommand("KEY_SPECIAL:ESC", haptic: false) }
+                    }.buttonStyle(.bordered)
+                }
+                HStack(spacing: 10) {
+                    Button("⬆️ 向上滚轮") {
+                        if vnc.connected { vnc.scroll(up: true) }
+                        else { voice.sendCommand("MOUSE_CLICK:4", haptic: false) }
+                    }.buttonStyle(.bordered)
+                    Button("⬇️ 向下滚轮") {
+                        if vnc.connected { vnc.scroll(up: false) }
+                        else { voice.sendCommand("MOUSE_CLICK:5", haptic: false) }
+                    }.buttonStyle(.bordered)
+                    Button("完成") { showKeyboardSheet = false }.buttonStyle(.bordered)
                 }
             }
             .padding()
@@ -1114,6 +1533,13 @@ struct PocketHUDVoiceRootView: View {
                 voice.restorePhoneScreenBrightness()
             }
         }
+        .onChange(of: isWorkspaceActive) { active in
+            if !active {
+                pocketLocked = false
+                glidePos = nil
+                lastDragPos = nil
+            }
+        }
         .onOpenURL { url in
             codeText = url.absoluteString
             if !macPassText.isEmpty {
@@ -1122,16 +1548,69 @@ struct PocketHUDVoiceRootView: View {
         }
     }
 
-    private func hudButton(_ label: String, _ bg: Color, action: @escaping () -> Void) -> some View {
+    private func unlockPocketMode() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        pocketLocked = false
+        if !useBlackoutTrackpad {
+            voice.restorePhoneScreenBrightness()
+        }
+    }
+
+    private func topMiniPill(_ label: String, danger: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Text(label)
-                .font(.system(size: 11.5, weight: .bold))
-                .foregroundColor(.white)
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 9)
-                .background(bg)
-                .cornerRadius(10)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(danger ? Color(red: 0.99, green: 0.65, blue: 0.65) : Color(red: 0.58, green: 0.64, blue: 0.72))
+                .lineLimit(1)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(Color(red: 0.08, green: 0.12, blue: 0.16).opacity(0.80))
+                )
+                .overlay(
+                    Capsule()
+                        .stroke(
+                            danger
+                                ? Color(red: 0.97, green: 0.44, blue: 0.44).opacity(0.24)
+                                : Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.18),
+                            lineWidth: 1
+                        )
+                )
         }
+        .buttonStyle(.plain)
+    }
+
+    private func dockTileButton(
+        icon: String,
+        label: String,
+        fg: Color,
+        bg: Color,
+        border: Color,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            VStack(spacing: 2) {
+                Text(icon)
+                    .font(.system(size: 13.5))
+                Text(label)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .foregroundColor(fg)
+            .frame(maxWidth: .infinity)
+            .frame(height: 46)
+            .background(
+                RoundedRectangle(cornerRadius: 17, style: .continuous)
+                    .fill(bg)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 17, style: .continuous)
+                    .stroke(border, lineWidth: 1)
+            )
+        }
+        .buttonStyle(.plain)
     }
 }
 

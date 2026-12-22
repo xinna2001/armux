@@ -219,6 +219,7 @@ public class VoiceDuplexService extends Service {
             return START_NOT_STICKY;
         }
         if (ACTION_WAKE_AI.equals(action)) {
+            micMuted = false;
             sendShortcutToMac("WAKE_OPTION");
             return START_STICKY;
         }
@@ -370,6 +371,7 @@ public class VoiceDuplexService extends Service {
                             long now = System.currentTimeMillis();
                             if (now - lastTapMs < 350L) {
                                 vibrateShort();
+                                micMuted = false;
                                 sendShortcutToMac("WAKE_OPTION");
                                 lastTapMs = 0L;
                             } else {
@@ -1032,7 +1034,7 @@ public class VoiceDuplexService extends Service {
                 : new Notification.Builder(this);
 
         b.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("ARMux 全双工语音与远程触控 v1.6.1")
+                .setContentTitle("ARMux 全双工语音与远程触控 v1.6.2")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)

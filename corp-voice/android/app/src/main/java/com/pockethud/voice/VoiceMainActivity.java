@@ -212,7 +212,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("🕶️ ARMux 安全版 v1.6.1");
+        title.setText("🕶️ ARMux 安全版 v1.6.2");
         title.setTextSize(20.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.WHITE);
@@ -425,6 +425,10 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                if (VoiceDuplexService.isMicMuted()) {
+                    VoiceDuplexService.setMicMuted(false);
+                    refreshUiState();
+                }
                 VoiceDuplexService.sendShortcutToMac("WAKE_OPTION");
             }
         });
@@ -506,12 +510,12 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         barLp.bottomMargin = dp(12);
         workspaceLayer.addView(bottomBar, barLp);
 
-        // 3. Pure #000000 Pocket Lock Overlay
+        // 3. Pure #000000 Pocket Lock Overlay + Bottom-Right Same-Spot Unlock Button
         inAppLockOverlay = new FrameLayout(this);
         inAppLockOverlay.setBackgroundColor(Color.BLACK);
         inAppLockOverlay.setVisibility(View.GONE);
         TextView lockTxt = new TextView(this);
-        lockTxt.setText("纯黑省电揣兜中\n双击屏幕 = ⌥ 唤醒 AI\n长按 1.5 秒 = 解锁触控");
+        lockTxt.setText("🌑 揣兜防误触已锁定\n双击屏幕 = 盲按 ⌥ 唤醒 AI\n点右下角解锁或长按 1.5 秒解锁");
         lockTxt.setTextColor(0x44FFFFFF);
         lockTxt.setTextSize(13f);
         lockTxt.setGravity(Gravity.CENTER);
@@ -519,6 +523,24 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         ltLp.gravity = Gravity.CENTER;
         inAppLockOverlay.addView(lockTxt, ltLp);
+
+        Button sameSpotUnlockBtn = styledButton("🔓 解锁", 0xFF0F242C, 12f, 10);
+        sameSpotUnlockBtn.setTextColor(0xCC6EE7B7);
+        sameSpotUnlockBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                inAppLockOverlay.setVisibility(View.GONE);
+                refreshUiState();
+            }
+        });
+        FrameLayout.LayoutParams unLp = new FrameLayout.LayoutParams(
+                dp(74), ViewGroup.LayoutParams.WRAP_CONTENT);
+        unLp.gravity = Gravity.BOTTOM | Gravity.END;
+        unLp.rightMargin = dp(16);
+        unLp.bottomMargin = dp(18);
+        inAppLockOverlay.addView(sameSpotUnlockBtn, unLp);
+
         inAppLockOverlay.setOnTouchListener(new View.OnTouchListener() {
             @Override
             public boolean onTouch(View v, MotionEvent ev) {
@@ -541,6 +563,10 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                     if (act == MotionEvent.ACTION_UP) {
                         long now = System.currentTimeMillis();
                         if (now - lastInAppTapMs < 350L) {
+                            if (VoiceDuplexService.isMicMuted()) {
+                                VoiceDuplexService.setMicMuted(false);
+                                refreshUiState();
+                            }
                             VoiceDuplexService.sendShortcutToMac("WAKE_OPTION");
                             lastInAppTapMs = 0L;
                         } else {

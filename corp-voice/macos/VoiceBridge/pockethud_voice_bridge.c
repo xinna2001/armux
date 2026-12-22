@@ -175,7 +175,7 @@ static void handle_remote_input_cmd(const char *cmd) {
     } else if (strncmp(cmd, "KEY_SPECIAL:", 12) == 0) {
         const char *k = cmd + 12;
         CGKeyCode kc = 0xFFFF;
-        if (strcmp(k, "RETURN") == 0) kc = 36;
+        if (strcmp(k, "RETURN") == 0 || strcmp(k, "ENTER") == 0) kc = 36;
         else if (strcmp(k, "BACKSPACE") == 0) kc = 51;
         else if (strcmp(k, "TAB") == 0) kc = 48;
         else if (strcmp(k, "SPACE") == 0) kc = 49;
@@ -1489,7 +1489,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.6.1 listening on TCP/UDP :%u\n", (unsigned)port);
+    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.6.2 listening on TCP/UDP :%u\n", (unsigned)port);
     fflush(stdout);
 
     pid_t launch_ppid = getppid();
