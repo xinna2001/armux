@@ -4,8 +4,8 @@ set -euo pipefail
 # Native Apple Silicon (arm64) builder for ARMux.app + ARMux-1.6.0-macos-arm64.pkg
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VERSION:-1.6.0}"
-OUT_PKG="${1:?Usage: build-pkg.sh <output-path/ARMux-1.6.0-macos-arm64.pkg>}"
+VERSION="${POCKETHUD_VERSION:-1.6.1}"
+OUT_PKG="${1:?Usage: build-pkg.sh <output-path/ARMux-1.6.1-macos-arm64.pkg>}"
 EASYTIER_TAG="${EASYTIER_TAG:-v2.6.4}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"

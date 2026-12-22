@@ -88,7 +88,7 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         ):
             with (REPO_ROOT / plist_rel).open("rb") as pf:
                 pdata = plistlib.load(pf)
-                self.assertEqual(pdata["CFBundleShortVersionString"], "1.6.0", plist_rel)
+                self.assertEqual(pdata["CFBundleShortVersionString"], "1.6.1", plist_rel)
                 self.assertEqual(pdata["CFBundleDisplayName"], "ARMux", plist_rel)
 
     def test_native_c_mic_bridge_self_test_and_ring_buffer_ffi(self) -> None:
@@ -337,7 +337,7 @@ public class Game {
             self.assertEqual(res.returncode, 0, f"apply-overlay.py failed:\n{res.stderr}")
             patched_gradle = (mock_root / "app/build.gradle").read_text(encoding="utf-8")
             patched_manifest = (mock_root / "app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
-            self.assertIn('versionName "1.6.0"', patched_gradle)
+            self.assertIn('versionName "1.6.1"', patched_gradle)
             self.assertIn('applicationId "com.pockethud.android"', patched_gradle)
             self.assertIn('.pockethud.PocketHudHomeActivity', patched_manifest)
             self.assertIn('.pockethud.ApkUpdateProvider', patched_manifest)

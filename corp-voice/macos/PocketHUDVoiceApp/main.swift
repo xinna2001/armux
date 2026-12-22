@@ -1162,7 +1162,7 @@ final class HttpsVoiceGateway {
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
     <meta name="theme-color" content="#000000">
-    <title>ARMux v1.6.0</title>
+    <title>ARMux v1.6.1</title>
     <style>
       * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
       html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #061217; color: #fff; font-family: -apple-system, BlinkMacSystemFont, sans-serif; overflow: hidden; }
@@ -1189,7 +1189,7 @@ final class HttpsVoiceGateway {
     <body>
     <div class="wrap">
       <div class="card" id="setup">
-        <h1>🕶️ ARMux 安全版 v1.6.0</h1>
+        <h1>🕶️ ARMux 安全版 v1.6.1</h1>
         <div class="sub">同网段原生 VNC 桌面 · 跨飞连一键拉起飞书会议投屏<br>全双工蓝牙耳机 AI 语音 · 自动压黑电脑屏幕</div>
         <input id="secInput" placeholder="输入 6 位密钥或完整连接码" autocomplete="off" />
         <button class="btn btn-green" id="connectBtn">🚀 一键连接语音与远程控制</button>
@@ -1433,7 +1433,8 @@ final class VoiceBridgeSupervisor {
         writeVncUserMeta()
 
         guard FileManager.default.isExecutableFile(atPath: bridgeBinaryPath) else { return }
-        _ = runAudioFlag("--configure-audio")
+        // Do NOT hijack Mac physical speakers on idle startup! Heal any leftover BlackHole routing from older versions:
+        _ = runAudioFlag("--restore-audio")
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: bridgeBinaryPath)
@@ -1554,7 +1555,7 @@ final class VoiceBridgeSupervisor {
 
 // MARK: - Ultra-Minimalist Corporate Window (v1.4.0 VNC + Auto-Blackout + Auto-Relock)
 
-final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
+final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let store = VoiceConfigStore()
     private let supervisor = VoiceBridgeSupervisor()
     private let httpsGateway = HttpsVoiceGateway()
@@ -1565,6 +1566,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
 
     private var config: PocketHudVoiceConfig!
     private var preferLanCodeDisplay: Bool = true
+    private var manualAudioIsolationPinned: Bool = false
+    private var sigTermSource: DispatchSourceSignal?
+    private var sigIntSource: DispatchSourceSignal?
     private var lastHandledSessionId: UInt64 = 0
     private var lastHandledCmdSeq: UInt64 = 0
     private var wasConnected: Bool = false
@@ -1594,6 +1598,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         wasScreenLocked = MacSessionLockController.isScreenLocked()
         setupMenus()
         setupMinimalWindow()
+        setupTerminationSignalGuards()
         caffeinate.setEnabled(config.isKeepAwakeEnabled)
         startAllServices()
         refreshFullUiStatus()
@@ -1604,6 +1609,28 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func setupTerminationSignalGuards() {
+        signal(SIGTERM, SIG_IGN)
+        signal(SIGINT, SIG_IGN)
+        let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+        termSrc.setEventHandler { [weak self] in
+            self?.backlight.restoreOriginal()
+            _ = self?.supervisor.runAudioFlag("--restore-audio")
+            NSApp.terminate(nil)
+        }
+        termSrc.resume()
+        sigTermSource = termSrc
+
+        let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+        intSrc.setEventHandler { [weak self] in
+            self?.backlight.restoreOriginal()
+            _ = self?.supervisor.runAudioFlag("--restore-audio")
+            NSApp.terminate(nil)
+        }
+        intSrc.resume()
+        sigIntSource = intSrc
+    }
+
     private func startAllServices() {
         supervisor.startBridge(config: config)
         let ips = supervisor.detectIntranetIpv4s()
@@ -1611,9 +1638,18 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         _ = httpsGateway.start(port: UInt16(config.effectiveHttpsPort), tlsDir: store.tlsDir, sanIps: ips.all)
     }
 
+    func windowWillClose(_ notification: Notification) {
+        if !wasConnected && manualAudioIsolationPinned {
+            manualAudioIsolationPinned = false
+            _ = supervisor.runAudioFlag("--restore-audio")
+            refreshFullUiStatus()
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         fastPollTimer?.invalidate()
         backlight.restoreOriginal()
+        _ = supervisor.runAudioFlag("--restore-audio")
         caffeinate.stop()
         httpsGateway.stop()
         supervisor.stopBridge()
@@ -1680,6 +1716,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
             pendingAutoRelockAt = nil
             pendingBrightnessRestoreAt = nil
             if snap.sessionId > 0 { lastHandledSessionId = snap.sessionId }
+            _ = supervisor.runAudioFlag("--configure-audio")
             if config.isAutoMacBlackoutEnabled {
                 backlight.dimToZero()
             }
@@ -1695,12 +1732,15 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
                     self?.feishuAutomator.endMeetingIfStartedByUs(force: false)
                     self?.supervisor.writeVncUserMeta()
                 }
+                if !manualAudioIsolationPinned {
+                    _ = supervisor.runAudioFlag("--restore-audio")
+                }
                 backlight.restoreOriginal()
                 if config.isAutoLockOnDisconnectEnabled {
                     lockController.lockScreenAndSleepDisplay()
                 }
             } else {
-                // Debounce unexpected brief network/socket jitter by 3.0s so Mac screen never flashes on transient reconnect!
+                // Debounce unexpected brief network/socket jitter by 3.0s so Mac screen & audio never flicker on transient reconnect!
                 pendingBrightnessRestoreAt = Date().addingTimeInterval(3.0)
                 if config.isAutoLockOnDisconnectEnabled {
                     pendingAutoRelockAt = Date().addingTimeInterval(10.0)
@@ -1712,7 +1752,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
 
         if !activeNow, let restoreAt = pendingBrightnessRestoreAt, Date() >= restoreAt {
             pendingBrightnessRestoreAt = nil
+            if !manualAudioIsolationPinned {
+                _ = supervisor.runAudioFlag("--restore-audio")
+            }
             backlight.restoreOriginal()
+            refreshFullUiStatus()
         }
 
         // Execute safety auto-relock after network drop once VNC (:5900) also has no active remote session
@@ -1752,7 +1796,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         vncPrefItem.target = self
         settingsMenu.addItem(vncPrefItem)
 
-        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.0)...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
+        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.1)...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
         updateItem.target = self
         settingsMenu.addItem(updateItem)
 
@@ -1819,7 +1863,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "ARMux 安全版 v1.6.0（AR 头显桌面 + 飞书回退 + AI 语音）"
+        window.title = "ARMux 安全版 v1.6.1（AR 头显桌面 + 飞书回退 + AI 语音）"
+        window.delegate = self
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.09, blue: 0.11, alpha: 1.0)
@@ -1828,7 +1873,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("🕶️ ARMux 安全版 v1.6.0", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("🕶️ ARMux 安全版 v1.6.1", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 
@@ -1940,7 +1985,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
                     self.statusItem.button?.title = "🕶️🟢 ARMux"
                 } else if running && ips.primary != "127.0.0.1" {
                     if vnc.listening {
-                        self.statusLabel.stringValue = "🔵 飞连与屏幕共享已就绪 (\(ips.primary)) · 下班可直接锁屏待命"
+                        self.statusLabel.stringValue = "🔵 待命中 (\(ips.primary)) · 电脑外放正常，手机连上自动切静音双工"
                         self.statusLabel.textColor = .systemCyan
                     } else {
                         self.statusLabel.stringValue = "🟡 语音已就绪 (\(ips.primary)) · 请点 ⚙️ 开启系统「屏幕共享」"
@@ -2041,11 +2086,13 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func applyAudioIsolation() {
+        manualAudioIsolationPinned = true
         supervisor.runAudioFlag("--configure-audio")
         refreshFullUiStatus()
     }
 
     @objc private func restorePhysicalAudioAndBrightness() {
+        manualAudioIsolationPinned = false
         backlight.restoreOriginal()
         supervisor.runAudioFlag("--restore-audio")
         refreshFullUiStatus()

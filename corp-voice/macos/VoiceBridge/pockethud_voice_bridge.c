@@ -316,7 +316,49 @@ static AudioDeviceID find_audio_device_by_substring(const char *needle, bool req
     return matched;
 }
 
-static AudioDeviceID find_physical_device(bool want_input) {
+static bool copy_device_uid(AudioDeviceID dev_id, char *out_uid, size_t out_cap) {
+    CFStringRef cf_uid = NULL;
+    UInt32 data_size = sizeof(cf_uid);
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyDeviceUID,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(dev_id, &addr, 0, NULL, &data_size, &cf_uid) != noErr || !cf_uid) {
+        return false;
+    }
+    Boolean ok = CFStringGetCString(cf_uid, out_uid, (CFIndex)out_cap, kCFStringEncodingUTF8);
+    CFRelease(cf_uid);
+    return ok ? true : false;
+}
+
+static UInt32 get_device_transport_type(AudioDeviceID dev_id) {
+    UInt32 transport = 0;
+    UInt32 sz = sizeof(transport);
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyTransportType,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    if (AudioObjectGetPropertyData(dev_id, &addr, 0, NULL, &sz, &transport) != noErr) {
+        return 0;
+    }
+    return transport;
+}
+
+static bool is_virtual_or_blackhole_name(const char *name) {
+    if (!name || !name[0]) return true;
+    return strstr(name, "BlackHole") != NULL ||
+           strstr(name, "LarkAudio") != NULL ||
+           strstr(name, "Feishu") != NULL ||
+           strstr(name, "ZoomAudio") != NULL ||
+           strstr(name, "Teams Audio") != NULL ||
+           strstr(name, "Loopback") != NULL ||
+           strstr(name, "Soundflower") != NULL;
+}
+
+static AudioDeviceID find_audio_device_by_uid(const char *target_uid, bool require_output, bool require_input) {
+    if (!target_uid || !target_uid[0]) return kAudioObjectUnknown;
     AudioObjectPropertyAddress addr = {
         kAudioHardwarePropertyDevices,
         kAudioObjectPropertyScopeGlobal,
@@ -331,21 +373,59 @@ static AudioDeviceID find_physical_device(bool want_input) {
     if (!devices) return kAudioObjectUnknown;
     AudioDeviceID matched = kAudioObjectUnknown;
     if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &data_size, devices) == noErr) {
+        char uid[256];
         char name[256];
         for (size_t i = 0; i < count; i++) {
-            if (!copy_device_name(devices[i], name, sizeof(name))) continue;
-            if (strstr(name, "BlackHole") != NULL) continue;
-            uint32_t ch = count_device_channels(
-                devices[i],
-                want_input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput);
-            if (ch > 0) {
-                matched = devices[i];
-                break;
-            }
+            if (!copy_device_uid(devices[i], uid, sizeof(uid))) continue;
+            if (strcmp(uid, target_uid) != 0) continue;
+            if (copy_device_name(devices[i], name, sizeof(name)) && strstr(name, "BlackHole") != NULL) continue;
+            if (require_output && count_device_channels(devices[i], kAudioDevicePropertyScopeOutput) == 0) continue;
+            if (require_input && count_device_channels(devices[i], kAudioDevicePropertyScopeInput) == 0) continue;
+            matched = devices[i];
+            break;
         }
     }
     free(devices);
     return matched;
+}
+
+static AudioDeviceID find_physical_device(bool want_input) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 data_size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &data_size) != noErr || data_size == 0) {
+        return kAudioObjectUnknown;
+    }
+    size_t count = data_size / sizeof(AudioDeviceID);
+    AudioDeviceID *devices = (AudioDeviceID *)malloc(data_size);
+    if (!devices) return kAudioObjectUnknown;
+    AudioDeviceID builtin_match = kAudioObjectUnknown;
+    AudioDeviceID external_hw_match = kAudioObjectUnknown;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &data_size, devices) == noErr) {
+        char name[256];
+        for (size_t i = 0; i < count; i++) {
+            if (!copy_device_name(devices[i], name, sizeof(name))) continue;
+            if (is_virtual_or_blackhole_name(name)) continue;
+            UInt32 transport = get_device_transport_type(devices[i]);
+            if (transport == kAudioDeviceTransportTypeVirtual || transport == kAudioDeviceTransportTypeAggregate) {
+                continue;
+            }
+            uint32_t ch = count_device_channels(
+                devices[i],
+                want_input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput);
+            if (ch == 0) continue;
+            if (transport == kAudioDeviceTransportTypeBuiltIn) {
+                if (builtin_match == kAudioObjectUnknown) builtin_match = devices[i];
+            } else if (external_hw_match == kAudioObjectUnknown) {
+                external_hw_match = devices[i];
+            }
+        }
+    }
+    free(devices);
+    return builtin_match != kAudioObjectUnknown ? builtin_match : external_hw_match;
 }
 
 static AudioDeviceID get_default_device(AudioObjectPropertySelector selector) {
@@ -410,13 +490,70 @@ static int print_status_json(void) {
     return 0;
 }
 
+static const char *SAVED_AUDIO_UID_FILE = "/tmp/armux-saved-audio-uids.txt";
+
+static void save_current_non_blackhole_audio_uids(void) {
+    AudioDeviceID cur_in = get_default_device(kAudioHardwarePropertyDefaultInputDevice);
+    AudioDeviceID cur_out = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
+    AudioDeviceID cur_sys = get_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice);
+
+    char in_name[256] = {0}, out_name[256] = {0};
+    if (cur_in != kAudioObjectUnknown) copy_device_name(cur_in, in_name, sizeof(in_name));
+    if (cur_out != kAudioObjectUnknown) copy_device_name(cur_out, out_name, sizeof(out_name));
+
+    /* Only snapshot user's real audio devices when NOT already pointing at BlackHole */
+    if (strstr(in_name, "BlackHole") != NULL && strstr(out_name, "BlackHole") != NULL) {
+        return;
+    }
+
+    char prev_in_uid[256] = {0}, prev_out_uid[256] = {0}, prev_sys_uid[256] = {0};
+    FILE *ef = fopen(SAVED_AUDIO_UID_FILE, "r");
+    if (ef) {
+        char line[320];
+        while (fgets(line, sizeof(line), ef)) {
+            size_t l = strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+            if (strncmp(line, "in=", 3) == 0) snprintf(prev_in_uid, sizeof(prev_in_uid), "%s", line + 3);
+            else if (strncmp(line, "out=", 4) == 0) snprintf(prev_out_uid, sizeof(prev_out_uid), "%s", line + 4);
+            else if (strncmp(line, "sys=", 4) == 0) snprintf(prev_sys_uid, sizeof(prev_sys_uid), "%s", line + 4);
+        }
+        fclose(ef);
+    }
+
+    char in_uid[256] = {0}, out_uid[256] = {0}, sys_uid[256] = {0};
+    if (cur_in != kAudioObjectUnknown && strstr(in_name, "BlackHole") == NULL) {
+        copy_device_uid(cur_in, in_uid, sizeof(in_uid));
+    } else {
+        snprintf(in_uid, sizeof(in_uid), "%s", prev_in_uid);
+    }
+    if (cur_out != kAudioObjectUnknown && strstr(out_name, "BlackHole") == NULL) {
+        copy_device_uid(cur_out, out_uid, sizeof(out_uid));
+    } else {
+        snprintf(out_uid, sizeof(out_uid), "%s", prev_out_uid);
+    }
+    char sys_name[256] = {0};
+    if (cur_sys != kAudioObjectUnknown) copy_device_name(cur_sys, sys_name, sizeof(sys_name));
+    if (cur_sys != kAudioObjectUnknown && strstr(sys_name, "BlackHole") == NULL) {
+        copy_device_uid(cur_sys, sys_uid, sizeof(sys_uid));
+    } else {
+        snprintf(sys_uid, sizeof(sys_uid), "%s", out_uid[0] ? out_uid : prev_sys_uid);
+    }
+
+    FILE *wf = fopen(SAVED_AUDIO_UID_FILE, "w");
+    if (wf) {
+        fprintf(wf, "in=%s\nout=%s\nsys=%s\n", in_uid, out_uid, sys_uid);
+        fclose(wf);
+    }
+}
+
 static int configure_dual_blackhole(void) {
     AudioDeviceID bh2_in = find_audio_device_by_substring("BlackHole 2ch", false, true);
     AudioDeviceID bh16_out = find_audio_device_by_substring("BlackHole 16ch", true, false);
     if (bh2_in == kAudioObjectUnknown || bh16_out == kAudioObjectUnknown) {
-        fprintf(stderr, "[PocketHUD-Voice] BlackHole 2ch or BlackHole 16ch not found in CoreAudio.\n");
+        fprintf(stderr, "[ARMux] BlackHole 2ch or BlackHole 16ch not found in CoreAudio.\n");
         return 1;
     }
+    save_current_non_blackhole_audio_uids();
     bool ok_in = set_default_device(kAudioHardwarePropertyDefaultInputDevice, bh2_in);
     bool ok_out = set_default_device(kAudioHardwarePropertyDefaultOutputDevice, bh16_out);
     set_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice, bh16_out);
@@ -424,15 +561,55 @@ static int configure_dual_blackhole(void) {
 }
 
 static int restore_physical_audio(void) {
-    AudioDeviceID phys_in = find_physical_device(true);
-    AudioDeviceID phys_out = find_physical_device(false);
-    if (phys_in != kAudioObjectUnknown) {
-        set_default_device(kAudioHardwarePropertyDefaultInputDevice, phys_in);
+    char saved_in[256] = {0}, saved_out[256] = {0}, saved_sys[256] = {0};
+    FILE *rf = fopen(SAVED_AUDIO_UID_FILE, "r");
+    if (rf) {
+        char line[320];
+        while (fgets(line, sizeof(line), rf)) {
+            size_t l = strlen(line);
+            while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
+            if (strncmp(line, "in=", 3) == 0) snprintf(saved_in, sizeof(saved_in), "%s", line + 3);
+            else if (strncmp(line, "out=", 4) == 0) snprintf(saved_out, sizeof(saved_out), "%s", line + 4);
+            else if (strncmp(line, "sys=", 4) == 0) snprintf(saved_sys, sizeof(saved_sys), "%s", line + 4);
+        }
+        fclose(rf);
     }
-    if (phys_out != kAudioObjectUnknown) {
-        set_default_device(kAudioHardwarePropertyDefaultOutputDevice, phys_out);
-        set_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice, phys_out);
+
+    AudioDeviceID target_in = find_audio_device_by_uid(saved_in, false, true);
+    if (target_in == kAudioObjectUnknown) {
+        AudioDeviceID cur_in = get_default_device(kAudioHardwarePropertyDefaultInputDevice);
+        char cname[256] = {0};
+        if (cur_in != kAudioObjectUnknown && copy_device_name(cur_in, cname, sizeof(cname)) && strstr(cname, "BlackHole") == NULL) {
+            target_in = cur_in;
+        } else {
+            target_in = find_physical_device(true);
+        }
     }
+
+    AudioDeviceID target_out = find_audio_device_by_uid(saved_out, true, false);
+    if (target_out == kAudioObjectUnknown) {
+        AudioDeviceID cur_out = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
+        char cname[256] = {0};
+        if (cur_out != kAudioObjectUnknown && copy_device_name(cur_out, cname, sizeof(cname)) && strstr(cname, "BlackHole") == NULL) {
+            target_out = cur_out;
+        } else {
+            target_out = find_physical_device(false);
+        }
+    }
+
+    AudioDeviceID target_sys = find_audio_device_by_uid(saved_sys, true, false);
+    if (target_sys == kAudioObjectUnknown) target_sys = target_out;
+
+    if (target_in != kAudioObjectUnknown) {
+        set_default_device(kAudioHardwarePropertyDefaultInputDevice, target_in);
+    }
+    if (target_out != kAudioObjectUnknown) {
+        set_default_device(kAudioHardwarePropertyDefaultOutputDevice, target_out);
+    }
+    if (target_sys != kAudioObjectUnknown) {
+        set_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice, target_sys);
+    }
+    unlink(SAVED_AUDIO_UID_FILE);
     return print_status_json();
 }
 
@@ -1312,10 +1489,17 @@ int main(int argc, char **argv) {
         }
     }
 
-    fprintf(stdout, "[PocketHUD-Voice] Full-duplex corporate intranet audio bridge v1.4.0 listening on TCP/UDP :%u\n", (unsigned)port);
+    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.6.1 listening on TCP/UDP :%u\n", (unsigned)port);
     fflush(stdout);
 
+    pid_t launch_ppid = getppid();
+
     while (g_running) {
+        if (launch_ppid > 1 && getppid() != launch_ppid) {
+            /* Parent GUI app exited or was force-killed -> exit and auto-restore physical audio! */
+            g_running = 0;
+            break;
+        }
         struct sockaddr_in cli;
         socklen_t clen = sizeof(cli);
         int cfd = accept(lfd, (struct sockaddr *)&cli, &clen);
@@ -1342,6 +1526,7 @@ int main(int argc, char **argv) {
     if (ufd >= 0) close(ufd);
     if (udp_started) pthread_join(utid, NULL);
     teardown_coreaudio_duplex(ctx);
+    restore_physical_audio();
     free(ctx);
     return 0;
 #else

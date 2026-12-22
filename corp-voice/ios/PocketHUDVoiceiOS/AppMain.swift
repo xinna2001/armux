@@ -385,7 +385,7 @@ final class ExternalDisplayAppDelegate: NSObject, UIApplicationDelegate {
 // MARK: - GitHub Release Version Checker (v1.6.0)
 
 final class IOSGitHubUpdater: ObservableObject {
-    static let currentVersion = "1.6.0"
+    static let currentVersion = "1.6.1"
     @Published var hasUpdate = false
     @Published var latestVersion = ""
     @Published var releaseUrl = "https://github.com/xinna2001/armux/releases"
@@ -794,7 +794,7 @@ struct PocketHUDVoiceRootView: View {
                     }
 
                     HStack {
-                        Text("🕶️ ARMux 安全版 v1.6.0")
+                        Text("🕶️ ARMux 安全版 v1.6.1")
                             .font(.system(size: 20.5, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()
@@ -831,7 +831,7 @@ struct PocketHUDVoiceRootView: View {
                             .foregroundColor(.cyan)
 
                         Button(action: { updater.check(safeEdition: true) }) {
-                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.0)")
+                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.1)")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(.cyan)
                         }
