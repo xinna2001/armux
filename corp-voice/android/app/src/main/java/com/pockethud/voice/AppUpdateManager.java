@@ -23,7 +23,7 @@ import java.net.URL;
  * Built-in GitHub Releases version checker & one-tap in-place APK updater for ARMux.
  */
 public final class AppUpdateManager {
-    public static final String CURRENT_VERSION = "1.6.1";
+    public static final String CURRENT_VERSION = "1.6.2";
     private static final String RELEASES_API = "https://api.github.com/repos/xinna2001/armux/releases?per_page=10";
 
     public static final class ReleaseInfo {

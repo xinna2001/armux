@@ -364,6 +364,9 @@ final class IOSPersonalCompanionEngine: ObservableObject {
     }
 
     func sendShortcut(_ cmd: String) {
+        if cmd == "WAKE_OPTION" || cmd == "OPT_SPACE" {
+            muted = false
+        }
         guard !activeHost.isEmpty, let url = URL(string: "http://\(activeHost):48011/phud/key") else { return }
         UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
         var req = URLRequest(url: url, timeoutInterval: 2.5)
@@ -436,9 +439,10 @@ final class IOSPersonalCompanionEngine: ObservableObject {
 }
 
 final class IOSPersonalGitHubUpdater: ObservableObject {
-    static let currentVersion = "1.6.1"
+    static let currentVersion = "1.6.2"
     @Published var hasUpdate = false
     @Published var latestVersion = ""
+    @Published var ipaDownloadUrl = ""
     @Published var releaseUrl = "https://github.com/xinna2001/armux/releases"
 
     private static func compareSemver(_ a: String, _ b: String) -> Int {
@@ -468,15 +472,54 @@ final class IOSPersonalGitHubUpdater: ObservableObject {
                 guard tag.hasPrefix("v"), let first = tag.dropFirst().first, first.isNumber else { continue }
                 let ver = String(tag.dropFirst())
                 let htmlUrl = (item["html_url"] as? String) ?? "https://github.com/xinna2001/armux/releases"
+                var foundIpa = ""
+                if let assets = item["assets"] as? [[String: Any]] {
+                    for asset in assets {
+                        let aname = (asset["name"] as? String) ?? ""
+                        if aname.hasSuffix("-ios-arm64.ipa") {
+                            foundIpa = (asset["browser_download_url"] as? String) ?? ""
+                            break
+                        }
+                    }
+                }
                 let newer = Self.compareSemver(ver, Self.currentVersion) > 0
                 DispatchQueue.main.async {
                     self?.hasUpdate = newer
                     self?.latestVersion = ver
+                    self?.ipaDownloadUrl = foundIpa
                     self?.releaseUrl = htmlUrl
                 }
                 break
             }
         }.resume()
+    }
+
+    func openOneTapUpdate() {
+        if !ipaDownloadUrl.isEmpty {
+            var comps = URLComponents()
+            comps.queryItems = [URLQueryItem(name: "url", value: ipaDownloadUrl)]
+            if let encodedQuery = comps.percentEncodedQuery {
+                if let sideProbe = URL(string: "sidestore://"),
+                   UIApplication.shared.canOpenURL(sideProbe),
+                   let sideInstall = URL(string: "sidestore://install?\(encodedQuery)") {
+                    UIApplication.shared.open(sideInstall)
+                    return
+                }
+                if let altProbe = URL(string: "altstore://"),
+                   UIApplication.shared.canOpenURL(altProbe),
+                   let altInstall = URL(string: "altstore://install?\(encodedQuery)") {
+                    UIApplication.shared.open(altInstall)
+                    return
+                }
+            }
+            if let directIpa = URL(string: ipaDownloadUrl) {
+                UIApplication.shared.open(directIpa)
+                return
+            }
+        }
+        if let u = URL(string: releaseUrl) {
+            UIApplication.shared.open(u)
+        }
     }
 }
 
@@ -498,9 +541,9 @@ struct PocketHUDPersonalRootView: View {
                 VStack(spacing: 14) {
                     if updater.hasUpdate {
                         Button(action: {
-                            if let u = URL(string: updater.releaseUrl) { UIApplication.shared.open(u) }
+                            updater.openOneTapUpdate()
                         }) {
-                            Text("⬆️ 发现新版本 v\(updater.latestVersion) · 点击下载更新")
+                            Text("⬆️ 发现新版本 v\(updater.latestVersion) · 点击用 SideStore 一键更新")
                                 .font(.system(size: 12.5, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
@@ -509,7 +552,7 @@ struct PocketHUDPersonalRootView: View {
                                 .cornerRadius(10)
                         }
                     }
-                    Text("🕶️ ARMux 个人版 v1.6.1")
+                    Text("🕶️ ARMux 个人版 v1.6.2")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
                     Text("120帧高刷桌面伴侣 · ARD 远程破锁屏 · 自动压黑与锁屏")
@@ -698,26 +741,59 @@ struct PocketHUDPersonalRootView: View {
             }
 
             if blackout {
-                Color.black.ignoresSafeArea()
-                    .overlay(
-                        Circle()
-                            .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [6]))
-                            .foregroundColor(Color.white.opacity(0.18))
-                            .frame(width: 200, height: 200)
-                            .overlay(
-                                Text("纯黑 OLED 揣兜防误触锁\n双击 = ⌥ 唤醒 AI\n长按 1.5 秒 = 解锁")
-                                    .font(.system(size: 12))
-                                    .foregroundColor(Color.white.opacity(0.28))
-                                    .multilineTextAlignment(.center)
-                            )
-                    )
-                    .onTapGesture(count: 2) {
-                        engine.sendShortcut("WAKE_OPTION")
+                ZStack {
+                    Color.black.ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { }
+
+                    Circle()
+                        .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [6]))
+                        .foregroundColor(Color.white.opacity(0.18))
+                        .frame(width: 188, height: 188)
+                        .contentShape(Circle())
+                        .overlay(
+                            Text("纯黑 OLED 揣兜防误触锁\n双击 = ⌥ 唤醒 AI\n点右下角解锁或长按解锁")
+                                .font(.system(size: 12))
+                                .foregroundColor(Color.white.opacity(0.28))
+                                .multilineTextAlignment(.center)
+                        )
+                        .onTapGesture(count: 2) {
+                            engine.sendShortcut("WAKE_OPTION")
+                        }
+                        .onLongPressGesture(minimumDuration: 1.4) {
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            blackout = false
+                        }
+
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            Button(action: {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                blackout = false
+                            }) {
+                                VStack(spacing: 2) {
+                                    Text("🔓").font(.system(size: 14))
+                                    Text("解锁").font(.system(size: 10.5, weight: .semibold))
+                                }
+                                .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72).opacity(0.76))
+                                .frame(width: 68, height: 46)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .fill(Color(red: 0.08, green: 0.11, blue: 0.14).opacity(0.56))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .stroke(Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.34), lineWidth: 1.2)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 15)
                     }
-                    .onLongPressGesture(minimumDuration: 1.4) {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        blackout = false
-                    }
+                }
             }
         }
         .preferredColorScheme(.dark)

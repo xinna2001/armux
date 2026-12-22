@@ -2251,7 +2251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         webItem.target = self
         settingsMenu.addItem(webItem)
 
-        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.1)...", action: #selector(openGithubReleases), keyEquivalent: "u")
+        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.2)...", action: #selector(openGithubReleases), keyEquivalent: "u")
         updateItem.target = self
         settingsMenu.addItem(updateItem)
 
@@ -2286,7 +2286,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             backing: .buffered,
             defer: false
         )
-        window.title = "ARMux v1.6.1（个人跨网高刷版 · ARD 破锁屏 · 自动黑屏）"
+        window.title = "ARMux v1.6.2（个人跨网高刷版 · ARD 破锁屏 · 自动黑屏）"
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.08, blue: 0.14, alpha: 1.0)
@@ -2295,7 +2295,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("🕶️ ARMux v1.6.1 · 个人跨网高刷版", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("🕶️ ARMux v1.6.2 · 个人跨网高刷版", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 

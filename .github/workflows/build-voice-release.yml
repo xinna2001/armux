@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading prefix (e.g. 1.6.1)'
+        description: 'Version number without leading prefix (e.g. 1.6.2)'
         required: false
-        default: '1.6.1'
+        default: '1.6.2'
 
 permissions:
   contents: write
@@ -55,7 +55,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.6.1' }}"
+            VER="${{ inputs.version || '1.6.2' }}"
           fi
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -132,7 +132,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.6.1' }}"
+            VER="${{ inputs.version || '1.6.2' }}"
           fi
           export POCKETHUD_VOICE_VERSION="$VER"
           mkdir -p voice-artifacts
@@ -186,7 +186,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.6.1' }}"
+            VER="${{ inputs.version || '1.6.2' }}"
           fi
           TAG="voice-v${VER}"
           TITLE="🕶️ ARMux 安全版 v${VER}（企业飞连单软件全合一 · AR 头显桌面 + AI 实时语音）"
@@ -232,9 +232,9 @@ jobs:
           ver, tag, sz_mac, sz_ios, sz_and, sha_mac, sha_ios, sha_and = sys.argv[1:9]
           print(f"""**ARMux 安全版 v{ver}** —— 专为企业办公电脑（0 内网穿透、100% 飞连内网闭环）打造的 **手机 + AR 头显 + Mac 随身空间计算合流套件**：
 
-          - **同网段原生 VNC + 跨飞连一键飞书投屏双模自适应**：办公 Wi-Fi / 热点同网段直连内置 **Apple ARD 锁屏远程解锁 + VNC 桌面渲染**；居家跨飞连遇到企业防火墙限制 `:5900` 端口时，手机端一键自动拉起工位 Mac **飞书单人会议共享桌面** 并自动跳入观看，同时 `ARMux` 黑色画布继续作为远程鼠标触控板与键盘操控电脑。
-          - **全新品牌应用名、空间头显图标与手机端一键自更新**：安装欢迎页 UTF-8 中文零乱码，应用名称统一为 **`ARMux`**，内置 GitHub 新版本检测与安卓一键下载覆盖升级。
-          - **插头显自动双屏黑屏 + 离席锁屏闭环**：插入 USB-C AR 眼镜自动开启 **眼镜亮桌面 · 手机纯黑触控板**；连接瞬间自动把工位电脑屏幕压至 **0 亮度全黑**，断开自动结束飞书会议、恢复原亮度并重新锁屏。
+          - **同网段原生 VNC + 跨飞连一键飞书投屏双模自适应**：办公 Wi-Fi / 热点同网段直连内置 **Apple ARD 锁屏远程解锁 + VNC 桌面渲染**；居家跨飞连遇到企业防火墙限制 `:5900` 端口时，手机端一键自动拉起工位 Mac **飞书单人会议共享桌面** 并自动跳入观看，同时 `ARMux` 纯黑画布作为无线鼠标触控板与虚拟键盘操控整台电脑（无需开 AI 也可完整操作）。
+          - **深空黑曜石毛玻璃 UI + 右下角同位置「揣兜/解锁」+ 唤醒自动开麦**：iPhone 端采用纯 `#000000` 像素断电触控板（带手指滑动实时微光涟漪），右下角固定同一坐标一键 **`🔒 揣兜` / `🔓 解锁`** 防误触，点 **`⌥ 唤醒 AI`** 自动解除闭麦冲突，内置 **`sidestore://` 一键手机端免电脑覆盖升级**；Mac 端彻底移除冗余网页端口，按需切换虚拟声卡并在断开/退出时四重兜底自动恢复物理外放。
+          - **插头显自动双屏黑屏 + 离席锁屏闭环**：插入 USB-C AR 眼镜自动开启 **眼镜亮桌面 · 手机纯黑触控板**；连接瞬间自动把工位电脑屏幕压至 **0 亮度全黑**，断开自动结束飞书会议、恢复原声卡与原亮度并重新锁屏。
 
           ### ⚡ Mac 端一行命令极速安装
           ```bash
