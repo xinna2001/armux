@@ -6,7 +6,7 @@ import Network
 import SwiftUI
 import UIKit
 
-// MARK: - PocketHUD-Voice iOS v1.6.2 All-in-One (Spatial Obsidian Glass + Built-in ARD VNC + Dual-Screen AR Blackout Trackpad + Same-Spot Pocket Lock)
+// MARK: - PocketHUD-Voice iOS v1.6.3 All-in-One (True Independent 1080p AR Glasses Scene + Full-Bleed 16:9 Scaling + Decoupled Pocket Blackout Lock)
 
 enum IOSVoiceCodeParser {
     static let alphabet: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -285,7 +285,7 @@ final class IOSBuiltinVncEngine: ObservableObject {
     }
 }
 
-// MARK: - Shared Session Coordinator + iOS 16+ Dual-Screen ExternalDisplay AR Glasses Engine
+// MARK: - Shared Session Coordinator + iOS 16+ Independent Dual-WindowScene AR Glasses Engine
 
 final class SharedVoiceDesktopHub: ObservableObject {
     static let shared = SharedVoiceDesktopHub()
@@ -293,33 +293,122 @@ final class SharedVoiceDesktopHub: ObservableObject {
     let voice = IOSDuplexAudioEngine()
     let vnc = IOSBuiltinVncEngine()
     @Published var externalGlassesConnected: Bool = (UIScreen.screens.count > 1)
+    @Published var externalResolutionLabel: String = ""
+    @Published var glassesFillFullScreen: Bool = {
+        if UserDefaults.standard.object(forKey: "armux_glasses_fill_16_9") == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: "armux_glasses_fill_16_9")
+    }()
+    @Published var phonePocketLocked: Bool = false
+    @Published var phoneManualBlackout: Bool = false
+    @Published var hidePhoneSystemBars: Bool = false
+    @Published var incomingDeepLink: String = ""
+
+    weak var phoneScreen: UIScreen?
+    weak var phoneHostingController: UIViewController?
+    private var pendingUnplugWorkItem: DispatchWorkItem?
 
     private init() {}
 
+    var isAnySessionActive: Bool {
+        voice.connected || vnc.connected || voice.connecting || vnc.connecting
+    }
+
+    var shouldDimPhoneScreen: Bool {
+        (voice.connected || vnc.connected) && (externalGlassesConnected || phonePocketLocked || phoneManualBlackout)
+    }
+
+    func toggleGlassesFillMode() {
+        glassesFillFullScreen.toggle()
+        UserDefaults.standard.set(glassesFillFullScreen, forKey: "armux_glasses_fill_16_9")
+    }
+
+    func setPhoneSystemBarsHidden(_ hidden: Bool) {
+        if hidePhoneSystemBars != hidden {
+            hidePhoneSystemBars = hidden
+        }
+        phoneHostingController?.setNeedsStatusBarAppearanceUpdate()
+        phoneHostingController?.setNeedsUpdateOfHomeIndicatorAutoHidden()
+    }
+
+    func reapplyPhonePowerAndBrightnessPolicy() {
+        if isAnySessionActive || externalGlassesConnected {
+            UIApplication.shared.isIdleTimerDisabled = true
+        } else {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        if shouldDimPhoneScreen {
+            voice.dimPhoneScreenBrightness()
+        } else {
+            voice.restorePhoneScreenBrightnessOnly()
+        }
+        let hideBars = (voice.connected || vnc.connected) && (phonePocketLocked || externalGlassesConnected || phoneManualBlackout)
+        setPhoneSystemBarsHidden(hideBars)
+    }
+
+    func markExternalGlassesAttached(screen: UIScreen) {
+        pendingUnplugWorkItem?.cancel()
+        pendingUnplugWorkItem = nil
+        screen.overscanCompensation = .none
+        let nw = Int(screen.nativeBounds.width.rounded())
+        let nh = Int(screen.nativeBounds.height.rounded())
+        externalResolutionLabel = (nw > 0 && nh > 0) ? "\(nw)×\(nh)" : ""
+        if !externalGlassesConnected {
+            externalGlassesConnected = true
+        }
+        reapplyPhonePowerAndBrightnessPolicy()
+    }
+
+    func scheduleGlassesUnplugCheck() {
+        pendingUnplugWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            let stillHasExternalScene = UIApplication.shared.connectedScenes.contains { sc in
+                guard let ws = sc as? UIWindowScene, sc.activationState != .unattached else { return false }
+                let r = ws.session.role.rawValue
+                return ws.session.role == .windowExternalDisplayNonInteractive ||
+                       r.contains("ExternalDisplay") ||
+                       (self.phoneScreen != nil && ws.screen !== self.phoneScreen)
+            }
+            if !stillHasExternalScene && UIScreen.screens.count <= 1 {
+                self.handleGlassesUnplugged()
+            }
+        }
+        pendingUnplugWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: work)
+    }
+
     func handleGlassesUnplugged() {
         externalGlassesConnected = false
+        externalResolutionLabel = ""
         if voice.connected || vnc.connected {
+            phonePocketLocked = false
+            phoneManualBlackout = false
             vnc.stop()
             voice.userDisconnect(reason: "检测到头显拔出，已自动断开并把电脑重新锁屏")
         }
+        reapplyPhonePowerAndBrightnessPolicy()
     }
 }
 
 struct ExternalGlassesDesktopView: View {
+    @ObservedObject var hub: SharedVoiceDesktopHub
     @ObservedObject var vnc: IOSBuiltinVncEngine
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
-                Color.black.ignoresSafeArea()
+                Color.black.ignoresSafeArea(.all)
                 if let cgImg = vnc.desktopImage {
                     let fw = max(1, vnc.fbSize.width)
                     let fh = max(1, vnc.fbSize.height)
+                    let fill = hub.glassesFillFullScreen
                     let scale = min(geo.size.width / fw, geo.size.height / fh)
-                    let dw = fw * scale
-                    let dh = fh * scale
-                    let ox = (geo.size.width - dw) * 0.5
-                    let oy = (geo.size.height - dh) * 0.5
+                    let dw = fill ? geo.size.width : (fw * scale)
+                    let dh = fill ? geo.size.height : (fh * scale)
+                    let ox = fill ? 0.0 : ((geo.size.width - dw) * 0.5)
+                    let oy = fill ? 0.0 : ((geo.size.height - dh) * 0.5)
 
                     Image(decorative: cgImg, scale: 1.0)
                         .resizable()
@@ -328,64 +417,253 @@ struct ExternalGlassesDesktopView: View {
                         .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
 
                     Circle()
-                        .fill(Color.green)
-                        .overlay(Circle().stroke(Color.white, lineWidth: 2))
-                        .frame(width: 14, height: 14)
+                        .fill(Color(red: 0.06, green: 0.85, blue: 0.58))
+                        .overlay(Circle().stroke(Color.white, lineWidth: 1.8))
+                        .shadow(color: Color.black.opacity(0.65), radius: 2)
+                        .frame(width: 12, height: 12)
                         .position(
                             x: ox + (vnc.cursorPos.x / fw) * dw,
                             y: oy + (vnc.cursorPos.y / fh) * dh
                         )
+                } else if vnc.connecting {
+                    VStack(spacing: 12) {
+                        Text("🕶️ ARMux 正在解锁并拉取 Mac 全屏桌面...")
+                            .font(.system(size: 26, weight: .bold))
+                            .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                        Text("连接成功后将自动以 100% 电脑原生视野铺满头显")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundColor(Color.white.opacity(0.65))
+                    }
+                } else if !vnc.errorMessage.isEmpty {
+                    VStack(spacing: 10) {
+                        Text("⚠️ 暂未接通电脑屏幕共享 (:5900)")
+                            .font(.system(size: 24, weight: .bold))
+                            .foregroundColor(.orange)
+                        Text(vnc.errorMessage)
+                            .font(.system(size: 16))
+                            .foregroundColor(Color.white.opacity(0.75))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 48)
+                    }
                 } else {
-                    Text("🕶️ ARMux 空间桌面连接中...")
-                        .font(.system(size: 22, weight: .bold))
-                        .foregroundColor(.green)
+                    VStack(spacing: 12) {
+                        Text("🕶️ ARMux 独立双屏头显已就绪")
+                            .font(.system(size: 28, weight: .bold))
+                            .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                        Text("请在手机端点击「🚀 一键连接」· 开启揣兜模式后头显画面保持常亮")
+                            .font(.system(size: 16.5, weight: .medium))
+                            .foregroundColor(Color.white.opacity(0.68))
+                    }
                 }
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+        }
+        .ignoresSafeArea(.all)
+    }
+}
+
+final class PhoneHostingController<Content: View>: UIHostingController<Content> {
+    override var prefersHomeIndicatorAutoHidden: Bool {
+        return SharedVoiceDesktopHub.shared.hidePhoneSystemBars
+    }
+
+    override var prefersStatusBarHidden: Bool {
+        return SharedVoiceDesktopHub.shared.hidePhoneSystemBars
+    }
+
+    override var preferredStatusBarStyle: UIStatusBarStyle {
+        return .lightContent
+    }
+}
+
+final class ExternalDisplayWindowRegistry {
+    static let shared = ExternalDisplayWindowRegistry()
+    private var windowsBySessionId: [String: UIWindow] = [:]
+
+    @discardableResult
+    func attach(windowScene: UIWindowScene) -> UIWindow {
+        let sid = windowScene.session.persistentIdentifier
+        let extScreen = windowScene.screen
+        extScreen.overscanCompensation = .none
+
+        if let existing = windowsBySessionId[sid] {
+            existing.frame = extScreen.bounds
+            existing.isHidden = false
+            DispatchQueue.main.async {
+                SharedVoiceDesktopHub.shared.markExternalGlassesAttached(screen: extScreen)
+            }
+            return existing
+        }
+
+        let root = ExternalGlassesDesktopView(
+            hub: SharedVoiceDesktopHub.shared,
+            vnc: SharedVoiceDesktopHub.shared.vnc
+        ).ignoresSafeArea(.all)
+        let hostVC = UIHostingController(rootView: root)
+        hostVC.view.backgroundColor = .black
+        hostVC.additionalSafeAreaInsets = .zero
+        hostVC.view.insetsLayoutMarginsFromSafeArea = false
+        if #available(iOS 16.4, *) {
+            hostVC.safeAreaRegions = []
+        }
+
+        let win = UIWindow(windowScene: windowScene)
+        win.frame = extScreen.bounds
+        win.backgroundColor = .black
+        win.rootViewController = hostVC
+        // Show on external AR glasses WITHOUT stealing key-window touch responder from phone screen!
+        win.isHidden = false
+        windowsBySessionId[sid] = win
+
+        DispatchQueue.main.async {
+            SharedVoiceDesktopHub.shared.markExternalGlassesAttached(screen: extScreen)
+        }
+        return win
+    }
+
+    func detach(session: UISceneSession) {
+        let sid = session.persistentIdentifier
+        if let win = windowsBySessionId.removeValue(forKey: sid) {
+            win.isHidden = true
+            win.rootViewController = nil
+        }
+        if windowsBySessionId.isEmpty {
+            SharedVoiceDesktopHub.shared.scheduleGlassesUnplugCheck()
+        }
+    }
+
+    func reconcileConnectedScenes() {
+        for sc in UIApplication.shared.connectedScenes {
+            guard let ws = sc as? UIWindowScene, sc.activationState != .unattached else { continue }
+            let roleRaw = ws.session.role.rawValue
+            let isExtRole = ws.session.role == .windowExternalDisplayNonInteractive ||
+                            roleRaw == "UIWindowSceneSessionRoleExternalDisplay" ||
+                            roleRaw.contains("ExternalDisplay")
+            let isSecondaryScreen = (SharedVoiceDesktopHub.shared.phoneScreen != nil && ws.screen !== SharedVoiceDesktopHub.shared.phoneScreen)
+            if isExtRole || isSecondaryScreen {
+                _ = attach(windowScene: ws)
             }
         }
     }
 }
 
+@objc(PhoneSceneDelegate)
+final class PhoneSceneDelegate: UIResponder, UIWindowSceneDelegate {
+    var window: UIWindow?
+
+    func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
+        guard let winScene = scene as? UIWindowScene else { return }
+        SharedVoiceDesktopHub.shared.phoneScreen = winScene.screen
+
+        let hostVC = PhoneHostingController(rootView: PocketHUDVoiceRootView())
+        hostVC.view.backgroundColor = .black
+        SharedVoiceDesktopHub.shared.phoneHostingController = hostVC
+
+        let win = UIWindow(windowScene: winScene)
+        win.frame = winScene.screen.bounds
+        win.backgroundColor = .black
+        win.rootViewController = hostVC
+        win.makeKeyAndVisible()
+        self.window = win
+
+        if let url = connectionOptions.urlContexts.first?.url {
+            DispatchQueue.main.async {
+                SharedVoiceDesktopHub.shared.incomingDeepLink = url.absoluteString
+            }
+        }
+        DispatchQueue.main.async {
+            ExternalDisplayWindowRegistry.shared.reconcileConnectedScenes()
+        }
+    }
+
+    func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        if let url = URLContexts.first?.url {
+            DispatchQueue.main.async {
+                SharedVoiceDesktopHub.shared.incomingDeepLink = url.absoluteString
+            }
+        }
+    }
+
+    func sceneDidBecomeActive(_ scene: UIScene) {
+        ExternalDisplayWindowRegistry.shared.reconcileConnectedScenes()
+        SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
+    }
+}
+
+@objc(ExternalGlassesSceneDelegate)
 final class ExternalGlassesSceneDelegate: UIResponder, UIWindowSceneDelegate {
     var window: UIWindow?
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let winScene = scene as? UIWindowScene else { return }
-        let win = UIWindow(windowScene: winScene)
-        win.rootViewController = UIHostingController(rootView: ExternalGlassesDesktopView(vnc: SharedVoiceDesktopHub.shared.vnc))
-        win.isHidden = false
-        self.window = win
-        DispatchQueue.main.async {
-            SharedVoiceDesktopHub.shared.externalGlassesConnected = true
-        }
+        self.window = ExternalDisplayWindowRegistry.shared.attach(windowScene: winScene)
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {
         window = nil
+        let sess = scene.session
         DispatchQueue.main.async {
-            SharedVoiceDesktopHub.shared.handleGlassesUnplugged()
+            ExternalDisplayWindowRegistry.shared.detach(session: sess)
         }
     }
 }
 
-final class ExternalDisplayAppDelegate: NSObject, UIApplicationDelegate {
+@main
+@objc(ExternalDisplayAppDelegate)
+final class ExternalDisplayAppDelegate: UIResponder, UIApplicationDelegate {
+    static func main() {
+        _ = UIApplicationMain(
+            CommandLine.argc,
+            CommandLine.unsafeArgv,
+            nil,
+            NSStringFromClass(ExternalDisplayAppDelegate.self)
+        )
+    }
+
+    func application(
+        _ application: UIApplication,
+        didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil
+    ) -> Bool {
+        NotificationCenter.default.addObserver(
+            forName: UIScreen.didConnectNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            ExternalDisplayWindowRegistry.shared.reconcileConnectedScenes()
+        }
+        NotificationCenter.default.addObserver(
+            forName: UIScreen.didDisconnectNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            SharedVoiceDesktopHub.shared.scheduleGlassesUnplugCheck()
+        }
+        return true
+    }
+
     func application(
         _ application: UIApplication,
         configurationForConnecting connectingSceneSession: UISceneSession,
         options: UIScene.ConnectionOptions
     ) -> UISceneConfiguration {
-        if connectingSceneSession.role == .windowExternalDisplayNonInteractive {
+        let roleRaw = connectingSceneSession.role.rawValue
+        if connectingSceneSession.role == .windowExternalDisplayNonInteractive ||
+           roleRaw == "UIWindowSceneSessionRoleExternalDisplay" ||
+           roleRaw.contains("ExternalDisplay") {
             let cfg = UISceneConfiguration(name: "ExternalGlassesHUD", sessionRole: connectingSceneSession.role)
             cfg.delegateClass = ExternalGlassesSceneDelegate.self
             return cfg
         }
-        return UISceneConfiguration(name: "DefaultPhoneConfiguration", sessionRole: connectingSceneSession.role)
+        let cfg = UISceneConfiguration(name: "DefaultPhoneConfiguration", sessionRole: connectingSceneSession.role)
+        cfg.delegateClass = PhoneSceneDelegate.self
+        return cfg
     }
 }
 
-// MARK: - GitHub Release Version Checker (v1.6.0)
+// MARK: - GitHub Release Version Checker (v1.6.3)
 
 final class IOSGitHubUpdater: ObservableObject {
-    static let currentVersion = "1.6.2"
+    static let currentVersion = "1.6.3"
     @Published var hasUpdate = false
     @Published var latestVersion = ""
     @Published var ipaDownloadUrl = ""
@@ -596,11 +874,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         if !macPass.isEmpty && !vnc.connected && !vnc.connecting {
                             vnc.start(host: host, username: macUser, password: macPass)
                         }
-                        if SharedVoiceDesktopHub.shared.externalGlassesConnected {
-                            self.dimPhoneScreenBrightness()
-                        } else {
-                            UIApplication.shared.isIdleTimerDisabled = true
-                        }
+                        SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
                         self.startAudioSessionAndLoops(conn: conn)
                     } else {
                         self.disconnect(message: "密钥校验未通过，请核对连接码")
@@ -611,20 +885,29 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func dimPhoneScreenBrightness() {
-        let cur = UIScreen.main.brightness
+        let phoneScr = SharedVoiceDesktopHub.shared.phoneScreen ?? UIScreen.main
+        let cur = phoneScr.brightness
         if savedBrightness == nil {
             savedBrightness = cur > 0.03 ? cur : 0.55
         }
-        UIScreen.main.brightness = 0.01
+        phoneScr.brightness = 0.01
         UIApplication.shared.isIdleTimerDisabled = true
     }
 
-    func restorePhoneScreenBrightness() {
+    func restorePhoneScreenBrightnessOnly() {
+        let phoneScr = SharedVoiceDesktopHub.shared.phoneScreen ?? UIScreen.main
         if let orig = savedBrightness {
-            UIScreen.main.brightness = orig
+            phoneScr.brightness = orig
             savedBrightness = nil
         }
-        UIApplication.shared.isIdleTimerDisabled = false
+    }
+
+    func restorePhoneScreenBrightness() {
+        restorePhoneScreenBrightnessOnly()
+        let hub = SharedVoiceDesktopHub.shared
+        if !hub.isAnySessionActive && !hub.externalGlassesConnected {
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
     }
 
     private func startAudioSessionAndLoops(conn: NWConnection) {
@@ -891,7 +1174,7 @@ struct PocketHUDVoiceRootView: View {
                     }
 
                     HStack {
-                        Text("🕶️ ARMux 安全版 v1.6.2")
+                        Text("🕶️ ARMux 安全版 v1.6.3")
                             .font(.system(size: 20.5, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()
@@ -901,7 +1184,7 @@ struct PocketHUDVoiceRootView: View {
                         }
                     }
 
-                    Text("同网段内置 VNC 桌面 · 跨飞连自动支持一键飞书投屏回退\n插 USB-C 头显自动开启「眼镜亮桌面 · 手机纯黑触控板」")
+                    Text("同网段内置 VNC 桌面 · 跨飞连自动支持一键飞书投屏回退\n插 USB-C 头显自动开启「眼镜 1080p 满屏桌面 · 手机纯黑揣兜解耦」")
                         .font(.system(size: 12))
                         .foregroundColor(.gray)
                         .multilineTextAlignment(.center)
@@ -928,7 +1211,7 @@ struct PocketHUDVoiceRootView: View {
                             .foregroundColor(.cyan)
 
                         Button(action: { updater.check(safeEdition: true, userInitiated: true) }) {
-                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.2)")
+                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.3)")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(.cyan)
                         }
@@ -1067,7 +1350,8 @@ struct PocketHUDVoiceRootView: View {
                                         Button(action: {
                                             dismissFeishuCard = true
                                             manualBlackoutPad = true
-                                            voice.dimPhoneScreenBrightness()
+                                            hub.phoneManualBlackout = true
+                                            hub.reapplyPhonePowerAndBrightnessPolicy()
                                         }) {
                                             Text("🕶️ 纯黑全屏触控")
                                                 .font(.system(size: 13, weight: .semibold))
@@ -1144,8 +1428,15 @@ struct PocketHUDVoiceRootView: View {
                             .onChanged { val in
                                 guard !pocketLocked else { return }
                                 if let prev = lastDragPos {
-                                    let dx = (val.location.x - prev.x) * 1.85
-                                    let dy = (val.location.y - prev.y) * 1.85
+                                    let rawDx = val.location.x - prev.x
+                                    let rawDy = val.location.y - prev.y
+                                    let stepDist = hypot(rawDx, rawDy)
+                                    let baseGain = vnc.connected
+                                        ? max(1.85, (vnc.fbSize.width / max(360.0, geo.size.width)) * 0.55)
+                                        : 1.85
+                                    let accel = min(2.15, 1.0 + stepDist * 0.032)
+                                    let dx = rawDx * baseGain * accel
+                                    let dy = rawDy * baseGain * accel
                                     if vnc.connected {
                                         vnc.moveRelative(dx: dx, dy: dy)
                                     } else if voice.connected {
@@ -1234,15 +1525,17 @@ struct PocketHUDVoiceRootView: View {
 
                             Spacer(minLength: 4)
 
-                            if !hub.externalGlassesConnected {
+                            if hub.externalGlassesConnected {
+                                topMiniPill(hub.glassesFillFullScreen ? "🖥️ 满屏" : "📐 等比", danger: false) {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    hub.toggleGlassesFillMode()
+                                }
+                            } else {
                                 topMiniPill(useBlackoutTrackpad ? "🖥️ 画面" : "🕶️ 黑屏", danger: false) {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     manualBlackoutPad.toggle()
-                                    if manualBlackoutPad || hub.externalGlassesConnected {
-                                        voice.dimPhoneScreenBrightness()
-                                    } else {
-                                        voice.restorePhoneScreenBrightness()
-                                    }
+                                    hub.phoneManualBlackout = manualBlackoutPad
+                                    hub.reapplyPhonePowerAndBrightnessPolicy()
                                 }
                             }
 
@@ -1254,9 +1547,12 @@ struct PocketHUDVoiceRootView: View {
                             topMiniPill("✕ 断开", danger: true) {
                                 manualBlackoutPad = false
                                 pocketLocked = false
+                                hub.phoneManualBlackout = false
+                                hub.phonePocketLocked = false
                                 glidePos = nil
                                 lastDragPos = nil
                                 voice.userDisconnect()
+                                hub.reapplyPhonePowerAndBrightnessPolicy()
                             }
                         }
                         .padding(.horizontal, 14)
@@ -1339,7 +1635,8 @@ struct PocketHUDVoiceRootView: View {
                                 glidePos = nil
                                 lastDragPos = nil
                                 pocketLocked = true
-                                voice.dimPhoneScreenBrightness()
+                                hub.phonePocketLocked = true
+                                hub.reapplyPhonePowerAndBrightnessPolicy()
                             }) {
                                 VStack(spacing: 2) {
                                     Text("🔒")
@@ -1407,10 +1704,12 @@ struct PocketHUDVoiceRootView: View {
                                     .opacity(0.34)
                                 Text("揣兜防误触已锁定")
                                     .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.28))
-                                Text("触控板已冻结不乱动鼠标\n双击圆圈 = 盲按 ⌥ 唤醒 AI")
+                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
+                                Text(hub.externalGlassesConnected
+                                     ? "手机已纯黑锁触控 · 头显桌面保持常亮\n双击圆圈唤醒 AI（请勿按侧边物理锁屏键）"
+                                     : "触控板已冻结不乱动鼠标\n双击圆圈 = 盲按 ⌥ 唤醒 AI")
                                     .font(.system(size: 10.5))
-                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.19))
+                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.17))
                                     .multilineTextAlignment(.center)
                                     .lineSpacing(2)
                             }
@@ -1525,23 +1824,37 @@ struct PocketHUDVoiceRootView: View {
         }
         .onAppear {
             updater.check(safeEdition: true)
-        }
-        .onChange(of: hub.externalGlassesConnected) { ext in
-            if ext && isWorkspaceActive {
-                voice.dimPhoneScreenBrightness()
-            } else if !ext && !manualBlackoutPad && !pocketLocked {
-                voice.restorePhoneScreenBrightness()
+            ExternalDisplayWindowRegistry.shared.reconcileConnectedScenes()
+            if !hub.incomingDeepLink.isEmpty {
+                let link = hub.incomingDeepLink
+                hub.incomingDeepLink = ""
+                codeText = link
+                if !macPassText.isEmpty {
+                    voice.connectAllInOne(rawInput: codeText, macUser: macUserText, macPassword: macPassText)
+                }
             }
+        }
+        .onChange(of: hub.externalGlassesConnected) { _ in
+            hub.reapplyPhonePowerAndBrightnessPolicy()
+        }
+        .onChange(of: vnc.connected) { _ in
+            hub.reapplyPhonePowerAndBrightnessPolicy()
         }
         .onChange(of: isWorkspaceActive) { active in
             if !active {
                 pocketLocked = false
+                manualBlackoutPad = false
+                hub.phonePocketLocked = false
+                hub.phoneManualBlackout = false
                 glidePos = nil
                 lastDragPos = nil
             }
+            hub.reapplyPhonePowerAndBrightnessPolicy()
         }
-        .onOpenURL { url in
-            codeText = url.absoluteString
+        .onChange(of: hub.incomingDeepLink) { link in
+            guard !link.isEmpty else { return }
+            hub.incomingDeepLink = ""
+            codeText = link
             if !macPassText.isEmpty {
                 voice.connectAllInOne(rawInput: codeText, macUser: macUserText, macPassword: macPassText)
             }
@@ -1551,9 +1864,8 @@ struct PocketHUDVoiceRootView: View {
     private func unlockPocketMode() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         pocketLocked = false
-        if !useBlackoutTrackpad {
-            voice.restorePhoneScreenBrightness()
-        }
+        hub.phonePocketLocked = false
+        hub.reapplyPhonePowerAndBrightnessPolicy()
     }
 
     private func topMiniPill(_ label: String, danger: Bool, action: @escaping () -> Void) -> some View {
@@ -1611,16 +1923,5 @@ struct PocketHUDVoiceRootView: View {
             )
         }
         .buttonStyle(.plain)
-    }
-}
-
-@main
-struct PocketHUDVoiceiOSApp: App {
-    @UIApplicationDelegateAdaptor(ExternalDisplayAppDelegate.self) var appDelegate
-
-    var body: some Scene {
-        WindowGroup {
-            PocketHUDVoiceRootView()
-        }
     }
 }

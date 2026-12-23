@@ -42,7 +42,7 @@ flowchart LR
 > [!IMPORTANT]
 > 所有打包好的 `.pkg`（Mac）、`.apk`（安卓）、`.ipa`（iPhone）安装包均发布在 **[GitHub Releases 页面](https://github.com/xinna2001/armux/releases)**（注：GitHub 右侧栏下方的 `Packages` 是容器镜像区，下载软件请点上方的 **`Releases`** 或下方直达链接）。
 
-| 维度 | 🏢 **ARMux 安全版**（`voice-v1.6.2` · 办公电脑推荐） | 🚀 **ARMux 个人版**（`v1.6.2` · 家里私人电脑推荐） |
+| 维度 | 🏢 **ARMux 安全版**（`voice-v1.6.3` · 办公电脑推荐） | 🚀 **ARMux 个人版**（`v1.6.3` · 家里私人电脑推荐） |
 | :--- | :--- | :--- |
 | **适用电脑** | **公司办公 Mac**（严格遵守企业安全红线，纯净原生无网页端口） | **个人家里 Mac**（无企业网络限制，追求极致丝滑） |
 | **跨网方式** | **0 内网穿透组件**（同办公 Wi-Fi 直连，外出配合官方 **飞连 VPN**） | **内置跨网 P2P 组网**（无需飞连，5G 流量随时直连回家） |
@@ -50,19 +50,19 @@ flowchart LR
 | **头显双屏黑屏** | ✅ iOS `.ipa` 与安卓 `.apk` 原生支持眼镜亮屏、手机纯黑触控板 + 同位置揣兜锁 | ✅ 支持手机自动最低亮度防误触锁 + 头显高刷全屏 |
 | **安全与声卡闭环** | ✅ 按需切虚拟声卡与断连四重恢复 · 解锁秒压 **0 亮度** · 断开自动关飞书会议并 **重新锁屏** | ✅ 连接自动压 **0 亮度** · 支持一键 **断开并锁屏** |
 | **手机免电脑升级** | ✅ iOS 内置 **`sidestore://` 一键覆盖更新** · 安卓内置 APK 一键升级 | ✅ iOS 内置 **`sidestore://` 一键覆盖更新** · 安卓内置 APK 一键升级 |
-| **最新版下载** | **[👉 下载 ARMux 安全版 v1.6.2](https://github.com/xinna2001/armux/releases/tag/voice-v1.6.2)** | **[👉 下载 ARMux 个人版 v1.6.2](https://github.com/xinna2001/armux/releases/tag/v1.6.2)** |
+| **最新版下载** | **[👉 下载 ARMux 安全版 v1.6.3](https://github.com/xinna2001/armux/releases/tag/voice-v1.6.3)** | **[👉 下载 ARMux 个人版 v1.6.3](https://github.com/xinna2001/armux/releases/tag/v1.6.3)** |
 
 ### ⚡ Mac 端一行命令安装
 
 - **安装企业安全版（办公 Mac）**：
   ```bash
-  curl -fsSL https://github.com/xinna2001/armux/releases/download/voice-v1.6.2/install-safe-mac.sh | bash
+  curl -fsSL https://github.com/xinna2001/armux/releases/download/voice-v1.6.3/install-safe-mac.sh | bash
   ```
-  *(或从 [voice-v1.6.2 Release](https://github.com/xinna2001/armux/releases/tag/voice-v1.6.2) 下载 `ARMux-Safe-1.6.2-macos-arm64.pkg` 双击安装)*
+  *(或从 [voice-v1.6.3 Release](https://github.com/xinna2001/armux/releases/tag/voice-v1.6.3) 下载 `ARMux-Safe-1.6.3-macos-arm64.pkg` 双击安装)*
 
 - **安装个人高刷版（家里私人 Mac）**：
   ```bash
-  curl -fsSL https://github.com/xinna2001/armux/releases/download/v1.6.2/install-mac.sh | bash
+  curl -fsSL https://github.com/xinna2001/armux/releases/download/v1.6.3/install-mac.sh | bash
   ```
 
 ---
@@ -71,8 +71,8 @@ flowchart LR
 
 1. **电脑开启屏幕共享与辅助功能**：在办公 Mac 打开 `系统设置 -> 通用 -> 共享 -> 屏幕共享`（跨飞连使用飞书自动投屏时勾选一次 `辅助功能 -> ARMux`）。
 2. **手机安装纯净原生 `ARMux` 客户端（支持手机端免电脑一键更新）**：
-   - **iPhone（推荐 iPhone 15 ~ iPhone 17 USB-C 机型）**：用家里私人电脑装一次 `SideStore` 后导入 `ARMux-Safe-1.6.2-ios-arm64.ipa`（或通过个人开发者 `TestFlight` / `Feather` 纯手机直装；后续发新版直接在 `ARMux` 内点横幅即可唤起 `SideStore` 原地覆盖升级，无需再连电脑）；
-   - **安卓手机**：直接安装 `ARMux-Safe-1.6.2-android-arm64.apk`（后续可在 App 内一键下载覆盖升级）。
+   - **iPhone（推荐 iPhone 15 ~ iPhone 17 USB-C 机型）**：用家里私人电脑装一次 `SideStore` 后导入 `ARMux-Safe-1.6.3-ios-arm64.ipa`（或通过个人开发者 `TestFlight` / `Feather` 纯手机直装；后续发新版直接在 `ARMux` 内点横幅即可唤起 `SideStore` 原地覆盖升级，无需再连电脑）；
+   - **安卓手机**：直接安装 `ARMux-Safe-1.6.3-android-arm64.apk`（后续可在 App 内一键下载覆盖升级）。
    - *注：在公司办公 Wi-Fi / 同热点下直连内置 VNC；居家连公司跨飞连遇到 5900 端口受限时，点击卡片上的 **`📹 一键拉起 Mac 飞书会议投屏`** 即可自动共享桌面并保持手机纯黑触控板控制鼠标键盘。*
 3. **一键连接，戴上头显开聊**：
    - 填入电脑显示的 **14 位连接码** 和 **Mac 锁屏密码**（本机自动记住，下次打开零输入），点击 **`🚀 一键连接`**；
@@ -90,12 +90,12 @@ flowchart LR
 
 1. **准备安装文件（存到家里私人电脑）**：
    - 下载一键刷入器 **[iloader](https://github.com/nab138/iloader/releases/latest)**（私人 Mac 选 `iloader_x.x.x_universal.dmg`，Windows 选 `.exe` 并确保装有苹果官方 iTunes 驱动）；
-   - 下载 **[SideStore.ipa](https://github.com/SideStore/SideStore/releases)**（推荐 `0.7.0+` 最新版）以及本仓库 Releases 中的 **`ARMux-Safe-1.6.2-ios-arm64.ipa`**（和/或个人版 **`ARMux-1.6.2-ios-arm64.ipa`**）。
+   - 下载 **[SideStore.ipa](https://github.com/SideStore/SideStore/releases)**（推荐 `0.7.0+` 最新版）以及本仓库 Releases 中的 **`ARMux-Safe-1.6.3-ios-arm64.ipa`**（和/或个人版 **`ARMux-1.6.3-ios-arm64.ipa`**）。
    - *Mac 首次打开小提示*：若提示「无法验证开发者」，在私人 Mac 终端执行 `xattr -cr /Applications/iloader.app` 后即可正常打开。
 2. **插线一键刷入 `SideStore` 与 `ARMux`**：
    - 用数据线将 iPhone 连上家里私人电脑，在手机上点击 **「信任此电脑」**；
    - 打开 `iloader` 登录你自己的免费 Apple ID，点击 **`Install SideStore`**（自动装入 `SideStore` 并写入免电脑配对文件）；
-   - 趁数据线连着，继续在 `iloader` 点击 **`Import IPA`**，选中 **`ARMux-Safe-1.6.2-ios-arm64.ipa`**（及按需选中 **`ARMux-1.6.2-ios-arm64.ipa`**）直接装入手机桌面。
+   - 趁数据线连着，继续在 `iloader` 点击 **`Import IPA`**，选中 **`ARMux-Safe-1.6.3-ios-arm64.ipa`**（及按需选中 **`ARMux-1.6.3-ios-arm64.ipa`**）直接装入手机桌面。
 3. **手机端激活与开启永久免电脑续签**：
    - 打开 iPhone `设置 -> 通用 -> VPN 与设备管理` 信任你的 Apple ID 开发者证书；打开 `设置 -> 隐私与安全性 -> 开发者模式` 并按提示重启；
    - 在苹果 **App Store** 免费安装 **`LocalDevVPN`**（或 `StosVPN`）并打开开关，首次进入 `SideStore` 刷新一次即可拔线收工。
@@ -116,9 +116,9 @@ flowchart LR
 
 | 对比项 | 🏢 **iPhone 安全合规版** | 🚀 **iPhone 个人跨网版** |
 | :--- | :--- | :--- |
-| **安装包文件名** | `ARMux-Safe-1.6.2-ios-arm64.ipa` | `ARMux-1.6.2-ios-arm64.ipa` |
+| **安装包文件名** | `ARMux-Safe-1.6.3-ios-arm64.ipa` | `ARMux-1.6.3-ios-arm64.ipa` |
 | **桌面图标配色** | 🟢 **翡翠绿霓虹头显面罩 + 天青声波柱**（墨绿底色） | 🔵 **冰川蓝霓虹头显面罩 + 电光紫声波柱**（深海蓝底色） |
-| **桌面显示名 / App 内标题** | 桌面名 `ARMux` · 打开显示 **`🕶️ ARMux 安全版 v1.6.2`** | 桌面名 `ARMux` · 打开显示 **`🕶️ ARMux 个人版 v1.6.2`** |
+| **桌面显示名 / App 内标题** | 桌面名 `ARMux` · 打开显示 **`🕶️ ARMux 安全版 v1.6.3`** | 桌面名 `ARMux` · 打开显示 **`🕶️ ARMux 个人版 v1.6.3`** |
 | **底层包名 (Bundle ID)** | `com.pockethud.voice.ios`（`phudvoice://`） | `com.pockethud.personal.ios`（`pockethud://`） |
 | **能否同时装在一台 iPhone？** | ✅ **完全可以同时安装共存！** 两者包名独立互不覆盖，且 `SideStore`（1）+ 安全版（2）+ 个人版（3）刚好满足苹果免费 Apple ID 的 **3 应用同时激活上限**。 | ✅ 白天在公司点 **绿图标** 连办公 Mac，晚上回家或异地 5G 点 **蓝图标** 配合 Moonlight 连私人 Mac！ |
 

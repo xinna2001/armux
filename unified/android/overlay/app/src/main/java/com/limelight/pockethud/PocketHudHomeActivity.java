@@ -224,7 +224,7 @@ public class PocketHudHomeActivity extends Activity {
         card.setLayoutParams(cardLp);
 
         TextView titleView = new TextView(this);
-        titleView.setText("🕶️ ARMux v1.6.2");
+        titleView.setText("🕶️ ARMux v1.6.3");
         titleView.setTextSize(24f);
         titleView.setTypeface(Typeface.DEFAULT_BOLD);
         titleView.setTextColor(Color.WHITE);

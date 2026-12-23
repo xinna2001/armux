@@ -59,6 +59,7 @@ public final class VncDesktopController {
     private volatile String preferredVoiceHost = "";
     private volatile String lastError = "";
     private volatile boolean presentationShowing = false;
+    private volatile boolean glassesFillFullScreen = true;
     private int failedPresentationDisplayId = -1;
 
     private DisplayManager displayManager;
@@ -123,6 +124,11 @@ public final class VncDesktopController {
     public boolean isPort5900Blocked() { return port5900Blocked; }
     public String getLastError() { return lastError; }
     public boolean isPresentationShowing() { return presentationShowing; }
+    public boolean isGlassesFillFullScreen() { return glassesFillFullScreen; }
+    public void toggleGlassesFillFullScreen() {
+        glassesFillFullScreen = !glassesFillFullScreen;
+        notifyFrame();
+    }
     public int getFbWidth() { return fbWidth; }
     public int getFbHeight() { return fbHeight; }
     public float getCursorX() { return cursorX; }
@@ -443,7 +449,7 @@ public final class VncDesktopController {
             return;
         }
         Display ext = findPresentationDisplayForPhoneActivity(activity);
-        if (!connected || ext == null) {
+        if ((!connected && !connecting) || ext == null) {
             dismissPresentation();
             return;
         }
@@ -531,14 +537,18 @@ public final class VncDesktopController {
             canvas.drawColor(Color.BLACK);
             int vw = getWidth();
             int vh = getHeight();
-            int fw = Math.max(1, fbWidth);
-            int fh = Math.max(1, fbHeight);
-            float scale = Math.min((float) vw / fw, (float) vh / fh);
-            float dw = fw * scale;
-            float dh = fh * scale;
-            float left = (vw - dw) * 0.5f;
-            float top = (vh - dh) * 0.5f;
-            dst.set(left, top, left + dw, top + dh);
+            if (glassesFillFullScreen) {
+                dst.set(0f, 0f, vw, vh);
+            } else {
+                int fw = Math.max(1, fbWidth);
+                int fh = Math.max(1, fbHeight);
+                float scale = Math.min((float) vw / fw, (float) vh / fh);
+                float dw = fw * scale;
+                float dh = fh * scale;
+                float left = (vw - dw) * 0.5f;
+                float top = (vh - dh) * 0.5f;
+                dst.set(left, top, left + dw, top + dh);
+            }
             drawCurrentFrame(canvas, dst, bmpPaint, curPaint);
         }
     }

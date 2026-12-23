@@ -95,6 +95,12 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        VncDesktopController.get().attachUi(this, this);
+    }
+
+    @Override
     protected void onResume() {
         super.onResume();
         VncDesktopController.get().attachUi(this, this);
@@ -104,8 +110,13 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     @Override
     protected void onPause() {
         uiHandler.removeCallbacks(pollUiRunnable);
-        VncDesktopController.get().detachUi(this);
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        VncDesktopController.get().detachUi(this);
+        super.onStop();
     }
 
     @Override
@@ -212,7 +223,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("🕶️ ARMux 安全版 v1.6.2");
+        title.setText("🕶️ ARMux 安全版 v1.6.3");
         title.setTextSize(20.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.WHITE);
@@ -454,7 +465,11 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         screenModeBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                manualPhoneBlackout = !manualPhoneBlackout;
+                if (VncDesktopController.get().isPresentationShowing()) {
+                    VncDesktopController.get().toggleGlassesFillFullScreen();
+                } else {
+                    manualPhoneBlackout = !manualPhoneBlackout;
+                }
                 refreshUiState();
             }
         });
@@ -946,8 +961,8 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 hudTopBadge.setText("🟢 语音与触控在线 (" + host + ") · 点「📹 飞书」看桌面");
                 screenModeBtn.setText(manualPhoneBlackout ? "🖥️ 面板" : "🕶️ 黑屏板");
             } else if (extHmd) {
-                hudTopBadge.setText("🕶️ 双屏头显在线 (" + host + ") · 眼镜亮桌面 + 手机黑屏触控");
-                screenModeBtn.setText("🕶️ 双屏中");
+                hudTopBadge.setText("🕶️ 双屏头显在线 (" + host + ") · 眼镜满屏 + 手机纯黑触控");
+                screenModeBtn.setText(vnc.isGlassesFillFullScreen() ? "🖥️ 满屏" : "📐 等比");
             } else if (manualPhoneBlackout) {
                 hudTopBadge.setText("🌑 纯黑触控板 (" + host + ") · 点下方切回画面");
                 screenModeBtn.setText("🖥️ 看画面");

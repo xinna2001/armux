@@ -91,6 +91,25 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("unlockPocketMode", ios_src)
         self.assertIn("sidestore://install?", ios_src)
         self.assertIn("SUPERSEDED", ios_src)
+        self.assertIn("@objc(PhoneSceneDelegate)", ios_src)
+        self.assertIn("@objc(ExternalGlassesSceneDelegate)", ios_src)
+        self.assertIn("overscanCompensation = .none", ios_src)
+        self.assertIn("glassesFillFullScreen", ios_src)
+
+        import plistlib
+        with (CORP_VOICE_DIR / "ios/PocketHUDVoiceiOS/Info.plist").open("rb") as ipf:
+            ios_plist = plistlib.load(ipf)
+        scene_manifest = ios_plist.get("UIApplicationSceneManifest", {})
+        self.assertTrue(scene_manifest.get("UIApplicationSupportsMultipleScenes"))
+        scene_cfgs = scene_manifest.get("UISceneConfigurations", {})
+        self.assertEqual(
+            scene_cfgs["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"],
+            "PhoneSceneDelegate",
+        )
+        self.assertEqual(
+            scene_cfgs["UIWindowSceneSessionRoleExternalDisplayNonInteractive"][0]["UISceneDelegateClassName"],
+            "ExternalGlassesSceneDelegate",
+        )
         # Ensure zero EasyTier / Sunshine / ScreenCaptureKit in corporate safe edition
         self.assertNotIn("easytier", swift_src.lower())
         self.assertNotIn("sunshine", swift_src.lower())

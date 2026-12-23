@@ -1042,7 +1042,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         vncPrefItem.target = self
         settingsMenu.addItem(vncPrefItem)
 
-        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.2)...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
+        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.3)...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
         updateItem.target = self
         settingsMenu.addItem(updateItem)
 
@@ -1109,7 +1109,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             backing: .buffered,
             defer: false
         )
-        window.title = "ARMux 安全版 v1.6.2（AR 头显桌面 + 飞书回退 + AI 语音）"
+        window.title = "ARMux 安全版 v1.6.3（AR 头显桌面 + 飞书回退 + AI 语音）"
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
@@ -1119,7 +1119,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("🕶️ ARMux 安全版 v1.6.2", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("🕶️ ARMux 安全版 v1.6.3", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 
@@ -1380,7 +1380,7 @@ func runSelfTest() -> Int32 {
     _ = MacSessionLockController.isScreenLocked()
     _ = MacSessionLockController.queryVncPortState()
 
-    print("[OK] ARMux-Safe v1.6.2 pure native VNC + Feishu Fallback + Auto-Blackout + Audio-Restore self-test passed.")
+    print("[OK] ARMux-Safe v1.6.3 pure native VNC + Feishu Fallback + Auto-Blackout + Audio-Restore self-test passed.")
     return 0
 }
 

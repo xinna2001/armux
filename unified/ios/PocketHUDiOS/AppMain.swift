@@ -439,7 +439,7 @@ final class IOSPersonalCompanionEngine: ObservableObject {
 }
 
 final class IOSPersonalGitHubUpdater: ObservableObject {
-    static let currentVersion = "1.6.2"
+    static let currentVersion = "1.6.3"
     @Published var hasUpdate = false
     @Published var latestVersion = ""
     @Published var ipaDownloadUrl = ""
@@ -552,7 +552,7 @@ struct PocketHUDPersonalRootView: View {
                                 .cornerRadius(10)
                         }
                     }
-                    Text("🕶️ ARMux 个人版 v1.6.2")
+                    Text("🕶️ ARMux 个人版 v1.6.3")
                         .font(.system(size: 22, weight: .bold))
                         .foregroundColor(.white)
                     Text("120帧高刷桌面伴侣 · ARD 远程破锁屏 · 自动压黑与锁屏")

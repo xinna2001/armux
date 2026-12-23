@@ -1489,7 +1489,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.6.2 listening on TCP/UDP :%u\n", (unsigned)port);
+    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.6.3 listening on TCP/UDP :%u\n", (unsigned)port);
     fflush(stdout);
 
     pid_t launch_ppid = getppid();
