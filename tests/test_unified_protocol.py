@@ -80,15 +80,15 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         )
 
         import plistlib
-        for plist_rel in (
-            "unified/macos/PocketHUDApp/Info.plist",
-            "unified/ios/PocketHUDiOS/Info.plist",
-            "corp-voice/macos/PocketHUDVoiceApp/Info.plist",
-            "corp-voice/ios/PocketHUDVoiceiOS/Info.plist",
+        for plist_rel, exp_ver in (
+            ("unified/macos/PocketHUDApp/Info.plist", "1.6.3"),
+            ("unified/ios/PocketHUDiOS/Info.plist", "1.6.3"),
+            ("corp-voice/macos/PocketHUDVoiceApp/Info.plist", "1.6.4"),
+            ("corp-voice/ios/PocketHUDVoiceiOS/Info.plist", "1.6.4"),
         ):
             with (REPO_ROOT / plist_rel).open("rb") as pf:
                 pdata = plistlib.load(pf)
-                self.assertEqual(pdata["CFBundleShortVersionString"], "1.6.3", plist_rel)
+                self.assertEqual(pdata["CFBundleShortVersionString"], exp_ver, plist_rel)
                 self.assertEqual(pdata["CFBundleDisplayName"], "ARMux", plist_rel)
 
     def test_native_c_mic_bridge_self_test_and_ring_buffer_ffi(self) -> None:

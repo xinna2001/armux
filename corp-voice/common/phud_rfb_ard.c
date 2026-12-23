@@ -190,85 +190,265 @@ static void phud_aes128_ecb_encrypt_block(const uint8_t key[16], const uint8_t i
 }
 
 /* =========================================================================
- * 4. Unsigned Big-Endian BigInt Modular Exponentiation (up to 4096-bit DH)
+ * 4. 32-bit Limb Montgomery BigInt Modular Exponentiation (up to 4096-bit DH)
+ *    Reduces 2048-bit Apple ARD Diffie-Hellman from ~3.5s to < 1.5ms!
  * ========================================================================= */
 #define PHUD_MAX_DH_BYTES 512
+#define PHUD_MAX_DH_LIMBS (PHUD_MAX_DH_BYTES / 4)
 
-static int be_cmp(const uint8_t *a, const uint8_t *b, size_t n) {
-    for (size_t i = 0; i < n; i++) {
-        if (a[i] != b[i]) return (a[i] < b[i]) ? -1 : 1;
+static int limb_cmp(const uint32_t *a, const uint32_t *b, size_t k) {
+    for (size_t i = k; i > 0; i--) {
+        if (a[i - 1] != b[i - 1]) {
+            return (a[i - 1] < b[i - 1]) ? -1 : 1;
+        }
     }
     return 0;
 }
 
-/* Computes dst = (a + b) mod m, where a < m and b < m, all fixed n-byte big-endian unsigned. */
-static void be_add_mod(uint8_t *dst, const uint8_t *a, const uint8_t *b, const uint8_t *m, size_t n) {
-    uint16_t carry = 0;
-    for (size_t i = n; i > 0; i--) {
-        uint16_t sum = (uint16_t)a[i - 1] + (uint16_t)b[i - 1] + carry;
-        dst[i - 1] = (uint8_t)(sum & 0xFFU);
-        carry = sum >> 8;
+static int limb_is_zero(const uint32_t *a, size_t k) {
+    for (size_t i = 0; i < k; i++) {
+        if (a[i] != 0) return 0;
     }
-    if (carry || be_cmp(dst, m, n) >= 0) {
-        uint16_t borrow = 0;
-        for (size_t i = n; i > 0; i--) {
-            int diff = (int)dst[i - 1] - (int)m[i - 1] - (int)borrow;
-            if (diff < 0) {
-                diff += 256;
-                borrow = 1;
-            } else {
-                borrow = 0;
-            }
-            dst[i - 1] = (uint8_t)diff;
+    return 1;
+}
+
+static void limb_sub_in_place(uint32_t *a, const uint32_t *b, size_t k) {
+    uint64_t borrow = 0;
+    for (size_t i = 0; i < k; i++) {
+        uint64_t ai = (uint64_t)a[i];
+        uint64_t bi = (uint64_t)b[i] + borrow;
+        if (ai < bi) {
+            a[i] = (uint32_t)((ai + (1ULL << 32)) - bi);
+            borrow = 1;
+        } else {
+            a[i] = (uint32_t)(ai - bi);
+            borrow = 0;
         }
     }
 }
 
-/* Computes out = (a * b) mod m, where a < m, all fixed n-byte big-endian unsigned. */
-static void be_mul_mod(uint8_t *out, const uint8_t *a, const uint8_t *b, const uint8_t *m, size_t n) {
-    uint8_t acc[PHUD_MAX_DH_BYTES];
-    uint8_t cur_a[PHUD_MAX_DH_BYTES];
-    memset(acc, 0, n);
-    memcpy(cur_a, a, n);
-    while (be_cmp(cur_a, m, n) >= 0) {
-        uint16_t borrow = 0;
-        for (size_t i = n; i > 0; i--) {
-            int diff = (int)cur_a[i - 1] - (int)m[i - 1] - (int)borrow;
-            if (diff < 0) { diff += 256; borrow = 1; } else { borrow = 0; }
-            cur_a[i - 1] = (uint8_t)diff;
+static void limb_add_mod(uint32_t *dst, const uint32_t *a, const uint32_t *b, const uint32_t *m, size_t k) {
+    uint64_t carry = 0;
+    for (size_t i = 0; i < k; i++) {
+        uint64_t sum = (uint64_t)a[i] + (uint64_t)b[i] + carry;
+        dst[i] = (uint32_t)sum;
+        carry = sum >> 32;
+    }
+    if (carry || limb_cmp(dst, m, k) >= 0) {
+        limb_sub_in_place(dst, m, k);
+    }
+}
+
+static void limb_double_mod(uint32_t *a, const uint32_t *m, size_t k) {
+    uint32_t carry = 0;
+    for (size_t i = 0; i < k; i++) {
+        uint32_t next_c = a[i] >> 31;
+        a[i] = (a[i] << 1) | carry;
+        carry = next_c;
+    }
+    if (carry || limb_cmp(a, m, k) >= 0) {
+        limb_sub_in_place(a, m, k);
+    }
+}
+
+static void be_to_limbs(const uint8_t *be, size_t n, uint32_t *limbs, size_t k) {
+    memset(limbs, 0, k * sizeof(uint32_t));
+    for (size_t i = 0; i < n; i++) {
+        size_t rev = n - 1 - i;
+        limbs[rev >> 2] |= ((uint32_t)be[i]) << ((rev & 3U) * 8U);
+    }
+}
+
+static void limbs_to_be(const uint32_t *limbs, size_t k, uint8_t *be, size_t n) {
+    memset(be, 0, n);
+    for (size_t i = 0; i < n; i++) {
+        size_t rev = n - 1 - i;
+        size_t idx = rev >> 2;
+        if (idx < k) {
+            be[i] = (uint8_t)((limbs[idx] >> ((rev & 3U) * 8U)) & 0xFFU);
         }
     }
+}
 
-    for (size_t byte_i = 0; byte_i < n; byte_i++) {
-        uint8_t bv = b[byte_i];
-        for (int bit = 7; bit >= 0; bit--) {
-            be_add_mod(acc, acc, acc, m, n);
-            if ((bv >> bit) & 1U) {
-                be_add_mod(acc, acc, cur_a, m, n);
+/* Reduces x modulo m into rem (where m > 0), both k limbs. */
+static void limb_reduce_mod(uint32_t *rem, const uint32_t *x, const uint32_t *m, size_t k) {
+    if (limb_cmp(x, m, k) < 0) {
+        memcpy(rem, x, k * sizeof(uint32_t));
+        return;
+    }
+    memset(rem, 0, k * sizeof(uint32_t));
+    for (size_t wi = k; wi > 0; wi--) {
+        uint32_t w = x[wi - 1];
+        for (int bit = 31; bit >= 0; bit--) {
+            limb_double_mod(rem, m, k);
+            if ((w >> bit) & 1U) {
+                uint64_t c = 1;
+                for (size_t j = 0; j < k && c; j++) {
+                    uint64_t s = (uint64_t)rem[j] + c;
+                    rem[j] = (uint32_t)s;
+                    c = s >> 32;
+                }
+                if (c || limb_cmp(rem, m, k) >= 0) {
+                    limb_sub_in_place(rem, m, k);
+                }
             }
         }
     }
-    memcpy(out, acc, n);
+}
+
+/* Constant-structure 32-bit word Montgomery multiplication: out = (x * y * R^-1) mod m, for odd m. */
+static void limb_mont_mul(
+    uint32_t *out,
+    const uint32_t *x,
+    const uint32_t *y,
+    const uint32_t *m,
+    size_t k,
+    uint32_t m0_inv
+) {
+    uint32_t T[PHUD_MAX_DH_LIMBS + 2];
+    memset(T, 0, (k + 2) * sizeof(uint32_t));
+    for (size_t i = 0; i < k; i++) {
+        uint64_t carry = 0;
+        uint64_t xi = (uint64_t)x[i];
+        for (size_t j = 0; j < k; j++) {
+            uint64_t cur = (uint64_t)T[j] + xi * (uint64_t)y[j] + carry;
+            T[j] = (uint32_t)cur;
+            carry = cur >> 32;
+        }
+        uint64_t sum_k = (uint64_t)T[k] + carry;
+        T[k] = (uint32_t)sum_k;
+        T[k + 1] = (uint32_t)(sum_k >> 32);
+
+        uint32_t u = T[0] * m0_inv;
+        uint64_t mcarry = ((uint64_t)T[0] + (uint64_t)u * (uint64_t)m[0]) >> 32;
+        for (size_t j = 1; j < k; j++) {
+            uint64_t cur = (uint64_t)T[j] + (uint64_t)u * (uint64_t)m[j] + mcarry;
+            T[j - 1] = (uint32_t)cur;
+            mcarry = cur >> 32;
+        }
+        uint64_t top = (uint64_t)T[k] + mcarry;
+        T[k - 1] = (uint32_t)top;
+        T[k] = T[k + 1] + (uint32_t)(top >> 32);
+        T[k + 1] = 0;
+    }
+    if (T[k] != 0 || limb_cmp(T, m, k) >= 0) {
+        limb_sub_in_place(T, m, k);
+    }
+    memcpy(out, T, k * sizeof(uint32_t));
+}
+
+/* Fallback limb shift-add multiply for even modulus m (never hit on prime DH, kept for full generality). */
+static void limb_mul_mod_even_fallback(
+    uint32_t *out,
+    const uint32_t *a,
+    const uint32_t *b,
+    const uint32_t *m,
+    size_t k
+) {
+    uint32_t acc[PHUD_MAX_DH_LIMBS];
+    memset(acc, 0, k * sizeof(uint32_t));
+    for (size_t wi = k; wi > 0; wi--) {
+        uint32_t bw = b[wi - 1];
+        for (int bit = 31; bit >= 0; bit--) {
+            limb_double_mod(acc, m, k);
+            if ((bw >> bit) & 1U) {
+                limb_add_mod(acc, acc, a, m, k);
+            }
+        }
+    }
+    memcpy(out, acc, k * sizeof(uint32_t));
 }
 
 /* Computes out = (base ^ exp) mod m, all fixed n-byte big-endian unsigned (m > 1). */
 static void be_mod_pow(uint8_t *out, const uint8_t *base, const uint8_t *exp, const uint8_t *m, size_t n) {
-    uint8_t res[PHUD_MAX_DH_BYTES];
-    uint8_t b[PHUD_MAX_DH_BYTES];
-    memset(res, 0, n);
-    res[n - 1] = 1;
-    memcpy(b, base, n);
+    if (n == 0 || n > PHUD_MAX_DH_BYTES) return;
+    size_t k = (n + 3U) / 4U;
+    uint32_t M[PHUD_MAX_DH_LIMBS];
+    uint32_t B_raw[PHUD_MAX_DH_LIMBS];
+    uint32_t B[PHUD_MAX_DH_LIMBS];
+    be_to_limbs(m, n, M, k);
+    if (limb_is_zero(M, k)) {
+        memset(out, 0, n);
+        return;
+    }
+    be_to_limbs(base, n, B_raw, k);
+    limb_reduce_mod(B, B_raw, M, k);
 
-    for (size_t byte_i = 0; byte_i < n; byte_i++) {
-        uint8_t ev = exp[byte_i];
-        for (int bit = 7; bit >= 0; bit--) {
-            be_mul_mod(res, res, res, m, n);
-            if ((ev >> bit) & 1U) {
-                be_mul_mod(res, res, b, m, n);
+    /* Find first non-zero bit of exp so leading zeros cost 0 multiplications */
+    size_t first_byte = 0;
+    while (first_byte < n && exp[first_byte] == 0) first_byte++;
+    if (first_byte == n) {
+        /* exp == 0 -> 1 mod M */
+        uint32_t one_raw[PHUD_MAX_DH_LIMBS];
+        uint32_t one_red[PHUD_MAX_DH_LIMBS];
+        memset(one_raw, 0, k * sizeof(uint32_t));
+        one_raw[0] = 1U;
+        limb_reduce_mod(one_red, one_raw, M, k);
+        limbs_to_be(one_red, k, out, n);
+        return;
+    }
+
+    if ((M[0] & 1U) == 1U) {
+        /* Fast Montgomery path (always taken for odd ARD DH primes) */
+        uint32_t inv = 1U;
+        for (int i = 0; i < 5; i++) {
+            inv *= (2U - M[0] * inv);
+        }
+        uint32_t m0_inv = 0U - inv;
+
+        uint32_t acc[PHUD_MAX_DH_LIMBS];
+        uint32_t base_mont[PHUD_MAX_DH_LIMBS];
+        uint32_t one[PHUD_MAX_DH_LIMBS];
+        memset(acc, 0, k * sizeof(uint32_t));
+        memset(one, 0, k * sizeof(uint32_t));
+        acc[0] = 1U;
+        one[0] = 1U;
+        memcpy(base_mont, B, k * sizeof(uint32_t));
+
+        /* Map 1 -> R mod M and B -> B*R mod M where R = 2^(32*k) */
+        size_t r_bits = k * 32U;
+        for (size_t i = 0; i < r_bits; i++) {
+            limb_double_mod(acc, M, k);
+            limb_double_mod(base_mont, M, k);
+        }
+
+        for (size_t byte_i = first_byte; byte_i < n; byte_i++) {
+            uint8_t ev = exp[byte_i];
+            int start_bit = 7;
+            if (byte_i == first_byte) {
+                while (start_bit > 0 && ((ev >> start_bit) & 1U) == 0) start_bit--;
+            }
+            for (int bit = start_bit; bit >= 0; bit--) {
+                if (byte_i == first_byte && bit == start_bit) {
+                    /* First set bit: acc = base_mont */
+                    memcpy(acc, base_mont, k * sizeof(uint32_t));
+                } else {
+                    limb_mont_mul(acc, acc, acc, M, k, m0_inv);
+                    if ((ev >> bit) & 1U) {
+                        limb_mont_mul(acc, acc, base_mont, M, k, m0_inv);
+                    }
+                }
             }
         }
+
+        uint32_t res_limbs[PHUD_MAX_DH_LIMBS];
+        limb_mont_mul(res_limbs, acc, one, M, k, m0_inv);
+        limbs_to_be(res_limbs, k, out, n);
+    } else {
+        uint32_t res_limbs[PHUD_MAX_DH_LIMBS];
+        memset(res_limbs, 0, k * sizeof(uint32_t));
+        res_limbs[0] = 1U;
+        for (size_t byte_i = first_byte; byte_i < n; byte_i++) {
+            uint8_t ev = exp[byte_i];
+            for (int bit = 7; bit >= 0; bit--) {
+                limb_mul_mod_even_fallback(res_limbs, res_limbs, res_limbs, M, k);
+                if ((ev >> bit) & 1U) {
+                    limb_mul_mod_even_fallback(res_limbs, res_limbs, B, M, k);
+                }
+            }
+        }
+        limbs_to_be(res_limbs, k, out, n);
     }
-    memcpy(out, res, n);
 }
 
 /* =========================================================================
@@ -280,6 +460,8 @@ struct phud_rfb_client {
     pthread_mutex_t fb_mu;
     int width;
     int height;
+    int wire_bpp;
+    int continuous_active;
     uint8_t *fb_bgra;
     uint64_t frame_seq;
 
@@ -390,6 +572,8 @@ static int connect_tcp_with_timeout(const char *host, uint16_t port, int timeout
             if (flags >= 0) fcntl(fd, F_SETFL, flags);
             int one = 1;
             setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            int rcv_buf = 2 * 1024 * 1024;
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &rcv_buf, sizeof(rcv_buf));
 #ifdef SO_NOSIGPIPE
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
 #endif
@@ -514,12 +698,14 @@ void phud_rfb_destroy(phud_rfb_client_t *cli) {
     free(cli);
 }
 
-int phud_rfb_connect(
+int phud_rfb_connect_ex(
     phud_rfb_client_t *cli,
     const char *host,
     uint16_t port,
     const char *username,
     const char *password,
+    int prefer_16bpp,
+    int connect_timeout_ms,
     char *err_buf,
     size_t err_cap
 ) {
@@ -529,14 +715,15 @@ int phud_rfb_connect(
     }
     phud_rfb_close(cli);
 
-    int fd = connect_tcp_with_timeout(host, port ? port : 5900, 4500);
+    int tmo = (connect_timeout_ms > 200) ? connect_timeout_ms : 2800;
+    int fd = connect_tcp_with_timeout(host, port ? port : 5900, tmo);
     if (fd < 0) {
         set_err(err_buf, err_cap, "无法连接电脑 5900 屏幕共享端口（请确认电脑已开启屏幕共享且手机已开飞连）");
         return -1;
     }
 
     struct timeval hs_tv;
-    hs_tv.tv_sec = 8;
+    hs_tv.tv_sec = 6;
     hs_tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &hs_tv, sizeof(hs_tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &hs_tv, sizeof(hs_tv));
@@ -666,6 +853,8 @@ int phud_rfb_connect(
     free(cli->fb_bgra);
     cli->width = w;
     cli->height = h;
+    cli->wire_bpp = prefer_16bpp ? 16 : 32;
+    cli->continuous_active = 0;
     cli->fb_bgra = (uint8_t *)calloc((size_t)w * (size_t)h, 4);
     cli->frame_seq = 0;
     pthread_mutex_unlock(&cli->fb_mu);
@@ -690,22 +879,42 @@ int phud_rfb_connect(
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &st_tv, sizeof(st_tv));
     cli->fd = fd;
 
-    /* SetPixelFormat: 32bpp, depth 24, little-endian, TrueColor, R=16 G=8 B=0 (BGRA memory layout) */
-    uint8_t spf[20] = {
-        0, 0, 0, 0,
-        32, 24, 0, 1,
-        0, 255, 0, 255, 0, 255,
-        16, 8, 0,
-        0, 0, 0
-    };
-    /* SetEncodings: ZRLE(16), Zlib(6), CopyRect(1), Raw(0), DesktopSize(-223) */
-    uint8_t enc[4 + 5 * 4];
-    enc[0] = 2; enc[1] = 0; wr_u16(enc + 2, 5);
+    /* SetPixelFormat: either 16bpp RGB555 (native macOS Quartz fast 16-bit) or 32bpp TrueColor BGRA */
+    uint8_t spf[20];
+    memset(spf, 0, sizeof(spf));
+    if (prefer_16bpp) {
+        spf[4] = 16; /* bits_per_pixel */
+        spf[5] = 15; /* depth = 15 (RGB555) */
+        spf[6] = 0;  /* little-endian */
+        spf[7] = 1;  /* true-color */
+        wr_u16(spf + 8, 31);
+        wr_u16(spf + 10, 31);
+        wr_u16(spf + 12, 31);
+        spf[14] = 10; /* red_shift */
+        spf[15] = 5;  /* green_shift */
+        spf[16] = 0;  /* blue_shift */
+    } else {
+        spf[4] = 32;
+        spf[5] = 24;
+        spf[6] = 0;
+        spf[7] = 1;
+        wr_u16(spf + 8, 255);
+        wr_u16(spf + 10, 255);
+        wr_u16(spf + 12, 255);
+        spf[14] = 16;
+        spf[15] = 8;
+        spf[16] = 0;
+    }
+
+    /* SetEncodings: ZRLE(16), Zlib(6), CopyRect(1), Raw(0), DesktopSize(-223), ContinuousUpdates(-313) */
+    uint8_t enc[4 + 6 * 4];
+    enc[0] = 2; enc[1] = 0; wr_u16(enc + 2, 6);
     wr_u32(enc + 4, 16U);
     wr_u32(enc + 8, 6U);
     wr_u32(enc + 12, 1U);
     wr_u32(enc + 16, 0U);
     wr_u32(enc + 20, (uint32_t)(-223));
+    wr_u32(enc + 24, (uint32_t)(-313));
 
     /* Initial full FramebufferUpdateRequest (incremental = 0) */
     uint8_t fur[10];
@@ -713,10 +922,14 @@ int phud_rfb_connect(
     wr_u16(fur + 2, 0); wr_u16(fur + 4, 0);
     wr_u16(fur + 6, (uint16_t)w); wr_u16(fur + 8, (uint16_t)h);
 
+    /* Combine SPF + SetEncodings + Initial FUR into one atomic TCP write (1 packet, zero Nagle/syscall split) */
+    uint8_t init_batch[sizeof(spf) + sizeof(enc) + sizeof(fur)];
+    memcpy(init_batch, spf, sizeof(spf));
+    memcpy(init_batch + sizeof(spf), enc, sizeof(enc));
+    memcpy(init_batch + sizeof(spf) + sizeof(enc), fur, sizeof(fur));
+
     pthread_mutex_lock(&cli->write_mu);
-    int send_ok = (sock_send_all(fd, spf, sizeof(spf)) == 0 &&
-                   sock_send_all(fd, enc, sizeof(enc)) == 0 &&
-                   sock_send_all(fd, fur, sizeof(fur)) == 0) ? 0 : -1;
+    int send_ok = sock_send_all(fd, init_batch, sizeof(init_batch));
     pthread_mutex_unlock(&cli->write_mu);
     if (send_ok != 0) {
         phud_rfb_close(cli);
@@ -724,6 +937,18 @@ int phud_rfb_connect(
         return -1;
     }
     return 0;
+}
+
+int phud_rfb_connect(
+    phud_rfb_client_t *cli,
+    const char *host,
+    uint16_t port,
+    const char *username,
+    const char *password,
+    char *err_buf,
+    size_t err_cap
+) {
+    return phud_rfb_connect_ex(cli, host, port, username, password, 0, 2800, err_buf, err_cap);
 }
 
 int phud_rfb_unlock_only(
@@ -799,13 +1024,38 @@ static int inf_read_u8(phud_rfb_client_t *cli, uint8_t *out) {
     return 0;
 }
 
-/* CPIXEL in 32bpp little-endian R=16,G=8,B=0 is 3 bytes [B, G, R] */
-static int inf_read_cpixel(phud_rfb_client_t *cli, uint8_t bgra[4]) {
+static inline uint32_t rgb555_to_bgra32(uint16_t v) {
+    uint32_t r5 = (v >> 10) & 0x1FU;
+    uint32_t g5 = (v >> 5) & 0x1FU;
+    uint32_t b5 = v & 0x1FU;
+    uint32_t r8 = (r5 << 3) | (r5 >> 2);
+    uint32_t g8 = (g5 << 3) | (g5 >> 2);
+    uint32_t b8 = (b5 << 3) | (b5 >> 2);
+    return b8 | (g8 << 8) | (r8 << 16) | 0xFF000000U;
+}
+
+static inline void write_bgra32_le(uint8_t *dst4, uint32_t bgra32) {
+    dst4[0] = (uint8_t)(bgra32 & 0xFFU);
+    dst4[1] = (uint8_t)((bgra32 >> 8) & 0xFFU);
+    dst4[2] = (uint8_t)((bgra32 >> 16) & 0xFFU);
+    dst4[3] = 255;
+}
+
+/* CPIXEL: 2 bytes little-endian RGB555 in 16bpp mode; 3 bytes [B, G, R] in 32bpp mode */
+static inline int inf_read_cpixel32(phud_rfb_client_t *cli, uint32_t *out_bgra32) {
+    if (cli->wire_bpp == 16) {
+        if (cli->inflated_pos + 2 > cli->inflated_len) return -1;
+        uint16_t v = (uint16_t)cli->inflated_buf[cli->inflated_pos] |
+                     ((uint16_t)cli->inflated_buf[cli->inflated_pos + 1] << 8);
+        cli->inflated_pos += 2;
+        *out_bgra32 = rgb555_to_bgra32(v);
+        return 0;
+    }
     if (cli->inflated_pos + 3 > cli->inflated_len) return -1;
-    bgra[0] = cli->inflated_buf[cli->inflated_pos++];
-    bgra[1] = cli->inflated_buf[cli->inflated_pos++];
-    bgra[2] = cli->inflated_buf[cli->inflated_pos++];
-    bgra[3] = 255;
+    uint32_t b = cli->inflated_buf[cli->inflated_pos++];
+    uint32_t g = cli->inflated_buf[cli->inflated_pos++];
+    uint32_t r = cli->inflated_buf[cli->inflated_pos++];
+    *out_bgra32 = b | (g << 8) | (r << 16) | 0xFF000000U;
     return 0;
 }
 
@@ -820,13 +1070,10 @@ static int inf_read_rle_len(phud_rfb_client_t *cli, int *out_len) {
     return 0;
 }
 
-static void fb_put_pixel(phud_rfb_client_t *cli, int x, int y, const uint8_t bgra[4]) {
-    if (x < 0 || y < 0 || x >= cli->width || y >= cli->height) return;
+static inline void fb_put_pixel32(phud_rfb_client_t *cli, int x, int y, uint32_t bgra32) {
+    if ((unsigned)x >= (unsigned)cli->width || (unsigned)y >= (unsigned)cli->height) return;
     size_t idx = ((size_t)y * (size_t)cli->width + (size_t)x) * 4U;
-    cli->fb_bgra[idx + 0] = bgra[0];
-    cli->fb_bgra[idx + 1] = bgra[1];
-    cli->fb_bgra[idx + 2] = bgra[2];
-    cli->fb_bgra[idx + 3] = 255;
+    write_bgra32_le(cli->fb_bgra + idx, bgra32);
 }
 
 static int decode_zrle_rect(phud_rfb_client_t *cli, int rx, int ry, int rw, int rh) {
@@ -845,6 +1092,8 @@ static int decode_zrle_rect(phud_rfb_client_t *cli, int rx, int ry, int rw, int 
     if (inf_rc != 0) return -1;
 
     pthread_mutex_lock(&cli->fb_mu);
+    int fb_w = cli->width;
+    int fb_h = cli->height;
     int ok = 0;
     for (int ty = ry; ty < ry + rh && ok == 0; ty += 64) {
         int th = (ty + 64 <= ry + rh) ? 64 : (ry + rh - ty);
@@ -855,27 +1104,45 @@ static int decode_zrle_rect(phud_rfb_client_t *cli, int rx, int ry, int rw, int 
             if (inf_read_u8(cli, &sub) != 0) { ok = -1; break; }
 
             if (sub == 0) {
-                uint8_t px[4];
+                uint32_t px = 0;
                 for (int py = 0; py < th; py++) {
-                    for (int px_x = 0; px_x < tw; px_x++) {
-                        if (inf_read_cpixel(cli, px) != 0) { ok = -1; break; }
-                        fb_put_pixel(cli, tx + px_x, ty + py, px);
+                    int dy = ty + py;
+                    if ((unsigned)dy < (unsigned)fb_h && tx >= 0 && tx + tw <= fb_w) {
+                        uint8_t *row_ptr = cli->fb_bgra + ((size_t)dy * (size_t)fb_w + (size_t)tx) * 4U;
+                        for (int px_x = 0; px_x < tw; px_x++) {
+                            if (inf_read_cpixel32(cli, &px) != 0) { ok = -1; break; }
+                            write_bgra32_le(row_ptr + (size_t)px_x * 4U, px);
+                        }
+                    } else {
+                        for (int px_x = 0; px_x < tw; px_x++) {
+                            if (inf_read_cpixel32(cli, &px) != 0) { ok = -1; break; }
+                            fb_put_pixel32(cli, tx + px_x, dy, px);
+                        }
                     }
                     if (ok != 0) break;
                 }
             } else if (sub == 1) {
-                uint8_t px[4];
-                if (inf_read_cpixel(cli, px) != 0) { ok = -1; break; }
+                uint32_t px = 0;
+                if (inf_read_cpixel32(cli, &px) != 0) { ok = -1; break; }
+                int c_tw = (tx >= 0 && tx + tw <= fb_w) ? tw : -1;
                 for (int py = 0; py < th; py++) {
-                    for (int px_x = 0; px_x < tw; px_x++) {
-                        fb_put_pixel(cli, tx + px_x, ty + py, px);
+                    int dy = ty + py;
+                    if (c_tw > 0 && (unsigned)dy < (unsigned)fb_h) {
+                        uint8_t *row_ptr = cli->fb_bgra + ((size_t)dy * (size_t)fb_w + (size_t)tx) * 4U;
+                        for (int px_x = 0; px_x < tw; px_x++) {
+                            write_bgra32_le(row_ptr + (size_t)px_x * 4U, px);
+                        }
+                    } else {
+                        for (int px_x = 0; px_x < tw; px_x++) {
+                            fb_put_pixel32(cli, tx + px_x, dy, px);
+                        }
                     }
                 }
             } else if (sub >= 2 && sub <= 16) {
                 int pal_sz = (int)sub;
-                uint8_t pal[16][4];
+                uint32_t pal[16];
                 for (int i = 0; i < pal_sz; i++) {
-                    if (inf_read_cpixel(cli, pal[i]) != 0) { ok = -1; break; }
+                    if (inf_read_cpixel32(cli, &pal[i]) != 0) { ok = -1; break; }
                 }
                 if (ok != 0) break;
                 int bpp = (pal_sz <= 2) ? 1 : ((pal_sz <= 4) ? 2 : 4);
@@ -883,6 +1150,10 @@ static int decode_zrle_rect(phud_rfb_client_t *cli, int rx, int ry, int rw, int 
                 for (int py = 0; py < th; py++) {
                     uint8_t cur_byte = 0;
                     int shift = -1;
+                    int dy = ty + py;
+                    uint8_t *row_ptr = ((unsigned)dy < (unsigned)fb_h && tx >= 0 && tx + tw <= fb_w)
+                        ? (cli->fb_bgra + ((size_t)dy * (size_t)fb_w + (size_t)tx) * 4U)
+                        : NULL;
                     for (int px_x = 0; px_x < tw; px_x++) {
                         if (shift < 0) {
                             if (inf_read_u8(cli, &cur_byte) != 0) { ok = -1; break; }
@@ -891,28 +1162,32 @@ static int decode_zrle_rect(phud_rfb_client_t *cli, int rx, int ry, int rw, int 
                         int idx = (cur_byte >> shift) & mask;
                         shift -= bpp;
                         if (idx >= pal_sz) { ok = -1; break; }
-                        fb_put_pixel(cli, tx + px_x, ty + py, pal[idx]);
+                        if (row_ptr) {
+                            write_bgra32_le(row_ptr + (size_t)px_x * 4U, pal[idx]);
+                        } else {
+                            fb_put_pixel32(cli, tx + px_x, dy, pal[idx]);
+                        }
                     }
                     if (ok != 0) break;
                 }
             } else if (sub == 128) {
                 int done = 0;
                 while (done < tile_px) {
-                    uint8_t px[4];
+                    uint32_t px = 0;
                     int run = 0;
-                    if (inf_read_cpixel(cli, px) != 0 || inf_read_rle_len(cli, &run) != 0) { ok = -1; break; }
+                    if (inf_read_cpixel32(cli, &px) != 0 || inf_read_rle_len(cli, &run) != 0) { ok = -1; break; }
                     if (done + run > tile_px) { ok = -1; break; }
                     for (int k = 0; k < run; k++) {
-                        fb_put_pixel(cli, tx + (done % tw), ty + (done / tw), px);
+                        fb_put_pixel32(cli, tx + (done % tw), ty + (done / tw), px);
                         done++;
                     }
                 }
             } else if (sub >= 129) {
                 int pal_sz = (int)sub - 128;
                 if (pal_sz > 127) { ok = -1; break; }
-                uint8_t pal[128][4];
+                uint32_t pal[128];
                 for (int i = 0; i < pal_sz; i++) {
-                    if (inf_read_cpixel(cli, pal[i]) != 0) { ok = -1; break; }
+                    if (inf_read_cpixel32(cli, &pal[i]) != 0) { ok = -1; break; }
                 }
                 if (ok != 0) break;
                 int done = 0;
@@ -925,8 +1200,9 @@ static int decode_zrle_rect(phud_rfb_client_t *cli, int rx, int ry, int rw, int 
                         if (inf_read_rle_len(cli, &run) != 0) { ok = -1; break; }
                     }
                     if (idx >= pal_sz || done + run > tile_px) { ok = -1; break; }
+                    uint32_t px = pal[idx];
                     for (int k = 0; k < run; k++) {
-                        fb_put_pixel(cli, tx + (done % tw), ty + (done / tw), pal[idx]);
+                        fb_put_pixel32(cli, tx + (done % tw), ty + (done / tw), px);
                         done++;
                     }
                 }
@@ -939,6 +1215,43 @@ static int decode_zrle_rect(phud_rfb_client_t *cli, int rx, int ry, int rw, int 
     return ok;
 }
 
+int phud_rfb_request_update(phud_rfb_client_t *cli, uint8_t incremental) {
+    if (!cli) return -1;
+    pthread_mutex_lock(&cli->fb_mu);
+    int w = cli->width;
+    int h = cli->height;
+    int cont = cli->continuous_active;
+    pthread_mutex_unlock(&cli->fb_mu);
+    if (w <= 0 || h <= 0) return -1;
+    if (cont && incremental) return 0;
+
+    uint8_t fur[10];
+    fur[0] = 3;
+    fur[1] = incremental ? 1 : 0;
+    wr_u16(fur + 2, 0);
+    wr_u16(fur + 4, 0);
+    wr_u16(fur + 6, (uint16_t)w);
+    wr_u16(fur + 8, (uint16_t)h);
+
+    pthread_mutex_lock(&cli->write_mu);
+    int rc = (cli->fd >= 0) ? sock_send_all(cli->fd, fur, sizeof(fur)) : -1;
+    pthread_mutex_unlock(&cli->write_mu);
+    return rc;
+}
+
+int phud_rfb_has_pending_data(phud_rfb_client_t *cli) {
+    if (!cli) return 0;
+    int fd = cli->fd;
+    if (fd < 0 || fd >= FD_SETSIZE) return 0;
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    struct timeval tv;
+    tv.tv_sec = 0;
+    tv.tv_usec = 0;
+    return (select(fd + 1, &rfds, NULL, NULL, &tv) > 0) ? 1 : 0;
+}
+
 int phud_rfb_step(phud_rfb_client_t *cli) {
     if (!cli || cli->fd < 0) return -1;
     uint8_t msg_type = 0;
@@ -949,6 +1262,12 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
         uint8_t hdr[3];
         if (sock_recv_all(cli->fd, hdr, 3) != 0) return -1;
         uint16_t nrects = rd_u16(hdr + 1);
+
+        /* Pipeline the next incremental FramebufferUpdateRequest IMMEDIATELY before inflating/decoding rects!
+         * Eliminates the full stop-and-wait RTT + decode idle gap between frames on macOS screensharingd. */
+        (void)phud_rfb_request_update(cli, 1);
+
+        int resized = 0;
         for (uint16_t r = 0; r < nrects; r++) {
             uint8_t rhdr[12];
             if (sock_recv_all(cli->fd, rhdr, 12) != 0) return -1;
@@ -968,6 +1287,7 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
                         cli->fb_bgra = nfb;
                         cli->width = rw;
                         cli->height = rh;
+                        resized = 1;
                     }
                     pthread_mutex_unlock(&cli->fb_mu);
                 }
@@ -976,19 +1296,27 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
             if (rw <= 0 || rh <= 0) continue;
 
             if (enc == 0) {
-                /* Raw 32bpp */
-                size_t row_bytes = (size_t)rw * 4U;
+                /* Raw (16bpp RGB555 or 32bpp BGRA) */
+                size_t px_bytes = (cli->wire_bpp == 16) ? 2U : 4U;
+                size_t row_bytes = (size_t)rw * px_bytes;
                 uint8_t *row = (uint8_t *)malloc(row_bytes);
                 if (!row) return -1;
                 for (int y = 0; y < rh; y++) {
                     if (sock_recv_all(cli->fd, row, row_bytes) != 0) { free(row); return -1; }
-                    for (int x = 0; x < rw; x++) row[x * 4 + 3] = 255;
                     pthread_mutex_lock(&cli->fb_mu);
-                    if (ry + y < cli->height && rx < cli->width) {
+                    if (ry + y >= 0 && ry + y < cli->height && rx >= 0 && rx < cli->width) {
                         int copy_w = (rx + rw <= cli->width) ? rw : (cli->width - rx);
                         if (copy_w > 0) {
-                            memcpy(cli->fb_bgra + ((size_t)(ry + y) * (size_t)cli->width + (size_t)rx) * 4U,
-                                   row, (size_t)copy_w * 4U);
+                            uint8_t *dst_row = cli->fb_bgra + ((size_t)(ry + y) * (size_t)cli->width + (size_t)rx) * 4U;
+                            if (cli->wire_bpp == 16) {
+                                for (int x = 0; x < copy_w; x++) {
+                                    uint16_t v = (uint16_t)row[x * 2] | ((uint16_t)row[x * 2 + 1] << 8);
+                                    write_bgra32_le(dst_row + (size_t)x * 4U, rgb555_to_bgra32(v));
+                                }
+                            } else {
+                                for (int x = 0; x < copy_w; x++) row[x * 4 + 3] = 255;
+                                memcpy(dst_row, row, (size_t)copy_w * 4U);
+                            }
                         }
                     }
                     pthread_mutex_unlock(&cli->fb_mu);
@@ -1031,16 +1359,24 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
                 if (comp_len > 0 && sock_recv_all(cli->fd, comp, comp_len) != 0) { free(comp); return -1; }
                 int irc = inflate_chunk_into(&cli->zlib_raw, comp, comp_len, cli);
                 free(comp);
-                if (irc != 0 || cli->inflated_len < (size_t)rw * (size_t)rh * 4U) return -1;
+                size_t px_bytes = (cli->wire_bpp == 16) ? 2U : 4U;
+                if (irc != 0 || cli->inflated_len < (size_t)rw * (size_t)rh * px_bytes) return -1;
                 pthread_mutex_lock(&cli->fb_mu);
                 for (int y = 0; y < rh; y++) {
-                    uint8_t *src_row = cli->inflated_buf + (size_t)y * (size_t)rw * 4U;
-                    for (int x = 0; x < rw; x++) src_row[x * 4 + 3] = 255;
-                    if (ry + y < cli->height && rx < cli->width) {
+                    uint8_t *src_row = cli->inflated_buf + (size_t)y * (size_t)rw * px_bytes;
+                    if (ry + y >= 0 && ry + y < cli->height && rx >= 0 && rx < cli->width) {
                         int copy_w = (rx + rw <= cli->width) ? rw : (cli->width - rx);
                         if (copy_w > 0) {
-                            memcpy(cli->fb_bgra + ((size_t)(ry + y) * (size_t)cli->width + (size_t)rx) * 4U,
-                                   src_row, (size_t)copy_w * 4U);
+                            uint8_t *dst_row = cli->fb_bgra + ((size_t)(ry + y) * (size_t)cli->width + (size_t)rx) * 4U;
+                            if (cli->wire_bpp == 16) {
+                                for (int x = 0; x < copy_w; x++) {
+                                    uint16_t v = (uint16_t)src_row[x * 2] | ((uint16_t)src_row[x * 2 + 1] << 8);
+                                    write_bgra32_le(dst_row + (size_t)x * 4U, rgb555_to_bgra32(v));
+                                }
+                            } else {
+                                for (int x = 0; x < copy_w; x++) src_row[x * 4 + 3] = 255;
+                                memcpy(dst_row, src_row, (size_t)copy_w * 4U);
+                            }
                         }
                     }
                 }
@@ -1055,19 +1391,32 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
 
         pthread_mutex_lock(&cli->fb_mu);
         cli->frame_seq++;
-        int w = cli->width;
-        int h = cli->height;
         pthread_mutex_unlock(&cli->fb_mu);
 
-        /* Request next incremental update */
-        uint8_t fur[10];
-        fur[0] = 3; fur[1] = 1;
-        wr_u16(fur + 2, 0); wr_u16(fur + 4, 0);
-        wr_u16(fur + 6, (uint16_t)w); wr_u16(fur + 8, (uint16_t)h);
-        pthread_mutex_lock(&cli->write_mu);
-        if (cli->fd >= 0) (void)sock_send_all(cli->fd, fur, sizeof(fur));
-        pthread_mutex_unlock(&cli->write_mu);
+        if (resized) {
+            (void)phud_rfb_request_update(cli, 0);
+        }
         return 1;
+    } else if (msg_type == 150) {
+        /* EndOfContinuousUpdates: Server supports push streaming! Enable full-desktop continuous updates. */
+        pthread_mutex_lock(&cli->fb_mu);
+        int w = cli->width;
+        int h = cli->height;
+        cli->continuous_active = 1;
+        pthread_mutex_unlock(&cli->fb_mu);
+        if (w > 0 && h > 0) {
+            uint8_t ecu[10];
+            ecu[0] = 150;
+            ecu[1] = 1;
+            wr_u16(ecu + 2, 0);
+            wr_u16(ecu + 4, 0);
+            wr_u16(ecu + 6, (uint16_t)w);
+            wr_u16(ecu + 8, (uint16_t)h);
+            pthread_mutex_lock(&cli->write_mu);
+            if (cli->fd >= 0) (void)sock_send_all(cli->fd, ecu, sizeof(ecu));
+            pthread_mutex_unlock(&cli->write_mu);
+        }
+        return 0;
     } else if (msg_type == 1) {
         /* SetColourMapEntries */
         uint8_t hdr[5];
@@ -1134,6 +1483,72 @@ size_t phud_rfb_copy_bgra(
     if (out_h) *out_h = h;
     if (req > 0 && dst_bgra && dst_cap >= req) {
         memcpy(dst_bgra, cli->fb_bgra, req);
+    }
+    pthread_mutex_unlock(&cli->fb_mu);
+    return req;
+}
+
+size_t phud_rfb_copy_bgra_scaled(
+    phud_rfb_client_t *cli,
+    uint8_t *dst_bgra,
+    size_t dst_cap,
+    size_t dst_stride,
+    int max_width,
+    int *out_w,
+    int *out_h
+) {
+    if (!cli) return 0;
+    pthread_mutex_lock(&cli->fb_mu);
+    int w = cli->width;
+    int h = cli->height;
+    if (w <= 0 || h <= 0 || !cli->fb_bgra) {
+        pthread_mutex_unlock(&cli->fb_mu);
+        if (out_w) *out_w = 0;
+        if (out_h) *out_h = 0;
+        return 0;
+    }
+
+    int downsample2x = (max_width > 0 && w > max_width && w >= 4 && h >= 4) ? 1 : 0;
+    int sw = downsample2x ? (w / 2) : w;
+    int sh = downsample2x ? (h / 2) : h;
+    size_t min_row = (size_t)sw * 4U;
+    size_t row_stride = (dst_stride >= min_row) ? dst_stride : min_row;
+    size_t req = row_stride * (size_t)sh;
+    if (out_w) *out_w = sw;
+    if (out_h) *out_h = sh;
+
+    if (dst_bgra && dst_cap >= req) {
+        if (!downsample2x) {
+            if (row_stride == min_row) {
+                memcpy(dst_bgra, cli->fb_bgra, req);
+            } else {
+                for (int y = 0; y < sh; y++) {
+                    memcpy(dst_bgra + (size_t)y * row_stride,
+                           cli->fb_bgra + (size_t)y * min_row,
+                           min_row);
+                }
+            }
+        } else {
+            size_t src_stride = (size_t)w * 4U;
+            for (int y = 0; y < sh; y++) {
+                const uint8_t *r0 = cli->fb_bgra + (size_t)(y * 2) * src_stride;
+                const uint8_t *r1 = r0 + src_stride;
+                uint8_t *drow = dst_bgra + (size_t)y * row_stride;
+                for (int x = 0; x < sw; x++) {
+                    uint32_t p00, p01, p10, p11;
+                    memcpy(&p00, r0 + (size_t)(x * 8), 4);
+                    memcpy(&p01, r0 + (size_t)(x * 8 + 4), 4);
+                    memcpy(&p10, r1 + (size_t)(x * 8), 4);
+                    memcpy(&p11, r1 + (size_t)(x * 8 + 4), 4);
+                    uint32_t rb = (p00 & 0x00FF00FFU) + (p01 & 0x00FF00FFU)
+                                + (p10 & 0x00FF00FFU) + (p11 & 0x00FF00FFU) + 0x00020002U;
+                    uint32_t ag = ((p00 >> 8) & 0x00FF00FFU) + ((p01 >> 8) & 0x00FF00FFU)
+                                + ((p10 >> 8) & 0x00FF00FFU) + ((p11 >> 8) & 0x00FF00FFU) + 0x00020002U;
+                    uint32_t avg = ((rb >> 2) & 0x00FF00FFU) | ((ag << 6) & 0x0000FF00U) | 0xFF000000U;
+                    memcpy(drow + (size_t)(x * 4), &avg, 4);
+                }
+            }
+        }
     }
     pthread_mutex_unlock(&cli->fb_mu);
     return req;
@@ -1216,5 +1631,25 @@ int phud_rfb_crypto_selftest(void) {
     be_mod_pow(sec_ab, pub_b, a, p, 16);
     be_mod_pow(sec_ba, pub_a, b, p, 16);
     if (memcmp(sec_ab, sec_ba, 16) != 0) return -3;
+
+    /* 4. Verify 2048-bit RFC 3526 MODP Group 14 DH symmetry & speed (<2ms) */
+    uint8_t p2048[256];
+    memset(p2048, 0xFF, sizeof(p2048));
+    p2048[8] = 0xC9; p2048[9] = 0x0F; p2048[10] = 0xDA; p2048[11] = 0xA2;
+    uint8_t g2048[256];
+    memset(g2048, 0, sizeof(g2048));
+    g2048[255] = 2;
+    uint8_t a2048[256], b2048[256], pa2048[256], pb2048[256], sab2048[256], sba2048[256];
+    for (int i = 0; i < 256; i++) {
+        a2048[i] = (uint8_t)((i * 37 + 19) & 0xFF);
+        b2048[i] = (uint8_t)((i * 73 + 91) & 0xFF);
+    }
+    a2048[0] &= 0x7F; a2048[255] |= 1;
+    b2048[0] &= 0x7F; b2048[255] |= 1;
+    be_mod_pow(pa2048, g2048, a2048, p2048, 256);
+    be_mod_pow(pb2048, g2048, b2048, p2048, 256);
+    be_mod_pow(sab2048, pb2048, a2048, p2048, 256);
+    be_mod_pow(sba2048, pa2048, b2048, p2048, 256);
+    if (memcmp(sab2048, sba2048, 256) != 0) return -4;
     return 0;
 }

@@ -3,10 +3,11 @@ import CoreGraphics
 import CryptoKit
 import Foundation
 import Network
+import QuartzCore
 import SwiftUI
 import UIKit
 
-// MARK: - PocketHUD-Voice iOS v1.6.3 All-in-One (True Independent 1080p AR Glasses Scene + Full-Bleed 16:9 Scaling + Decoupled Pocket Blackout Lock)
+// MARK: - PocketHUD-Voice iOS v1.6.4-beta1 All-in-One (Turbo Montgomery ARD + Zero-Lag CALayer Canvas + Parallel Connect + HID Air-Pointer)
 
 enum IOSVoiceCodeParser {
     static let alphabet: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -71,137 +72,619 @@ enum IOSVoiceCodeParser {
     }
 }
 
-// MARK: - Built-in C11 Apple ARD Type-30 VNC Engine Wrapper
+// MARK: - Direct GPU CALayer Canvas + External HID Air-Pointer / Scroll Support
+
+final class DesktopCanvasUIView: UIView {
+    private let imageLayer = CALayer()
+    private let cursorLayer = CALayer()
+
+    var fillFullScreen: Bool = false {
+        didSet {
+            if oldValue != fillFullScreen {
+                updateLayerFrames()
+            }
+        }
+    }
+    var showImage: Bool = true {
+        didSet {
+            if oldValue != showImage {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                imageLayer.isHidden = !showImage
+                cursorLayer.isHidden = !showImage
+                CATransaction.commit()
+            }
+        }
+    }
+    var enableHIDInput: Bool = false {
+        didSet {
+            if enableHIDInput && !hidInstalled {
+                installHIDRecognizers()
+            }
+        }
+    }
+
+    private var logicalSize = CGSize(width: 1280, height: 800)
+    private var cursorPos = CGPoint(x: 640, y: 400)
+    private var hidInstalled = false
+    private var lastHoverLoc: CGPoint?
+    private var scrollAccumY: CGFloat = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        setupLayers()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        setupLayers()
+    }
+
+    private func setupLayers() {
+        backgroundColor = .black
+        isOpaque = true
+
+        imageLayer.contentsGravity = .resize
+        imageLayer.minificationFilter = .trilinear
+        imageLayer.magnificationFilter = .linear
+        imageLayer.isOpaque = true
+        layer.addSublayer(imageLayer)
+
+        cursorLayer.bounds = CGRect(x: 0, y: 0, width: 12, height: 12)
+        cursorLayer.cornerRadius = 6
+        cursorLayer.backgroundColor = UIColor(red: 0.06, green: 0.85, blue: 0.58, alpha: 1.0).cgColor
+        cursorLayer.borderColor = UIColor.white.cgColor
+        cursorLayer.borderWidth = 1.8
+        cursorLayer.shadowColor = UIColor.black.cgColor
+        cursorLayer.shadowOpacity = 0.65
+        cursorLayer.shadowRadius = 2.0
+        cursorLayer.shadowOffset = .zero
+        cursorLayer.isHidden = true
+        layer.addSublayer(cursorLayer)
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateLayerFrames()
+    }
+
+    func renderFrame(_ cgImg: CGImage, logicalSize: CGSize, cursor: CGPoint) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.contents = cgImg
+        let sizeChanged = (self.logicalSize != logicalSize)
+        self.logicalSize = logicalSize
+        self.cursorPos = cursor
+        imageLayer.isHidden = !showImage
+        cursorLayer.isHidden = !showImage
+        if sizeChanged || imageLayer.frame.isEmpty {
+            applyGeometryNoTransaction()
+        } else {
+            applyCursorPositionNoTransaction()
+        }
+        CATransaction.commit()
+    }
+
+    func renderCursor(_ cursor: CGPoint, logicalSize: CGSize) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        self.cursorPos = cursor
+        self.logicalSize = logicalSize
+        applyCursorPositionNoTransaction()
+        CATransaction.commit()
+    }
+
+    func clearFrame() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        imageLayer.contents = nil
+        cursorLayer.isHidden = true
+        CATransaction.commit()
+    }
+
+    private func updateLayerFrames() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyGeometryNoTransaction()
+        CATransaction.commit()
+    }
+
+    private func applyGeometryNoTransaction() {
+        let W = bounds.width
+        let H = bounds.height
+        guard W > 1, H > 1 else { return }
+        let fw = max(1.0, logicalSize.width)
+        let fh = max(1.0, logicalSize.height)
+        let dw: CGFloat
+        let dh: CGFloat
+        let ox: CGFloat
+        let oy: CGFloat
+        if fillFullScreen {
+            dw = W
+            dh = H
+            ox = 0
+            oy = 0
+        } else {
+            let scale = min(W / fw, H / fh)
+            dw = fw * scale
+            dh = fh * scale
+            ox = (W - dw) * 0.5
+            oy = (H - dh) * 0.5
+        }
+        imageLayer.frame = CGRect(x: ox, y: oy, width: dw, height: dh)
+        cursorLayer.position = CGPoint(
+            x: ox + (cursorPos.x / fw) * dw,
+            y: oy + (cursorPos.y / fh) * dh
+        )
+    }
+
+    private func applyCursorPositionNoTransaction() {
+        let r = imageLayer.frame
+        guard r.width > 1, r.height > 1 else { return }
+        let fw = max(1.0, logicalSize.width)
+        let fh = max(1.0, logicalSize.height)
+        cursorLayer.position = CGPoint(
+            x: r.minX + (cursorPos.x / fw) * r.width,
+            y: r.minY + (cursorPos.y / fh) * r.height
+        )
+    }
+
+    private func installHIDRecognizers() {
+        hidInstalled = true
+
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(onHover(_:)))
+        addGestureRecognizer(hover)
+
+        let rightClick = UITapGestureRecognizer(target: self, action: #selector(onIndirectSecondaryClick(_:)))
+        rightClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        rightClick.buttonMaskRequired = .secondary
+        addGestureRecognizer(rightClick)
+
+        let scrollPan = UIPanGestureRecognizer(target: self, action: #selector(onScrollWheel(_:)))
+        scrollPan.allowedTouchTypes = []
+        scrollPan.allowedScrollTypesMask = .all
+        addGestureRecognizer(scrollPan)
+    }
+
+    @objc private func onHover(_ gr: UIHoverGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            lastHoverLoc = gr.location(in: self)
+        case .changed:
+            let loc = gr.location(in: self)
+            if let prev = lastHoverLoc {
+                SharedVoiceDesktopHub.shared.routePointerDelta(
+                    rawDx: loc.x - prev.x,
+                    rawDy: loc.y - prev.y,
+                    surfaceWidth: max(360.0, bounds.width)
+                )
+            }
+            lastHoverLoc = loc
+        default:
+            lastHoverLoc = nil
+        }
+    }
+
+    @objc private func onIndirectSecondaryClick(_ gr: UITapGestureRecognizer) {
+        if gr.state == .ended {
+            SharedVoiceDesktopHub.shared.routeMouseClick(rightButton: true)
+        }
+    }
+
+    @objc private func onScrollWheel(_ gr: UIPanGestureRecognizer) {
+        if gr.state == .began {
+            scrollAccumY = 0
+        }
+        let ty = gr.translation(in: self).y
+        let delta = ty - scrollAccumY
+        if abs(delta) >= 18 {
+            scrollAccumY = ty
+            SharedVoiceDesktopHub.shared.routeScroll(up: delta > 0)
+        }
+    }
+}
+
+struct DesktopCanvasRepresentable: UIViewRepresentable {
+    @ObservedObject var vnc: IOSBuiltinVncEngine
+    var fillFullScreen: Bool
+    var showImage: Bool
+    var enableHIDInput: Bool
+
+    func makeUIView(context: Context) -> DesktopCanvasUIView {
+        let v = DesktopCanvasUIView()
+        v.fillFullScreen = fillFullScreen
+        v.showImage = showImage
+        v.enableHIDInput = enableHIDInput
+        vnc.registerCanvas(v)
+        return v
+    }
+
+    func updateUIView(_ uiView: DesktopCanvasUIView, context: Context) {
+        uiView.fillFullScreen = fillFullScreen
+        uiView.showImage = showImage
+        uiView.enableHIDInput = enableHIDInput
+        vnc.registerCanvas(uiView)
+    }
+}
+
+/// Absorbs 100% of direct pocket finger/thigh touches while STILL forwarding external Bluetooth/HID air-pointer hover, clicks & scroll!
+final class PocketLockAbsorberUIView: UIView {
+    private var lastHoverLoc: CGPoint?
+    private var scrollAccumY: CGFloat = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        isOpaque = true
+        isMultipleTouchEnabled = true
+
+        let hover = UIHoverGestureRecognizer(target: self, action: #selector(onHover(_:)))
+        addGestureRecognizer(hover)
+
+        let leftClick = UITapGestureRecognizer(target: self, action: #selector(onIndirectPrimary(_:)))
+        leftClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        leftClick.buttonMaskRequired = .primary
+        addGestureRecognizer(leftClick)
+
+        let rightClick = UITapGestureRecognizer(target: self, action: #selector(onIndirectSecondary(_:)))
+        rightClick.allowedTouchTypes = [NSNumber(value: UITouch.TouchType.indirectPointer.rawValue)]
+        rightClick.buttonMaskRequired = .secondary
+        addGestureRecognizer(rightClick)
+
+        let scrollPan = UIPanGestureRecognizer(target: self, action: #selector(onScroll(_:)))
+        scrollPan.allowedTouchTypes = []
+        scrollPan.allowedScrollTypesMask = .all
+        addGestureRecognizer(scrollPan)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {}
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {}
+
+    @objc private func onHover(_ gr: UIHoverGestureRecognizer) {
+        switch gr.state {
+        case .began:
+            lastHoverLoc = gr.location(in: self)
+        case .changed:
+            let loc = gr.location(in: self)
+            if let prev = lastHoverLoc {
+                SharedVoiceDesktopHub.shared.routePointerDelta(
+                    rawDx: loc.x - prev.x,
+                    rawDy: loc.y - prev.y,
+                    surfaceWidth: max(360.0, bounds.width)
+                )
+            }
+            lastHoverLoc = loc
+        default:
+            lastHoverLoc = nil
+        }
+    }
+
+    @objc private func onIndirectPrimary(_ gr: UITapGestureRecognizer) {
+        if gr.state == .ended {
+            SharedVoiceDesktopHub.shared.routeMouseClick(rightButton: false)
+        }
+    }
+
+    @objc private func onIndirectSecondary(_ gr: UITapGestureRecognizer) {
+        if gr.state == .ended {
+            SharedVoiceDesktopHub.shared.routeMouseClick(rightButton: true)
+        }
+    }
+
+    @objc private func onScroll(_ gr: UIPanGestureRecognizer) {
+        if gr.state == .began { scrollAccumY = 0 }
+        let ty = gr.translation(in: self).y
+        let delta = ty - scrollAccumY
+        if abs(delta) >= 18 {
+            scrollAccumY = ty
+            SharedVoiceDesktopHub.shared.routeScroll(up: delta > 0)
+        }
+    }
+}
+
+struct PocketLockAbsorberRepresentable: UIViewRepresentable {
+    func makeUIView(context: Context) -> PocketLockAbsorberUIView {
+        PocketLockAbsorberUIView()
+    }
+    func updateUIView(_ uiView: PocketLockAbsorberUIView, context: Context) {}
+}
+
+// MARK: - Built-in C11 Apple ARD Type-30 VNC Engine Wrapper (Turbo Pipeline + Latest-Frame Latch + Coalesced 60Hz Input)
 
 final class IOSBuiltinVncEngine: ObservableObject {
     @Published var connected = false
     @Published var connecting = false
-    @Published var desktopImage: CGImage?
+    @Published var hasFirstFrame = false
     @Published var fbSize = CGSize(width: 1280, height: 800)
-    @Published var cursorPos = CGPoint(x: 640, y: 400)
     @Published var errorMessage = ""
+    @Published var prefer16BitTurbo: Bool = UserDefaults.standard.bool(forKey: "armux_vnc_16bit_turbo")
+
+    private(set) var cursorPos = CGPoint(x: 640, y: 400)
+    private(set) var latestDesktopImage: CGImage?
 
     private var rfbPtr: OpaquePointer?
     private let ptrLock = NSLock()
     private var running = false
+    private var connectAttemptId: UInt64 = 0
+
+    private let canvases = NSHashTable<DesktopCanvasUIView>.weakObjects()
+    private let frameLock = NSLock()
+    private var pendingImage: CGImage?
+    private var pendingLogicalSize = CGSize(width: 1280, height: 800)
+    private var framePushScheduled = false
+
+    private let inputQueue = DispatchQueue(label: "com.pockethud.voice.vnc.input", qos: .userInteractive)
+    private let pointerLock = NSLock()
+    private var pendingPointerXY: (UInt16, UInt16)?
+    private var pointerDrainScheduled = false
+
+    func setPrefer16BitTurbo(_ enabled: Bool) {
+        prefer16BitTurbo = enabled
+        UserDefaults.standard.set(enabled, forKey: "armux_vnc_16bit_turbo")
+    }
+
+    func registerCanvas(_ view: DesktopCanvasUIView) {
+        if !canvases.contains(view) {
+            canvases.add(view)
+        }
+        if let img = latestDesktopImage {
+            view.renderFrame(img, logicalSize: fbSize, cursor: cursorPos)
+        }
+    }
 
     func start(host: String, username: String, password: String) {
+        start(hosts: [host], username: username, password: password)
+    }
+
+    func start(hosts: [String], username: String, password: String) {
         stop()
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty else { return }
-        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "bytedance" : username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanHosts = hosts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleanHosts.isEmpty else { return }
+        let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "bytedance"
+            : username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let use16Bit: Int32 = prefer16BitTurbo ? 1 : 0
 
         connecting = true
         connected = false
+        hasFirstFrame = false
         errorMessage = ""
 
-        guard let cli = phud_rfb_create() else {
-            connecting = false
-            errorMessage = "初始化桌面引擎失败"
-            return
-        }
         ptrLock.lock()
-        rfbPtr = cli
+        connectAttemptId &+= 1
+        let myAttempt = connectAttemptId
         running = true
         ptrLock.unlock()
 
-        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
-            var errBuf = [CChar](repeating: 0, count: 256)
-            let rc = cleanHost.withCString { hPtr in
-                cleanUser.withCString { uPtr in
-                    password.withCString { pPtr in
-                        phud_rfb_connect(cli, hPtr, 5900, uPtr, pPtr, &errBuf, errBuf.count)
+        // Happy-Eyeballs parallel race across candidate hosts (120ms stagger, 2200ms connect timeout)
+        let raceLock = NSLock()
+        var won = false
+        var finishedCount = 0
+        var lastErr = ""
+
+        for (idx, hCandidate) in cleanHosts.enumerated() {
+            let delay = Double(idx) * 0.12
+            DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self else { return }
+                self.ptrLock.lock()
+                let stillActive = self.running && (self.connectAttemptId == myAttempt)
+                self.ptrLock.unlock()
+                if !stillActive { return }
+
+                raceLock.lock()
+                let alreadyWon = won
+                raceLock.unlock()
+                if alreadyWon { return }
+
+                guard let cli = phud_rfb_create() else { return }
+                var errBuf = [CChar](repeating: 0, count: 256)
+                let rc = hCandidate.withCString { hPtr in
+                    cleanUser.withCString { uPtr in
+                        password.withCString { pPtr in
+                            phud_rfb_connect_ex(cli, hPtr, 5900, uPtr, pPtr, use16Bit, 2200, &errBuf, errBuf.count)
+                        }
                     }
                 }
-            }
-            if rc != 0 {
-                let msg = String(cString: errBuf)
-                DispatchQueue.main.async {
-                    guard let self = self else { return }
-                    self.connecting = false
-                    self.connected = false
-                    self.errorMessage = msg.isEmpty ? "桌面连接失败" : msg
-                    self.stop()
-                }
-                return
-            }
 
-            var w: Int32 = 1280
-            var h: Int32 = 800
-            _ = phud_rfb_get_dimensions(cli, &w, &h)
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.fbSize = CGSize(width: CGFloat(w), height: CGFloat(h))
-                self.cursorPos = CGPoint(x: CGFloat(w) * 0.5, y: CGFloat(h) * 0.5)
-                self.connecting = false
-                self.connected = true
-            }
+                if rc == 0 {
+                    var takeWinner = false
+                    raceLock.lock()
+                    if !won {
+                        won = true
+                        takeWinner = true
+                    }
+                    raceLock.unlock()
 
-            var pixelBuf = [UInt8]()
-            let colorSpace = CGColorSpaceCreateDeviceRGB()
-            let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+                    self.ptrLock.lock()
+                    if takeWinner && self.running && self.connectAttemptId == myAttempt {
+                        self.rfbPtr = cli
+                        self.ptrLock.unlock()
+                        self.runStreamLoop(cli: cli, attemptId: myAttempt)
+                    } else {
+                        self.ptrLock.unlock()
+                        phud_rfb_destroy(cli)
+                    }
+                } else {
+                    let msg = String(cString: errBuf)
+                    phud_rfb_destroy(cli)
+                    var shouldReportFail = false
+                    raceLock.lock()
+                    finishedCount += 1
+                    if rc == -2 || lastErr.isEmpty {
+                        lastErr = msg
+                    }
+                    if !won && finishedCount >= cleanHosts.count {
+                        shouldReportFail = true
+                    }
+                    raceLock.unlock()
 
-            while true {
-                guard let self = self else { break }
-                self.ptrLock.lock()
-                let isRun = self.running && self.rfbPtr == cli
-                self.ptrLock.unlock()
-                if !isRun { break }
-
-                let stepRc = phud_rfb_step(cli)
-                if stepRc < 0 { break }
-                if stepRc == 1 {
-                    var cw: Int32 = 0
-                    var ch: Int32 = 0
-                    let need = phud_rfb_copy_bgra(cli, nil, 0, &cw, &ch)
-                    if need > 0 && cw > 0 && ch > 0 {
-                        if pixelBuf.count < need {
-                            pixelBuf = [UInt8](repeating: 0, count: need)
-                        }
-                        _ = pixelBuf.withUnsafeMutableBufferPointer { bPtr in
-                            phud_rfb_copy_bgra(cli, bPtr.baseAddress, bPtr.count, &cw, &ch)
-                        }
-                        let data = Data(bytes: pixelBuf, count: need) as CFData
-                        if let provider = CGDataProvider(data: data),
-                           let cgImg = CGImage(
-                               width: Int(cw),
-                               height: Int(ch),
-                               bitsPerComponent: 8,
-                               bitsPerPixel: 32,
-                               bytesPerRow: Int(cw) * 4,
-                               space: colorSpace,
-                               bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
-                               provider: provider,
-                               decode: nil,
-                               shouldInterpolate: true,
-                               intent: .defaultIntent
-                           ) {
-                            let sz = CGSize(width: CGFloat(cw), height: CGFloat(ch))
-                            DispatchQueue.main.async {
-                                self.fbSize = sz
-                                self.desktopImage = cgImg
+                    if shouldReportFail {
+                        let finalMsg = lastErr
+                        DispatchQueue.main.async { [weak self] in
+                            guard let self = self else { return }
+                            self.ptrLock.lock()
+                            let match = self.running && (self.connectAttemptId == myAttempt)
+                            self.ptrLock.unlock()
+                            if match {
+                                self.connecting = false
+                                self.connected = false
+                                self.errorMessage = finalMsg.isEmpty ? "桌面连接失败" : finalMsg
+                                self.stop()
                             }
                         }
                     }
                 }
             }
+        }
+    }
 
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
-                if self.running {
-                    self.connected = false
-                    self.connecting = false
+    private func runStreamLoop(cli: OpaquePointer, attemptId: UInt64) {
+        var w: Int32 = 1280
+        var h: Int32 = 800
+        _ = phud_rfb_get_dimensions(cli, &w, &h)
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.fbSize = CGSize(width: CGFloat(w), height: CGFloat(h))
+            self.cursorPos = CGPoint(x: CGFloat(w) * 0.5, y: CGFloat(h) * 0.5)
+            self.connecting = false
+            self.connected = true
+        }
+
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue
+        var bmpCtx: CGContext?
+        var ctxW: Int32 = 0
+        var ctxH: Int32 = 0
+
+        while true {
+            ptrLock.lock()
+            let isRun = running && (rfbPtr == cli) && (connectAttemptId == attemptId)
+            ptrLock.unlock()
+            if !isRun { break }
+
+            let stepRc = phud_rfb_step(cli)
+            if stepRc < 0 { break }
+            if stepRc == 1 {
+                // Coalesce burst micro-updates already buffered in kernel socket (up to 4 packets / 6ms)
+                let burstDeadline = CFAbsoluteTimeGetCurrent() + 0.006
+                var coalesced = 0
+                while coalesced < 4 && CFAbsoluteTimeGetCurrent() < burstDeadline && phud_rfb_has_pending_data(cli) == 1 {
+                    let nextRc = phud_rfb_step(cli)
+                    if nextRc < 0 { break }
+                    coalesced += 1
+                }
+
+                var lw: Int32 = 0
+                var lh: Int32 = 0
+                _ = phud_rfb_get_dimensions(cli, &lw, &lh)
+
+                var sw: Int32 = 0
+                var sh: Int32 = 0
+                let minNeed = phud_rfb_copy_bgra_scaled(cli, nil, 0, 0, 1920, &sw, &sh)
+                if minNeed > 0 && sw > 0 && sh > 0 && lw > 0 && lh > 0 {
+                    if bmpCtx == nil || ctxW != sw || ctxH != sh {
+                        bmpCtx = CGContext(
+                            data: nil,
+                            width: Int(sw),
+                            height: Int(sh),
+                            bitsPerComponent: 8,
+                            bytesPerRow: 0,
+                            space: colorSpace,
+                            bitmapInfo: bitmapInfo
+                        )
+                        ctxW = sw
+                        ctxH = sh
+                    }
+                    if let ctx = bmpCtx, let rawData = ctx.data {
+                        let stride = ctx.bytesPerRow
+                        let cap = stride * Int(sh)
+                        let ptr = rawData.assumingMemoryBound(to: UInt8.self)
+                        _ = phud_rfb_copy_bgra_scaled(cli, ptr, cap, stride, 1920, &sw, &sh)
+                        if let cgImg = ctx.makeImage() {
+                            scheduleFramePush(
+                                cgImg,
+                                logicalSize: CGSize(width: CGFloat(lw), height: CGFloat(lh))
+                            )
+                        }
+                    }
                 }
             }
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.ptrLock.lock()
+            let match = self.running && (self.connectAttemptId == attemptId)
+            self.ptrLock.unlock()
+            if match {
+                self.connected = false
+                self.connecting = false
+                self.hasFirstFrame = false
+            }
+        }
+    }
+
+    private func scheduleFramePush(_ cgImg: CGImage, logicalSize: CGSize) {
+        frameLock.lock()
+        pendingImage = cgImg
+        pendingLogicalSize = logicalSize
+        let needSchedule = !framePushScheduled
+        framePushScheduled = true
+        frameLock.unlock()
+
+        if needSchedule {
+            DispatchQueue.main.async { [weak self] in
+                self?.flushPendingFrameOnMain()
+            }
+        }
+    }
+
+    private func flushPendingFrameOnMain() {
+        frameLock.lock()
+        let img = pendingImage
+        let sz = pendingLogicalSize
+        pendingImage = nil
+        framePushScheduled = false
+        frameLock.unlock()
+
+        guard let cgImg = img, connected else { return }
+        latestDesktopImage = cgImg
+        if fbSize != sz {
+            fbSize = sz
+        }
+        if !hasFirstFrame {
+            hasFirstFrame = true
+        }
+        for canvas in canvases.allObjects {
+            canvas.renderFrame(cgImg, logicalSize: sz, cursor: cursorPos)
         }
     }
 
     func stop() {
         ptrLock.lock()
         running = false
+        connectAttemptId &+= 1
         let old = rfbPtr
         rfbPtr = nil
         ptrLock.unlock()
+
+        frameLock.lock()
+        pendingImage = nil
+        framePushScheduled = false
+        frameLock.unlock()
+
+        pointerLock.lock()
+        pendingPointerXY = nil
+        pointerDrainScheduled = false
+        pointerLock.unlock()
 
         if let p = old {
             phud_rfb_close(p)
@@ -211,7 +694,11 @@ final class IOSBuiltinVncEngine: ObservableObject {
         }
         connected = false
         connecting = false
-        desktopImage = nil
+        hasFirstFrame = false
+        latestDesktopImage = nil
+        for canvas in canvases.allObjects {
+            canvas.clearFrame()
+        }
     }
 
     func moveRelative(dx: CGFloat, dy: CGFloat) {
@@ -219,14 +706,42 @@ final class IOSBuiltinVncEngine: ObservableObject {
         let nx = max(0, min(fbSize.width - 1, cursorPos.x + dx))
         let ny = max(0, min(fbSize.height - 1, cursorPos.y + dy))
         cursorPos = CGPoint(x: nx, y: ny)
-        let ux = UInt16(nx)
-        let uy = UInt16(ny)
-        ptrLock.lock()
-        let p = rfbPtr
-        ptrLock.unlock()
-        if let cli = p {
-            DispatchQueue.global(qos: .userInteractive).async {
-                _ = phud_rfb_send_pointer(cli, 0, ux, uy)
+        for canvas in canvases.allObjects {
+            canvas.renderCursor(cursorPos, logicalSize: fbSize)
+        }
+        enqueueCoalescedPointer(ux: UInt16(nx), uy: UInt16(ny))
+    }
+
+    private func enqueueCoalescedPointer(ux: UInt16, uy: UInt16) {
+        pointerLock.lock()
+        pendingPointerXY = (ux, uy)
+        let needDrain = !pointerDrainScheduled
+        pointerDrainScheduled = true
+        pointerLock.unlock()
+
+        if needDrain {
+            inputQueue.async { [weak self] in
+                self?.drainPointerOnInputQueue()
+            }
+        }
+    }
+
+    private func drainPointerOnInputQueue() {
+        while true {
+            pointerLock.lock()
+            guard let xy = pendingPointerXY else {
+                pointerDrainScheduled = false
+                pointerLock.unlock()
+                return
+            }
+            pendingPointerXY = nil
+            pointerLock.unlock()
+
+            ptrLock.lock()
+            let p = rfbPtr
+            ptrLock.unlock()
+            if let cli = p {
+                _ = phud_rfb_send_pointer(cli, 0, xy.0, xy.1)
             }
         }
     }
@@ -237,18 +752,24 @@ final class IOSBuiltinVncEngine: ObservableObject {
             let nx = max(0, min(fbSize.width - 1, np.x * fbSize.width))
             let ny = max(0, min(fbSize.height - 1, np.y * fbSize.height))
             cursorPos = CGPoint(x: nx, y: ny)
+            for canvas in canvases.allObjects {
+                canvas.renderCursor(cursorPos, logicalSize: fbSize)
+            }
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let ux = UInt16(cursorPos.x)
         let uy = UInt16(cursorPos.y)
-        ptrLock.lock()
-        let p = rfbPtr
-        ptrLock.unlock()
-        if let cli = p {
-            DispatchQueue.global(qos: .userInteractive).async {
+        inputQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.drainPointerOnInputQueue()
+            self.ptrLock.lock()
+            let p = self.rfbPtr
+            self.ptrLock.unlock()
+            if let cli = p {
                 _ = phud_rfb_send_pointer(cli, buttonMask, ux, uy)
-                usleep(22_000)
+                usleep(8_000)
                 _ = phud_rfb_send_pointer(cli, 0, ux, uy)
+                _ = phud_rfb_request_update(cli, 1)
             }
         }
     }
@@ -259,27 +780,31 @@ final class IOSBuiltinVncEngine: ObservableObject {
 
     func sendText(_ text: String) {
         guard !text.isEmpty else { return }
-        ptrLock.lock()
-        let p = rfbPtr
-        ptrLock.unlock()
-        if let cli = p {
-            DispatchQueue.global(qos: .userInitiated).async {
+        inputQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.ptrLock.lock()
+            let p = self.rfbPtr
+            self.ptrLock.unlock()
+            if let cli = p {
                 text.withCString { cStr in
                     _ = phud_rfb_send_ascii_text(cli, cStr)
                 }
+                _ = phud_rfb_request_update(cli, 1)
             }
         }
     }
 
     func sendKeysym(_ keysym: UInt32) {
-        ptrLock.lock()
-        let p = rfbPtr
-        ptrLock.unlock()
-        if let cli = p {
-            DispatchQueue.global(qos: .userInitiated).async {
+        inputQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.ptrLock.lock()
+            let p = self.rfbPtr
+            self.ptrLock.unlock()
+            if let cli = p {
                 _ = phud_rfb_send_key(cli, 1, keysym)
-                usleep(20_000)
+                usleep(10_000)
                 _ = phud_rfb_send_key(cli, 0, keysym)
+                _ = phud_rfb_request_update(cli, 1)
             }
         }
     }
@@ -390,6 +915,43 @@ final class SharedVoiceDesktopHub: ObservableObject {
         }
         reapplyPhonePowerAndBrightnessPolicy()
     }
+
+    func routePointerDelta(rawDx: CGFloat, rawDy: CGFloat, surfaceWidth: CGFloat) {
+        let stepDist = hypot(rawDx, rawDy)
+        guard stepDist > 0 else { return }
+        let baseGain = vnc.connected
+            ? max(1.85, (vnc.fbSize.width / max(360.0, surfaceWidth)) * 0.55)
+            : 1.85
+        let accel = min(2.15, 1.0 + stepDist * 0.032)
+        let dx = rawDx * baseGain * accel
+        let dy = rawDy * baseGain * accel
+        if vnc.connected {
+            vnc.moveRelative(dx: dx, dy: dy)
+        } else if voice.connected {
+            let ix = Int(dx.rounded())
+            let iy = Int(dy.rounded())
+            if ix != 0 || iy != 0 {
+                voice.sendCommand("MOUSE_REL:\(ix),\(iy)", haptic: false)
+            }
+        }
+    }
+
+    func routeMouseClick(rightButton: Bool) {
+        if vnc.connected {
+            vnc.click(buttonMask: rightButton ? 4 : 1)
+        } else if voice.connected {
+            UIImpactFeedbackGenerator(style: rightButton ? .medium : .light).impactOccurred()
+            voice.sendCommand(rightButton ? "MOUSE_CLICK:2" : "MOUSE_CLICK:1", haptic: false)
+        }
+    }
+
+    func routeScroll(up: Bool) {
+        if vnc.connected {
+            vnc.scroll(up: up)
+        } else if voice.connected {
+            voice.sendCommand(up ? "MOUSE_CLICK:4" : "MOUSE_CLICK:5", haptic: false)
+        }
+    }
 }
 
 struct ExternalGlassesDesktopView: View {
@@ -397,66 +959,46 @@ struct ExternalGlassesDesktopView: View {
     @ObservedObject var vnc: IOSBuiltinVncEngine
 
     var body: some View {
-        GeometryReader { geo in
-            ZStack {
-                Color.black.ignoresSafeArea(.all)
-                if let cgImg = vnc.desktopImage {
-                    let fw = max(1, vnc.fbSize.width)
-                    let fh = max(1, vnc.fbSize.height)
-                    let fill = hub.glassesFillFullScreen
-                    let scale = min(geo.size.width / fw, geo.size.height / fh)
-                    let dw = fill ? geo.size.width : (fw * scale)
-                    let dh = fill ? geo.size.height : (fh * scale)
-                    let ox = fill ? 0.0 : ((geo.size.width - dw) * 0.5)
-                    let oy = fill ? 0.0 : ((geo.size.height - dh) * 0.5)
-
-                    Image(decorative: cgImg, scale: 1.0)
-                        .resizable()
-                        .interpolation(.high)
-                        .frame(width: dw, height: dh)
-                        .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
-
-                    Circle()
-                        .fill(Color(red: 0.06, green: 0.85, blue: 0.58))
-                        .overlay(Circle().stroke(Color.white, lineWidth: 1.8))
-                        .shadow(color: Color.black.opacity(0.65), radius: 2)
-                        .frame(width: 12, height: 12)
-                        .position(
-                            x: ox + (vnc.cursorPos.x / fw) * dw,
-                            y: oy + (vnc.cursorPos.y / fh) * dh
-                        )
-                } else if vnc.connecting {
-                    VStack(spacing: 12) {
-                        Text("🕶️ ARMux 正在解锁并拉取 Mac 全屏桌面...")
-                            .font(.system(size: 26, weight: .bold))
-                            .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
-                        Text("连接成功后将自动以 100% 电脑原生视野铺满头显")
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundColor(Color.white.opacity(0.65))
-                    }
-                } else if !vnc.errorMessage.isEmpty {
-                    VStack(spacing: 10) {
-                        Text("⚠️ 暂未接通电脑屏幕共享 (:5900)")
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundColor(.orange)
-                        Text(vnc.errorMessage)
-                            .font(.system(size: 16))
-                            .foregroundColor(Color.white.opacity(0.75))
-                            .multilineTextAlignment(.center)
-                            .padding(.horizontal, 48)
-                    }
-                } else {
-                    VStack(spacing: 12) {
-                        Text("🕶️ ARMux 独立双屏头显已就绪")
-                            .font(.system(size: 28, weight: .bold))
-                            .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
-                        Text("请在手机端点击「🚀 一键连接」· 开启揣兜模式后头显画面保持常亮")
-                            .font(.system(size: 16.5, weight: .medium))
-                            .foregroundColor(Color.white.opacity(0.68))
-                    }
+        ZStack {
+            Color.black.ignoresSafeArea(.all)
+            if vnc.hasFirstFrame {
+                DesktopCanvasRepresentable(
+                    vnc: vnc,
+                    fillFullScreen: hub.glassesFillFullScreen,
+                    showImage: true,
+                    enableHIDInput: false
+                )
+                .ignoresSafeArea(.all)
+            } else if vnc.connecting {
+                VStack(spacing: 12) {
+                    Text("🕶️ ARMux 正在极速解锁并拉取 Mac 桌面...")
+                        .font(.system(size: 26, weight: .bold))
+                        .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                    Text("连接成功后将自动以 100% 电脑原生视野铺满头显")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(Color.white.opacity(0.65))
+                }
+            } else if !vnc.errorMessage.isEmpty {
+                VStack(spacing: 10) {
+                    Text("⚠️ 暂未接通电脑屏幕共享 (:5900)")
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundColor(.orange)
+                    Text(vnc.errorMessage)
+                        .font(.system(size: 16))
+                        .foregroundColor(Color.white.opacity(0.75))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 48)
+                }
+            } else {
+                VStack(spacing: 12) {
+                    Text("🕶️ ARMux 独立双屏头显已就绪")
+                        .font(.system(size: 28, weight: .bold))
+                        .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                    Text("请在手机端点击「🚀 一键连接」· 开启揣兜模式后头显画面保持常亮")
+                        .font(.system(size: 16.5, weight: .medium))
+                        .foregroundColor(Color.white.opacity(0.68))
                 }
             }
-            .frame(width: geo.size.width, height: geo.size.height)
         }
         .ignoresSafeArea(.all)
     }
@@ -660,10 +1202,10 @@ final class ExternalDisplayAppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
-// MARK: - GitHub Release Version Checker (v1.6.3)
+// MARK: - GitHub Release Version Checker (v1.6.4)
 
 final class IOSGitHubUpdater: ObservableObject {
-    static let currentVersion = "1.6.3"
+    static let currentVersion = "1.6.4"
     @Published var hasUpdate = false
     @Published var latestVersion = ""
     @Published var ipaDownloadUrl = ""
@@ -768,7 +1310,7 @@ final class IOSGitHubUpdater: ObservableObject {
     }
 }
 
-// MARK: - Full-Duplex Intranet Voice Engine (:48020)
+// MARK: - Full-Duplex Intranet Voice Engine (:48020) — Parallel Happy-Eyeballs + Non-Blocking Bluetooth Audio
 
 final class IOSDuplexAudioEngine: ObservableObject {
     @Published var connected = false
@@ -781,6 +1323,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
     @Published var macVncUser = UserDefaults.standard.string(forKey: "saved_mac_user") ?? "bytedance"
 
     private var connection: NWConnection?
+    private var candidateConnections: [NWConnection] = []
+    private var voiceAttemptId: UInt64 = 0
+    private var voiceFailedCount: Int = 0
+    private let audioQueue = DispatchQueue(label: "com.pockethud.voice.audio", qos: .userInitiated)
     private let audioEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
     private var playerAttached = false
@@ -803,7 +1349,13 @@ final class IOSDuplexAudioEngine: ObservableObject {
         lastMeetingUrl = ""
 
         if !macPassword.isEmpty {
-            SharedVoiceDesktopHub.shared.vnc.start(host: parsed.hosts[0], username: cleanUser, password: macPassword)
+            SharedVoiceDesktopHub.shared.vnc.start(hosts: parsed.hosts, username: cleanUser, password: macPassword)
+        }
+
+        // Fast-path: if mic permission is already granted, connect IMMEDIATELY with zero async callback delay!
+        if AVAudioSession.sharedInstance().recordPermission == .granted {
+            raceCandidates(hosts: parsed.hosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
+            return
         }
 
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
@@ -813,70 +1365,101 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     self.statusMessage = "请允许麦克风权限以开启蓝牙耳机全双工语音"
                     return
                 }
-                self.tryConnectCandidates(hosts: parsed.hosts, index: 0, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
+                self.raceCandidates(hosts: parsed.hosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
             }
         }
     }
 
-    private func tryConnectCandidates(hosts: [String], index: Int, port: UInt16, secret: String, macUser: String, macPass: String) {
-        guard index < hosts.count else {
-            disconnect(message: "未连上电脑语音：请确认手机已开启飞连 VPN")
-            return
-        }
-        let host = hosts[index]
+    private func raceCandidates(hosts: [String], port: UInt16, secret: String, macUser: String, macPass: String) {
         disconnect()
+        voiceAttemptId &+= 1
+        let attempt = voiceAttemptId
+        voiceFailedCount = 0
         connecting = true
-        statusMessage = "正在通过飞连连接 \(host)..."
+        statusMessage = "正在极速并发连接 \(hosts[0])..."
+        let authHex = IOSVoiceCodeParser.authHex(secret: secret)
 
-        let tcpOpts = NWProtocolTCP.Options()
-        tcpOpts.noDelay = true
-        let params = NWParameters(tls: nil, tcp: tcpOpts)
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: params)
-        self.connection = conn
+        for (idx, host) in hosts.enumerated() {
+            let delay = Double(idx) * 0.12
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self, self.voiceAttemptId == attempt, self.connecting, !self.connected else { return }
+                let tcpOpts = NWProtocolTCP.Options()
+                tcpOpts.noDelay = true
+                tcpOpts.connectionTimeout = 3
+                let params = NWParameters(tls: nil, tcp: tcpOpts)
+                let conn = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: params)
+                self.candidateConnections.append(conn)
 
-        conn.stateUpdateHandler = { [weak self] state in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                switch state {
-                case .ready:
-                    self.performHandshake(conn: conn, host: host, authHex: IOSVoiceCodeParser.authHex(secret: secret), macUser: macUser, macPass: macPass)
-                case .failed:
-                    if index + 1 < hosts.count {
-                        self.tryConnectCandidates(hosts: hosts, index: index + 1, port: port, secret: secret, macUser: macUser, macPass: macPass)
-                    } else {
-                        self.disconnect(message: "连接失败：请确认已开飞连 VPN 且连接码一致")
+                conn.stateUpdateHandler = { [weak self] state in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.voiceAttemptId == attempt, !self.connected else { return }
+                        switch state {
+                        case .ready:
+                            self.performHandshake(conn: conn, attempt: attempt, host: host, authHex: authHex, macUser: macUser, macPass: macPass)
+                        case .failed:
+                            self.voiceFailedCount += 1
+                            if self.voiceFailedCount >= hosts.count && !self.connected {
+                                self.disconnect(message: "连接失败：请确认已开飞连 VPN 且连接码一致")
+                            }
+                        default:
+                            break
+                        }
                     }
-                default:
-                    break
                 }
+                conn.start(queue: DispatchQueue.global(qos: .userInteractive))
             }
         }
-        conn.start(queue: DispatchQueue.global(qos: .userInteractive))
     }
 
-    private func performHandshake(conn: NWConnection, host: String, authHex: String, macUser: String, macPass: String) {
+    private func performHandshake(conn: NWConnection, attempt: UInt64, host: String, authHex: String, macUser: String, macPass: String) {
         let cmd = Data("AUTH \(authHex)\n".utf8)
         conn.send(content: cmd, completion: .contentProcessed { [weak self] err in
             if err != nil {
-                DispatchQueue.main.async { self?.disconnect(message: "握手发送失败") }
+                DispatchQueue.main.async {
+                    guard let self = self, self.voiceAttemptId == attempt, !self.connected else { return }
+                    conn.cancel()
+                }
                 return
             }
             conn.receive(minimumIncompleteLength: 7, maximumLength: 64) { data, _, _, rxErr in
                 DispatchQueue.main.async {
-                    guard let self = self else { return }
+                    guard let self = self, self.voiceAttemptId == attempt else {
+                        conn.cancel()
+                        return
+                    }
+                    if self.connected {
+                        if self.connection !== conn { conn.cancel() }
+                        return
+                    }
                     let resp = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
                     if rxErr == nil && resp.hasPrefix("OK PHV1") {
+                        // Cancel all other candidate connections immediately
+                        for other in self.candidateConnections where other !== conn {
+                            other.cancel()
+                        }
+                        self.candidateConnections.removeAll()
+                        self.connection = conn
                         self.connecting = false
                         self.connected = true
                         self.activeHost = host
                         self.statusMessage = ""
+
                         let vnc = SharedVoiceDesktopHub.shared.vnc
                         if !macPass.isEmpty && !vnc.connected && !vnc.connecting {
-                            vnc.start(host: host, username: macUser, password: macPass)
+                            vnc.start(hosts: [host], username: macUser, password: macPass)
                         }
                         SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
-                        self.startAudioSessionAndLoops(conn: conn)
+
+                        // Start network receive & ping IMMEDIATELY; setup Bluetooth AVAudioSession on background audioQueue so UI NEVER freezes!
+                        self.receiveNextFrameHeader(conn: conn)
+                        self.pingTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+                            guard let self = self, self.connected else { return }
+                            let ping = Data([0x50, 0x48, 0x56, 0x31, 0x04, 0x00, 0x00, 0x00])
+                            conn.send(content: ping, completion: .contentProcessed { _ in })
+                        }
+                        self.startAudioSessionInBackground(conn: conn, attempt: attempt)
                     } else {
+                        conn.cancel()
                         self.disconnect(message: "密钥校验未通过，请核对连接码")
                     }
                 }
@@ -910,55 +1493,59 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
     }
 
-    private func startAudioSessionAndLoops(conn: NWConnection) {
-        do {
-            let session = AVAudioSession.sharedInstance()
-            try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers])
-            try session.setActive(true)
+    private func startAudioSessionInBackground(conn: NWConnection, attempt: UInt64) {
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            do {
+                let session = AVAudioSession.sharedInstance()
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers])
+                try session.setActive(true)
 
-            if !playerAttached {
-                audioEngine.attach(playerNode)
-                audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: downFormat)
-                playerAttached = true
-            }
-
-            let inputNode = audioEngine.inputNode
-            let hwFormat = inputNode.inputFormat(forBus: 0)
-            let inSr = hwFormat.sampleRate > 0 ? hwFormat.sampleRate : 48000.0
-            let ratio = inSr / 16000.0
-            var carry: [Int16] = []
-            carry.reserveCapacity(640)
-            var pos = 0.0
-
-            inputNode.removeTap(onBus: 0)
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-                guard let self = self, self.connected, !self.muted,
-                      let ch0 = buffer.floatChannelData?[0] else { return }
-                let n = Int(buffer.frameLength)
-                while Int(pos) < n {
-                    let s = max(-1.0, min(1.0, Double(ch0[Int(pos)])))
-                    carry.append(Int16(s * 32767.0))
-                    pos += ratio
-                    if carry.count == 320 {
-                        self.sendAudioUpFrame(conn: conn, samples: carry)
-                        carry.removeAll(keepingCapacity: true)
-                    }
+                var stillValid = false
+                DispatchQueue.main.sync {
+                    stillValid = self.connected && (self.voiceAttemptId == attempt) && (self.connection === conn)
                 }
-                pos -= Double(n)
-            }
+                guard stillValid else { return }
 
-            audioEngine.prepare()
-            try audioEngine.start()
-            playerNode.play()
+                if !self.playerAttached {
+                    self.audioEngine.attach(self.playerNode)
+                    self.audioEngine.connect(self.playerNode, to: self.audioEngine.mainMixerNode, format: self.downFormat)
+                    self.playerAttached = true
+                }
 
-            receiveNextFrameHeader(conn: conn)
-            pingTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-                guard let self = self, self.connected else { return }
-                let ping = Data([0x50, 0x48, 0x56, 0x31, 0x04, 0x00, 0x00, 0x00])
-                conn.send(content: ping, completion: .contentProcessed { _ in })
+                let inputNode = self.audioEngine.inputNode
+                let hwFormat = inputNode.inputFormat(forBus: 0)
+                let inSr = hwFormat.sampleRate > 0 ? hwFormat.sampleRate : 48000.0
+                let ratio = inSr / 16000.0
+                var carry: [Int16] = []
+                carry.reserveCapacity(640)
+                var pos = 0.0
+
+                inputNode.removeTap(onBus: 0)
+                inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
+                    guard let self = self, self.connected, !self.muted,
+                          let ch0 = buffer.floatChannelData?[0] else { return }
+                    let n = Int(buffer.frameLength)
+                    while Int(pos) < n {
+                        let s = max(-1.0, min(1.0, Double(ch0[Int(pos)])))
+                        carry.append(Int16(s * 32767.0))
+                        pos += ratio
+                        if carry.count == 320 {
+                            self.sendAudioUpFrame(conn: conn, samples: carry)
+                            carry.removeAll(keepingCapacity: true)
+                        }
+                    }
+                    pos -= Double(n)
+                }
+
+                self.audioEngine.prepare()
+                try self.audioEngine.start()
+                self.playerNode.play()
+            } catch {
+                DispatchQueue.main.async { [weak self] in
+                    self?.statusMessage = "音频路由提示: \(error.localizedDescription)"
+                }
             }
-        } catch {
-            disconnect(message: "启动音频引擎失败: \(error.localizedDescription)")
         }
     }
 
@@ -1045,7 +1632,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
             let s = Int16(bitPattern: lo | hi)
             dst[i] = Float(s) / 32768.0
         }
-        playerNode.scheduleBuffer(pcmBuf, completionHandler: nil)
+        audioQueue.async { [weak self] in
+            guard let self = self, self.audioEngine.isRunning else { return }
+            self.playerNode.scheduleBuffer(pcmBuf, completionHandler: nil)
+        }
     }
 
     func sendCommand(_ name: String, haptic: Bool = true) {
@@ -1080,16 +1670,24 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func disconnect(message: String = "") {
+        voiceAttemptId &+= 1
         pingTimer?.invalidate()
         pingTimer = nil
-        audioEngine.inputNode.removeTap(onBus: 0)
-        if audioEngine.isRunning { audioEngine.stop() }
+        for cand in candidateConnections {
+            cand.cancel()
+        }
+        candidateConnections.removeAll()
         connection?.cancel()
         connection = nil
         connecting = false
         connected = false
         restorePhoneScreenBrightness()
         statusMessage = message
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.audioEngine.inputNode.removeTap(onBus: 0)
+            if self.audioEngine.isRunning { self.audioEngine.stop() }
+        }
     }
 }
 
@@ -1174,8 +1772,8 @@ struct PocketHUDVoiceRootView: View {
                     }
 
                     HStack {
-                        Text("🕶️ ARMux 安全版 v1.6.3")
-                            .font(.system(size: 20.5, weight: .bold))
+                        Text("🕶️ ARMux 安全版 v1.6.4-beta1")
+                            .font(.system(size: 20, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()
                         Button(action: { showUserEditor.toggle() }) {
@@ -1184,7 +1782,7 @@ struct PocketHUDVoiceRootView: View {
                         }
                     }
 
-                    Text("同网段内置 VNC 桌面 · 跨飞连自动支持一键飞书投屏回退\n插 USB-C 头显自动开启「眼镜 1080p 满屏桌面 · 手机纯黑揣兜解耦」")
+                    Text("极速并发秒连 · 零积压直绘 1080p 头显桌面 · 外接蓝牙指环/飞鼠悬停操控")
                         .font(.system(size: 12))
                         .foregroundColor(.gray)
                         .multilineTextAlignment(.center)
@@ -1210,8 +1808,18 @@ struct PocketHUDVoiceRootView: View {
                             .cornerRadius(12)
                             .foregroundColor(.cyan)
 
+                        Toggle(isOn: Binding(
+                            get: { vnc.prefer16BitTurbo },
+                            set: { vnc.setPrefer16BitTurbo($0) }
+                        )) {
+                            Text("⚡ 弱网省流模式（16-bit 极速色彩，热点弱网开启）")
+                                .font(.system(size: 12))
+                                .foregroundColor(.white.opacity(0.86))
+                        }
+                        .tint(.cyan)
+
                         Button(action: { updater.check(safeEdition: true, userInitiated: true) }) {
-                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.3)")
+                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.4-beta1)")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(.cyan)
                         }
@@ -1264,7 +1872,14 @@ struct PocketHUDVoiceRootView: View {
                 // Active Full-Screen Built-in Desktop OR Spatial Obsidian Pure-Black OLED Trackpad
                 GeometryReader { geo in
                     ZStack {
-                        Color.black.ignoresSafeArea()
+                        // Underlying UIView handles GPU CALayer rendering (when !useBlackoutTrackpad) AND external HID Air-Pointer hover/scroll!
+                        DesktopCanvasRepresentable(
+                            vnc: vnc,
+                            fillFullScreen: false,
+                            showImage: (!useBlackoutTrackpad && vnc.hasFirstFrame),
+                            enableHIDInput: true
+                        )
+                        .ignoresSafeArea()
 
                         if useBlackoutTrackpad {
                             SpatialCornerBracketsShape(length: 18, radius: 8)
@@ -1280,37 +1895,16 @@ struct PocketHUDVoiceRootView: View {
                                     .tracking(1.6)
                                     .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
                                 Text(hub.externalGlassesConnected
-                                     ? "眼镜独立显示桌面 · 纯黑无背光触控板\n单指滑动移鼠标 · 轻点左键 · 长按右键"
-                                     : "纯黑无背光 · 单指滑动移鼠标\n轻点左键 · 长按右键")
+                                     ? "眼镜独立显示桌面 · 纯黑无背光触控板\n单指滑动移鼠标 · 轻点左键 · 长按右键 · 支持蓝牙指环/飞鼠"
+                                     : "纯黑无背光 · 单指滑动移鼠标\n轻点左键 · 长按右键 · 支持蓝牙指环/飞鼠")
                                     .font(.system(size: 11.5))
                                     .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.19))
                                     .multilineTextAlignment(.center)
                                     .lineSpacing(3)
                             }
                             .allowsHitTesting(false)
-                        } else if let cgImg = vnc.desktopImage {
-                            let fw = max(1, vnc.fbSize.width)
-                            let fh = max(1, vnc.fbSize.height)
-                            let scale = min(geo.size.width / fw, geo.size.height / fh)
-                            let dw = fw * scale
-                            let dh = fh * scale
-                            let ox = (geo.size.width - dw) * 0.5
-                            let oy = (geo.size.height - dh) * 0.5
-
-                            Image(decorative: cgImg, scale: 1.0)
-                                .resizable()
-                                .interpolation(.high)
-                                .frame(width: dw, height: dh)
-                                .position(x: geo.size.width * 0.5, y: geo.size.height * 0.5)
-
-                            Circle()
-                                .fill(Color.green)
-                                .overlay(Circle().stroke(Color.white, lineWidth: 1.8))
-                                .frame(width: 11, height: 11)
-                                .position(
-                                    x: ox + (vnc.cursorPos.x / fw) * dw,
-                                    y: oy + (vnc.cursorPos.y / fh) * dh
-                                )
+                        } else if vnc.hasFirstFrame {
+                            EmptyView()
                         } else if voice.connected && !vnc.connecting {
                             SpatialCornerBracketsShape(length: 18, radius: 8)
                                 .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.18), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
@@ -1386,14 +1980,14 @@ struct PocketHUDVoiceRootView: View {
                                 .allowsHitTesting(false)
                             }
                         } else {
-                            Text("正在解锁并加载 Mac 桌面画面...")
+                            Text("正在极速解锁并加载 Mac 桌面画面...")
                                 .font(.system(size: 14))
                                 .foregroundColor(.gray)
                                 .allowsHitTesting(false)
                         }
 
                         // Real-time fingertip cyan-emerald micro-glow ripple while gliding on pure black pad
-                        if let gp = glidePos, (useBlackoutTrackpad || vnc.desktopImage == nil) {
+                        if let gp = glidePos, (useBlackoutTrackpad || !vnc.hasFirstFrame) {
                             ZStack {
                                 Circle()
                                     .fill(
@@ -1428,31 +2022,20 @@ struct PocketHUDVoiceRootView: View {
                             .onChanged { val in
                                 guard !pocketLocked else { return }
                                 if let prev = lastDragPos {
-                                    let rawDx = val.location.x - prev.x
-                                    let rawDy = val.location.y - prev.y
-                                    let stepDist = hypot(rawDx, rawDy)
-                                    let baseGain = vnc.connected
-                                        ? max(1.85, (vnc.fbSize.width / max(360.0, geo.size.width)) * 0.55)
-                                        : 1.85
-                                    let accel = min(2.15, 1.0 + stepDist * 0.032)
-                                    let dx = rawDx * baseGain * accel
-                                    let dy = rawDy * baseGain * accel
-                                    if vnc.connected {
-                                        vnc.moveRelative(dx: dx, dy: dy)
-                                    } else if voice.connected {
-                                        let ix = Int(dx.rounded())
-                                        let iy = Int(dy.rounded())
-                                        if ix != 0 || iy != 0 {
-                                            voice.sendCommand("MOUSE_REL:\(ix),\(iy)", haptic: false)
-                                        }
-                                    }
+                                    hub.routePointerDelta(
+                                        rawDx: val.location.x - prev.x,
+                                        rawDy: val.location.y - prev.y,
+                                        surfaceWidth: geo.size.width
+                                    )
                                 }
                                 lastDragPos = val.location
-                                glidePos = val.location
+                                if useBlackoutTrackpad || !vnc.hasFirstFrame {
+                                    glidePos = val.location
+                                }
                             }
                             .onEnded { val in
                                 lastDragPos = nil
-                                glidePos = nil
+                                if glidePos != nil { glidePos = nil }
                                 guard !pocketLocked else { return }
                                 let dist = hypot(val.translation.width, val.translation.height)
                                 if dist < 8 {
@@ -1481,12 +2064,7 @@ struct PocketHUDVoiceRootView: View {
                     .simultaneousGesture(
                         LongPressGesture(minimumDuration: 0.55).onEnded { _ in
                             guard !pocketLocked else { return }
-                            if vnc.connected {
-                                vnc.click(buttonMask: 4)
-                            } else if voice.connected {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                voice.sendCommand("MOUSE_CLICK:2", haptic: false)
-                            }
+                            hub.routeMouseClick(rightButton: true)
                         }
                     )
                 }
@@ -1686,11 +2264,9 @@ struct PocketHUDVoiceRootView: View {
 
             if pocketLocked {
                 ZStack {
-                    // Full-screen pure #000000 OLED absorber: blocks all stray pocket drags & clicks
-                    Color.black
+                    // Pure #000000 OLED absorber: blocks all stray pocket finger touches while STILL allowing external Bluetooth HID ring/air-mouse!
+                    PocketLockAbsorberRepresentable()
                         .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture { }
 
                     Circle()
                         .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
@@ -1706,7 +2282,7 @@ struct PocketHUDVoiceRootView: View {
                                     .font(.system(size: 12, weight: .semibold))
                                     .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
                                 Text(hub.externalGlassesConnected
-                                     ? "手机已纯黑锁触控 · 头显桌面保持常亮\n双击圆圈唤醒 AI（请勿按侧边物理锁屏键）"
+                                     ? "手机触屏已锁 · 蓝牙指环/飞鼠仍可操控\n双击圆圈唤醒 AI（勿按侧边锁屏键）"
                                      : "触控板已冻结不乱动鼠标\n双击圆圈 = 盲按 ⌥ 唤醒 AI")
                                     .font(.system(size: 10.5))
                                     .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.17))

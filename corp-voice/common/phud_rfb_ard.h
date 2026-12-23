@@ -38,8 +38,27 @@ int phud_rfb_connect(
     size_t err_cap
 );
 
+/* Extended connect with optional 16-bit RGB555 native Quartz turbo pixel format and custom TCP connect timeout (ms). */
+int phud_rfb_connect_ex(
+    phud_rfb_client_t *cli,
+    const char *host,
+    uint16_t port,
+    const char *username,
+    const char *password,
+    int prefer_16bpp,
+    int connect_timeout_ms,
+    char *err_buf,
+    size_t err_cap
+);
+
 /* Processes one incoming RFB server message. Returns 1 if framebuffer updated, 0 on non-visual msg, <0 on disconnect/error. */
 int phud_rfb_step(phud_rfb_client_t *cli);
+
+/* Non-blocking socket peek: returns 1 if another RFB packet is already waiting in kernel recv buffer, 0 otherwise. */
+int phud_rfb_has_pending_data(phud_rfb_client_t *cli);
+
+/* Explicitly requests a framebuffer update (e.g. immediately after mouse click / key event). */
+int phud_rfb_request_update(phud_rfb_client_t *cli, uint8_t incremental);
 
 uint64_t phud_rfb_frame_seq(phud_rfb_client_t *cli);
 int phud_rfb_get_dimensions(phud_rfb_client_t *cli, int *out_w, int *out_h);
@@ -50,6 +69,18 @@ size_t phud_rfb_copy_bgra(
     phud_rfb_client_t *cli,
     uint8_t *dst_bgra,
     size_t dst_cap,
+    int *out_w,
+    int *out_h
+);
+
+/* Thread-safe copy of BGRA pixels with automatic 2x box-filter downsampling when framebuffer width > max_width.
+ * Pass dst_stride = 0 for tightly packed sw*4 rows, or CGContext.bytesPerRow for 64-byte GPU-aligned rows. */
+size_t phud_rfb_copy_bgra_scaled(
+    phud_rfb_client_t *cli,
+    uint8_t *dst_bgra,
+    size_t dst_cap,
+    size_t dst_stride,
+    int max_width,
     int *out_w,
     int *out_h
 );
