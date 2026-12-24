@@ -827,6 +827,9 @@ enum PhdvWireCodec {
     static let typeReqIdr: UInt8 = 0x10
     static let typeTouchActive: UInt8 = 0x11
     static let typePointerOp: UInt8 = 0x12
+    static let typeEndSession: UInt8 = 0x13
+    static let typeWakeAi: UInt8 = 0x14
+    static let typeStopAi: UInt8 = 0x15
 
     static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
         let ba = Array(a.utf8)
@@ -973,6 +976,9 @@ private let phdvCompressionCallback: VTCompressionOutputCallback = { outputCallb
 }
 
 final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegate {
+    var onExplicitEndSession: (() -> Void)?
+    var onWakeAiRequested: (() -> Void)?
+    var onStopAiRequested: (() -> Void)?
     private let stateLock = NSLock()
     private var listenFd: Int32 = -1
     private var serverRunning = false
@@ -1275,6 +1281,18 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             setForceNextKeyframe(true)
             captureQueue.async { [weak self] in
                 self?.reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
+            }
+        case PhdvWireCodec.typeEndSession:
+            DispatchQueue.main.async { [weak self] in
+                self?.onExplicitEndSession?()
+            }
+        case PhdvWireCodec.typeWakeAi:
+            DispatchQueue.main.async { [weak self] in
+                self?.onWakeAiRequested?()
+            }
+        case PhdvWireCodec.typeStopAi:
+            DispatchQueue.main.async { [weak self] in
+                self?.onStopAiRequested?()
             }
         case PhdvWireCodec.typeTouchActive:
             guard let first = payload.first else { return }
@@ -1876,11 +1894,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 }
 
-// MARK: - Idempotent OpenAI Skydive Voice Controller (AXMenuBar Session -> Start Voice / Auto-Sleep)
+// MARK: - OpenAI Skydive Pure-Voice Cloud Controller (Start Voice -> Cloud Pill / Stop Skydive and Hide Composer -> 0 Windows)
 
 final class SkydiveVoiceController {
     private let queue = DispatchQueue(label: "com.pockethud.voice.skydive.ax", qos: .userInitiated)
     private var didPromptAxTrust = false
+    private var lastWakeTime: CFAbsoluteTime = 0
+    private var lastDismissTime: CFAbsoluteTime = 0
 
     func wakeVoice(allowFallbackShortcut: Bool) {
         queue.async { [weak self] in
@@ -1890,7 +1910,7 @@ final class SkydiveVoiceController {
 
     func sleepVoice() {
         queue.async { [weak self] in
-            self?.sleepVoiceSync()
+            self?.dismissToIdleSync()
         }
     }
 
@@ -1906,6 +1926,16 @@ final class SkydiveVoiceController {
         return false
     }
 
+    private static func ensurePureVoiceLauncherPreference() {
+        let appId = "com.openai.sky.dive" as CFString
+        let key = "skydive.launcherInput" as CFString
+        if let cur = CFPreferencesCopyAppValue(key, appId) as? String, cur == "voice" {
+            return
+        }
+        CFPreferencesSetAppValue(key, "voice" as CFString, appId)
+        _ = CFPreferencesAppSynchronize(appId)
+    }
+
     private func findOrLaunchSkydive(launchIfNeeded: Bool) -> NSRunningApplication? {
         if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.sky.dive").first {
             return app
@@ -1918,13 +1948,13 @@ final class SkydiveVoiceController {
         ]
         for path in candidates where FileManager.default.fileExists(atPath: path) {
             let cfg = NSWorkspace.OpenConfiguration()
-            cfg.activates = true
+            cfg.activates = false
             let sem = DispatchSemaphore(value: 0)
             NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, _ in
                 sem.signal()
             }
-            _ = sem.wait(timeout: .now() + 1.2)
-            usleep(280_000)
+            _ = sem.wait(timeout: .now() + 1.5)
+            usleep(320_000)
             if let launched = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.sky.dive").first {
                 return launched
             }
@@ -1974,16 +2004,6 @@ final class SkydiveVoiceController {
         return []
     }
 
-    private static func collectWindowButtons(root: AXUIElement, depth: Int = 0, out: inout [AXUIElement]) {
-        if depth > 9 || out.count > 120 { return }
-        if axString(root, kAXRoleAttribute) == (kAXButtonRole as String) {
-            out.append(root)
-        }
-        for child in axChildren(root) {
-            collectWindowButtons(root: child, depth: depth + 1, out: &out)
-        }
-    }
-
     private static func postRightOptionTap() {
         guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 61, keyDown: true),
               let up = CGEvent(keyboardEventSource: nil, virtualKey: 61, keyDown: false) else { return }
@@ -1995,6 +2015,12 @@ final class SkydiveVoiceController {
     }
 
     private func wakeVoiceSync(allowFallbackShortcut: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastWakeTime < 0.35 { return }
+        lastWakeTime = now
+
+        Self.ensurePureVoiceLauncherPreference()
+
         guard ensureAxTrustPromptedOnce() else {
             if allowFallbackShortcut { Self.postRightOptionTap() }
             return
@@ -2008,29 +2034,20 @@ final class SkydiveVoiceController {
         let items = Self.sessionMenuItems(appEl: appEl)
         for item in items where Self.axBool(item, kAXEnabledAttribute, default: true) {
             let low = Self.axString(item, kAXTitleAttribute).lowercased()
-            if low.contains("start voice") || low.contains("resume voice") || low == "unmute" || low.contains("unmute ") ||
-               low.contains("开启语音") || low.contains("开始语音") || low.contains("取消静音") {
+            if low == "start voice" || low.contains("start voice") || low.contains("resume voice") ||
+               low.contains("开启语音") || low.contains("开始语音") {
                 _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
                 return
             }
         }
-
-        var winRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winRef) == .success,
-           let wins = winRef as? [AXUIElement] {
-            var btns: [AXUIElement] = []
-            for w in wins { Self.collectWindowButtons(root: w, out: &btns) }
-            for btn in btns where Self.axBool(btn, kAXEnabledAttribute, default: true) {
-                let label = (Self.axString(btn, kAXTitleAttribute) + " " + Self.axString(btn, kAXDescriptionAttribute)).lowercased()
-                if label.contains("start voice") || label.contains("unmute") || label.contains("开启语音") || label.contains("取消静音") {
-                    _ = AXUIElementPerformAction(btn, kAXPressAction as CFString)
-                    return
-                }
-            }
-        }
+        // If Stop Voice is already enabled, Skydive pure-voice session is already active; do not open text composer!
     }
 
-    private func sleepVoiceSync() {
+    private func dismissToIdleSync() {
+        let now = CFAbsoluteTimeGetCurrent()
+        if now - lastDismissTime < 0.25 { return }
+        lastDismissTime = now
+
         guard AXIsProcessTrusted(),
               let skydive = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.sky.dive").first else {
             return
@@ -2038,33 +2055,35 @@ final class SkydiveVoiceController {
         let appEl = AXUIElementCreateApplication(skydive.processIdentifier)
         let items = Self.sessionMenuItems(appEl: appEl)
 
+        // 1. Primary 1-shot clean dismiss verified on macOS: "Stop Skydive and Hide Composer" -> 0 windows immediately!
         for item in items where Self.axBool(item, kAXEnabledAttribute, default: false) {
             let low = Self.axString(item, kAXTitleAttribute).lowercased()
-            if low.contains("start voice") || low.contains("开启语音") || low.contains("开始语音") {
-                // Voice is already OFF — never toggle it ON!
-                return
-            }
-            if (low.contains("stop voice") || low.contains("end voice") || low.contains("pause voice") ||
-                (low.contains("mute") && !low.contains("unmute")) ||
-                low.contains("停止语音") || (low.contains("静音") && !low.contains("取消静音"))) {
+            if low.contains("stop skydive and hide composer") || (low.contains("stop") && low.contains("hide")) {
                 _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
                 return
             }
         }
 
-        var winRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winRef) == .success,
-           let wins = winRef as? [AXUIElement] {
-            var btns: [AXUIElement] = []
-            for w in wins { Self.collectWindowButtons(root: w, out: &btns) }
-            for btn in btns where Self.axBool(btn, kAXEnabledAttribute, default: true) {
-                let label = (Self.axString(btn, kAXTitleAttribute) + " " + Self.axString(btn, kAXDescriptionAttribute)).lowercased()
-                if (label.contains("mute") && !label.contains("unmute")) ||
-                   label.contains("stop voice") || label.contains("end voice") ||
-                   (label.contains("静音") && !label.contains("取消静音")) {
-                    _ = AXUIElementPerformAction(btn, kAXPressAction as CFString)
-                    return
-                }
+        // 2. Two-step fallback: click Stop Skydive / Stop Voice if active, then click Hide Composer so 0 windows remain!
+        var clickedStop = false
+        for item in items where Self.axBool(item, kAXEnabledAttribute, default: false) {
+            let low = Self.axString(item, kAXTitleAttribute).lowercased()
+            if low == "stop skydive" || low == "stop voice" || low.contains("stop skydive") || low.contains("stop voice") {
+                _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                clickedStop = true
+                break
+            }
+        }
+        if clickedStop {
+            usleep(120_000)
+        }
+
+        let refreshed = clickedStop ? Self.sessionMenuItems(appEl: appEl) : items
+        for item in refreshed where Self.axBool(item, kAXEnabledAttribute, default: false) {
+            let low = Self.axString(item, kAXTitleAttribute).lowercased()
+            if low.contains("hide composer") || low.contains("stop skydive and hide composer") || low.contains("隐藏") {
+                _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                return
             }
         }
     }
@@ -2080,7 +2099,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 return clean
             }
         }
-        return "1.6.4-beta4"
+        return "1.6.4-beta5"
     }
 
     private let store = VoiceConfigStore()
@@ -2103,6 +2122,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var manualRevealOverride: Bool = false
     private var pendingAutoRelockAt: Date? = nil
     private var pendingBrightnessRestoreAt: Date? = nil
+    private var lastExplicitLockTime: CFAbsoluteTime = 0
+    private var lastAutoBridgeHealTime: CFAbsoluteTime = 0
 
     private var statusItem: NSStatusItem!
     private var settingsMenu: NSMenu!
@@ -2127,6 +2148,19 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         setupMenus()
         setupMinimalWindow()
         setupTerminationSignalGuards()
+        videoServer.onExplicitEndSession = { [weak self] in
+            self?.executeImmediateEndSessionLock()
+        }
+        videoServer.onWakeAiRequested = { [weak self] in
+            guard let self = self else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                _ = self.supervisor.runAudioFlag("--configure-audio")
+                self.skydiveController.wakeVoice(allowFallbackShortcut: true)
+            }
+        }
+        videoServer.onStopAiRequested = { [weak self] in
+            self?.skydiveController.sleepVoice()
+        }
         caffeinate.setEnabled(config.isKeepAwakeEnabled)
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in }
@@ -2203,20 +2237,24 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 let nowDimmed = backlight.toggleManual()
                 manualRevealOverride = !nowDimmed
             } else if snap.cmd == "LOCK_MAC_NOW" {
-                skydiveController.sleepVoice()
-                feishuAutomator.endMeetingIfStartedByUs(force: false)
-                backlight.restoreOriginal()
-                usleep(60_000)
-                lockController.lockScreenAndSleepDisplay()
+                executeImmediateEndSessionLock(forceLock: true)
             } else if snap.cmd == "MAC_UNLOCKED_DIM_NOW" {
                 if config.isAutoMacBlackoutEnabled && !manualRevealOverride {
                     backlight.dimToZero()
                 }
             } else if snap.cmd == "AI_AUTO_WAKE" {
-                skydiveController.wakeVoice(allowFallbackShortcut: false)
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self = self else { return }
+                    _ = self.supervisor.runAudioFlag("--configure-audio")
+                    self.skydiveController.wakeVoice(allowFallbackShortcut: false)
+                }
             } else if snap.cmd == "AI_MANUAL_WAKE" {
-                skydiveController.wakeVoice(allowFallbackShortcut: true)
-            } else if snap.cmd == "AI_AUTO_SLEEP" {
+                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                    guard let self = self else { return }
+                    _ = self.supervisor.runAudioFlag("--configure-audio")
+                    self.skydiveController.wakeVoice(allowFallbackShortcut: true)
+                }
+            } else if snap.cmd == "AI_AUTO_SLEEP" || snap.cmd == "AI_STOP_SKYDIVE" {
                 skydiveController.sleepVoice()
             } else if snap.cmd == "START_FEISHU_SHARE" {
                 feishuAutomator.launchMeetingAndShareAsync { [weak self] in
@@ -2236,6 +2274,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 }
             } else if snap.cmd == "END_SESSION" {
                 explicitEndRequested = true
+                executeImmediateEndSessionLock()
             }
         }
 
@@ -2268,25 +2307,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             refreshFullUiStatus()
             return
         } else if !activeNow && wasConnected {
-            wasConnected = false
-            manualRevealOverride = false
-            skydiveController.sleepVoice()
-            if explicitEndRequested {
-                pendingBrightnessRestoreAt = nil
-                pendingAutoRelockAt = nil
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    guard let self = self else { return }
-                    self.feishuAutomator.endMeetingIfStartedByUs(force: false)
-                    let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: false)
-                    self.supervisor.writeVncUserMeta(allIps: ips.all)
-                }
-                _ = supervisor.runAudioFlag("--restore-audio")
-                backlight.restoreOriginal()
-                if config.isAutoLockOnDisconnectEnabled {
-                    usleep(60_000)
-                    lockController.lockScreenAndSleepDisplay()
-                }
+            if explicitEndRequested || (CFAbsoluteTimeGetCurrent() - lastExplicitLockTime < 3.0) {
+                executeImmediateEndSessionLock()
             } else {
+                wasConnected = false
+                manualRevealOverride = false
+                skydiveController.sleepVoice()
                 // Debounce unexpected brief network/socket jitter by 3.0s so Mac screen & audio never flicker on transient reconnect!
                 pendingBrightnessRestoreAt = Date().addingTimeInterval(3.0)
                 if config.isAutoLockOnDisconnectEnabled {
@@ -2321,6 +2347,39 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if uiRefreshTicks % 4 == 0 {
             refreshFullUiStatus()
         }
+    }
+
+    private func executeImmediateEndSessionLock(forceLock: Bool = false) {
+        let now = CFAbsoluteTimeGetCurrent()
+        let alreadyHandledRecently = (now - lastExplicitLockTime) < 2.0
+        lastExplicitLockTime = now
+
+        wasConnected = false
+        manualRevealOverride = false
+        pendingBrightnessRestoreAt = nil
+        pendingAutoRelockAt = nil
+
+        guard !alreadyHandledRecently else { return }
+
+        skydiveController.sleepVoice()
+        if forceLock || config.isAutoLockOnDisconnectEnabled {
+            // Lock and sleep display FIRST at 0ms while screen is still dimmed so unlocked desktop NEVER flashes!
+            lockController.lockScreenAndSleepDisplay()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                self?.backlight.restoreOriginal()
+            }
+        } else {
+            backlight.restoreOriginal()
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            _ = self.supervisor.runAudioFlag("--restore-audio")
+            self.feishuAutomator.endMeetingIfStartedByUs(force: false)
+            let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: false)
+            self.supervisor.writeVncUserMeta(allIps: ips.all)
+        }
+        refreshFullUiStatus()
     }
 
     private func setupMenus() {
@@ -2507,7 +2566,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 self.refreshDynamicMenuVisibility()
 
                 if !running {
-                    self.statusLabel.stringValue = "⚠️ 本地语音服务未启动，请点右上角 ⚙️ 重启服务"
+                    let now = CFAbsoluteTimeGetCurrent()
+                    if now - self.lastAutoBridgeHealTime > 2.5 {
+                        self.lastAutoBridgeHealTime = now
+                        self.supervisor.startBridge(config: cfgSnap)
+                    }
+                    self.statusLabel.stringValue = "⚡ 正在自动拉起本地语音桥服务..."
                     self.statusLabel.textColor = .systemOrange
                     self.statusItem.button?.title = "🕶️ ARMux"
                 } else if ips.primary == "127.0.0.1" {

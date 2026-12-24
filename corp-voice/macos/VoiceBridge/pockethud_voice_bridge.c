@@ -1402,14 +1402,14 @@ static bool is_mac_screen_locked_c(void) {
 }
 
 typedef struct {
-    voice_session_t *sess;
+    uint64_t session_id;
+    char status_file[256];
     char user[96];
     char pass[128];
 } unlock_worker_arg_t;
 
 static void *local_unlock_worker_thread(void *arg) {
     unlock_worker_arg_t *ua = (unlock_worker_arg_t *)arg;
-    voice_session_t *sess = ua->sess;
 #ifdef __APPLE__
     if (is_mac_screen_locked_c() && ua->pass[0] != '\0') {
         /* Wake display server briefly so loginwindow accepts ARD auth while main.swift clamps brightness to 0 */
@@ -1452,21 +1452,21 @@ static void *local_unlock_worker_thread(void *arg) {
                     usleep(80000);
                 }
                 pthread_mutex_lock(&g_active_mu);
-                if (g_active_session == sess && sess->alive) {
-                    write_status_json_locked(sess->status_file, true, sess->session_id, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
+                if (g_active_session != NULL && g_active_session->session_id == ua->session_id && g_active_session->alive) {
+                    write_status_json_locked(ua->status_file, true, ua->session_id, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
                 }
                 pthread_mutex_unlock(&g_active_mu);
             } else if (rc == -2) {
                 const char *pw_err = "FEISHU_STATE:UNLOCK_ERR:⚠️ 电脑开机密码错误，请核对后重连";
-                if (sess->alive) {
-                    (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)pw_err, (uint16_t)strlen(pw_err));
+                pthread_mutex_lock(&g_active_mu);
+                if (g_active_session != NULL && g_active_session->session_id == ua->session_id && g_active_session->alive) {
+                    (void)send_phv1_frame_locked(g_active_session, PHV1_TYPE_META, (const uint8_t *)pw_err, (uint16_t)strlen(pw_err));
                 }
+                pthread_mutex_unlock(&g_active_mu);
             }
             phud_rfb_destroy(cli);
         }
     }
-#else
-    (void)sess;
 #endif
     memset(ua->pass, 0, sizeof(ua->pass));
     free(ua);
@@ -1676,7 +1676,10 @@ static void run_voice_session(voice_session_t *sess) {
 
         if (ftype == PHV1_TYPE_AUDIO_UP) {
             if (atomic_load_explicit(&g_active_client_fd, memory_order_relaxed) == cfd) {
-                if (!sess->power_save_enabled) {
+                int cur_st = atomic_load_explicit(&sess->ai_state, memory_order_acquire);
+                if (cur_st == PHUD_AI_HARD_MUTED) {
+                    /* User explicitly muted mic on phone: feed zero audio to BlackHole 2ch */
+                } else if (!sess->power_save_enabled) {
                     phud_float_ring_ingest_packet(&ctx->uplink_ring, payload, flen);
                 } else {
                     phud_pcm_header_t phdr;
@@ -1750,9 +1753,9 @@ static void run_voice_session(voice_session_t *sess) {
             if (strcmp(cmd_str, "WAKE_OPTION") == 0) {
                 uint64_t now_ms = monotonic_ms_now();
                 atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)now_ms, memory_order_relaxed);
-                if (sess->power_save_enabled) {
+                atomic_store_explicit(&sess->ai_state, PHUD_AI_ACTIVE, memory_order_release);
+                if (sess->status_file[0] != '\0') {
                     preroll_flush_to_uplink(sess, PHUD_UPLINK_SAMPLE_RATE);
-                    atomic_store_explicit(&sess->ai_state, PHUD_AI_ACTIVE, memory_order_release);
                     pthread_mutex_lock(&g_active_mu);
                     if (g_active_session == sess) {
                         write_status_json_locked(sess->status_file, true, sess->session_id, "AI_MANUAL_WAKE", ++g_cmd_counter);
@@ -1762,6 +1765,16 @@ static void run_voice_session(voice_session_t *sess) {
                     (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)act_meta, (uint16_t)strlen(act_meta));
                 } else {
                     trigger_macos_shortcut(cmd_str);
+                }
+            } else if (strcmp(cmd_str, "STOP_SKYDIVE") == 0) {
+                if (sess->status_file[0] != '\0') {
+                    pthread_mutex_lock(&g_active_mu);
+                    if (g_active_session == sess) {
+                        write_status_json_locked(sess->status_file, true, sess->session_id, "AI_STOP_SKYDIVE", ++g_cmd_counter);
+                    }
+                    pthread_mutex_unlock(&g_active_mu);
+                } else {
+                    trigger_macos_shortcut("DOUBLE_ESC");
                 }
             } else if (strcmp(cmd_str, "MUTE_AI_NOW") == 0) {
                 pthread_mutex_lock(&sess->preroll_mu);
@@ -1781,8 +1794,8 @@ static void run_voice_session(voice_session_t *sess) {
                 preroll_clear_locked(sess);
                 sess->speech_hist_bits = 0u;
                 pthread_mutex_unlock(&sess->preroll_mu);
-                atomic_store_explicit(&sess->ai_state, PHUD_AI_SLEEP, memory_order_release);
-                const char *slp_meta = "AI_STATE:SLEEP";
+                atomic_store_explicit(&sess->ai_state, PHUD_AI_ACTIVE, memory_order_release);
+                const char *slp_meta = "AI_STATE:ACTIVE";
                 (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)slp_meta, (uint16_t)strlen(slp_meta));
             } else if (strncmp(cmd_str, "UNLOCK_MAC:", 11) == 0) {
                 const char *body = cmd_str + 11;
@@ -1790,7 +1803,8 @@ static void run_voice_session(voice_session_t *sess) {
                 if (tab && tab[1] != '\0') {
                     unlock_worker_arg_t *ua = (unlock_worker_arg_t *)calloc(1, sizeof(unlock_worker_arg_t));
                     if (ua) {
-                        ua->sess = sess;
+                        ua->session_id = sess->session_id;
+                        snprintf(ua->status_file, sizeof(ua->status_file), "%s", sess->status_file);
                         size_t ulen = (size_t)(tab - body);
                         if (ulen >= sizeof(ua->user)) ulen = sizeof(ua->user) - 1u;
                         memcpy(ua->user, body, ulen);
@@ -1822,6 +1836,16 @@ static void run_voice_session(voice_session_t *sess) {
                        strcmp(cmd_str, "END_SESSION") == 0) {
                 if (strcmp(cmd_str, "END_SESSION") == 0) {
                     sess->explicit_end_requested = true;
+                    pthread_mutex_lock(&g_active_mu);
+                    if (g_active_session == sess) {
+                        write_status_json_locked(
+                            sess->status_file,
+                            false,
+                            sess->session_id,
+                            "END_SESSION",
+                            ++g_cmd_counter);
+                    }
+                    pthread_mutex_unlock(&g_active_mu);
                     sess->alive = 0;
                     break;
                 }
@@ -1899,9 +1923,10 @@ static void spawn_session_worker(
     sess->fd = cfd;
     pthread_mutex_init(&sess->write_mu, NULL);
     pthread_mutex_init(&sess->preroll_mu, NULL);
-    sess->power_save_enabled = (status_file != NULL && status_file[0] != '\0');
+    /* Keep Bluetooth HFP / phone audio bridge 100% live & ungated whenever unmuted so Skydive hears every word immediately! */
+    sess->power_save_enabled = false;
     sess->noise_rms = 0.004f;
-    atomic_init(&sess->ai_state, sess->power_save_enabled ? PHUD_AI_SLEEP : PHUD_AI_ACTIVE);
+    atomic_init(&sess->ai_state, PHUD_AI_ACTIVE);
     atomic_init(&sess->last_activity_ms, (unsigned long long)monotonic_ms_now());
     snprintf(sess->auth_hex, sizeof(sess->auth_hex), "%s", auth_hex ? auth_hex : "");
     if (status_file) snprintf(sess->status_file, sizeof(sess->status_file), "%s", status_file);

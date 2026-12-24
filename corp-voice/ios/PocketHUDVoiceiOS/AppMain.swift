@@ -1056,6 +1056,46 @@ final class IOSHardwareVideoEngine: ObservableObject {
         moveLock.unlock()
     }
 
+    func sendWakeAi() {
+        guard let conn = connection else { return }
+        let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00])
+        conn.send(content: pkt, completion: .contentProcessed { _ in })
+    }
+
+    func sendStopAi() {
+        guard let conn = connection else { return }
+        let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00])
+        conn.send(content: pkt, completion: .contentProcessed { _ in })
+    }
+
+    func sendEndSessionAndStop() {
+        sessionDesired = false
+        attemptId &+= 1
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        let activeConn = connection
+        connection = nil
+        for c in candidateConnections where c !== activeConn {
+            c.cancel()
+        }
+        candidateConnections.removeAll()
+        connected = false
+        connecting = false
+        hasFirstFrame = false
+        permissionNeeded = false
+        axPermissionNeeded = false
+        SharedVoiceDesktopHub.shared.onHardwareVideoStopped()
+
+        if let conn = activeConn {
+            let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00])
+            conn.send(content: pkt, completion: .contentProcessed { _ in
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.16) {
+                    conn.cancel()
+                }
+            })
+        }
+    }
+
     func stop() {
         sessionDesired = false
         attemptId &+= 1
@@ -1608,11 +1648,15 @@ final class SharedVoiceDesktopHub: ObservableObject {
         video.addDiscoveredHosts(ips)
     }
 
-    func stopAllDesktopStreams() {
+    func stopAllDesktopStreams(explicitEnd: Bool = false) {
         touchReleaseWorkItem?.cancel()
         touchReleaseWorkItem = nil
         userTouchingCursor = false
-        video.stop()
+        if explicitEnd {
+            video.sendEndSessionAndStop()
+        } else {
+            video.stop()
+        }
         vnc.stop()
     }
 
@@ -2130,7 +2174,7 @@ final class IOSGitHubUpdater: ObservableObject {
     }()
     static let displayVersion: String = {
         if currentVersion != "1.6.4" { return currentVersion }
-        return "1.6.4-beta4"
+        return "1.6.4-beta5"
     }()
     @Published var hasUpdate = false
     @Published var latestVersion = ""
@@ -2414,6 +2458,12 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     private var currentSecret: String = ""
+    private var voiceSessionDesired: Bool = false
+    private var savedVoiceHosts: [String] = []
+    private var savedVoicePort: UInt16 = 48020
+    private var savedVoiceUser: String = "bytedance"
+    private var savedVoicePass: String = ""
+    private var voiceReconnectWorkItem: DispatchWorkItem?
 
     func connectAllInOne(rawInput: String, macUser: String, macPassword: String) {
         guard let parsed = IOSVoiceCodeParser.parse(rawInput), !parsed.hosts.isEmpty else {
@@ -2436,28 +2486,42 @@ final class IOSDuplexAudioEngine: ObservableObject {
         macVncUser = cleanUser
         feishuStatusMessage = ""
         lastMeetingUrl = ""
+        voiceSessionDesired = true
+        savedVoiceHosts = allHosts
+        savedVoicePort = parsed.port
+        savedVoiceUser = cleanUser
+        savedVoicePass = macPassword
+        voiceReconnectWorkItem?.cancel()
+        voiceReconnectWorkItem = nil
 
-        SharedVoiceDesktopHub.shared.startDesktopStreams(
-            hosts: allHosts,
-            voicePort: parsed.port,
-            secret: parsed.secret,
-            username: cleanUser,
-            password: macPassword
-        )
-
-        // Fast-path: if mic permission is already granted, connect IMMEDIATELY with zero async callback delay!
+        // Fast-path: if mic permission is already granted, start video & voice streams IMMEDIATELY!
         if AVAudioSession.sharedInstance().recordPermission == .granted {
+            SharedVoiceDesktopHub.shared.startDesktopStreams(
+                hosts: allHosts,
+                voicePort: parsed.port,
+                secret: parsed.secret,
+                username: cleanUser,
+                password: macPassword
+            )
             raceCandidates(hosts: allHosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
             return
         }
 
+        // First-launch: finish system Microphone authorization BEFORE spinning up VideoToolbox + AVAudioEngine so iOS never collides!
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if !granted {
-                    self.statusMessage = "请允许麦克风权限以开启蓝牙耳机语音"
+                    self.statusMessage = "请允许麦克风权限以开启语音"
                     return
                 }
+                SharedVoiceDesktopHub.shared.startDesktopStreams(
+                    hosts: allHosts,
+                    voicePort: parsed.port,
+                    secret: parsed.secret,
+                    username: cleanUser,
+                    password: macPassword
+                )
                 self.raceCandidates(hosts: allHosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
             }
         }
@@ -2634,6 +2698,11 @@ final class IOSDuplexAudioEngine: ObservableObject {
             }
 
             let switchedRoute = applyPreferredBluetoothRoute(session)
+            if switchedRoute {
+                // Allow Bluetooth A2DP -> HFP SCO link ~240ms to finish hardware sample-rate negotiation before touching inputNode!
+                scheduleAudioRecovery(delay: 0.24, markConfigDirty: true, reactivateSession: false)
+                return
+            }
 
             // Re-verify session wasn't cancelled while AVAudioSession activated Bluetooth hardware
             let snapAfter = currentLockedSession()
@@ -2685,23 +2754,49 @@ final class IOSDuplexAudioEngine: ObservableObject {
             carry.reserveCapacity(640)
             var pos = 0.0
 
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self] buffer, _ in
+            let fallbackSr = tapFormat.sampleRate > 0 ? tapFormat.sampleRate : 48000.0
+            // Pass nil format so AVFAudio automatically matches live hardware bus format and NEVER throws an ObjC NSException on first-launch route transitions!
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
                 guard let self = self else { return }
                 let cur = self.currentLockedSession()
                 guard cur.connected, !cur.muted, cur.attempt == attempt,
-                      let ch0 = buffer.floatChannelData?[0] else { return }
+                      buffer.format.channelCount > 0 else { return }
                 let n = Int(buffer.frameLength)
                 guard n > 0 else { return }
-                let liveSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : tapFormat.sampleRate
+                let liveSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : fallbackSr
                 let ratio = (liveSr > 0 ? liveSr : 48000.0) / 16000.0
-                while Int(pos) < n {
-                    let s = max(-1.0, min(1.0, Double(ch0[Int(pos)])))
-                    carry.append(Int16(s * 32767.0))
-                    pos += ratio
-                    if carry.count == 320 {
-                        self.sendAudioUpFrame(conn: conn, samples: carry)
-                        carry.removeAll(keepingCapacity: true)
+                let chCount = Int(buffer.format.channelCount)
+                let interleaved = buffer.format.isInterleaved
+
+                if let fData = buffer.floatChannelData {
+                    let ch0 = fData[0]
+                    let step = interleaved ? max(1, chCount) : 1
+                    while Int(pos) < n {
+                        // Gentle 1.35x soft-clamped gain so Bluetooth HFP earbuds register crisp & loud in Skydive
+                        let raw = Double(ch0[Int(pos) * step]) * 1.35
+                        let s = max(-1.0, min(1.0, raw))
+                        carry.append(Int16(s * 32767.0))
+                        pos += ratio
+                        if carry.count == 320 {
+                            self.sendAudioUpFrame(conn: conn, samples: carry)
+                            carry.removeAll(keepingCapacity: true)
+                        }
                     }
+                } else if let iData = buffer.int16ChannelData {
+                    let ch0 = iData[0]
+                    let step = interleaved ? max(1, chCount) : 1
+                    while Int(pos) < n {
+                        let raw = Double(ch0[Int(pos) * step]) * 1.35
+                        let s = max(-32767.0, min(32767.0, raw))
+                        carry.append(Int16(s))
+                        pos += ratio
+                        if carry.count == 320 {
+                            self.sendAudioUpFrame(conn: conn, samples: carry)
+                            carry.removeAll(keepingCapacity: true)
+                        }
+                    }
+                } else {
+                    return
                 }
                 pos -= Double(n)
                 if pos < 0.0 { pos = 0.0 }
@@ -2881,25 +2976,41 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func wakeAiEnsuringUnmuted() {
+        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
         if muted {
             muted = false
+            sendCommand("UNMUTE_STANDBY", haptic: false)
         }
         aiVoiceState = "ACTIVE"
-        sendCommand("WAKE_OPTION")
+        SharedVoiceDesktopHub.shared.video.sendWakeAi()
+        sendCommand("WAKE_OPTION", haptic: false)
+    }
+
+    func interruptAndDismissSkydive() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        aiVoiceState = muted ? "MUTED" : "SLEEP"
+        SharedVoiceDesktopHub.shared.video.sendStopAi()
+        sendCommand("STOP_SKYDIVE", haptic: false)
     }
 
     func userDisconnect(reason: String = "") {
-        SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
-        if connected, let conn = connection {
+        voiceSessionDesired = false
+        voiceReconnectWorkItem?.cancel()
+        voiceReconnectWorkItem = nil
+        SharedVoiceDesktopHub.shared.stopAllDesktopStreams(explicitEnd: true)
+        let activeConn = connection
+        connection = nil
+        if let conn = activeConn {
             let body = Array("END_SESSION".utf8)
             var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(body.count)])
             frame.append(contentsOf: body)
-            conn.send(content: frame, completion: .contentProcessed { [weak self] _ in
-                DispatchQueue.main.async { self?.disconnect(message: reason) }
+            conn.send(content: frame, completion: .contentProcessed { _ in
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.18) {
+                    conn.cancel()
+                }
             })
-        } else {
-            disconnect(message: reason)
         }
+        disconnect(message: reason)
     }
 
     func disconnect(message: String = "") {
@@ -2916,6 +3027,26 @@ final class IOSDuplexAudioEngine: ObservableObject {
         connected = false
         restorePhoneScreenBrightness()
         statusMessage = message
+        if voiceSessionDesired && SharedVoiceDesktopHub.shared.video.connected {
+            voiceReconnectWorkItem?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self,
+                      self.voiceSessionDesired,
+                      !self.connected,
+                      !self.connecting,
+                      SharedVoiceDesktopHub.shared.video.connected,
+                      !self.savedVoiceHosts.isEmpty else { return }
+                self.raceCandidates(
+                    hosts: self.savedVoiceHosts,
+                    port: self.savedVoicePort,
+                    secret: self.currentSecret,
+                    macUser: self.savedVoiceUser,
+                    macPass: self.savedVoicePass
+                )
+            }
+            voiceReconnectWorkItem = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+        }
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             self.routeRecoveryWorkItem?.cancel()
@@ -3320,58 +3451,6 @@ struct PocketHUDVoiceRootView: View {
                 if !pocketLocked {
                     VStack(spacing: 0) {
                         HStack(spacing: 6) {
-                            Button(action: {
-                                voice.wakeAiEnsuringUnmuted()
-                            }) {
-                                HStack(spacing: 6) {
-                                    let isHardMuted = voice.muted || voice.aiVoiceState == "MUTED"
-                                    let isAiActive = !isHardMuted && voice.aiVoiceState == "ACTIVE"
-                                    Circle()
-                                        .fill(
-                                            isHardMuted
-                                                ? Color(red: 0.58, green: 0.64, blue: 0.72)
-                                                : (isAiActive
-                                                    ? Color(red: 0.06, green: 0.85, blue: 0.58)
-                                                    : Color(red: 0.22, green: 0.74, blue: 0.97))
-                                        )
-                                        .shadow(
-                                            color: isAiActive ? Color(red: 0.06, green: 0.85, blue: 0.58) : .clear,
-                                            radius: 4
-                                        )
-                                        .frame(width: 7, height: 7)
-                                    Text(
-                                        isHardMuted
-                                            ? "🔇 已闭麦"
-                                            : (isAiActive ? "🎙️ AI 工作中" : "🍃 省额待命")
-                                    )
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(
-                                        isHardMuted
-                                            ? Color(red: 0.65, green: 0.71, blue: 0.78)
-                                            : (isAiActive
-                                                ? Color(red: 0.43, green: 0.91, blue: 0.72)
-                                                : Color(red: 0.56, green: 0.88, blue: 0.98))
-                                    )
-                                    .lineLimit(1)
-                                }
-                                .padding(.horizontal, 11)
-                                .padding(.vertical, 6)
-                                .background(
-                                    Capsule()
-                                        .fill(Color(red: 0.05, green: 0.10, blue: 0.13).opacity(0.84))
-                                )
-                                .overlay(
-                                    Capsule()
-                                        .stroke(
-                                            (voice.aiVoiceState == "ACTIVE" && !voice.muted)
-                                                ? Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.38)
-                                                : Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.24),
-                                            lineWidth: 1
-                                        )
-                                )
-                            }
-                            .buttonStyle(.plain)
-
                             Spacer(minLength: 4)
 
                             if hub.externalGlassesConnected {
@@ -3482,7 +3561,7 @@ struct PocketHUDVoiceRootView: View {
                                 bg: Color.white.opacity(0.04),
                                 border: Color.white.opacity(0.07)
                             ) {
-                                voice.sendCommand("DOUBLE_ESC")
+                                voice.interruptAndDismissSkydive()
                             }
 
                             dockTileButton(

@@ -127,6 +127,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("refreshDynamicMenuVisibility", swift_src)
         self.assertIn("SkydiveVoiceController", swift_src)
         self.assertIn("com.openai.sky.dive", swift_src)
+        self.assertIn("stop skydive and hide composer", swift_src)
         self.assertIn("kVTCompressionPropertyKey_Quality", swift_src)
 
         with (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/Info.plist").open("rb") as mpf:
@@ -143,7 +144,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("cleanShortCode", ios_src)
         self.assertIn("UNLOCK_MAC:", ios_src)
         self.assertIn("MUTE_AI_NOW", ios_src)
-        self.assertIn("省额待命", ios_src)
+        self.assertIn("sendEndSessionAndStop", ios_src)
         self.assertIn('"一键连接"', ios_src)
         self.assertNotIn("prefer16BitTurbo", ios_src)
 
