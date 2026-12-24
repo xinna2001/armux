@@ -1469,12 +1469,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
 
         isStartingCapture = true
-        SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
+        Task { [weak self] in
+            let shareable = try? await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             guard let self = self else { return }
             self.captureQueue.async {
                 self.isStartingCapture = false
                 guard self.hasActiveClient, self.scStream == nil else { return }
-                guard error == nil, let shareable = content, !shareable.displays.isEmpty else {
+                guard let shareable = shareable, !shareable.displays.isEmpty else {
                     return
                 }
                 let mainId = CGMainDisplayID()

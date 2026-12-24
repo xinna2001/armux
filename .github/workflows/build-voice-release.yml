@@ -121,7 +121,7 @@ jobs:
 
   build-voice-apple:
     name: Build ARMux Safe macOS PKG & iOS IPA (arm64)
-    runs-on: macos-15
+    runs-on: macos-14
     steps:
       - uses: actions/checkout@v5
 
