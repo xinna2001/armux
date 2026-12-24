@@ -1,13 +1,16 @@
 import AVFoundation
 import CoreGraphics
+import CoreMedia
 import CryptoKit
+import Darwin
 import Foundation
 import Network
 import QuartzCore
 import SwiftUI
 import UIKit
+import VideoToolbox
 
-// MARK: - PocketHUD-Voice iOS v1.6.4-beta1 All-in-One (Turbo Montgomery ARD + Zero-Lag CALayer Canvas + Parallel Connect + HID Air-Pointer)
+// MARK: - PocketHUD-Voice iOS v1.6.4-beta2 All-in-One (60fps Hardware H.264 + Skydive Dynamic Cursor Handoff + Auto Turbo ARD Unlock)
 
 enum IOSVoiceCodeParser {
     static let alphabet: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -72,11 +75,15 @@ enum IOSVoiceCodeParser {
     }
 }
 
-// MARK: - Direct GPU CALayer Canvas + External HID Air-Pointer / Scroll Support
+// MARK: - Zero-Copy 60fps AVSampleBufferDisplayLayer + Dynamic Cursor Handoff Canvas
 
 final class DesktopCanvasUIView: UIView {
     private let imageLayer = CALayer()
+    private let videoLayer = AVSampleBufferDisplayLayer()
+    private let remoteCursorLayer = CAShapeLayer()
     private let cursorLayer = CALayer()
+
+    var onNeedVideoKeyframe: (() -> Void)?
 
     var fillFullScreen: Bool = false {
         didSet {
@@ -90,9 +97,14 @@ final class DesktopCanvasUIView: UIView {
             if oldValue != showImage {
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
-                imageLayer.isHidden = !showImage
-                cursorLayer.isHidden = !showImage
+                if !showImage {
+                    videoLayer.flushAndRemoveImage()
+                }
+                updateLayerVisibilityNoTransaction()
                 CATransaction.commit()
+                if showImage {
+                    onNeedVideoKeyframe?()
+                }
             }
         }
     }
@@ -104,8 +116,11 @@ final class DesktopCanvasUIView: UIView {
         }
     }
 
-    private var logicalSize = CGSize(width: 1280, height: 800)
-    private var cursorPos = CGPoint(x: 640, y: 400)
+    private var logicalSize = CGSize(width: 1440, height: 900)
+    private var normCursor = CGPoint(x: 0.5, y: 0.5)
+    private var hasVideoFrame = false
+    private var hasVncFrame = false
+    private var userTouchingCursor = false
     private var hidInstalled = false
     private var lastHoverLoc: CGPoint?
     private var scrollAccumY: CGFloat = 0
@@ -128,8 +143,38 @@ final class DesktopCanvasUIView: UIView {
         imageLayer.minificationFilter = .trilinear
         imageLayer.magnificationFilter = .linear
         imageLayer.isOpaque = true
+        imageLayer.isHidden = true
         layer.addSublayer(imageLayer)
 
+        videoLayer.videoGravity = .resizeAspect
+        videoLayer.backgroundColor = UIColor.black.cgColor
+        videoLayer.isOpaque = true
+        videoLayer.isHidden = true
+        layer.addSublayer(videoLayer)
+
+        // Crisp white macOS vector arrow with black border (shown ONLY on VNC fallback when !userTouchingCursor)
+        let arrow = UIBezierPath()
+        arrow.move(to: CGPoint(x: 0, y: 0))
+        arrow.addLine(to: CGPoint(x: 0, y: 16.5))
+        arrow.addLine(to: CGPoint(x: 4.2, y: 12.8))
+        arrow.addLine(to: CGPoint(x: 7.1, y: 19.2))
+        arrow.addLine(to: CGPoint(x: 9.5, y: 18.1))
+        arrow.addLine(to: CGPoint(x: 6.6, y: 11.7))
+        arrow.addLine(to: CGPoint(x: 11.8, y: 11.7))
+        arrow.close()
+        remoteCursorLayer.path = arrow.cgPath
+        remoteCursorLayer.fillColor = UIColor.white.cgColor
+        remoteCursorLayer.strokeColor = UIColor.black.cgColor
+        remoteCursorLayer.lineWidth = 1.3
+        remoteCursorLayer.lineJoin = .round
+        remoteCursorLayer.shadowColor = UIColor.black.cgColor
+        remoteCursorLayer.shadowOpacity = 0.55
+        remoteCursorLayer.shadowRadius = 1.8
+        remoteCursorLayer.shadowOffset = CGSize(width: 0, height: 1)
+        remoteCursorLayer.isHidden = true
+        layer.addSublayer(remoteCursorLayer)
+
+        // 120Hz Emerald Green Dot (shown ONLY when userTouchingCursor == true for 0ms local tracking!)
         cursorLayer.bounds = CGRect(x: 0, y: 0, width: 12, height: 12)
         cursorLayer.cornerRadius = 6
         cursorLayer.backgroundColor = UIColor(red: 0.06, green: 0.85, blue: 0.58, alpha: 1.0).cgColor
@@ -148,85 +193,147 @@ final class DesktopCanvasUIView: UIView {
         updateLayerFrames()
     }
 
-    func renderFrame(_ cgImg: CGImage, logicalSize: CGSize, cursor: CGPoint) {
+    func enqueueVideoSampleBuffer(
+        _ sbuf: CMSampleBuffer,
+        logicalSize: CGSize,
+        normCursor: CGPoint,
+        userTouching: Bool
+    ) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        let sizeChanged = (self.logicalSize != logicalSize)
+        self.logicalSize = logicalSize
+        self.normCursor = normCursor
+        self.userTouchingCursor = userTouching
+        self.hasVideoFrame = true
+        if sizeChanged || videoLayer.frame != bounds || imageLayer.frame.isEmpty {
+            applyGeometryNoTransaction()
+        } else {
+            applyCursorPositionNoTransaction()
+        }
+        updateLayerVisibilityNoTransaction()
+        CATransaction.commit()
+
+        guard showImage else { return }
+        if videoLayer.status == .failed {
+            videoLayer.flush()
+            onNeedVideoKeyframe?()
+            return
+        }
+        videoLayer.enqueue(sbuf)
+    }
+
+    func renderVncFrame(
+        _ cgImg: CGImage,
+        logicalSize: CGSize,
+        normCursor: CGPoint,
+        userTouching: Bool
+    ) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.contents = cgImg
+        self.hasVncFrame = true
         let sizeChanged = (self.logicalSize != logicalSize)
         self.logicalSize = logicalSize
-        self.cursorPos = cursor
-        imageLayer.isHidden = !showImage
-        cursorLayer.isHidden = !showImage
+        self.normCursor = normCursor
+        self.userTouchingCursor = userTouching
         if sizeChanged || imageLayer.frame.isEmpty {
             applyGeometryNoTransaction()
         } else {
             applyCursorPositionNoTransaction()
         }
+        updateLayerVisibilityNoTransaction()
         CATransaction.commit()
     }
 
-    func renderCursor(_ cursor: CGPoint, logicalSize: CGSize) {
+    func updateCursorState(normCursor: CGPoint, logicalSize: CGSize, userTouching: Bool) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        self.cursorPos = cursor
+        let sizeChanged = (self.logicalSize != logicalSize)
         self.logicalSize = logicalSize
-        applyCursorPositionNoTransaction()
+        self.normCursor = normCursor
+        self.userTouchingCursor = userTouching
+        if sizeChanged || imageLayer.frame.isEmpty {
+            applyGeometryNoTransaction()
+        } else {
+            applyCursorPositionNoTransaction()
+        }
+        updateLayerVisibilityNoTransaction()
         CATransaction.commit()
     }
 
-    func clearFrame() {
+    func clearVideoFrame() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        imageLayer.contents = nil
-        cursorLayer.isHidden = true
+        hasVideoFrame = false
+        videoLayer.flushAndRemoveImage()
+        updateLayerVisibilityNoTransaction()
         CATransaction.commit()
+    }
+
+    func clearVncFrame() {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hasVncFrame = false
+        imageLayer.contents = nil
+        updateLayerVisibilityNoTransaction()
+        CATransaction.commit()
+    }
+
+    private func updateLayerVisibilityNoTransaction() {
+        let canShow = showImage && (hasVideoFrame || hasVncFrame)
+        videoLayer.isHidden = !(showImage && hasVideoFrame)
+        imageLayer.isHidden = !(showImage && hasVncFrame && !hasVideoFrame)
+        cursorLayer.isHidden = !(canShow && userTouchingCursor)
+        remoteCursorLayer.isHidden = !(showImage && hasVncFrame && !hasVideoFrame && !userTouchingCursor)
     }
 
     private func updateLayerFrames() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         applyGeometryNoTransaction()
+        updateLayerVisibilityNoTransaction()
         CATransaction.commit()
     }
 
-    private func applyGeometryNoTransaction() {
+    private func computeContentRect() -> CGRect {
         let W = bounds.width
         let H = bounds.height
-        guard W > 1, H > 1 else { return }
+        guard W > 1, H > 1 else { return .zero }
+        if fillFullScreen {
+            return CGRect(x: 0, y: 0, width: W, height: H)
+        }
         let fw = max(1.0, logicalSize.width)
         let fh = max(1.0, logicalSize.height)
-        let dw: CGFloat
-        let dh: CGFloat
-        let ox: CGFloat
-        let oy: CGFloat
-        if fillFullScreen {
-            dw = W
-            dh = H
-            ox = 0
-            oy = 0
-        } else {
-            let scale = min(W / fw, H / fh)
-            dw = fw * scale
-            dh = fh * scale
-            ox = (W - dw) * 0.5
-            oy = (H - dh) * 0.5
-        }
-        imageLayer.frame = CGRect(x: ox, y: oy, width: dw, height: dh)
-        cursorLayer.position = CGPoint(
-            x: ox + (cursorPos.x / fw) * dw,
-            y: oy + (cursorPos.y / fh) * dh
+        let scale = min(W / fw, H / fh)
+        let dw = fw * scale
+        let dh = fh * scale
+        return CGRect(x: (W - dw) * 0.5, y: (H - dh) * 0.5, width: dw, height: dh)
+    }
+
+    private func applyGeometryNoTransaction() {
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        videoLayer.frame = bounds
+        videoLayer.videoGravity = fillFullScreen ? .resize : .resizeAspect
+        let cr = computeContentRect()
+        imageLayer.frame = cr
+        let pt = CGPoint(
+            x: cr.minX + max(0.0, min(1.0, normCursor.x)) * cr.width,
+            y: cr.minY + max(0.0, min(1.0, normCursor.y)) * cr.height
         )
+        cursorLayer.position = pt
+        remoteCursorLayer.position = pt
     }
 
     private func applyCursorPositionNoTransaction() {
-        let r = imageLayer.frame
-        guard r.width > 1, r.height > 1 else { return }
-        let fw = max(1.0, logicalSize.width)
-        let fh = max(1.0, logicalSize.height)
-        cursorLayer.position = CGPoint(
-            x: r.minX + (cursorPos.x / fw) * r.width,
-            y: r.minY + (cursorPos.y / fh) * r.height
+        let cr = imageLayer.frame.isEmpty ? computeContentRect() : imageLayer.frame
+        guard cr.width > 1, cr.height > 1 else { return }
+        let pt = CGPoint(
+            x: cr.minX + max(0.0, min(1.0, normCursor.x)) * cr.width,
+            y: cr.minY + max(0.0, min(1.0, normCursor.y)) * cr.height
         )
+        cursorLayer.position = pt
+        remoteCursorLayer.position = pt
     }
 
     private func installHIDRecognizers() {
@@ -285,6 +392,8 @@ final class DesktopCanvasUIView: UIView {
 }
 
 struct DesktopCanvasRepresentable: UIViewRepresentable {
+    @ObservedObject var hub: SharedVoiceDesktopHub
+    @ObservedObject var video: IOSHardwareVideoEngine
     @ObservedObject var vnc: IOSBuiltinVncEngine
     var fillFullScreen: Bool
     var showImage: Bool
@@ -295,7 +404,7 @@ struct DesktopCanvasRepresentable: UIViewRepresentable {
         v.fillFullScreen = fillFullScreen
         v.showImage = showImage
         v.enableHIDInput = enableHIDInput
-        vnc.registerCanvas(v)
+        hub.registerCanvas(v)
         return v
     }
 
@@ -303,7 +412,7 @@ struct DesktopCanvasRepresentable: UIViewRepresentable {
         uiView.fillFullScreen = fillFullScreen
         uiView.showImage = showImage
         uiView.enableHIDInput = enableHIDInput
-        vnc.registerCanvas(uiView)
+        hub.registerCanvas(uiView)
     }
 }
 
@@ -395,7 +504,521 @@ struct PocketLockAbsorberRepresentable: UIViewRepresentable {
     func updateUIView(_ uiView: PocketLockAbsorberUIView, context: Context) {}
 }
 
-// MARK: - Built-in C11 Apple ARD Type-30 VNC Engine Wrapper (Turbo Pipeline + Latest-Frame Latch + Coalesced 60Hz Input)
+// MARK: - 60fps Hardware H.264 Intranet Stream Engine (:48021) — Zero-Copy AVSampleBufferDisplayLayer
+
+final class IOSHardwareVideoEngine: ObservableObject {
+    @Published var connected = false
+    @Published var connecting = false
+    @Published var hasFirstFrame = false
+    @Published var permissionNeeded = false
+    @Published var logicalSize = CGSize(width: 1440, height: 900)
+    @Published var encodedSize = CGSize(width: 1920, height: 1080)
+
+    private var connection: NWConnection?
+    private var candidateConnections: [NWConnection] = []
+    private var attemptId: UInt64 = 0
+    private var failedCount: Int = 0
+    private var sessionDesired = false
+    private var savedHosts: [String] = []
+    private var savedPort: UInt16 = 48021
+    private var savedAuthHex: String = ""
+    private var reconnectWorkItem: DispatchWorkItem?
+
+    private let rxQueue = DispatchQueue(label: "com.pockethud.voice.video.rx", qos: .userInteractive)
+    private let decoderLock = NSLock()
+    private var currentFormatDesc: CMFormatDescription?
+    private var waitingForKeyframe = true
+    private var ptsTick: Int64 = 0
+
+    // Coalesced 120Hz upstream pointer-move slot so weak cellular VPN never queues stale moves
+    private let moveLock = NSLock()
+    private var moveInFlight = false
+    private var pendingMoveNorm: (CGFloat, CGFloat)?
+
+    func start(hosts: [String], port: UInt16, secret: String) {
+        let cleanHosts = hosts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !cleanHosts.isEmpty else { return }
+
+        stop()
+        sessionDesired = true
+        savedHosts = cleanHosts
+        savedPort = port
+        savedAuthHex = IOSVoiceCodeParser.authHex(secret: secret)
+        beginConnectAttempt()
+    }
+
+    func addDiscoveredHosts(_ extraHosts: [String]) {
+        guard sessionDesired else { return }
+        var addedNew = false
+        for raw in extraHosts {
+            let h = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !h.isEmpty && !savedHosts.contains(h) {
+                savedHosts.append(h)
+                addedNew = true
+            }
+        }
+        if addedNew && !connected && !connecting {
+            beginConnectAttempt()
+        }
+    }
+
+    private func beginConnectAttempt() {
+        guard sessionDesired, !savedHosts.isEmpty else { return }
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        cancelActiveConnectionsOnly()
+
+        attemptId &+= 1
+        let myAttempt = attemptId
+        failedCount = 0
+        connecting = true
+        connected = false
+
+        decoderLock.lock()
+        currentFormatDesc = nil
+        waitingForKeyframe = true
+        decoderLock.unlock()
+
+        let hostsSnap = savedHosts
+        let portSnap = savedPort
+        let authSnap = savedAuthHex
+
+        for (idx, host) in hostsSnap.enumerated() {
+            let delay = Double(idx) * 0.12
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self,
+                      self.sessionDesired,
+                      self.attemptId == myAttempt,
+                      self.connecting,
+                      !self.connected else {
+                    return
+                }
+                let tcpOpts = NWProtocolTCP.Options()
+                tcpOpts.noDelay = true
+                tcpOpts.connectionTimeout = 4
+                let params = NWParameters(tls: nil, tcp: tcpOpts)
+                guard let nwPort = NWEndpoint.Port(rawValue: portSnap) else { return }
+                let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
+                self.candidateConnections.append(conn)
+
+                conn.stateUpdateHandler = { [weak self] state in
+                    DispatchQueue.main.async {
+                        guard let self = self, self.attemptId == myAttempt else { return }
+                        switch state {
+                        case .ready:
+                            if !self.connected {
+                                self.performHandshake(conn: conn, attempt: myAttempt, authHex: authSnap)
+                            }
+                        case .failed:
+                            if self.connection === conn {
+                                self.handleStreamDisconnected(attempt: myAttempt)
+                            } else if !self.connected {
+                                self.failedCount += 1
+                                if self.failedCount >= hostsSnap.count {
+                                    self.connecting = false
+                                    self.scheduleRetryIfNeeded(attempt: myAttempt)
+                                }
+                            }
+                        case .cancelled:
+                            break
+                        default:
+                            break
+                        }
+                    }
+                }
+                conn.start(queue: self.rxQueue)
+            }
+        }
+    }
+
+    private func performHandshake(conn: NWConnection, attempt: UInt64, authHex: String) {
+        let cmd = Data("AUTH \(authHex)\n".utf8)
+        conn.send(content: cmd, completion: .contentProcessed { [weak self] err in
+            if err != nil {
+                conn.cancel()
+                return
+            }
+            conn.receive(minimumIncompleteLength: 8, maximumLength: 64) { [weak self] data, _, _, rxErr in
+                DispatchQueue.main.async {
+                    guard let self = self, self.sessionDesired, self.attemptId == attempt else {
+                        conn.cancel()
+                        return
+                    }
+                    if self.connected {
+                        if self.connection !== conn { conn.cancel() }
+                        return
+                    }
+                    let resp = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
+                    if rxErr == nil && resp.hasPrefix("OK PHDV1") {
+                        for other in self.candidateConnections where other !== conn {
+                            other.cancel()
+                        }
+                        self.candidateConnections.removeAll()
+                        self.connection = conn
+                        self.connecting = false
+                        self.connected = true
+
+                        self.sendTouchActive(SharedVoiceDesktopHub.shared.userTouchingCursor)
+                        self.requestImmediateKeyframe()
+                        self.receiveNextHeader(conn: conn, attempt: attempt)
+                    } else {
+                        conn.cancel()
+                    }
+                }
+            }
+        })
+    }
+
+    private func receiveNextHeader(conn: NWConnection, attempt: UInt64) {
+        conn.receive(minimumIncompleteLength: 10, maximumLength: 10) { [weak self] hdrData, _, _, err in
+            guard let self = self else { return }
+            guard err == nil, let h = hdrData, h.count == 10,
+                  h[0] == 0x50, h[1] == 0x48, h[2] == 0x44, h[3] == 0x56 else {
+                DispatchQueue.main.async {
+                    self.handleStreamDisconnected(attempt: attempt)
+                }
+                return
+            }
+            let ptype = h[4]
+            let pflags = h[5]
+            let plen = (Int(h[6]) << 24) | (Int(h[7]) << 16) | (Int(h[8]) << 8) | Int(h[9])
+            guard plen >= 0, plen <= 8 * 1024 * 1024 else {
+                DispatchQueue.main.async {
+                    self.handleStreamDisconnected(attempt: attempt)
+                }
+                return
+            }
+            if plen == 0 {
+                if ptype == 0x04 {
+                    DispatchQueue.main.async {
+                        self.permissionNeeded = true
+                        SharedVoiceDesktopHub.shared.onVideoPermissionNeeded()
+                    }
+                }
+                self.receiveNextHeader(conn: conn, attempt: attempt)
+                return
+            }
+
+            conn.receive(minimumIncompleteLength: plen, maximumLength: plen) { [weak self] payload, _, _, pErr in
+                guard let self = self else { return }
+                guard pErr == nil, let p = payload, p.count == plen else {
+                    DispatchQueue.main.async {
+                        self.handleStreamDisconnected(attempt: attempt)
+                    }
+                    return
+                }
+                self.processDownstreamPacket(type: ptype, flags: pflags, payload: p)
+                self.receiveNextHeader(conn: conn, attempt: attempt)
+            }
+        }
+    }
+
+    private func processDownstreamPacket(type: UInt8, flags: UInt8, payload: Data) {
+        switch type {
+        case 0x02: // VIDEO_CONFIG
+            handleVideoConfigPayload(payload)
+        case 0x01: // VIDEO_AU
+            handleVideoAuPayload(payload, isKeyframe: (flags & 0x01) != 0)
+        case 0x03: // CURSOR_SYNC (4 bytes: normX_u16_be + normY_u16_be)
+            guard payload.count >= 4 else { return }
+            let bytes = [UInt8](payload)
+            let ux = (UInt16(bytes[0]) << 8) | UInt16(bytes[1])
+            let uy = (UInt16(bytes[2]) << 8) | UInt16(bytes[3])
+            let nx = CGFloat(ux) / 65535.0
+            let ny = CGFloat(uy) / 65535.0
+            DispatchQueue.main.async {
+                SharedVoiceDesktopHub.shared.onServerNormalizedCursor(normX: nx, normY: ny)
+            }
+        case 0x04: // PERM_NEEDED
+            DispatchQueue.main.async { [weak self] in
+                self?.permissionNeeded = true
+                SharedVoiceDesktopHub.shared.onVideoPermissionNeeded()
+            }
+        default:
+            break
+        }
+    }
+
+    private func handleVideoConfigPayload(_ payload: Data) {
+        let bytes = [UInt8](payload)
+        guard bytes.count >= 12 else { return }
+        let encW = (Int(bytes[0]) << 8) | Int(bytes[1])
+        let encH = (Int(bytes[2]) << 8) | Int(bytes[3])
+        let logW = (Int(bytes[4]) << 8) | Int(bytes[5])
+        let logH = (Int(bytes[6]) << 8) | Int(bytes[7])
+        let spsLen = (Int(bytes[8]) << 8) | Int(bytes[9])
+        guard spsLen > 0, 10 + spsLen + 2 <= bytes.count else { return }
+        let sps = Array(bytes[10..<(10 + spsLen)])
+        let ppsOff = 10 + spsLen
+        let ppsLen = (Int(bytes[ppsOff]) << 8) | Int(bytes[ppsOff + 1])
+        guard ppsLen > 0, ppsOff + 2 + ppsLen <= bytes.count else { return }
+        let pps = Array(bytes[(ppsOff + 2)..<(ppsOff + 2 + ppsLen)])
+
+        var fmtOut: CMFormatDescription?
+        let st: OSStatus = sps.withUnsafeBufferPointer { spsBuf in
+            pps.withUnsafeBufferPointer { ppsBuf in
+                guard let spsBase = spsBuf.baseAddress, let ppsBase = ppsBuf.baseAddress else { return -1 }
+                let ptrs: [UnsafePointer<UInt8>] = [spsBase, ppsBase]
+                let sizes: [Int] = [sps.count, pps.count]
+                return ptrs.withUnsafeBufferPointer { ptrsBuf in
+                    sizes.withUnsafeBufferPointer { sizesBuf in
+                        CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                            allocator: kCFAllocatorDefault,
+                            parameterSetCount: 2,
+                            parameterSetPointers: ptrsBuf.baseAddress!,
+                            parameterSetSizes: sizesBuf.baseAddress!,
+                            nalUnitHeaderLength: 4,
+                            formatDescriptionOut: &fmtOut
+                        )
+                    }
+                }
+            }
+        }
+        guard st == noErr, let desc = fmtOut else { return }
+
+        decoderLock.lock()
+        currentFormatDesc = desc
+        decoderLock.unlock()
+
+        let newEnc = CGSize(width: CGFloat(max(2, encW)), height: CGFloat(max(2, encH)))
+        let newLog = CGSize(width: CGFloat(max(2, logW)), height: CGFloat(max(2, logH)))
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.encodedSize != newEnc { self.encodedSize = newEnc }
+            if self.logicalSize != newLog { self.logicalSize = newLog }
+            if self.permissionNeeded { self.permissionNeeded = false }
+        }
+    }
+
+    private func handleVideoAuPayload(_ payload: Data, isKeyframe: Bool) {
+        let auLen = payload.count
+        guard auLen > 4 else { return }
+
+        decoderLock.lock()
+        let fmtDesc = currentFormatDesc
+        if isKeyframe {
+            waitingForKeyframe = false
+        }
+        let stillWaiting = waitingForKeyframe
+        ptsTick &+= 10
+        let curPts = ptsTick
+        decoderLock.unlock()
+
+        guard !stillWaiting, let desc = fmtDesc else {
+            requestImmediateKeyframe()
+            return
+        }
+
+        guard let rawMem = Darwin.malloc(auLen) else { return }
+        payload.withUnsafeBytes { srcRaw in
+            if let srcBase = srcRaw.baseAddress {
+                _ = Darwin.memcpy(rawMem, srcBase, auLen)
+            }
+        }
+
+        var blockBuf: CMBlockBuffer?
+        let bbSt = CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: rawMem,
+            blockLength: auLen,
+            blockAllocator: kCFAllocatorMalloc,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: auLen,
+            flags: 0,
+            blockBufferOut: &blockBuf
+        )
+        guard bbSt == kCMBlockBufferNoErr, let bb = blockBuf else {
+            Darwin.free(rawMem)
+            return
+        }
+
+        var timing = CMSampleTimingInfo(
+            duration: CMTime(value: 1, timescale: 60),
+            presentationTimeStamp: CMTime(value: curPts, timescale: 600),
+            decodeTimeStamp: .invalid
+        )
+        var sampleSize: Int = auLen
+        var sbufOut: CMSampleBuffer?
+        let sbSt = CMSampleBufferCreateReady(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: bb,
+            formatDescription: desc,
+            sampleCount: 1,
+            sampleTimingEntryCount: 1,
+            sampleTimingArray: &timing,
+            sampleSizeEntryCount: 1,
+            sampleSizeArray: &sampleSize,
+            sampleBufferOut: &sbufOut
+        )
+        guard sbSt == noErr, let sbuf = sbufOut else { return }
+
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, createIfNecessary: true),
+           CFArrayGetCount(attachments) > 0 {
+            let dict = unsafeBitCast(CFArrayGetValueAtIndex(attachments, 0), to: CFMutableDictionary.self)
+            let dispImmKey: CFString = kCMSampleAttachmentKey_DisplayImmediately
+            let cfTrue: CFBoolean = kCFBooleanTrue
+            CFDictionarySetValue(
+                dict,
+                Unmanaged.passUnretained(dispImmKey).toOpaque(),
+                Unmanaged.passUnretained(cfTrue).toOpaque()
+            )
+        }
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.connected else { return }
+            if self.permissionNeeded { self.permissionNeeded = false }
+            let firstNow = !self.hasFirstFrame
+            if firstNow {
+                self.hasFirstFrame = true
+            }
+            SharedVoiceDesktopHub.shared.deliverHardwareVideoSampleBuffer(
+                sbuf,
+                logicalSize: self.logicalSize,
+                isFirstFrame: firstNow
+            )
+        }
+    }
+
+    func requestImmediateKeyframe() {
+        guard let conn = connection else { return }
+        let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00])
+        conn.send(content: pkt, completion: .contentProcessed { _ in })
+    }
+
+    func sendTouchActive(_ active: Bool) {
+        guard let conn = connection else { return }
+        let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x11, 0x00, 0x00, 0x00, 0x00, 0x01, active ? 1 : 0])
+        conn.send(content: pkt, completion: .contentProcessed { _ in })
+    }
+
+    func sendPointerOp(op: UInt8, arg: UInt8, normX: CGFloat, normY: CGFloat) {
+        guard let conn = connection else { return }
+        let cx = max(0.0, min(1.0, normX))
+        let cy = max(0.0, min(1.0, normY))
+
+        if op == 0 {
+            moveLock.lock()
+            if moveInFlight {
+                pendingMoveNorm = (cx, cy)
+                moveLock.unlock()
+                return
+            }
+            moveInFlight = true
+            moveLock.unlock()
+            sendMovePacket(conn: conn, normX: cx, normY: cy)
+            return
+        }
+
+        // Flush any pending move before click/scroll so click lands at exact final coordinate
+        moveLock.lock()
+        let pending = pendingMoveNorm
+        pendingMoveNorm = nil
+        moveLock.unlock()
+        if let pm = pending {
+            let mPkt = Self.encodePointerOpPacket(op: 0, arg: 0, normX: pm.0, normY: pm.1)
+            conn.send(content: mPkt, completion: .contentProcessed { _ in })
+        }
+        let pkt = Self.encodePointerOpPacket(op: op, arg: arg, normX: cx, normY: cy)
+        conn.send(content: pkt, completion: .contentProcessed { _ in })
+    }
+
+    private func sendMovePacket(conn: NWConnection, normX: CGFloat, normY: CGFloat) {
+        let pkt = Self.encodePointerOpPacket(op: 0, arg: 0, normX: normX, normY: normY)
+        conn.send(content: pkt, completion: .contentProcessed { [weak self] _ in
+            guard let self = self else { return }
+            self.moveLock.lock()
+            if let next = self.pendingMoveNorm {
+                self.pendingMoveNorm = nil
+                self.moveLock.unlock()
+                if let activeConn = self.connection, activeConn === conn {
+                    self.sendMovePacket(conn: activeConn, normX: next.0, normY: next.1)
+                } else {
+                    self.moveLock.lock()
+                    self.moveInFlight = false
+                    self.moveLock.unlock()
+                }
+            } else {
+                self.moveInFlight = false
+                self.moveLock.unlock()
+            }
+        })
+    }
+
+    private static func encodePointerOpPacket(op: UInt8, arg: UInt8, normX: CGFloat, normY: CGFloat) -> Data {
+        let ux = UInt16((max(0.0, min(1.0, normX)) * 65535.0).rounded())
+        let uy = UInt16((max(0.0, min(1.0, normY)) * 65535.0).rounded())
+        return Data([
+            0x50, 0x48, 0x44, 0x56,
+            0x12, 0x00,
+            0x00, 0x00, 0x00, 0x06,
+            op, arg,
+            UInt8((ux >> 8) & 0xFF), UInt8(ux & 0xFF),
+            UInt8((uy >> 8) & 0xFF), UInt8(uy & 0xFF)
+        ])
+    }
+
+    private func handleStreamDisconnected(attempt: UInt64) {
+        guard attemptId == attempt else { return }
+        cancelActiveConnectionsOnly()
+        connected = false
+        connecting = false
+        hasFirstFrame = false
+        SharedVoiceDesktopHub.shared.onHardwareVideoStopped()
+        scheduleRetryIfNeeded(attempt: attempt)
+    }
+
+    private func scheduleRetryIfNeeded(attempt: UInt64) {
+        guard sessionDesired, attemptId == attempt else { return }
+        reconnectWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.sessionDesired,
+                  !self.connected,
+                  !self.connecting,
+                  SharedVoiceDesktopHub.shared.voice.connected else {
+                return
+            }
+            self.beginConnectAttempt()
+        }
+        reconnectWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    private func cancelActiveConnectionsOnly() {
+        for c in candidateConnections {
+            c.cancel()
+        }
+        candidateConnections.removeAll()
+        connection?.cancel()
+        connection = nil
+        moveLock.lock()
+        moveInFlight = false
+        pendingMoveNorm = nil
+        moveLock.unlock()
+    }
+
+    func stop() {
+        sessionDesired = false
+        attemptId &+= 1
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+        cancelActiveConnectionsOnly()
+        decoderLock.lock()
+        currentFormatDesc = nil
+        waitingForKeyframe = true
+        decoderLock.unlock()
+        connected = false
+        connecting = false
+        hasFirstFrame = false
+        permissionNeeded = false
+        SharedVoiceDesktopHub.shared.onHardwareVideoStopped()
+    }
+}
+
+// MARK: - Built-in C11 Apple ARD Type-30 VNC Engine Wrapper (Auto 16-bit Turbo Unlock & Fallback + PointerPos -232)
 
 final class IOSBuiltinVncEngine: ObservableObject {
     @Published var connected = false
@@ -403,7 +1026,6 @@ final class IOSBuiltinVncEngine: ObservableObject {
     @Published var hasFirstFrame = false
     @Published var fbSize = CGSize(width: 1280, height: 800)
     @Published var errorMessage = ""
-    @Published var prefer16BitTurbo: Bool = UserDefaults.standard.bool(forKey: "armux_vnc_16bit_turbo")
 
     private(set) var cursorPos = CGPoint(x: 640, y: 400)
     private(set) var latestDesktopImage: CGImage?
@@ -413,7 +1035,6 @@ final class IOSBuiltinVncEngine: ObservableObject {
     private var running = false
     private var connectAttemptId: UInt64 = 0
 
-    private let canvases = NSHashTable<DesktopCanvasUIView>.weakObjects()
     private let frameLock = NSLock()
     private var pendingImage: CGImage?
     private var pendingLogicalSize = CGSize(width: 1280, height: 800)
@@ -423,20 +1044,6 @@ final class IOSBuiltinVncEngine: ObservableObject {
     private let pointerLock = NSLock()
     private var pendingPointerXY: (UInt16, UInt16)?
     private var pointerDrainScheduled = false
-
-    func setPrefer16BitTurbo(_ enabled: Bool) {
-        prefer16BitTurbo = enabled
-        UserDefaults.standard.set(enabled, forKey: "armux_vnc_16bit_turbo")
-    }
-
-    func registerCanvas(_ view: DesktopCanvasUIView) {
-        if !canvases.contains(view) {
-            canvases.add(view)
-        }
-        if let img = latestDesktopImage {
-            view.renderFrame(img, logicalSize: fbSize, cursor: cursorPos)
-        }
-    }
 
     func start(host: String, username: String, password: String) {
         start(hosts: [host], username: username, password: password)
@@ -451,7 +1058,8 @@ final class IOSBuiltinVncEngine: ObservableObject {
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "bytedance"
             : username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let use16Bit: Int32 = prefer16BitTurbo ? 1 : 0
+        // Automatically use 16-bit RGB555 turbo pixel format for fastest initial lock-screen unlock & VNC fallback!
+        let use16Bit: Int32 = 1
 
         connecting = true
         connected = false
@@ -536,7 +1144,9 @@ final class IOSBuiltinVncEngine: ObservableObject {
                             if match {
                                 self.connecting = false
                                 self.connected = false
-                                self.errorMessage = finalMsg.isEmpty ? "桌面连接失败" : finalMsg
+                                if !SharedVoiceDesktopHub.shared.video.hasFirstFrame {
+                                    self.errorMessage = finalMsg.isEmpty ? "桌面连接失败" : finalMsg
+                                }
                                 self.stop()
                             }
                         }
@@ -556,6 +1166,10 @@ final class IOSBuiltinVncEngine: ObservableObject {
             self.cursorPos = CGPoint(x: CGFloat(w) * 0.5, y: CGFloat(h) * 0.5)
             self.connecting = false
             self.connected = true
+            // If 60fps VideoToolbox stream already arrived while ARD was completing loginwindow unlock, release :5900!
+            if SharedVoiceDesktopHub.shared.video.hasFirstFrame {
+                self.stop()
+            }
         }
 
         let colorSpace = CGColorSpaceCreateDeviceRGB()
@@ -563,6 +1177,7 @@ final class IOSBuiltinVncEngine: ObservableObject {
         var bmpCtx: CGContext?
         var ctxW: Int32 = 0
         var ctxH: Int32 = 0
+        var lastServerCursorSeq: UInt64 = 0
 
         while true {
             ptrLock.lock()
@@ -572,13 +1187,14 @@ final class IOSBuiltinVncEngine: ObservableObject {
 
             let stepRc = phud_rfb_step(cli)
             if stepRc < 0 { break }
-            if stepRc == 1 {
-                // Coalesce burst micro-updates already buffered in kernel socket (up to 4 packets / 6ms)
+            if stepRc > 0 {
+                var sawPixelUpdate = (stepRc == 1)
                 let burstDeadline = CFAbsoluteTimeGetCurrent() + 0.006
                 var coalesced = 0
                 while coalesced < 4 && CFAbsoluteTimeGetCurrent() < burstDeadline && phud_rfb_has_pending_data(cli) == 1 {
                     let nextRc = phud_rfb_step(cli)
                     if nextRc < 0 { break }
+                    if nextRc == 1 { sawPixelUpdate = true }
                     coalesced += 1
                 }
 
@@ -586,33 +1202,53 @@ final class IOSBuiltinVncEngine: ObservableObject {
                 var lh: Int32 = 0
                 _ = phud_rfb_get_dimensions(cli, &lw, &lh)
 
-                var sw: Int32 = 0
-                var sh: Int32 = 0
-                let minNeed = phud_rfb_copy_bgra_scaled(cli, nil, 0, 0, 1920, &sw, &sh)
-                if minNeed > 0 && sw > 0 && sh > 0 && lw > 0 && lh > 0 {
-                    if bmpCtx == nil || ctxW != sw || ctxH != sh {
-                        bmpCtx = CGContext(
-                            data: nil,
-                            width: Int(sw),
-                            height: Int(sh),
-                            bitsPerComponent: 8,
-                            bytesPerRow: 0,
-                            space: colorSpace,
-                            bitmapInfo: bitmapInfo
+                var scx: Int32 = 0
+                var scy: Int32 = 0
+                var scSeq: UInt64 = 0
+                if phud_rfb_get_server_cursor(cli, &scx, &scy, &scSeq) == 1, scSeq > lastServerCursorSeq {
+                    lastServerCursorSeq = scSeq
+                    let curLw = CGFloat(max(1, lw))
+                    let curLh = CGFloat(max(1, lh))
+                    let cxPt = CGFloat(scx)
+                    let cyPt = CGFloat(scy)
+                    DispatchQueue.main.async {
+                        SharedVoiceDesktopHub.shared.onVncServerCursor(
+                            x: cxPt,
+                            y: cyPt,
+                            fbSize: CGSize(width: curLw, height: curLh)
                         )
-                        ctxW = sw
-                        ctxH = sh
                     }
-                    if let ctx = bmpCtx, let rawData = ctx.data {
-                        let stride = ctx.bytesPerRow
-                        let cap = stride * Int(sh)
-                        let ptr = rawData.assumingMemoryBound(to: UInt8.self)
-                        _ = phud_rfb_copy_bgra_scaled(cli, ptr, cap, stride, 1920, &sw, &sh)
-                        if let cgImg = ctx.makeImage() {
-                            scheduleFramePush(
-                                cgImg,
-                                logicalSize: CGSize(width: CGFloat(lw), height: CGFloat(lh))
+                }
+
+                if sawPixelUpdate {
+                    var sw: Int32 = 0
+                    var sh: Int32 = 0
+                    let minNeed = phud_rfb_copy_bgra_scaled(cli, nil, 0, 0, 1920, &sw, &sh)
+                    if minNeed > 0 && sw > 0 && sh > 0 && lw > 0 && lh > 0 {
+                        if bmpCtx == nil || ctxW != sw || ctxH != sh {
+                            bmpCtx = CGContext(
+                                data: nil,
+                                width: Int(sw),
+                                height: Int(sh),
+                                bitsPerComponent: 8,
+                                bytesPerRow: 0,
+                                space: colorSpace,
+                                bitmapInfo: bitmapInfo
                             )
+                            ctxW = sw
+                            ctxH = sh
+                        }
+                        if let ctx = bmpCtx, let rawData = ctx.data {
+                            let stride = ctx.bytesPerRow
+                            let cap = stride * Int(sh)
+                            let ptr = rawData.assumingMemoryBound(to: UInt8.self)
+                            _ = phud_rfb_copy_bgra_scaled(cli, ptr, cap, stride, 1920, &sw, &sh)
+                            if let cgImg = ctx.makeImage() {
+                                scheduleFramePush(
+                                    cgImg,
+                                    logicalSize: CGSize(width: CGFloat(lw), height: CGFloat(lh))
+                                )
+                            }
                         }
                     }
                 }
@@ -628,6 +1264,7 @@ final class IOSBuiltinVncEngine: ObservableObject {
                 self.connected = false
                 self.connecting = false
                 self.hasFirstFrame = false
+                SharedVoiceDesktopHub.shared.onVncStopped()
             }
         }
     }
@@ -656,6 +1293,10 @@ final class IOSBuiltinVncEngine: ObservableObject {
         frameLock.unlock()
 
         guard let cgImg = img, connected else { return }
+        if SharedVoiceDesktopHub.shared.video.hasFirstFrame {
+            stop()
+            return
+        }
         latestDesktopImage = cgImg
         if fbSize != sz {
             fbSize = sz
@@ -663,9 +1304,7 @@ final class IOSBuiltinVncEngine: ObservableObject {
         if !hasFirstFrame {
             hasFirstFrame = true
         }
-        for canvas in canvases.allObjects {
-            canvas.renderFrame(cgImg, logicalSize: sz, cursor: cursorPos)
-        }
+        SharedVoiceDesktopHub.shared.deliverVncFrame(cgImg, logicalSize: sz)
     }
 
     func stop() {
@@ -696,20 +1335,21 @@ final class IOSBuiltinVncEngine: ObservableObject {
         connecting = false
         hasFirstFrame = false
         latestDesktopImage = nil
-        for canvas in canvases.allObjects {
-            canvas.clearFrame()
-        }
+        SharedVoiceDesktopHub.shared.onVncStopped()
     }
 
-    func moveRelative(dx: CGFloat, dy: CGFloat) {
-        guard connected else { return }
-        let nx = max(0, min(fbSize.width - 1, cursorPos.x + dx))
-        let ny = max(0, min(fbSize.height - 1, cursorPos.y + dy))
+    func syncCursorFromNormalized(_ normPoint: CGPoint) {
+        let nx = max(0, min(fbSize.width - 1, normPoint.x * fbSize.width))
+        let ny = max(0, min(fbSize.height - 1, normPoint.y * fbSize.height))
         cursorPos = CGPoint(x: nx, y: ny)
-        for canvas in canvases.allObjects {
-            canvas.renderCursor(cursorPos, logicalSize: fbSize)
-        }
-        enqueueCoalescedPointer(ux: UInt16(nx), uy: UInt16(ny))
+    }
+
+    func moveNormalized(nx: CGFloat, ny: CGFloat) {
+        guard connected else { return }
+        let px = max(0, min(fbSize.width - 1, nx * fbSize.width))
+        let py = max(0, min(fbSize.height - 1, ny * fbSize.height))
+        cursorPos = CGPoint(x: px, y: py)
+        enqueueCoalescedPointer(ux: UInt16(px), uy: UInt16(py))
     }
 
     private func enqueueCoalescedPointer(ux: UInt16, uy: UInt16) {
@@ -749,12 +1389,7 @@ final class IOSBuiltinVncEngine: ObservableObject {
     func click(buttonMask: UInt8 = 1, at normPoint: CGPoint? = nil) {
         guard connected else { return }
         if let np = normPoint {
-            let nx = max(0, min(fbSize.width - 1, np.x * fbSize.width))
-            let ny = max(0, min(fbSize.height - 1, np.y * fbSize.height))
-            cursorPos = CGPoint(x: nx, y: ny)
-            for canvas in canvases.allObjects {
-                canvas.renderCursor(cursorPos, logicalSize: fbSize)
-            }
+            syncCursorFromNormalized(np)
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let ux = UInt16(cursorPos.x)
@@ -810,12 +1445,13 @@ final class IOSBuiltinVncEngine: ObservableObject {
     }
 }
 
-// MARK: - Shared Session Coordinator + iOS 16+ Independent Dual-WindowScene AR Glasses Engine
+// MARK: - Shared Session Coordinator + Skydive Dynamic Cursor Handoff + iOS 16+ Dual-WindowScene AR Glasses Engine
 
 final class SharedVoiceDesktopHub: ObservableObject {
     static let shared = SharedVoiceDesktopHub()
 
     let voice = IOSDuplexAudioEngine()
+    let video = IOSHardwareVideoEngine()
     let vnc = IOSBuiltinVncEngine()
     @Published var externalGlassesConnected: Bool = (UIScreen.screens.count > 1)
     @Published var externalResolutionLabel: String = ""
@@ -829,6 +1465,14 @@ final class SharedVoiceDesktopHub: ObservableObject {
     @Published var phoneManualBlackout: Bool = false
     @Published var hidePhoneSystemBars: Bool = false
     @Published var incomingDeepLink: String = ""
+    @Published var userTouchingCursor: Bool = false
+
+    private(set) var normCursor = CGPoint(x: 0.5, y: 0.5)
+    private let canvases = NSHashTable<DesktopCanvasUIView>.weakObjects()
+    private var touchReleaseWorkItem: DispatchWorkItem?
+    private var lastKnownHosts: [String] = []
+    private var lastMacUser: String = "bytedance"
+    private var lastMacPassword: String = ""
 
     weak var phoneScreen: UIScreen?
     weak var phoneHostingController: UIViewController?
@@ -837,11 +1481,181 @@ final class SharedVoiceDesktopHub: ObservableObject {
     private init() {}
 
     var isAnySessionActive: Bool {
-        voice.connected || vnc.connected || voice.connecting || vnc.connecting
+        voice.connected || video.connected || vnc.connected || voice.connecting || video.connecting || vnc.connecting
     }
 
     var shouldDimPhoneScreen: Bool {
-        (voice.connected || vnc.connected) && (externalGlassesConnected || phonePocketLocked || phoneManualBlackout)
+        (voice.connected || video.connected || vnc.connected) && (externalGlassesConnected || phonePocketLocked || phoneManualBlackout)
+    }
+
+    var activeLogicalSize: CGSize {
+        if video.hasFirstFrame {
+            return video.logicalSize
+        }
+        if vnc.connected {
+            return vnc.fbSize
+        }
+        return video.logicalSize
+    }
+
+    func registerCanvas(_ view: DesktopCanvasUIView) {
+        let isNew = !canvases.contains(view)
+        if isNew {
+            view.onNeedVideoKeyframe = { [weak self] in
+                self?.video.requestImmediateKeyframe()
+            }
+            canvases.add(view)
+        }
+        if video.hasFirstFrame {
+            view.updateCursorState(normCursor: normCursor, logicalSize: video.logicalSize, userTouching: userTouchingCursor)
+            if isNew && view.showImage {
+                video.requestImmediateKeyframe()
+            }
+        } else if let img = vnc.latestDesktopImage {
+            view.renderVncFrame(img, logicalSize: vnc.fbSize, normCursor: normCursor, userTouching: userTouchingCursor)
+        }
+    }
+
+    func startDesktopStreams(hosts: [String], voicePort: UInt16, secret: String, username: String, password: String) {
+        lastKnownHosts = hosts
+        lastMacUser = username
+        lastMacPassword = password
+        touchReleaseWorkItem?.cancel()
+        touchReleaseWorkItem = nil
+        userTouchingCursor = false
+
+        video.start(hosts: hosts, port: voicePort &+ 1, secret: secret)
+        if !password.isEmpty {
+            vnc.start(hosts: hosts, username: username, password: password)
+        }
+    }
+
+    func onVoiceHandshakeSucceeded(host: String, voicePort: UInt16, macUser: String, macPass: String) {
+        if !lastKnownHosts.contains(host) {
+            lastKnownHosts.insert(host, at: 0)
+        }
+        lastMacUser = macUser
+        lastMacPassword = macPass
+        video.addDiscoveredHosts([host])
+        if !macPass.isEmpty && !video.hasFirstFrame && !vnc.connected && !vnc.connecting {
+            vnc.start(hosts: [host], username: macUser, password: macPass)
+        }
+    }
+
+    func updateDiscoveredMacIps(_ ips: [String]) {
+        for ip in ips where !ip.isEmpty && !lastKnownHosts.contains(ip) {
+            lastKnownHosts.append(ip)
+        }
+        video.addDiscoveredHosts(ips)
+    }
+
+    func stopAllDesktopStreams() {
+        touchReleaseWorkItem?.cancel()
+        touchReleaseWorkItem = nil
+        userTouchingCursor = false
+        video.stop()
+        vnc.stop()
+    }
+
+    func deliverHardwareVideoSampleBuffer(_ sbuf: CMSampleBuffer, logicalSize: CGSize, isFirstFrame: Bool) {
+        if isFirstFrame {
+            vnc.errorMessage = ""
+            if vnc.connected || vnc.connecting {
+                vnc.stop()
+            }
+        }
+        for canvas in canvases.allObjects {
+            canvas.enqueueVideoSampleBuffer(
+                sbuf,
+                logicalSize: logicalSize,
+                normCursor: normCursor,
+                userTouching: userTouchingCursor
+            )
+        }
+    }
+
+    func onHardwareVideoStopped() {
+        for canvas in canvases.allObjects {
+            canvas.clearVideoFrame()
+        }
+    }
+
+    func onVideoPermissionNeeded() {
+        if !lastMacPassword.isEmpty && !vnc.connected && !vnc.connecting && !lastKnownHosts.isEmpty {
+            vnc.start(hosts: lastKnownHosts, username: lastMacUser, password: lastMacPassword)
+        }
+    }
+
+    func deliverVncFrame(_ cgImg: CGImage, logicalSize: CGSize) {
+        guard !video.hasFirstFrame else { return }
+        for canvas in canvases.allObjects {
+            canvas.renderVncFrame(
+                cgImg,
+                logicalSize: logicalSize,
+                normCursor: normCursor,
+                userTouching: userTouchingCursor
+            )
+        }
+    }
+
+    func onVncStopped() {
+        for canvas in canvases.allObjects {
+            canvas.clearVncFrame()
+        }
+    }
+
+    func onServerNormalizedCursor(normX: CGFloat, normY: CGFloat) {
+        guard !userTouchingCursor else { return }
+        normCursor = CGPoint(x: max(0.0, min(1.0, normX)), y: max(0.0, min(1.0, normY)))
+        vnc.syncCursorFromNormalized(normCursor)
+        let sz = activeLogicalSize
+        for canvas in canvases.allObjects {
+            canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: false)
+        }
+    }
+
+    func onVncServerCursor(x: CGFloat, y: CGFloat, fbSize: CGSize) {
+        guard !video.hasFirstFrame, !userTouchingCursor else { return }
+        let nx = max(0.0, min(1.0, x / max(1.0, fbSize.width)))
+        let ny = max(0.0, min(1.0, y / max(1.0, fbSize.height)))
+        normCursor = CGPoint(x: nx, y: ny)
+        vnc.syncCursorFromNormalized(normCursor)
+        for canvas in canvases.allObjects {
+            canvas.updateCursorState(normCursor: normCursor, logicalSize: fbSize, userTouching: false)
+        }
+    }
+
+    func markUserCursorTouchActive() {
+        if !userTouchingCursor {
+            userTouchingCursor = true
+            video.sendTouchActive(true)
+            let sz = activeLogicalSize
+            for canvas in canvases.allObjects {
+                canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: true)
+            }
+        }
+        scheduleCursorTouchReleaseDebounce()
+    }
+
+    func onFingerGestureEnded() {
+        if userTouchingCursor {
+            scheduleCursorTouchReleaseDebounce()
+        }
+    }
+
+    private func scheduleCursorTouchReleaseDebounce() {
+        touchReleaseWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self, self.userTouchingCursor else { return }
+            self.userTouchingCursor = false
+            self.video.sendTouchActive(false)
+            let sz = self.activeLogicalSize
+            for canvas in self.canvases.allObjects {
+                canvas.updateCursorState(normCursor: self.normCursor, logicalSize: sz, userTouching: false)
+            }
+        }
+        touchReleaseWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
     func toggleGlassesFillMode() {
@@ -868,7 +1682,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         } else {
             voice.restorePhoneScreenBrightnessOnly()
         }
-        let hideBars = (voice.connected || vnc.connected) && (phonePocketLocked || externalGlassesConnected || phoneManualBlackout)
+        let hideBars = (voice.connected || video.connected || vnc.connected) && (phonePocketLocked || externalGlassesConnected || phoneManualBlackout)
         setPhoneSystemBarsHidden(hideBars)
     }
 
@@ -882,6 +1696,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         if !externalGlassesConnected {
             externalGlassesConnected = true
         }
+        video.requestImmediateKeyframe()
         reapplyPhonePowerAndBrightnessPolicy()
     }
 
@@ -907,10 +1722,10 @@ final class SharedVoiceDesktopHub: ObservableObject {
     func handleGlassesUnplugged() {
         externalGlassesConnected = false
         externalResolutionLabel = ""
-        if voice.connected || vnc.connected {
+        if voice.connected || video.connected || vnc.connected {
             phonePocketLocked = false
             phoneManualBlackout = false
-            vnc.stop()
+            stopAllDesktopStreams()
             voice.userDisconnect(reason: "检测到头显拔出，已自动断开并把电脑重新锁屏")
         }
         reapplyPhonePowerAndBrightnessPolicy()
@@ -919,14 +1734,29 @@ final class SharedVoiceDesktopHub: ObservableObject {
     func routePointerDelta(rawDx: CGFloat, rawDy: CGFloat, surfaceWidth: CGFloat) {
         let stepDist = hypot(rawDx, rawDy)
         guard stepDist > 0 else { return }
-        let baseGain = vnc.connected
-            ? max(1.85, (vnc.fbSize.width / max(360.0, surfaceWidth)) * 0.55)
+
+        markUserCursorTouchActive()
+        let sz = activeLogicalSize
+        let fw = max(1.0, sz.width)
+        let fh = max(1.0, sz.height)
+        let baseGain = (video.connected || vnc.connected)
+            ? max(1.85, (fw / max(360.0, surfaceWidth)) * 0.55)
             : 1.85
         let accel = min(2.15, 1.0 + stepDist * 0.032)
         let dx = rawDx * baseGain * accel
         let dy = rawDy * baseGain * accel
-        if vnc.connected {
-            vnc.moveRelative(dx: dx, dy: dy)
+
+        let nx = max(0.0, min(1.0, normCursor.x + dx / fw))
+        let ny = max(0.0, min(1.0, normCursor.y + dy / fh))
+        normCursor = CGPoint(x: nx, y: ny)
+        for canvas in canvases.allObjects {
+            canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: true)
+        }
+
+        if video.connected {
+            video.sendPointerOp(op: 0, arg: 0, normX: nx, normY: ny)
+        } else if vnc.connected {
+            vnc.moveNormalized(nx: nx, ny: ny)
         } else if voice.connected {
             let ix = Int(dx.rounded())
             let iy = Int(dy.rounded())
@@ -936,9 +1766,19 @@ final class SharedVoiceDesktopHub: ObservableObject {
         }
     }
 
-    func routeMouseClick(rightButton: Bool) {
-        if vnc.connected {
-            vnc.click(buttonMask: rightButton ? 4 : 1)
+    func routeMouseClick(rightButton: Bool, atNormPoint: CGPoint? = nil) {
+        if let np = atNormPoint {
+            normCursor = CGPoint(x: max(0.0, min(1.0, np.x)), y: max(0.0, min(1.0, np.y)))
+            let sz = activeLogicalSize
+            for canvas in canvases.allObjects {
+                canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: userTouchingCursor)
+            }
+        }
+        if video.connected {
+            UIImpactFeedbackGenerator(style: rightButton ? .medium : .light).impactOccurred()
+            video.sendPointerOp(op: 1, arg: rightButton ? 2 : 1, normX: normCursor.x, normY: normCursor.y)
+        } else if vnc.connected {
+            vnc.click(buttonMask: rightButton ? 4 : 1, at: normCursor)
         } else if voice.connected {
             UIImpactFeedbackGenerator(style: rightButton ? .medium : .light).impactOccurred()
             voice.sendCommand(rightButton ? "MOUSE_CLICK:2" : "MOUSE_CLICK:1", haptic: false)
@@ -946,7 +1786,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func routeScroll(up: Bool) {
-        if vnc.connected {
+        if video.connected {
+            video.sendPointerOp(op: 2, arg: up ? 1 : 2, normX: normCursor.x, normY: normCursor.y)
+        } else if vnc.connected {
             vnc.scroll(up: up)
         } else if voice.connected {
             voice.sendCommand(up ? "MOUSE_CLICK:4" : "MOUSE_CLICK:5", haptic: false)
@@ -956,31 +1798,45 @@ final class SharedVoiceDesktopHub: ObservableObject {
 
 struct ExternalGlassesDesktopView: View {
     @ObservedObject var hub: SharedVoiceDesktopHub
+    @ObservedObject var video: IOSHardwareVideoEngine
     @ObservedObject var vnc: IOSBuiltinVncEngine
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea(.all)
-            if vnc.hasFirstFrame {
+            if video.hasFirstFrame || vnc.hasFirstFrame {
                 DesktopCanvasRepresentable(
+                    hub: hub,
+                    video: video,
                     vnc: vnc,
                     fillFullScreen: hub.glassesFillFullScreen,
                     showImage: true,
                     enableHIDInput: false
                 )
                 .ignoresSafeArea(.all)
-            } else if vnc.connecting {
+            } else if video.connecting || vnc.connecting {
                 VStack(spacing: 12) {
-                    Text("🕶️ ARMux 正在极速解锁并拉取 Mac 桌面...")
+                    Text("🕶️ ARMux 正在建立 60 帧硬件极速投屏...")
                         .font(.system(size: 26, weight: .bold))
                         .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
                     Text("连接成功后将自动以 100% 电脑原生视野铺满头显")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(Color.white.opacity(0.65))
                 }
+            } else if video.permissionNeeded {
+                VStack(spacing: 10) {
+                    Text("🖥️ 请在 Mac 开启「系统屏幕录制」60 帧投屏权限")
+                        .font(.system(size: 24, weight: .bold))
+                        .foregroundColor(.orange)
+                    Text("在电脑端 ARMux 右上角 ⚙️ 选择「开启 60 帧极速投屏权限」后即可同网/跨网 60 帧直连")
+                        .font(.system(size: 16))
+                        .foregroundColor(Color.white.opacity(0.75))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 48)
+                }
             } else if !vnc.errorMessage.isEmpty {
                 VStack(spacing: 10) {
-                    Text("⚠️ 暂未接通电脑屏幕共享 (:5900)")
+                    Text("⚠️ 暂未接通电脑桌面画面")
                         .font(.system(size: 24, weight: .bold))
                         .foregroundColor(.orange)
                     Text(vnc.errorMessage)
@@ -1039,6 +1895,7 @@ final class ExternalDisplayWindowRegistry {
 
         let root = ExternalGlassesDesktopView(
             hub: SharedVoiceDesktopHub.shared,
+            video: SharedVoiceDesktopHub.shared.video,
             vnc: SharedVoiceDesktopHub.shared.vnc
         ).ignoresSafeArea(.all)
         let hostVC = UIHostingController(rootView: root)
@@ -1313,27 +2170,178 @@ final class IOSGitHubUpdater: ObservableObject {
 // MARK: - Full-Duplex Intranet Voice Engine (:48020) — Parallel Happy-Eyeballs + Non-Blocking Bluetooth Audio
 
 final class IOSDuplexAudioEngine: ObservableObject {
-    @Published var connected = false
-    @Published var connecting = false
-    @Published var muted = false
+    @Published var connected = false {
+        didSet {
+            stateLock.lock()
+            lockedConnected = connected
+            stateLock.unlock()
+        }
+    }
+    @Published var connecting = false {
+        didSet {
+            stateLock.lock()
+            lockedConnecting = connecting
+            stateLock.unlock()
+        }
+    }
+    @Published var muted = false {
+        didSet {
+            stateLock.lock()
+            lockedMuted = muted
+            stateLock.unlock()
+        }
+    }
     @Published var statusMessage = ""
     @Published var activeHost = ""
     @Published var feishuStatusMessage = ""
     @Published var lastMeetingUrl = ""
     @Published var macVncUser = UserDefaults.standard.string(forKey: "saved_mac_user") ?? "bytedance"
 
-    private var connection: NWConnection?
+    private let stateLock = NSLock()
+    private var lockedConnected = false
+    private var lockedConnecting = false
+    private var lockedMuted = false
+    private var lockedAttemptId: UInt64 = 0
+    private weak var lockedConnection: NWConnection?
+
+    private var connection: NWConnection? {
+        didSet {
+            stateLock.lock()
+            lockedConnection = connection
+            stateLock.unlock()
+        }
+    }
     private var candidateConnections: [NWConnection] = []
-    private var voiceAttemptId: UInt64 = 0
+    private var voiceAttemptId: UInt64 = 0 {
+        didSet {
+            stateLock.lock()
+            lockedAttemptId = voiceAttemptId
+            stateLock.unlock()
+        }
+    }
     private var voiceFailedCount: Int = 0
     private let audioQueue = DispatchQueue(label: "com.pockethud.voice.audio", qos: .userInitiated)
     private let audioEngine = AVAudioEngine()
     private let playerNode = AVAudioPlayerNode()
-    private var playerAttached = false
+    private var audioObservers: [NSObjectProtocol] = []
+    private var routeRecoveryWorkItem: DispatchWorkItem?
+    private var engineConfigDirty = true
+    private var initialAudioSetupDone = false
+    private var installedTapSampleRate: Double = 0
+    private var installedTapChannels: AVAudioChannelCount = 0
+    private var engineGeneration: UInt64 = 0
+    private var inFlightDownlinkBuffers: Int = 0
+    private var pendingStartupBuffers: [AVAudioPCMBuffer] = []
     private var upSeq: UInt32 = 0
     private var pingTimer: Timer?
     private var savedBrightness: CGFloat?
     private let downFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
+
+    init() {
+        installAudioObservers()
+    }
+
+    deinit {
+        for obs in audioObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        audioObservers.removeAll()
+    }
+
+    private func installAudioObservers() {
+        let nc = NotificationCenter.default
+        let session = AVAudioSession.sharedInstance()
+
+        audioObservers.append(
+            nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: nil) { [weak self] note in
+                guard let self = self else { return }
+                let reasonRaw = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
+                let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw)
+                // Plugging XREAL USB-C AR glasses (.newDeviceAvailable -> usbAudio) or Bluetooth HFP switch requires re-asserting Bluetooth headset route & restarting engine if stopped
+                let forceCheck = (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .noSuitableRouteForCategory || reason == .routeConfigurationChange || reason == .wakeFromSleep)
+                self.scheduleAudioRecovery(delay: 0.14, markConfigDirty: forceCheck)
+            }
+        )
+
+        audioObservers.append(
+            nc.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: nil) { [weak self] note in
+                guard let self = self else { return }
+                let typeRaw = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue ?? 0
+                guard let intType = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
+                if intType == .began {
+                    self.audioQueue.async { [weak self] in
+                        self?.engineConfigDirty = true
+                    }
+                } else if intType == .ended {
+                    self.scheduleAudioRecovery(delay: 0.18, markConfigDirty: true, reactivateSession: true)
+                }
+            }
+        )
+
+        audioObservers.append(
+            nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: nil) { [weak self] _ in
+                self?.scheduleAudioRecovery(delay: 0.25, markConfigDirty: true, reactivateSession: true)
+            }
+        )
+
+        audioObservers.append(
+            nc.addObserver(forName: Notification.Name.AVAudioEngineConfigurationChange, object: audioEngine, queue: nil) { [weak self] _ in
+                self?.scheduleAudioRecovery(delay: 0.12, markConfigDirty: true)
+            }
+        )
+    }
+
+    private func currentLockedSession() -> (connected: Bool, connecting: Bool, muted: Bool, attempt: UInt64, conn: NWConnection?) {
+        stateLock.lock()
+        let snap = (lockedConnected, lockedConnecting, lockedMuted, lockedAttemptId, lockedConnection)
+        stateLock.unlock()
+        return snap
+    }
+
+    /// Ensures Bluetooth earbuds (.bluetoothHFP / .bluetoothLE) always win over XREAL USB-C AR glasses (`usbAudio`)
+    /// or built-in speaker whenever a Bluetooth headset is connected, without triggering redundant route-change loops.
+    @discardableResult
+    private func applyPreferredBluetoothRoute(_ session: AVAudioSession) -> Bool {
+        let btPortTypes: Set<AVAudioSession.Port> = [.bluetoothHFP, .bluetoothLE]
+        let curInputs = session.currentRoute.inputs
+        let curOutputs = session.currentRoute.outputs
+
+        if let btInput = session.availableInputs?.first(where: { btPortTypes.contains($0.portType) }) {
+            let inputAlreadyBt = curInputs.contains(where: { $0.uid == btInput.uid || btPortTypes.contains($0.portType) })
+            let outputAlreadyBt = curOutputs.contains(where: { btPortTypes.contains($0.portType) || $0.portType == .bluetoothA2DP })
+            if !inputAlreadyBt || !outputAlreadyBt {
+                try? session.setPreferredInput(btInput)
+                return true
+            }
+            return false
+        } else {
+            if session.preferredInput != nil {
+                try? session.setPreferredInput(nil)
+                return true
+            }
+            return false
+        }
+    }
+
+    private func scheduleAudioRecovery(delay: TimeInterval = 0.14, markConfigDirty: Bool = false, reactivateSession: Bool = false) {
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            if markConfigDirty {
+                self.engineConfigDirty = true
+            }
+            let snap = self.currentLockedSession()
+            guard snap.connected, let conn = snap.conn else { return }
+
+            self.routeRecoveryWorkItem?.cancel()
+            let attempt = snap.attempt
+            let work = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.reconcileAudioEngineOnQueue(conn: conn, attempt: attempt, forceRebuild: false, reactivateSession: reactivateSession)
+            }
+            self.routeRecoveryWorkItem = work
+            self.audioQueue.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
 
     func connectAllInOne(rawInput: String, macUser: String, macPassword: String) {
         guard let parsed = IOSVoiceCodeParser.parse(rawInput), !parsed.hosts.isEmpty else {
@@ -1348,9 +2356,13 @@ final class IOSDuplexAudioEngine: ObservableObject {
         feishuStatusMessage = ""
         lastMeetingUrl = ""
 
-        if !macPassword.isEmpty {
-            SharedVoiceDesktopHub.shared.vnc.start(hosts: parsed.hosts, username: cleanUser, password: macPassword)
-        }
+        SharedVoiceDesktopHub.shared.startDesktopStreams(
+            hosts: parsed.hosts,
+            voicePort: parsed.port,
+            secret: parsed.secret,
+            username: cleanUser,
+            password: macPassword
+        )
 
         // Fast-path: if mic permission is already granted, connect IMMEDIATELY with zero async callback delay!
         if AVAudioSession.sharedInstance().recordPermission == .granted {
@@ -1444,10 +2456,12 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         self.activeHost = host
                         self.statusMessage = ""
 
-                        let vnc = SharedVoiceDesktopHub.shared.vnc
-                        if !macPass.isEmpty && !vnc.connected && !vnc.connecting {
-                            vnc.start(hosts: [host], username: macUser, password: macPass)
-                        }
+                        SharedVoiceDesktopHub.shared.onVoiceHandshakeSucceeded(
+                            host: host,
+                            voicePort: 48020,
+                            macUser: macUser,
+                            macPass: macPass
+                        )
                         SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
 
                         // Start network receive & ping IMMEDIATELY; setup Bluetooth AVAudioSession on background audioQueue so UI NEVER freezes!
@@ -1496,56 +2510,144 @@ final class IOSDuplexAudioEngine: ObservableObject {
     private func startAudioSessionInBackground(conn: NWConnection, attempt: UInt64) {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
-            do {
-                let session = AVAudioSession.sharedInstance()
-                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .allowBluetoothA2DP, .defaultToSpeaker, .mixWithOthers])
+            self.initialAudioSetupDone = false
+            self.reconcileAudioEngineOnQueue(conn: conn, attempt: attempt, forceRebuild: true, reactivateSession: true)
+        }
+    }
+
+    private func reconcileAudioEngineOnQueue(
+        conn: NWConnection,
+        attempt: UInt64,
+        forceRebuild: Bool,
+        reactivateSession: Bool
+    ) {
+        let snap = currentLockedSession()
+        guard snap.connected, snap.attempt == attempt, snap.conn === conn else { return }
+
+        do {
+            let session = AVAudioSession.sharedInstance()
+            if forceRebuild || reactivateSession {
+                // Do NOT combine .allowBluetoothA2DP with .voiceChat: use HFP/BLE bidirectional headset mode so Bluetooth earbuds never conflict!
+                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker, .mixWithOthers])
                 try session.setActive(true)
+            }
 
-                var stillValid = false
-                DispatchQueue.main.sync {
-                    stillValid = self.connected && (self.voiceAttemptId == attempt) && (self.connection === conn)
+            let switchedRoute = applyPreferredBluetoothRoute(session)
+
+            // Re-verify session wasn't cancelled while AVAudioSession activated Bluetooth hardware
+            let snapAfter = currentLockedSession()
+            guard snapAfter.connected, snapAfter.attempt == attempt, snapAfter.conn === conn else { return }
+
+            let inputNode = audioEngine.inputNode
+            let tapFormat = inputNode.outputFormat(forBus: 0)
+            let hwInFormat = inputNode.inputFormat(forBus: 0)
+            let validInputFormat = tapFormat.sampleRate > 0 && tapFormat.channelCount > 0 && hwInFormat.sampleRate > 0
+
+            let formatChanged = (abs(tapFormat.sampleRate - installedTapSampleRate) > 0.5) ||
+                                (tapFormat.channelCount != installedTapChannels)
+            let needsRebuild = forceRebuild || engineConfigDirty || switchedRoute || !audioEngine.isRunning || formatChanged
+
+            if !needsRebuild {
+                playerNode.volume = 1.0
+                audioEngine.mainMixerNode.outputVolume = 1.0
+                if !playerNode.isPlaying {
+                    playerNode.play()
                 }
-                guard stillValid else { return }
+                flushPendingStartupBuffersOnQueue()
+                return
+            }
 
-                if !self.playerAttached {
-                    self.audioEngine.attach(self.playerNode)
-                    self.audioEngine.connect(self.playerNode, to: self.audioEngine.mainMixerNode, format: self.downFormat)
-                    self.playerAttached = true
-                }
+            guard validInputFormat else {
+                // Bluetooth HFP hardware codec is mid-transition; retry shortly once sample rate settles
+                scheduleAudioRecovery(delay: 0.22, markConfigDirty: true, reactivateSession: true)
+                return
+            }
 
-                let inputNode = self.audioEngine.inputNode
-                let hwFormat = inputNode.inputFormat(forBus: 0)
-                let inSr = hwFormat.sampleRate > 0 ? hwFormat.sampleRate : 48000.0
-                let ratio = inSr / 16000.0
-                var carry: [Int16] = []
-                carry.reserveCapacity(640)
-                var pos = 0.0
+            inputNode.removeTap(onBus: 0)
+            if audioEngine.isRunning {
+                audioEngine.stop()
+            }
+            playerNode.stop()
+            engineGeneration &+= 1
+            inFlightDownlinkBuffers = 0
 
-                inputNode.removeTap(onBus: 0)
-                inputNode.installTap(onBus: 0, bufferSize: 1024, format: hwFormat) { [weak self] buffer, _ in
-                    guard let self = self, self.connected, !self.muted,
-                          let ch0 = buffer.floatChannelData?[0] else { return }
-                    let n = Int(buffer.frameLength)
-                    while Int(pos) < n {
-                        let s = max(-1.0, min(1.0, Double(ch0[Int(pos)])))
-                        carry.append(Int16(s * 32767.0))
-                        pos += ratio
-                        if carry.count == 320 {
-                            self.sendAudioUpFrame(conn: conn, samples: carry)
-                            carry.removeAll(keepingCapacity: true)
-                        }
+            if playerNode.engine == nil {
+                audioEngine.attach(playerNode)
+            } else {
+                audioEngine.disconnectNodeOutput(playerNode)
+            }
+            audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: downFormat)
+            playerNode.volume = 1.0
+            audioEngine.mainMixerNode.outputVolume = 1.0
+
+            var carry: [Int16] = []
+            carry.reserveCapacity(640)
+            var pos = 0.0
+
+            inputNode.installTap(onBus: 0, bufferSize: 1024, format: tapFormat) { [weak self] buffer, _ in
+                guard let self = self else { return }
+                let cur = self.currentLockedSession()
+                guard cur.connected, !cur.muted, cur.attempt == attempt,
+                      let ch0 = buffer.floatChannelData?[0] else { return }
+                let n = Int(buffer.frameLength)
+                guard n > 0 else { return }
+                let liveSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : tapFormat.sampleRate
+                let ratio = (liveSr > 0 ? liveSr : 48000.0) / 16000.0
+                while Int(pos) < n {
+                    let s = max(-1.0, min(1.0, Double(ch0[Int(pos)])))
+                    carry.append(Int16(s * 32767.0))
+                    pos += ratio
+                    if carry.count == 320 {
+                        self.sendAudioUpFrame(conn: conn, samples: carry)
+                        carry.removeAll(keepingCapacity: true)
                     }
-                    pos -= Double(n)
                 }
+                pos -= Double(n)
+                if pos < 0.0 { pos = 0.0 }
+            }
 
-                self.audioEngine.prepare()
-                try self.audioEngine.start()
-                self.playerNode.play()
-            } catch {
-                DispatchQueue.main.async { [weak self] in
-                    self?.statusMessage = "音频路由提示: \(error.localizedDescription)"
+            installedTapSampleRate = tapFormat.sampleRate
+            installedTapChannels = tapFormat.channelCount
+            engineConfigDirty = false
+            initialAudioSetupDone = true
+
+            audioEngine.prepare()
+            try audioEngine.start()
+            playerNode.play()
+            flushPendingStartupBuffersOnQueue()
+        } catch {
+            engineConfigDirty = true
+            scheduleAudioRecovery(delay: 0.35, markConfigDirty: true, reactivateSession: true)
+            DispatchQueue.main.async { [weak self] in
+                self?.statusMessage = "音频路由提示: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func scheduleDownlinkBufferOnQueue(_ pcmBuf: AVAudioPCMBuffer) {
+        if !playerNode.isPlaying {
+            playerNode.play()
+        }
+        // Bound downlink playback queue to <= 10 frames (~200ms) so TCP jitter bursts never accumulate lag
+        guard inFlightDownlinkBuffers < 10 else { return }
+        inFlightDownlinkBuffers += 1
+        let gen = engineGeneration
+        playerNode.scheduleBuffer(pcmBuf) { [weak self] in
+            self?.audioQueue.async {
+                guard let self = self, self.engineGeneration == gen else { return }
+                if self.inFlightDownlinkBuffers > 0 {
+                    self.inFlightDownlinkBuffers -= 1
                 }
             }
+        }
+    }
+
+    private func flushPendingStartupBuffersOnQueue() {
+        guard audioEngine.isRunning, !pendingStartupBuffers.isEmpty else { return }
+        let queued = pendingStartupBuffers
+        pendingStartupBuffers.removeAll(keepingCapacity: true)
+        for buf in queued {
+            scheduleDownlinkBufferOnQueue(buf)
         }
     }
 
@@ -1597,11 +2699,21 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
     private func handleMetaMessage(_ meta: String) {
         if meta == "SUPERSEDED" {
-            SharedVoiceDesktopHub.shared.vnc.stop()
+            SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
             disconnect(message: "已在另一台手机接管语音，本机已自动释放")
         } else if meta.hasPrefix("VNC_USER:") {
-            let u = String(meta.dropFirst("VNC_USER:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !u.isEmpty { macVncUser = u }
+            let rawRest = String(meta.dropFirst("VNC_USER:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if let ipsRange = rawRest.range(of: "|IPS:") {
+                let u = String(rawRest[..<ipsRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !u.isEmpty { macVncUser = u }
+                let ipsRaw = String(rawRest[ipsRange.upperBound...])
+                let discovered = ipsRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                if !discovered.isEmpty {
+                    SharedVoiceDesktopHub.shared.updateDiscoveredMacIps(discovered)
+                }
+            } else if !rawRest.isEmpty {
+                macVncUser = rawRest
+            }
         } else if meta.hasPrefix("MEETING_URL:") {
             let murl = String(meta.dropFirst("MEETING_URL:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             if !murl.isEmpty, let u = URL(string: murl) {
@@ -1621,6 +2733,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
     private func enqueueDownlinkPcm(_ phud: Data) {
         let bytes = [UInt8](phud)
+        guard bytes.count > 12,
+              bytes[0] == 0x50, bytes[1] == 0x48, bytes[2] == 0x55, bytes[3] == 0x44 else { return }
         let sampleCount = (bytes.count - 12) / 2
         guard sampleCount > 0,
               let pcmBuf = AVAudioPCMBuffer(pcmFormat: downFormat, frameCapacity: AVAudioFrameCount(sampleCount)),
@@ -1633,8 +2747,19 @@ final class IOSDuplexAudioEngine: ObservableObject {
             dst[i] = Float(s) / 32768.0
         }
         audioQueue.async { [weak self] in
-            guard let self = self, self.audioEngine.isRunning else { return }
-            self.playerNode.scheduleBuffer(pcmBuf, completionHandler: nil)
+            guard let self = self, self.currentLockedSession().connected else { return }
+            if !self.audioEngine.isRunning {
+                // Keep a short 120ms pre-roll buffer while Bluetooth HFP / route change finishes activating, and auto-recover!
+                if self.pendingStartupBuffers.count >= 6 {
+                    self.pendingStartupBuffers.removeFirst()
+                }
+                self.pendingStartupBuffers.append(pcmBuf)
+                if self.initialAudioSetupDone && self.routeRecoveryWorkItem == nil {
+                    self.scheduleAudioRecovery(delay: 0.12, markConfigDirty: true)
+                }
+                return
+            }
+            self.scheduleDownlinkBufferOnQueue(pcmBuf)
         }
     }
 
@@ -1656,7 +2781,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func userDisconnect(reason: String = "已断开（电脑已自动重新锁屏，双端恢复原亮度）") {
-        SharedVoiceDesktopHub.shared.vnc.stop()
+        SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
         if connected, let conn = connection {
             let body = Array("END_SESSION".utf8)
             var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(body.count)])
@@ -1685,8 +2810,22 @@ final class IOSDuplexAudioEngine: ObservableObject {
         statusMessage = message
         audioQueue.async { [weak self] in
             guard let self = self else { return }
+            self.routeRecoveryWorkItem?.cancel()
+            self.routeRecoveryWorkItem = nil
+            self.pendingStartupBuffers.removeAll(keepingCapacity: false)
+            self.engineGeneration &+= 1
+            self.inFlightDownlinkBuffers = 0
+            self.initialAudioSetupDone = false
+            self.engineConfigDirty = true
+            self.playerNode.stop()
             self.audioEngine.inputNode.removeTap(onBus: 0)
             if self.audioEngine.isRunning { self.audioEngine.stop() }
+            let snap = self.currentLockedSession()
+            if !snap.connected && !snap.connecting {
+                let session = AVAudioSession.sharedInstance()
+                try? session.setPreferredInput(nil)
+                try? session.setActive(false, options: [.notifyOthersOnDeactivation])
+            }
         }
     }
 }
@@ -1728,6 +2867,7 @@ private struct SpatialCornerBracketsShape: Shape {
 struct PocketHUDVoiceRootView: View {
     @ObservedObject private var hub = SharedVoiceDesktopHub.shared
     @ObservedObject private var voice = SharedVoiceDesktopHub.shared.voice
+    @ObservedObject private var video = SharedVoiceDesktopHub.shared.video
     @ObservedObject private var vnc = SharedVoiceDesktopHub.shared.vnc
     @StateObject private var updater = IOSGitHubUpdater()
 
@@ -1744,7 +2884,11 @@ struct PocketHUDVoiceRootView: View {
     @State private var glidePos: CGPoint?
 
     private var isWorkspaceActive: Bool {
-        voice.connected || vnc.connected
+        voice.connected || video.connected || vnc.connected
+    }
+
+    private var hasDesktopFrame: Bool {
+        video.hasFirstFrame || vnc.hasFirstFrame
     }
 
     private var useBlackoutTrackpad: Bool {
@@ -1772,7 +2916,7 @@ struct PocketHUDVoiceRootView: View {
                     }
 
                     HStack {
-                        Text("🕶️ ARMux 安全版 v1.6.4-beta1")
+                        Text("🕶️ ARMux 安全版 v1.6.4-beta2")
                             .font(.system(size: 20, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()
@@ -1782,7 +2926,7 @@ struct PocketHUDVoiceRootView: View {
                         }
                     }
 
-                    Text("极速并发秒连 · 零积压直绘 1080p 头显桌面 · 外接蓝牙指环/飞鼠悬停操控")
+                    Text("同网/跨飞连 60 帧硬件直连投屏 · 手指滑显 0ms 绿点 / 松手同步 Skydive 原生鼠标")
                         .font(.system(size: 12))
                         .foregroundColor(.gray)
                         .multilineTextAlignment(.center)
@@ -1808,18 +2952,8 @@ struct PocketHUDVoiceRootView: View {
                             .cornerRadius(12)
                             .foregroundColor(.cyan)
 
-                        Toggle(isOn: Binding(
-                            get: { vnc.prefer16BitTurbo },
-                            set: { vnc.setPrefer16BitTurbo($0) }
-                        )) {
-                            Text("⚡ 弱网省流模式（16-bit 极速色彩，热点弱网开启）")
-                                .font(.system(size: 12))
-                                .foregroundColor(.white.opacity(0.86))
-                        }
-                        .tint(.cyan)
-
                         Button(action: { updater.check(safeEdition: true, userInitiated: true) }) {
-                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.4-beta1)")
+                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.4-beta2)")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(.cyan)
                         }
@@ -1831,7 +2965,7 @@ struct PocketHUDVoiceRootView: View {
                         }
                     }
 
-                    SecureField("Mac 锁屏密码（同网段解锁 VNC 用，跨飞连可留空）", text: $macPassText)
+                    SecureField("Mac 锁屏密码（锁屏远程解锁用，已解锁跨飞连可留空）", text: $macPassText)
                         .font(.system(size: 14.5, design: .monospaced))
                         .multilineTextAlignment(.center)
                         .padding(13)
@@ -1840,14 +2974,14 @@ struct PocketHUDVoiceRootView: View {
                         .foregroundColor(.white)
 
                     Button(action: {
-                        if voice.connecting || vnc.connecting {
+                        if voice.connecting || video.connecting || vnc.connecting {
                             voice.userDisconnect(reason: "已取消连接")
                         } else {
                             dismissFeishuCard = false
                             voice.connectAllInOne(rawInput: codeText, macUser: macUserText, macPassword: macPassText)
                         }
                     }) {
-                        Text((voice.connecting || vnc.connecting) ? "取消连接" : "🚀 一键连接（桌面 + 飞书回退 + 全双工语音）")
+                        Text((voice.connecting || video.connecting || vnc.connecting) ? "取消连接" : "🚀 一键连接（60帧硬件桌面 + 飞书回退 + 全双工语音）")
                             .font(.system(size: 15.5, weight: .bold))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
@@ -1869,14 +3003,16 @@ struct PocketHUDVoiceRootView: View {
                 .cornerRadius(22)
                 .padding(.horizontal, 18)
             } else {
-                // Active Full-Screen Built-in Desktop OR Spatial Obsidian Pure-Black OLED Trackpad
+                // Active Full-Screen 60fps Hardware H.264 / VNC Desktop OR Spatial Obsidian Pure-Black OLED Trackpad
                 GeometryReader { geo in
                     ZStack {
-                        // Underlying UIView handles GPU CALayer rendering (when !useBlackoutTrackpad) AND external HID Air-Pointer hover/scroll!
+                        // Underlying UIView handles zero-copy 60fps AVSampleBufferDisplayLayer + VNC CALayer + Dynamic Cursor Handoff + HID Air-Pointer!
                         DesktopCanvasRepresentable(
+                            hub: hub,
+                            video: video,
                             vnc: vnc,
                             fillFullScreen: false,
-                            showImage: (!useBlackoutTrackpad && vnc.hasFirstFrame),
+                            showImage: (!useBlackoutTrackpad && hasDesktopFrame),
                             enableHIDInput: true
                         )
                         .ignoresSafeArea()
@@ -1895,7 +3031,7 @@ struct PocketHUDVoiceRootView: View {
                                     .tracking(1.6)
                                     .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
                                 Text(hub.externalGlassesConnected
-                                     ? "眼镜独立显示桌面 · 纯黑无背光触控板\n单指滑动移鼠标 · 轻点左键 · 长按右键 · 支持蓝牙指环/飞鼠"
+                                     ? "眼镜独立 60 帧满屏显示桌面 · 纯黑无背光触控板\n滑显 0ms 绿点 / 松手同步 Skydive 原生鼠标 · 支持蓝牙指环/飞鼠"
                                      : "纯黑无背光 · 单指滑动移鼠标\n轻点左键 · 长按右键 · 支持蓝牙指环/飞鼠")
                                     .font(.system(size: 11.5))
                                     .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.19))
@@ -1903,9 +3039,9 @@ struct PocketHUDVoiceRootView: View {
                                     .lineSpacing(3)
                             }
                             .allowsHitTesting(false)
-                        } else if vnc.hasFirstFrame {
+                        } else if hasDesktopFrame {
                             EmptyView()
-                        } else if voice.connected && !vnc.connecting {
+                        } else if (voice.connected || video.connected) && !vnc.connecting {
                             SpatialCornerBracketsShape(length: 18, radius: 8)
                                 .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.18), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                                 .padding(.horizontal, 18)
@@ -1915,12 +3051,14 @@ struct PocketHUDVoiceRootView: View {
 
                             if !dismissFeishuCard {
                                 VStack(spacing: 12) {
-                                    Text("🟢 全双工 AI 语音与纯黑触控已接通")
+                                    Text(video.permissionNeeded ? "🖥️ 待开启 Mac 60 帧极速投屏权限" : "🟢 全双工 AI 语音与纯黑触控已接通")
                                         .font(.system(size: 15.5, weight: .bold))
-                                        .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
-                                    Text(voice.feishuStatusMessage.isEmpty
-                                         ? "跨飞连网段下可一键拉起工位 Mac 飞书会议看桌面\n本页黑色背景已作为远程鼠标触控板实时生效"
-                                         : voice.feishuStatusMessage)
+                                        .foregroundColor(video.permissionNeeded ? .orange : Color(red: 0.43, green: 0.91, blue: 0.72))
+                                    Text(!voice.feishuStatusMessage.isEmpty
+                                         ? voice.feishuStatusMessage
+                                         : (video.permissionNeeded
+                                            ? "请在 Mac 端 ARMux 点右上角 ⚙️ ->「开启 60 帧极速投屏权限（系统屏幕录制）」，授权后同网与跨飞连均可直连 60 帧原生桌面（或临时拉起飞书投屏）"
+                                            : "正在等待工位 Mac 解锁或开启屏幕录制权限\n本页黑色背景已作为远程鼠标触控板实时生效"))
                                         .font(.system(size: 12))
                                         .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
                                         .multilineTextAlignment(.center)
@@ -1987,7 +3125,7 @@ struct PocketHUDVoiceRootView: View {
                         }
 
                         // Real-time fingertip cyan-emerald micro-glow ripple while gliding on pure black pad
-                        if let gp = glidePos, (useBlackoutTrackpad || !vnc.hasFirstFrame) {
+                        if let gp = glidePos, (useBlackoutTrackpad || !hasDesktopFrame) {
                             ZStack {
                                 Circle()
                                     .fill(
@@ -2029,35 +3167,35 @@ struct PocketHUDVoiceRootView: View {
                                     )
                                 }
                                 lastDragPos = val.location
-                                if useBlackoutTrackpad || !vnc.hasFirstFrame {
+                                if useBlackoutTrackpad || !hasDesktopFrame {
                                     glidePos = val.location
                                 }
                             }
                             .onEnded { val in
                                 lastDragPos = nil
                                 if glidePos != nil { glidePos = nil }
+                                hub.onFingerGestureEnded()
                                 guard !pocketLocked else { return }
                                 let dist = hypot(val.translation.width, val.translation.height)
                                 if dist < 8 {
-                                    if vnc.connected {
-                                        if !useBlackoutTrackpad {
-                                            let fw = max(1, vnc.fbSize.width)
-                                            let fh = max(1, vnc.fbSize.height)
-                                            let scale = min(geo.size.width / fw, geo.size.height / fh)
-                                            let dw = fw * scale
-                                            let dh = fh * scale
-                                            let ox = (geo.size.width - dw) * 0.5
-                                            let oy = (geo.size.height - dh) * 0.5
-                                            if val.location.x >= ox && val.location.x <= ox + dw && val.location.y >= oy && val.location.y <= oy + dh {
-                                                vnc.click(buttonMask: 1, at: CGPoint(x: (val.location.x - ox) / dw, y: (val.location.y - oy) / dh))
-                                                return
-                                            }
+                                    if !useBlackoutTrackpad && hasDesktopFrame {
+                                        let sz = hub.activeLogicalSize
+                                        let fw = max(1, sz.width)
+                                        let fh = max(1, sz.height)
+                                        let scale = min(geo.size.width / fw, geo.size.height / fh)
+                                        let dw = fw * scale
+                                        let dh = fh * scale
+                                        let ox = (geo.size.width - dw) * 0.5
+                                        let oy = (geo.size.height - dh) * 0.5
+                                        if val.location.x >= ox && val.location.x <= ox + dw && val.location.y >= oy && val.location.y <= oy + dh {
+                                            hub.routeMouseClick(
+                                                rightButton: false,
+                                                atNormPoint: CGPoint(x: (val.location.x - ox) / dw, y: (val.location.y - oy) / dh)
+                                            )
+                                            return
                                         }
-                                        vnc.click(buttonMask: 1)
-                                    } else if voice.connected {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        voice.sendCommand("MOUSE_CLICK:1", haptic: false)
                                     }
+                                    hub.routeMouseClick(rightButton: false)
                                 }
                             }
                     )
@@ -2079,7 +3217,9 @@ struct PocketHUDVoiceRootView: View {
                                     .fill(Color(red: 0.06, green: 0.73, blue: 0.51))
                                     .shadow(color: Color(red: 0.06, green: 0.73, blue: 0.51), radius: 4)
                                     .frame(width: 7, height: 7)
-                                Text(hub.externalGlassesConnected ? "双屏头显在线" : "全双工在线")
+                                Text(hub.externalGlassesConnected
+                                     ? (video.hasFirstFrame ? "双屏60帧在线" : "双屏头显在线")
+                                     : (video.hasFirstFrame ? "60帧直连在线" : "全双工在线"))
                                     .font(.system(size: 11.5, weight: .semibold))
                                     .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
                                     .lineLimit(1)
@@ -2386,12 +3526,10 @@ struct PocketHUDVoiceRootView: View {
                 }
                 HStack(spacing: 10) {
                     Button("⬆️ 向上滚轮") {
-                        if vnc.connected { vnc.scroll(up: true) }
-                        else { voice.sendCommand("MOUSE_CLICK:4", haptic: false) }
+                        hub.routeScroll(up: true)
                     }.buttonStyle(.bordered)
                     Button("⬇️ 向下滚轮") {
-                        if vnc.connected { vnc.scroll(up: false) }
-                        else { voice.sendCommand("MOUSE_CLICK:5", haptic: false) }
+                        hub.routeScroll(up: false)
                     }.buttonStyle(.bordered)
                     Button("完成") { showKeyboardSheet = false }.buttonStyle(.bordered)
                 }
@@ -2411,6 +3549,9 @@ struct PocketHUDVoiceRootView: View {
             }
         }
         .onChange(of: hub.externalGlassesConnected) { _ in
+            hub.reapplyPhonePowerAndBrightnessPolicy()
+        }
+        .onChange(of: video.connected) { _ in
             hub.reapplyPhonePowerAndBrightnessPolicy()
         }
         .onChange(of: vnc.connected) { _ in

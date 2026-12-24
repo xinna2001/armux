@@ -32,5 +32,7 @@
     <true/>
     <key>NSMicrophoneUsageDescription</key>
     <string>ARMux 需要访问 BlackHole 虚拟声卡以在飞连内网中实现手机蓝牙耳机与电脑 AI 的零回声双向全双工语音（0 内网穿透、绝不连外网）。</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>ARMux 需要「屏幕录制」权限，以通过飞连内网向您的手机与 AR 头显提供 60 帧硬件加速低延迟桌面投屏（100% 飞连内网闭环、0 外网传输）。</string>
 </dict>
 </plist>

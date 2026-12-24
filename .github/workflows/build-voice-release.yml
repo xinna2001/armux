@@ -149,18 +149,23 @@ jobs:
           pkill -9 -x ARMuxSafe >/dev/null 2>&1 || true
           pkill -9 -x pockethud-voice-bridge >/dev/null 2>&1 || true
 
+          OUT_ZIP="voice-artifacts/ARMux-Safe-${VER}-macos-app.zip"
+          ditto -c -k --sequesterRsrc --keepParent /Applications/ARMux-Safe.app "$OUT_ZIP"
+          test -s "$OUT_ZIP"
+
           OUT_IPA="voice-artifacts/ARMux-Safe-${VER}-ios-arm64.ipa"
           chmod +x corp-voice/ios/build-ios-ipa.sh
           bash -x corp-voice/ios/build-ios-ipa.sh "$OUT_IPA"
           unzip -l "$OUT_IPA" | grep -q "Payload/PocketHUDVoiceiOS.app/PocketHUDVoiceiOS"
-          ls -lh "$OUT_PKG" "$OUT_IPA"
+          ls -lh "$OUT_PKG" "$OUT_ZIP" "$OUT_IPA"
 
-      - name: Upload ARMux Safe Apple Artifacts (macOS PKG + iOS IPA)
+      - name: Upload ARMux Safe Apple Artifacts (macOS PKG + App ZIP + iOS IPA)
         uses: actions/upload-artifact@v4
         with:
           name: armux-safe-apple
           path: |
             voice-artifacts/ARMux-Safe-*-macos-arm64.pkg
+            voice-artifacts/ARMux-Safe-*-macos-app.zip
             voice-artifacts/ARMux-Safe-*-ios-arm64.ipa
           if-no-files-found: error
 

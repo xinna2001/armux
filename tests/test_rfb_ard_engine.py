@@ -383,6 +383,10 @@ class RfbArdEngineEndToEndTest(unittest.TestCase):
                 r1 = struct.pack(">HHHHiI", 0, 0, 64, 64, 16, len(t1)) + t1
                 conn.sendall(struct.pack(">BBH", 0, 0, 1) + r1)
 
+                # Send RFB PointerPos (-232) pseudo-encoding update (0 payload bytes, cursor at 1357, 864)
+                r_cursor = struct.pack(">HHHHi", 1357, 864, 0, 0, -232)
+                conn.sendall(struct.pack(">BBH", 0, 0, 1) + r_cursor)
+
                 conn.settimeout(1.5)
                 try:
                     while True:
@@ -433,6 +437,12 @@ class RfbArdEngineEndToEndTest(unittest.TestCase):
                     "  assert(buf[0] == 255 && buf[1] == 0 && buf[2] == 255 && buf[3] == 255);\n"
                     "  /* Row 1 at padded_stride offset must ALSO be [255, 0, 255, 255] */\n"
                     "  assert(buf[padded_stride + 0] == 255 && buf[padded_stride + 1] == 0 && buf[padded_stride + 2] == 255);\n"
+                    "  int scx = -1, scy = -1;\n"
+                    "  uint64_t scseq = 0;\n"
+                    "  assert(phud_rfb_get_server_cursor(cli, &scx, &scy, &scseq) == 0);\n"
+                    "  assert(phud_rfb_step(cli) == 2); /* PointerPos (-232) cursor-only update */\n"
+                    "  assert(phud_rfb_get_server_cursor(cli, &scx, &scy, &scseq) == 1);\n"
+                    "  assert(scx == 1357 && scy == 864 && scseq == 1);\n"
                     "  free(buf);\n"
                     "  phud_rfb_destroy(cli);\n"
                     "  printf(\"TURBO_E2E_OK\\n\");\n"
@@ -454,6 +464,8 @@ class RfbArdEngineEndToEndTest(unittest.TestCase):
                 th.join(timeout=2.0)
                 self.assertIn(("spf", 16, 15, 10, 5, 0), events)
                 self.assertIn(("ecu", 1, 0, 0, 2400, 1200), events)
+                enc_tuples = [ev[1] for ev in events if ev[0] == "encs"]
+                self.assertTrue(enc_tuples and (-232 in enc_tuples[0]), f"PointerPos -232 missing in {enc_tuples}")
         finally:
             srv_sock.close()
 

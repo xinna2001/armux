@@ -464,6 +464,9 @@ struct phud_rfb_client {
     int continuous_active;
     uint8_t *fb_bgra;
     uint64_t frame_seq;
+    int server_cursor_x;
+    int server_cursor_y;
+    uint64_t server_cursor_seq;
 
     z_stream zlib_raw;
     int zlib_raw_inited;
@@ -857,6 +860,9 @@ int phud_rfb_connect_ex(
     cli->continuous_active = 0;
     cli->fb_bgra = (uint8_t *)calloc((size_t)w * (size_t)h, 4);
     cli->frame_seq = 0;
+    cli->server_cursor_x = w / 2;
+    cli->server_cursor_y = h / 2;
+    cli->server_cursor_seq = 0;
     pthread_mutex_unlock(&cli->fb_mu);
     if (!cli->fb_bgra) {
         close(fd);
@@ -906,15 +912,16 @@ int phud_rfb_connect_ex(
         spf[16] = 0;
     }
 
-    /* SetEncodings: ZRLE(16), Zlib(6), CopyRect(1), Raw(0), DesktopSize(-223), ContinuousUpdates(-313) */
-    uint8_t enc[4 + 6 * 4];
-    enc[0] = 2; enc[1] = 0; wr_u16(enc + 2, 6);
+    /* SetEncodings: ZRLE(16), Zlib(6), CopyRect(1), Raw(0), DesktopSize(-223), PointerPos(-232), ContinuousUpdates(-313) */
+    uint8_t enc[4 + 7 * 4];
+    enc[0] = 2; enc[1] = 0; wr_u16(enc + 2, 7);
     wr_u32(enc + 4, 16U);
     wr_u32(enc + 8, 6U);
     wr_u32(enc + 12, 1U);
     wr_u32(enc + 16, 0U);
     wr_u32(enc + 20, (uint32_t)(-223));
-    wr_u32(enc + 24, (uint32_t)(-313));
+    wr_u32(enc + 24, (uint32_t)(-232));
+    wr_u32(enc + 28, (uint32_t)(-313));
 
     /* Initial full FramebufferUpdateRequest (incremental = 0) */
     uint8_t fur[10];
@@ -1268,6 +1275,8 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
         (void)phud_rfb_request_update(cli, 1);
 
         int resized = 0;
+        int had_pixel_rect = 0;
+        int had_pointer_pos = 0;
         for (uint16_t r = 0; r < nrects; r++) {
             uint8_t rhdr[12];
             if (sock_recv_all(cli->fd, rhdr, 12) != 0) return -1;
@@ -1288,12 +1297,28 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
                         cli->width = rw;
                         cli->height = rh;
                         resized = 1;
+                        had_pixel_rect = 1;
                     }
                     pthread_mutex_unlock(&cli->fb_mu);
                 }
                 continue;
             }
+            if (enc == -232) {
+                /* PointerPos pseudo-encoding: 0 payload bytes, server cursor at (rx, ry) */
+                pthread_mutex_lock(&cli->fb_mu);
+                int cw = cli->width > 0 ? cli->width : 1;
+                int ch = cli->height > 0 ? cli->height : 1;
+                int cx = (rx < 0) ? 0 : ((rx >= cw) ? (cw - 1) : rx);
+                int cy = (ry < 0) ? 0 : ((ry >= ch) ? (ch - 1) : ry);
+                cli->server_cursor_x = cx;
+                cli->server_cursor_y = cy;
+                cli->server_cursor_seq++;
+                pthread_mutex_unlock(&cli->fb_mu);
+                had_pointer_pos = 1;
+                continue;
+            }
             if (rw <= 0 || rh <= 0) continue;
+            had_pixel_rect = 1;
 
             if (enc == 0) {
                 /* Raw (16bpp RGB555 or 32bpp BGRA) */
@@ -1389,14 +1414,17 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
             }
         }
 
-        pthread_mutex_lock(&cli->fb_mu);
-        cli->frame_seq++;
-        pthread_mutex_unlock(&cli->fb_mu);
+        if (had_pixel_rect) {
+            pthread_mutex_lock(&cli->fb_mu);
+            cli->frame_seq++;
+            pthread_mutex_unlock(&cli->fb_mu);
+        }
 
         if (resized) {
             (void)phud_rfb_request_update(cli, 0);
         }
-        return 1;
+        if (had_pixel_rect) return 1;
+        return had_pointer_pos ? 2 : 0;
     } else if (msg_type == 150) {
         /* EndOfContinuousUpdates: Server supports push streaming! Enable full-desktop continuous updates. */
         pthread_mutex_lock(&cli->fb_mu);
@@ -1465,6 +1493,19 @@ int phud_rfb_get_dimensions(phud_rfb_client_t *cli, int *out_w, int *out_h) {
     if (out_w) *out_w = w;
     if (out_h) *out_h = h;
     return (w > 0 && h > 0) ? 0 : -1;
+}
+
+int phud_rfb_get_server_cursor(phud_rfb_client_t *cli, int *out_x, int *out_y, uint64_t *out_seq) {
+    if (!cli) return 0;
+    pthread_mutex_lock(&cli->fb_mu);
+    int x = cli->server_cursor_x;
+    int y = cli->server_cursor_y;
+    uint64_t seq = cli->server_cursor_seq;
+    pthread_mutex_unlock(&cli->fb_mu);
+    if (out_x) *out_x = x;
+    if (out_y) *out_y = y;
+    if (out_seq) *out_seq = seq;
+    return (seq > 0) ? 1 : 0;
 }
 
 size_t phud_rfb_copy_bgra(

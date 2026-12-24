@@ -837,6 +837,10 @@ public class VoiceDuplexService extends Service {
                         break;
                     } else if (meta.startsWith("VNC_USER:")) {
                         String u = meta.substring("VNC_USER:".length()).trim();
+                        int pipeIdx = u.indexOf('|');
+                        if (pipeIdx >= 0) {
+                            u = u.substring(0, pipeIdx).trim();
+                        }
                         if (!u.isEmpty()) {
                             activeMacUser = u;
                         }

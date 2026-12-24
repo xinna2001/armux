@@ -1,11 +1,15 @@
 import ApplicationServices
 import Cocoa
 import CoreGraphics
+import CoreMedia
+import CoreVideo
 import CryptoKit
 import Darwin
 import Foundation
 import Network
+import ScreenCaptureKit
 import Security
+import VideoToolbox
 
 // MARK: - Base32 Intranet IPv4 Codec & Corporate Pure-Voice Config (v1.4.0 Minimalist VNC + Auto-Blackout + Auto-Relock)
 
@@ -682,7 +686,8 @@ final class VoiceBridgeSupervisor {
         stopBridge()
         _ = runCapture(executable: "/usr/bin/pkill", args: ["-x", "pockethud-voice-bridge"])
         try? FileManager.default.removeItem(atPath: statusFile)
-        writeVncUserMeta()
+        let detected = detectIntranetIpv4s(preferLanOverSeal: true)
+        writeVncUserMeta(allIps: detected.all)
 
         guard FileManager.default.isExecutableFile(atPath: bridgeBinaryPath) else { return }
         // Do NOT hijack Mac physical speakers on idle startup! Heal any leftover BlackHole routing from older versions:
@@ -703,10 +708,14 @@ final class VoiceBridgeSupervisor {
         bridgeProcess = proc
     }
 
-    func writeVncUserMeta() {
+    func writeVncUserMeta(allIps: [String] = []) {
         let user = NSUserName()
+        let cleanIps = allIps.filter { !$0.isEmpty && $0 != "127.0.0.1" }
+        let line = cleanIps.isEmpty
+            ? "VNC_USER:\(user)\n"
+            : "VNC_USER:\(user)|IPS:\(cleanIps.joined(separator: ","))\n"
         let tmp = metaFile + ".tmp"
-        try? "VNC_USER:\(user)\n".write(toFile: tmp, atomically: true, encoding: .utf8)
+        try? line.write(toFile: tmp, atomically: true, encoding: .utf8)
         _ = rename(tmp, metaFile)
     }
 
@@ -805,11 +814,1059 @@ final class VoiceBridgeSupervisor {
     }
 }
 
+// MARK: - PHDV Wire Protocol & 60fps Hardware VideoToolbox Intranet Server (:48021)
+
+enum PhdvWireCodec {
+    static let typeVideoAu: UInt8 = 0x01
+    static let typeVideoConfig: UInt8 = 0x02
+    static let typeCursorSync: UInt8 = 0x03
+    static let typePermNeeded: UInt8 = 0x04
+
+    static let typeReqIdr: UInt8 = 0x10
+    static let typeTouchActive: UInt8 = 0x11
+    static let typePointerOp: UInt8 = 0x12
+
+    static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
+        let ba = Array(a.utf8)
+        let bb = Array(b.utf8)
+        guard !ba.isEmpty, ba.count == bb.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<ba.count {
+            diff |= (ba[i] ^ bb[i])
+        }
+        return diff == 0
+    }
+
+    static func buildFrame(type: UInt8, flags: UInt8 = 0, payload: Data = Data()) -> Data {
+        let len = UInt32(clamping: payload.count)
+        var out = Data(capacity: 10 + payload.count)
+        out.append(contentsOf: [
+            0x50, 0x48, 0x44, 0x56, // "PHDV"
+            type,
+            flags,
+            UInt8((len >> 24) & 0xFF),
+            UInt8((len >> 16) & 0xFF),
+            UInt8((len >> 8) & 0xFF),
+            UInt8(len & 0xFF)
+        ])
+        if !payload.isEmpty {
+            out.append(payload)
+        }
+        return out
+    }
+
+    static func buildVideoConfigPayload(
+        encW: UInt16,
+        encH: UInt16,
+        logicalW: UInt16,
+        logicalH: UInt16,
+        sps: Data,
+        pps: Data
+    ) -> Data {
+        let spsLen = UInt16(clamping: sps.count)
+        let ppsLen = UInt16(clamping: pps.count)
+        var out = Data(capacity: 12 + sps.count + pps.count)
+        for v in [encW, encH, logicalW, logicalH, spsLen] {
+            out.append(UInt8((v >> 8) & 0xFF))
+            out.append(UInt8(v & 0xFF))
+        }
+        out.append(sps)
+        out.append(UInt8((ppsLen >> 8) & 0xFF))
+        out.append(UInt8(ppsLen & 0xFF))
+        out.append(pps)
+        return out
+    }
+}
+
+private final class VideoClientConn {
+    private let lock = NSLock()
+    private var fd: Int32
+    private var closed = false
+
+    init(fd: Int32) {
+        self.fd = fd
+    }
+
+    deinit {
+        lock.lock()
+        let cur = fd
+        fd = -1
+        lock.unlock()
+        if cur >= 0 {
+            Darwin.close(cur)
+        }
+    }
+
+    var isAlive: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return !closed && fd >= 0
+    }
+
+    func shutdownSocket() {
+        lock.lock()
+        let cur = fd
+        closed = true
+        lock.unlock()
+        if cur >= 0 {
+            _ = Darwin.shutdown(cur, SHUT_RDWR)
+        }
+    }
+
+    func recvExact(_ count: Int) -> [UInt8]? {
+        guard count > 0 else { return [] }
+        lock.lock()
+        let cur = closed ? -1 : fd
+        lock.unlock()
+        guard cur >= 0 else { return nil }
+
+        var buf = [UInt8](repeating: 0, count: count)
+        var offset = 0
+        while offset < count {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.recv(cur, base.advanced(by: offset), count - offset, 0)
+            }
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return nil
+            }
+            offset += n
+        }
+        return buf
+    }
+
+    func sendAll(_ data: Data) -> Bool {
+        guard !data.isEmpty else { return true }
+        lock.lock()
+        let cur = closed ? -1 : fd
+        lock.unlock()
+        guard cur >= 0 else { return false }
+
+        return data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < data.count {
+                let n = Darwin.send(cur, base.advanced(by: offset), data.count - offset, 0)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    return false
+                }
+                offset += n
+            }
+            return true
+        }
+    }
+}
+
+private let phdvCompressionCallback: VTCompressionOutputCallback = { outputCallbackRefCon, _, status, _, sampleBuffer in
+    guard status == noErr,
+          let refCon = outputCallbackRefCon,
+          let sbuf = sampleBuffer,
+          CMSampleBufferDataIsReady(sbuf) else {
+        return
+    }
+    let server = Unmanaged<IntranetH264DesktopServer>.fromOpaque(refCon).takeUnretainedValue()
+    server.handleEncodedSampleBuffer(sbuf)
+}
+
+final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let stateLock = NSLock()
+    private var listenFd: Int32 = -1
+    private var serverRunning = false
+    private var expectedAuthHex: String = ""
+    private var activeClient: VideoClientConn?
+    private var didPromptScreenCaptureOnce = false
+
+    private let captureQueue = DispatchQueue(label: "com.pockethud.voice.video.capture", qos: .userInteractive)
+    private let videoSendQueue = DispatchQueue(label: "com.pockethud.voice.video.send", qos: .userInteractive)
+
+    // Capture & Encoder state (owned by captureQueue)
+    private var scStream: SCStream?
+    private var currentStreamConfig: SCStreamConfiguration?
+    private var isStartingCapture = false
+    private var vtSession: VTCompressionSession?
+    private var currentDisplayId: CGDirectDisplayID = CGMainDisplayID()
+    private var encWidth: Int = 1920
+    private var encHeight: Int = 1080
+    private var logicalWidth: Int = 1440
+    private var logicalHeight: Int = 900
+    private var lastPixelBuffer: CVPixelBuffer?
+    private var framePtsTick: Int64 = 0
+    private var currentShowsCursor: Bool = true
+    private var pollTimer: DispatchSourceTimer?
+    private var pollTickCounter: UInt64 = 0
+    private var lastSentCursorX: UInt16 = 0xFFFF
+    private var lastSentCursorY: UInt16 = 0xFFFF
+    private var sentPermNeededForCurrentClient = false
+
+    // Click double-tap state
+    private var lastLeftClickTime: CFAbsoluteTime = 0
+    private var lastLeftClickPt: CGPoint = .zero
+    private var leftClickCount: Int = 1
+
+    // Bounded 1-frame non-blocking send slot & keyframe flags (protected by sendSlotLock)
+    private let sendSlotLock = NSLock()
+    private var forceNextKeyframe: Bool = true
+    private var phoneTouchActive: Bool = false
+    private var isDrainingSendQueue: Bool = false
+    private var isWritingVideoNow: Bool = false
+    private var droppedReferenceFrame: Bool = false
+    private var pendingControlPackets: [Data] = []
+    private var pendingVideoBundle: Data?
+    private var pendingVideoIsKeyframe: Bool = false
+    private var pendingCursorPacket: Data?
+
+    var hasActiveClient: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeClient?.isAlive == true
+    }
+
+    func start(config: PocketHudVoiceConfig) {
+        stop()
+        let port = UInt16(clamping: config.tcpPort + 1)
+        let authHex = PocketHudVoiceConfig.computeAuthToken(secret: config.secret)
+
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return }
+
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = port.bigEndian
+        addr.sin_addr = in_addr(s_addr: INADDR_ANY.bigEndian)
+
+        let bindRc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(fd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRc == 0, Darwin.listen(fd, 8) == 0 else {
+            Darwin.close(fd)
+            return
+        }
+
+        stateLock.lock()
+        listenFd = fd
+        serverRunning = true
+        expectedAuthHex = authHex
+        stateLock.unlock()
+
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            self?.acceptLoop(listenFd: fd)
+        }
+    }
+
+    func stop() {
+        stateLock.lock()
+        serverRunning = false
+        let lfd = listenFd
+        listenFd = -1
+        let prevClient = activeClient
+        activeClient = nil
+        stateLock.unlock()
+
+        if lfd >= 0 {
+            _ = Darwin.shutdown(lfd, SHUT_RDWR)
+            Darwin.close(lfd)
+        }
+        prevClient?.shutdownSocket()
+        resetSendSlot()
+
+        captureQueue.async { [weak self] in
+            self?.stopPollTimerOnCaptureQueue()
+            self?.teardownCaptureOnCaptureQueue()
+        }
+    }
+
+    private func acceptLoop(listenFd lfd: Int32) {
+        while true {
+            stateLock.lock()
+            let stillRunning = serverRunning && (self.listenFd == lfd)
+            stateLock.unlock()
+            if !stillRunning { break }
+
+            var cliAddr = sockaddr_in()
+            var cliLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &cliAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                    Darwin.accept(lfd, saPtr, &cliLen)
+                }
+            }
+            if cfd < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+
+            // Strict Intranet / 飞连 Seal VPN Compliance Gate
+            var ipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+            var sinAddr = cliAddr.sin_addr
+            let peerIp: String = inet_ntop(AF_INET, &sinAddr, &ipBuf, socklen_t(INET_ADDRSTRLEN)) != nil
+                ? String(cString: ipBuf)
+                : ""
+            if peerIp.isEmpty || !IntranetCodeCodec.isIntranetIpv4(peerIp) {
+                Darwin.close(cfd)
+                continue
+            }
+
+            DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+                self?.handleAcceptedSocket(cfd)
+            }
+        }
+    }
+
+    private static func readAuthLine(fd: Int32, maxLen: Int = 160) -> String? {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(80)
+        var ch: UInt8 = 0
+        while bytes.count < maxLen {
+            let n = Darwin.recv(fd, &ch, 1, 0)
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                return nil
+            }
+            if ch == 0x0A { break } // '\n'
+            if ch != 0x0D { bytes.append(ch) }
+        }
+        return String(bytes: bytes, encoding: .utf8)
+    }
+
+    private func handleAcceptedSocket(_ cfd: Int32) {
+        var one: Int32 = 1
+        _ = Darwin.setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+        var sndBuf: Int32 = 512 * 1024
+        _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
+
+        var hsTv = timeval(tv_sec: 4, tv_usec: 0)
+        _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &hsTv, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &hsTv, socklen_t(MemoryLayout<timeval>.size))
+
+        stateLock.lock()
+        let authHex = expectedAuthHex
+        let running = serverRunning
+        stateLock.unlock()
+        guard running else {
+            Darwin.close(cfd)
+            return
+        }
+
+        guard let line = Self.readAuthLine(fd: cfd),
+              line.hasPrefix("AUTH "),
+              PhdvWireCodec.constantTimeEqual(String(line.dropFirst(5)), authHex) else {
+            let deny = Array("ERR unauthorized\n".utf8)
+            _ = Darwin.send(cfd, deny, deny.count, 0)
+            Darwin.close(cfd)
+            return
+        }
+
+        let okBanner = Array("OK PHDV1\n".utf8)
+        guard Darwin.send(cfd, okBanner, okBanner.count, 0) == okBanner.count else {
+            Darwin.close(cfd)
+            return
+        }
+
+        // Streaming timeouts: infinite recv (woken by client packet / EOF / preemption), 5s send guard
+        var rxTv = timeval(tv_sec: 0, tv_usec: 0)
+        var txTv = timeval(tv_sec: 5, tv_usec: 0)
+        _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rxTv, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &txTv, socklen_t(MemoryLayout<timeval>.size))
+
+        let client = VideoClientConn(fd: cfd)
+
+        // Preempt any prior video client cleanly
+        stateLock.lock()
+        guard serverRunning else {
+            stateLock.unlock()
+            client.shutdownSocket()
+            return
+        }
+        let prev = activeClient
+        activeClient = client
+        stateLock.unlock()
+        prev?.shutdownSocket()
+
+        resetSendSlot()
+
+        captureQueue.async { [weak self] in
+            self?.onClientBecameActiveOnCaptureQueue(client: client)
+        }
+
+        // Upstream control packet loop (REQ_IDR / TOUCH_ACTIVE / POINTER_OP)
+        while client.isAlive {
+            guard let hdr = client.recvExact(10) else { break }
+            guard hdr[0] == 0x50, hdr[1] == 0x48, hdr[2] == 0x44, hdr[3] == 0x56 else { break }
+            let ptype = hdr[4]
+            let plen = (Int(hdr[6]) << 24) | (Int(hdr[7]) << 16) | (Int(hdr[8]) << 8) | Int(hdr[9])
+            guard plen >= 0, plen <= 4096 else { break }
+            let payload: [UInt8]
+            if plen > 0 {
+                guard let body = client.recvExact(plen) else { break }
+                payload = body
+            } else {
+                payload = []
+            }
+
+            stateLock.lock()
+            let isCurrent = (activeClient === client)
+            stateLock.unlock()
+            guard isCurrent else { break }
+
+            handleUpstreamPacket(type: ptype, payload: payload)
+        }
+
+        client.shutdownSocket()
+        stateLock.lock()
+        let wasCurrent = (activeClient === client)
+        if wasCurrent {
+            activeClient = nil
+        }
+        stateLock.unlock()
+
+        if wasCurrent {
+            resetSendSlot()
+            captureQueue.async { [weak self] in
+                self?.stopPollTimerOnCaptureQueue()
+                self?.teardownCaptureOnCaptureQueue()
+            }
+        }
+    }
+
+    private func resetSendSlot() {
+        sendSlotLock.lock()
+        forceNextKeyframe = true
+        phoneTouchActive = false
+        droppedReferenceFrame = false
+        pendingControlPackets.removeAll()
+        pendingVideoBundle = nil
+        pendingVideoIsKeyframe = false
+        pendingCursorPacket = nil
+        sendSlotLock.unlock()
+    }
+
+    private func consumeForceKeyframeFlag() -> Bool {
+        sendSlotLock.lock()
+        let f = forceNextKeyframe
+        forceNextKeyframe = false
+        sendSlotLock.unlock()
+        return f
+    }
+
+    private func setForceNextKeyframe(_ val: Bool = true) {
+        sendSlotLock.lock()
+        if val { forceNextKeyframe = true }
+        sendSlotLock.unlock()
+    }
+
+    private func isPhoneTouchActiveNow() -> Bool {
+        sendSlotLock.lock()
+        defer { sendSlotLock.unlock() }
+        return phoneTouchActive
+    }
+
+    private func handleUpstreamPacket(type: UInt8, payload: [UInt8]) {
+        switch type {
+        case PhdvWireCodec.typeReqIdr:
+            setForceNextKeyframe(true)
+            captureQueue.async { [weak self] in
+                self?.reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
+            }
+        case PhdvWireCodec.typeTouchActive:
+            guard let first = payload.first else { return }
+            let touching = (first != 0)
+            sendSlotLock.lock()
+            phoneTouchActive = touching
+            if touching {
+                pendingCursorPacket = nil
+            }
+            sendSlotLock.unlock()
+            captureQueue.async { [weak self] in
+                guard let self = self else { return }
+                let wantCursor = !touching
+                if self.currentShowsCursor != wantCursor {
+                    self.currentShowsCursor = wantCursor
+                    if let stream = self.scStream, let cfg = self.currentStreamConfig {
+                        cfg.showsCursor = wantCursor
+                        stream.updateConfiguration(cfg) { _ in }
+                    }
+                }
+                if !touching {
+                    // Force fresh cursor sync immediately when phone releases touch
+                    self.lastSentCursorX = 0xFFFF
+                    self.lastSentCursorY = 0xFFFF
+                }
+            }
+        case PhdvWireCodec.typePointerOp:
+            guard payload.count >= 6 else { return }
+            let op = payload[0]
+            let arg = payload[1]
+            let nx = (UInt16(payload[2]) << 8) | UInt16(payload[3])
+            let ny = (UInt16(payload[4]) << 8) | UInt16(payload[5])
+            handlePointerOp(op: op, arg: arg, normX: nx, normY: ny)
+        default:
+            break
+        }
+    }
+
+    private func handlePointerOp(op: UInt8, arg: UInt8, normX: UInt16, normY: UInt16) {
+        let dispId = currentDisplayId
+        let b = CGDisplayBounds(dispId)
+        let w = max(1.0, b.width)
+        let h = max(1.0, b.height)
+        let px = b.minX + (CGFloat(normX) / 65535.0) * max(0.0, w - 1.0)
+        let py = b.minY + (CGFloat(normY) / 65535.0) * max(0.0, h - 1.0)
+        let pt = CGPoint(x: px, y: py)
+
+        switch op {
+        case 0: // Move
+            if let ev = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                ev.post(tap: .cghidEventTap)
+            }
+        case 1: // Click (arg: 1 = left, 2 = right)
+            let isRight = (arg == 2)
+            let btn: CGMouseButton = isRight ? .right : .left
+            let downType: CGEventType = isRight ? .rightMouseDown : .leftMouseDown
+            let upType: CGEventType = isRight ? .rightMouseUp : .leftMouseUp
+            let now = CFAbsoluteTimeGetCurrent()
+            if !isRight && (now - lastLeftClickTime) < 0.32 && hypot(pt.x - lastLeftClickPt.x, pt.y - lastLeftClickPt.y) < 10.0 {
+                leftClickCount = min(3, leftClickCount + 1)
+            } else {
+                leftClickCount = 1
+            }
+            if !isRight {
+                lastLeftClickTime = now
+                lastLeftClickPt = pt
+            }
+            if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                mv.post(tap: .cghidEventTap)
+            }
+            if let down = CGEvent(mouseEventSource: nil, mouseType: downType, mouseCursorPosition: pt, mouseButton: btn) {
+                down.setIntegerValueField(.mouseEventClickState, value: Int64(leftClickCount))
+                down.post(tap: .cghidEventTap)
+            }
+            usleep(6_000)
+            if let up = CGEvent(mouseEventSource: nil, mouseType: upType, mouseCursorPosition: pt, mouseButton: btn) {
+                up.setIntegerValueField(.mouseEventClickState, value: Int64(leftClickCount))
+                up.post(tap: .cghidEventTap)
+            }
+        case 2: // Scroll (arg: 1 = up, 2 = down)
+            if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
+                mv.post(tap: .cghidEventTap)
+            }
+            let lines: Int32 = (arg == 1) ? 4 : -4
+            if let sc = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 1, wheel1: lines, wheel2: 0, wheel3: 0) {
+                sc.post(tap: .cghidEventTap)
+            }
+        default:
+            break
+        }
+    }
+
+    private func onClientBecameActiveOnCaptureQueue(client: VideoClientConn) {
+        stateLock.lock()
+        let isCurrent = (activeClient === client)
+        stateLock.unlock()
+        guard isCurrent else { return }
+
+        sentPermNeededForCurrentClient = false
+        lastSentCursorX = 0xFFFF
+        lastSentCursorY = 0xFFFF
+        currentShowsCursor = !isPhoneTouchActiveNow()
+        startPollTimerOnCaptureQueue()
+
+        if scStream != nil {
+            if let cfg = currentStreamConfig {
+                cfg.showsCursor = currentShowsCursor
+                scStream?.updateConfiguration(cfg) { _ in }
+            }
+            reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
+        } else {
+            attemptStartCaptureOrNotifyPermOnCaptureQueue()
+        }
+    }
+
+    private func startPollTimerOnCaptureQueue() {
+        stopPollTimerOnCaptureQueue()
+        pollTickCounter = 0
+        let t = DispatchSource.makeTimerSource(queue: captureQueue)
+        t.schedule(deadline: .now() + .milliseconds(33), repeating: .milliseconds(33))
+        t.setEventHandler { [weak self] in
+            self?.onPollTickOnCaptureQueue()
+        }
+        t.resume()
+        pollTimer = t
+    }
+
+    private func stopPollTimerOnCaptureQueue() {
+        pollTimer?.cancel()
+        pollTimer = nil
+    }
+
+    private func onPollTickOnCaptureQueue() {
+        guard hasActiveClient else {
+            stopPollTimerOnCaptureQueue()
+            teardownCaptureOnCaptureQueue()
+            return
+        }
+
+        pollTickCounter &+= 1
+        // Retry capture setup every ~0.66s if screen was locked at connect time or permission was just granted
+        if scStream == nil && !isStartingCapture && (pollTickCounter % 20 == 0) {
+            attemptStartCaptureOrNotifyPermOnCaptureQueue()
+        }
+
+        // Poll Mac cursor at ~30Hz for OpenAI Skydive real-time tracking when user is not touching phone pad
+        if !isPhoneTouchActiveNow() {
+            let b = CGDisplayBounds(currentDisplayId)
+            if b.width > 1.0, b.height > 1.0, let loc = CGEvent(source: nil)?.location {
+                let nx = max(0.0, min(1.0, Double((loc.x - b.minX) / b.width)))
+                let ny = max(0.0, min(1.0, Double((loc.y - b.minY) / b.height)))
+                let ux = UInt16((nx * 65535.0).rounded())
+                let uy = UInt16((ny * 65535.0).rounded())
+                if ux != lastSentCursorX || uy != lastSentCursorY {
+                    lastSentCursorX = ux
+                    lastSentCursorY = uy
+                    let payload = Data([
+                        UInt8((ux >> 8) & 0xFF), UInt8(ux & 0xFF),
+                        UInt8((uy >> 8) & 0xFF), UInt8(uy & 0xFF)
+                    ])
+                    enqueueCursorSync(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeCursorSync, payload: payload))
+                }
+            }
+        }
+    }
+
+    private func attemptStartCaptureOrNotifyPermOnCaptureQueue() {
+        guard hasActiveClient, scStream == nil, !isStartingCapture else { return }
+
+        if !CGPreflightScreenCaptureAccess() {
+            stateLock.lock()
+            let shouldPrompt = !didPromptScreenCaptureOnce && !MacSessionLockController.isScreenLocked()
+            if shouldPrompt {
+                didPromptScreenCaptureOnce = true
+            }
+            stateLock.unlock()
+
+            if shouldPrompt {
+                DispatchQueue.main.async {
+                    _ = CGRequestScreenCaptureAccess()
+                }
+            }
+            if !sentPermNeededForCurrentClient {
+                sentPermNeededForCurrentClient = true
+                enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typePermNeeded))
+            }
+            return
+        }
+
+        // Wait until ARD VNC (:5900) or user unlocks loginwindow before starting ScreenCaptureKit
+        if MacSessionLockController.isScreenLocked() {
+            return
+        }
+
+        isStartingCapture = true
+        SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true) { [weak self] content, error in
+            guard let self = self else { return }
+            self.captureQueue.async {
+                self.isStartingCapture = false
+                guard self.hasActiveClient, self.scStream == nil else { return }
+                guard error == nil, let shareable = content, !shareable.displays.isEmpty else {
+                    return
+                }
+                let mainId = CGMainDisplayID()
+                let disp = shareable.displays.first(where: { $0.displayID == mainId }) ?? shareable.displays[0]
+                self.configureAndStartStreamOnCaptureQueue(display: disp)
+            }
+        }
+    }
+
+    private func configureAndStartStreamOnCaptureQueue(display disp: SCDisplay) {
+        currentDisplayId = disp.displayID
+        let bounds = CGDisplayBounds(disp.displayID)
+        let logW = max(2, Int(bounds.width.rounded()) > 0 ? Int(bounds.width.rounded()) : disp.width)
+        let logH = max(2, Int(bounds.height.rounded()) > 0 ? Int(bounds.height.rounded()) : disp.height)
+
+        let mode = CGDisplayCopyDisplayMode(disp.displayID)
+        let rawW = max(disp.width, mode?.pixelWidth ?? disp.width)
+        let rawH = max(disp.height, mode?.pixelHeight ?? disp.height)
+
+        var targetW = rawW
+        var targetH = rawH
+        if targetW > 1920 {
+            targetH = Int((Double(rawH) * 1920.0 / Double(rawW)).rounded())
+            targetW = 1920
+        }
+        targetW = max(64, targetW & ~1)
+        targetH = max(64, targetH & ~1)
+
+        encWidth = targetW
+        encHeight = targetH
+        logicalWidth = logW
+        logicalHeight = logH
+
+        guard setupCompressionSessionOnCaptureQueue(width: targetW, height: targetH) else {
+            return
+        }
+
+        let filter = SCContentFilter(display: disp, excludingWindows: [])
+        let cfg = SCStreamConfiguration()
+        cfg.width = targetW
+        cfg.height = targetH
+        cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
+        cfg.queueDepth = 3
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        currentShowsCursor = !isPhoneTouchActiveNow()
+        cfg.showsCursor = currentShowsCursor
+
+        let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
+        do {
+            try stream.addStreamOutput(self, type: .screen, sampleHandlerQueue: captureQueue)
+        } catch {
+            destroyCompressionSessionOnCaptureQueue()
+            return
+        }
+
+        currentStreamConfig = cfg
+        scStream = stream
+        setForceNextKeyframe(true)
+
+        stream.startCapture { [weak self] startErr in
+            guard let self = self else { return }
+            if startErr != nil {
+                self.captureQueue.async {
+                    self.teardownCaptureOnCaptureQueue()
+                }
+            }
+        }
+    }
+
+    private func setupCompressionSessionOnCaptureQueue(width: Int, height: Int) -> Bool {
+        destroyCompressionSessionOnCaptureQueue()
+        var sessionOut: VTCompressionSession?
+        let hwSpec: [CFString: Any] = [
+            kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
+        ]
+        var st = VTCompressionSessionCreate(
+            allocator: kCFAllocatorDefault,
+            width: Int32(width),
+            height: Int32(height),
+            codecType: kCMVideoCodecType_H264,
+            encoderSpecification: hwSpec as CFDictionary,
+            imageBufferAttributes: nil,
+            compressedDataAllocator: nil,
+            outputCallback: phdvCompressionCallback,
+            refcon: Unmanaged.passUnretained(self).toOpaque(),
+            compressionSessionOut: &sessionOut
+        )
+        if st != noErr || sessionOut == nil {
+            st = VTCompressionSessionCreate(
+                allocator: kCFAllocatorDefault,
+                width: Int32(width),
+                height: Int32(height),
+                codecType: kCMVideoCodecType_H264,
+                encoderSpecification: nil,
+                imageBufferAttributes: nil,
+                compressedDataAllocator: nil,
+                outputCallback: phdvCompressionCallback,
+                refcon: Unmanaged.passUnretained(self).toOpaque(),
+                compressionSessionOut: &sessionOut
+            )
+        }
+        guard st == noErr, let vt = sessionOut else { return false }
+
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: Int32(120)))
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: Double(2.0)))
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: Int32(60)))
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: Int32(8_500_000)))
+        _ = VTCompressionSessionPrepareToEncodeFrames(vt)
+
+        vtSession = vt
+        return true
+    }
+
+    private func destroyCompressionSessionOnCaptureQueue() {
+        if let vt = vtSession {
+            VTCompressionSessionInvalidate(vt)
+            vtSession = nil
+        }
+    }
+
+    private func teardownCaptureOnCaptureQueue() {
+        if let s = scStream {
+            scStream = nil
+            currentStreamConfig = nil
+            s.stopCapture { _ in }
+        }
+        lastPixelBuffer = nil
+        destroyCompressionSessionOnCaptureQueue()
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        captureQueue.async { [weak self] in
+            guard let self = self, self.scStream === stream else { return }
+            self.teardownCaptureOnCaptureQueue()
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen,
+              stream === scStream,
+              hasActiveClient,
+              CMSampleBufferIsValid(sampleBuffer),
+              let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+        lastPixelBuffer = pixelBuffer
+        encodePixelBufferOnCaptureQueue(pixelBuffer, forceIdrOverride: false)
+    }
+
+    private func reencodeLastPixelBufferAsKeyframeOnCaptureQueue() {
+        guard hasActiveClient, let pb = lastPixelBuffer else { return }
+        encodePixelBufferOnCaptureQueue(pb, forceIdrOverride: true)
+    }
+
+    private func encodePixelBufferOnCaptureQueue(_ pixelBuffer: CVPixelBuffer, forceIdrOverride: Bool) {
+        guard let vt = vtSession else { return }
+        let wantKf = forceIdrOverride || consumeForceKeyframeFlag()
+        let frameProps: CFDictionary? = wantKf
+            ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary)
+            : nil
+
+        framePtsTick &+= 10
+        let pts = CMTime(value: framePtsTick, timescale: 600)
+        let dur = CMTime(value: 1, timescale: 60)
+        var flagsOut = VTEncodeInfoFlags()
+        let st = VTCompressionSessionEncodeFrame(
+            vt,
+            imageBuffer: pixelBuffer,
+            presentationTimeStamp: pts,
+            duration: dur,
+            frameProperties: frameProps,
+            sourceFrameRefcon: nil,
+            infoFlagsOut: &flagsOut
+        )
+        if st != noErr && wantKf {
+            setForceNextKeyframe(true)
+        }
+    }
+
+    fileprivate func handleEncodedSampleBuffer(_ sbuf: CMSampleBuffer) {
+        guard hasActiveClient, let dataBuf = CMSampleBufferGetDataBuffer(sbuf) else { return }
+        let auLen = CMBlockBufferGetDataLength(dataBuf)
+        guard auLen > 0, auLen <= 8 * 1024 * 1024 else { return }
+
+        var isKeyframe = true
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sbuf, createIfNecessary: false) as? [[CFString: Any]],
+           let first = attachments.first,
+           let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool {
+            isKeyframe = !notSync
+        }
+
+        var bundle = Data()
+        if isKeyframe {
+            guard let fmtDesc = CMSampleBufferGetFormatDescription(sbuf) else { return }
+            var spsPtr: UnsafePointer<UInt8>?
+            var spsLen: Int = 0
+            var ppsPtr: UnsafePointer<UInt8>?
+            var ppsLen: Int = 0
+            var paramCount: Int = 0
+            var nalHeaderLen: Int32 = 0
+            let stSps = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                fmtDesc,
+                parameterSetIndex: 0,
+                parameterSetPointerOut: &spsPtr,
+                parameterSetSizeOut: &spsLen,
+                parameterSetCountOut: &paramCount,
+                nalUnitHeaderLengthOut: &nalHeaderLen
+            )
+            let stPps = CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                fmtDesc,
+                parameterSetIndex: 1,
+                parameterSetPointerOut: &ppsPtr,
+                parameterSetSizeOut: &ppsLen,
+                parameterSetCountOut: nil,
+                nalUnitHeaderLengthOut: nil
+            )
+            guard stSps == noErr, stPps == noErr,
+                  let sp = spsPtr, spsLen > 0, spsLen <= 4096,
+                  let pp = ppsPtr, ppsLen > 0, ppsLen <= 4096 else {
+                return
+            }
+            let cfgPayload = PhdvWireCodec.buildVideoConfigPayload(
+                encW: UInt16(clamping: encWidth),
+                encH: UInt16(clamping: encHeight),
+                logicalW: UInt16(clamping: logicalWidth),
+                logicalH: UInt16(clamping: logicalHeight),
+                sps: Data(bytes: sp, count: spsLen),
+                pps: Data(bytes: pp, count: ppsLen)
+            )
+            let cfgFrame = PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeVideoConfig, flags: 0, payload: cfgPayload)
+            bundle.reserveCapacity(cfgFrame.count + 10 + auLen)
+            bundle.append(cfgFrame)
+        } else {
+            bundle.reserveCapacity(10 + auLen)
+        }
+
+        var auPayload = Data(count: auLen)
+        let copySt = auPayload.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let dst = raw.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(dataBuf, atOffset: 0, dataLength: auLen, destination: dst)
+        }
+        guard copySt == kCMBlockBufferNoErr else { return }
+
+        bundle.append(PhdvWireCodec.buildFrame(
+            type: PhdvWireCodec.typeVideoAu,
+            flags: isKeyframe ? 1 : 0,
+            payload: auPayload
+        ))
+        enqueueEncodedVideoBundle(bundle, isKeyframe: isKeyframe)
+    }
+
+    private func enqueueControlPacket(_ pkt: Data) {
+        sendSlotLock.lock()
+        pendingControlPackets.append(pkt)
+        let shouldKick = !isDrainingSendQueue
+        if shouldKick { isDrainingSendQueue = true }
+        sendSlotLock.unlock()
+        if shouldKick {
+            videoSendQueue.async { [weak self] in self?.drainSendQueue() }
+        }
+    }
+
+    private func enqueueCursorSync(_ pkt: Data) {
+        sendSlotLock.lock()
+        pendingCursorPacket = pkt
+        let shouldKick = !isDrainingSendQueue
+        if shouldKick { isDrainingSendQueue = true }
+        sendSlotLock.unlock()
+        if shouldKick {
+            videoSendQueue.async { [weak self] in self?.drainSendQueue() }
+        }
+    }
+
+    private func enqueueEncodedVideoBundle(_ bundle: Data, isKeyframe: Bool) {
+        var shouldKick = false
+        var triggerImmediateIdr = false
+
+        sendSlotLock.lock()
+        if isKeyframe {
+            // Keyframe always supersedes stale frames and heals reference chain
+            pendingVideoBundle = bundle
+            pendingVideoIsKeyframe = true
+            droppedReferenceFrame = false
+            if !isDrainingSendQueue {
+                isDrainingSendQueue = true
+                shouldKick = true
+            }
+        } else {
+            // Bounded 1-frame non-blocking P-frame slot: never accumulate latency on weak cellular VPN!
+            if droppedReferenceFrame || isWritingVideoNow || pendingVideoBundle != nil {
+                if pendingVideoBundle != nil && !pendingVideoIsKeyframe {
+                    pendingVideoBundle = nil
+                }
+                droppedReferenceFrame = true
+                forceNextKeyframe = true
+                triggerImmediateIdr = true
+            } else {
+                pendingVideoBundle = bundle
+                pendingVideoIsKeyframe = false
+                if !isDrainingSendQueue {
+                    isDrainingSendQueue = true
+                    shouldKick = true
+                }
+            }
+        }
+        sendSlotLock.unlock()
+
+        if triggerImmediateIdr {
+            // Ensure recovery IDR is generated even if Mac desktop stops changing right after congestion!
+            captureQueue.async { [weak self] in
+                guard let self = self else { return }
+                if self.consumeForceKeyframeFlag() {
+                    self.reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
+                }
+            }
+        }
+        if shouldKick {
+            videoSendQueue.async { [weak self] in self?.drainSendQueue() }
+        }
+    }
+
+    private func drainSendQueue() {
+        while true {
+            var nextControl: Data?
+            var nextVideo: Data?
+            var nextCursor: Data?
+
+            sendSlotLock.lock()
+            if !pendingControlPackets.isEmpty {
+                nextControl = pendingControlPackets.removeFirst()
+            } else if let vid = pendingVideoBundle {
+                nextVideo = vid
+                pendingVideoBundle = nil
+                pendingVideoIsKeyframe = false
+                isWritingVideoNow = true
+            } else if let cur = pendingCursorPacket {
+                nextCursor = cur
+                pendingCursorPacket = nil
+            } else {
+                isDrainingSendQueue = false
+                sendSlotLock.unlock()
+                return
+            }
+            sendSlotLock.unlock()
+
+            stateLock.lock()
+            let client = activeClient
+            stateLock.unlock()
+
+            guard let cli = client, cli.isAlive else {
+                sendSlotLock.lock()
+                isWritingVideoNow = false
+                isDrainingSendQueue = false
+                pendingControlPackets.removeAll()
+                pendingVideoBundle = nil
+                pendingCursorPacket = nil
+                sendSlotLock.unlock()
+                return
+            }
+
+            let pkt = nextControl ?? nextVideo ?? nextCursor!
+            let ok = cli.sendAll(pkt)
+
+            if nextVideo != nil {
+                sendSlotLock.lock()
+                isWritingVideoNow = false
+                sendSlotLock.unlock()
+            }
+
+            if !ok {
+                cli.shutdownSocket()
+                sendSlotLock.lock()
+                isDrainingSendQueue = false
+                pendingControlPackets.removeAll()
+                pendingVideoBundle = nil
+                pendingCursorPacket = nil
+                sendSlotLock.unlock()
+                return
+            }
+        }
+    }
+}
+
 // MARK: - Ultra-Minimalist Corporate Window (v1.4.0 VNC + Auto-Blackout + Auto-Relock)
 
 final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let store = VoiceConfigStore()
     private let supervisor = VoiceBridgeSupervisor()
+    private let videoServer = IntranetH264DesktopServer()
     private lazy var backlight = MacBacklightController(persistenceFile: store.savedBrightnessFile)
     private let lockController = MacSessionLockController()
     private let caffeinate = CaffeinateSupervisor()
@@ -883,6 +1940,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func startAllServices() {
         supervisor.startBridge(config: config)
+        videoServer.start(config: config)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -895,6 +1953,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationWillTerminate(_ notification: Notification) {
         fastPollTimer?.invalidate()
+        videoServer.stop()
         backlight.restoreOriginal()
         _ = supervisor.runAudioFlag("--restore-audio")
         caffeinate.stop()
@@ -908,7 +1967,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private func pollSessionEventsAndStatus() {
         let snap = supervisor.readSessionSnapshot()
-        let activeNow = snap.connected
+        let activeNow = snap.connected || videoServer.hasActiveClient
         let lockedNow = MacSessionLockController.isScreenLocked()
 
         var explicitEndRequested = false
@@ -932,8 +1991,10 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 }
             } else if snap.cmd == "STOP_FEISHU_SHARE" {
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    self?.feishuAutomator.endMeetingIfStartedByUs(force: true)
-                    self?.supervisor.writeVncUserMeta()
+                    guard let self = self else { return }
+                    self.feishuAutomator.endMeetingIfStartedByUs(force: true)
+                    let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: true)
+                    self.supervisor.writeVncUserMeta(allIps: ips.all)
                 }
             } else if snap.cmd == "END_SESSION" {
                 explicitEndRequested = true
@@ -975,8 +2036,10 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 pendingBrightnessRestoreAt = nil
                 pendingAutoRelockAt = nil
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    self?.feishuAutomator.endMeetingIfStartedByUs(force: false)
-                    self?.supervisor.writeVncUserMeta()
+                    guard let self = self else { return }
+                    self.feishuAutomator.endMeetingIfStartedByUs(force: false)
+                    let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: true)
+                    self.supervisor.writeVncUserMeta(allIps: ips.all)
                 }
                 if !manualAudioIsolationPinned {
                     _ = supervisor.runAudioFlag("--restore-audio")
@@ -1038,11 +2101,15 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         feishuTestItem.target = self
         settingsMenu.addItem(feishuTestItem)
 
+        let scPermItem = NSMenuItem(title: "🖥️ 开启 60 帧极速投屏权限（系统屏幕录制）...", action: #selector(openSystemScreenRecordingSettings), keyEquivalent: "")
+        scPermItem.target = self
+        settingsMenu.addItem(scPermItem)
+
         let vncPrefItem = NSMenuItem(title: "打开系统「屏幕共享 (VNC)」设置...", action: #selector(openSystemScreenSharingSettings), keyEquivalent: "")
         vncPrefItem.target = self
         settingsMenu.addItem(vncPrefItem)
 
-        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.3)...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
+        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.4-beta2)...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
         updateItem.target = self
         settingsMenu.addItem(updateItem)
 
@@ -1109,7 +2176,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             backing: .buffered,
             defer: false
         )
-        window.title = "ARMux 安全版 v1.6.3（AR 头显桌面 + 飞书回退 + AI 语音）"
+        window.title = "ARMux 安全版 v1.6.4-beta2（60帧硬件极速投屏 + 飞书回退 + AI 语音）"
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
@@ -1119,7 +2186,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("🕶️ ARMux 安全版 v1.6.3", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("🕶️ ARMux 安全版 v1.6.4-beta2", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 
@@ -1196,34 +2263,43 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
             let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: preferLan)
+            if !self.feishuAutomator.startedByArmux {
+                self.supervisor.writeVncUserMeta(allIps: ips.all)
+            }
             let running = self.supervisor.isBridgeRunning()
             let snap = self.supervisor.readSessionSnapshot()
             let vnc = MacSessionLockController.queryVncPortState()
-            let connected = snap.connected
+            let scPerm = CGPreflightScreenCaptureAccess()
+            let videoStreaming = self.videoServer.hasActiveClient
+            let connected = snap.connected || videoStreaming
             let audioJson = self.supervisor.runAudioFlag("--status-json")
             let isolated = audioJson.contains("\"isolated\":true")
 
             DispatchQueue.main.async {
                 self.codeLabel.stringValue = cfgSnap.displayCode(primaryIp: ips.primary)
                 let modeTag = (ips.sealIp != nil && ips.primary == ips.sealIp) ? "飞连IP" : "局域网IP"
-                self.hintLabel.stringValue = "同网段原生VNC / 跨网飞书投屏 · 账号 \(localUser) (\(modeTag): \(ips.primary))"
+                self.hintLabel.stringValue = "同网/跨网飞连 60 帧硬件直连 · 账号 \(localUser) (\(modeTag): \(ips.primary))"
                 self.autoBlackoutItem.state = cfgSnap.isAutoMacBlackoutEnabled ? .on : .off
                 self.autoRelockItem.state = cfgSnap.isAutoLockOnDisconnectEnabled ? .on : .off
                 self.keepAwakeItem.state = keepAwakeOn ? .on : .off
                 self.audioIsolatedItem.state = isolated ? .on : .off
 
                 if connected {
+                    let streamTag = videoStreaming ? "60帧极速投屏" : "全双工语音"
                     let dimTag = dimmed ? "电脑屏幕已压至 0 亮度" : "电脑外放已静音"
                     let lockTag = cfgSnap.isAutoLockOnDisconnectEnabled ? "断开自动回锁" : "断开自动恢复亮度"
-                    self.statusLabel.stringValue = "🟢 全双工在线 · \(dimTag)（\(lockTag)）"
+                    self.statusLabel.stringValue = "🟢 \(streamTag)在线 · \(dimTag)（\(lockTag)）"
                     self.statusLabel.textColor = .systemGreen
                     self.statusItem.button?.title = "🕶️🟢 ARMux"
                 } else if running && ips.primary != "127.0.0.1" {
-                    if vnc.listening {
-                        self.statusLabel.stringValue = "🔵 待命中 (\(ips.primary)) · 电脑外放正常，手机连上自动切静音双工"
+                    if scPerm {
+                        self.statusLabel.stringValue = "🔵 60帧硬件投屏与语音待命中 (\(ips.primary)) · 同Wi-Fi与跨飞连直连就绪"
                         self.statusLabel.textColor = .systemCyan
+                    } else if vnc.listening {
+                        self.statusLabel.stringValue = "🟡 同网 VNC 已就绪 (\(ips.primary)) · 点 ⚙️ 开启「屏幕录制」享跨网 60 帧投屏"
+                        self.statusLabel.textColor = .systemYellow
                     } else {
-                        self.statusLabel.stringValue = "🟡 语音已就绪 (\(ips.primary)) · 请点 ⚙️ 开启系统「屏幕共享」"
+                        self.statusLabel.stringValue = "🟡 语音已就绪 (\(ips.primary)) · 请点 ⚙️ 开启「屏幕录制 (60帧)」与「屏幕共享」"
                         self.statusLabel.textColor = .systemYellow
                     }
                     self.statusItem.button?.title = "🕶️ ARMux"
@@ -1250,6 +2326,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+    }
+
+    @objc private func openSystemScreenRecordingSettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(u)
+        }
     }
 
     @objc private func openSystemScreenSharingSettings() {
@@ -1335,6 +2417,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func quitAndRestore() {
+        videoServer.stop()
         backlight.restoreOriginal()
         caffeinate.stop()
         supervisor.runAudioFlag("--restore-audio")
@@ -1342,7 +2425,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 }
 
-// MARK: - Self-Test (Intranet Codec + SmartLink + VNC Inspector + Feishu Meeting URL Extractor)
+// MARK: - Self-Test (Intranet Codec + SmartLink + PHDV 60fps Framing + VNC Inspector + Feishu Meeting URL Extractor)
 
 func runSelfTest() -> Int32 {
     let testIps = ["10.37.115.130", "10.79.241.59", "100.64.12.8", "192.168.31.55"]
@@ -1366,9 +2449,28 @@ func runSelfTest() -> Int32 {
     let authHex = PocketHudVoiceConfig.computeAuthToken(secret: cfg.secret)
     let smart = cfg.buildSmartLink(primaryIp: "10.79.241.59", allIps: ["10.79.241.59", "192.168.31.55"])
     guard authHex.count == 64,
+          PhdvWireCodec.constantTimeEqual(authHex, authHex),
+          !PhdvWireCodec.constantTimeEqual(authHex, String(repeating: "0", count: 64)),
           smart.hasPrefix("phudvoice://"),
           smart.contains("ips=10.79.241.59,192.168.31.55") else {
         fputs("[FAIL] SmartLink / AuthToken generation check failed\n", stderr)
+        return 1
+    }
+
+    let phdvCfg = PhdvWireCodec.buildVideoConfigPayload(
+        encW: 1920,
+        encH: 1080,
+        logicalW: 1440,
+        logicalH: 900,
+        sps: Data([0x67, 0x64, 0x00, 0x2A]),
+        pps: Data([0x68, 0xEE, 0x3C, 0x80])
+    )
+    let phdvFrame = PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeVideoConfig, flags: 0, payload: phdvCfg)
+    guard phdvCfg.count == 20,
+          phdvFrame.count == 30,
+          phdvFrame[0] == 0x50, phdvFrame[1] == 0x48, phdvFrame[2] == 0x44, phdvFrame[3] == 0x56,
+          phdvFrame[4] == 0x02, phdvFrame[9] == 20 else {
+        fputs("[FAIL] PHDV 10-byte framing self-test failed\n", stderr)
         return 1
     }
 
@@ -1380,7 +2482,7 @@ func runSelfTest() -> Int32 {
     _ = MacSessionLockController.isScreenLocked()
     _ = MacSessionLockController.queryVncPortState()
 
-    print("[OK] ARMux-Safe v1.6.3 pure native VNC + Feishu Fallback + Auto-Blackout + Audio-Restore self-test passed.")
+    print("[OK] ARMux-Safe v1.6.4-beta2 60fps VideoToolbox + ARD VNC + Feishu Fallback + Auto-Blackout self-test passed.")
     return 0
 }
 

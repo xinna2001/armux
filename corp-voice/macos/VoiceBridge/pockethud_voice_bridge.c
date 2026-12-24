@@ -28,10 +28,12 @@ static volatile sig_atomic_t g_running = 1;
 static atomic_int g_active_client_fd = -1;
 static atomic_ulong g_last_client_epoch = 0;
 
+#ifdef __APPLE__
 static void on_sig(int sig) {
     (void)sig;
     g_running = 0;
 }
+#endif
 
 static bool send_all_bytes(int fd, const uint8_t *buf, size_t len) {
     size_t off = 0;
@@ -230,6 +232,9 @@ static void handle_remote_input_cmd(const char *cmd) {
 }
 #endif
 
+#define PHUD_MAX_IO_FRAMES 8192u
+#define PHUD_MAX_CAPTURE_CHANNELS 32u
+
 typedef struct {
     phud_float_ring_t uplink_ring;
     phud_resampler_state_t uplink_resampler;
@@ -237,12 +242,18 @@ typedef struct {
     double out_dev_sr;
     double in_dev_sr;
     uint32_t in_dev_channels;
-    float render_scratch[4096];
-    float capture_mix_scratch[4096];
+    bool manage_system_audio;
+    bool duplex_ready;
+    atomic_uint in_render_err_streak;
+    float render_scratch[PHUD_MAX_IO_FRAMES];
+    float capture_mix_scratch[PHUD_MAX_IO_FRAMES];
 #ifdef __APPLE__
+    AudioDeviceID bh2_dev;
+    AudioDeviceID bh16_dev;
     AudioComponentInstance out_unit;
     AudioComponentInstance in_unit;
     AudioBufferList *capture_abl;
+    float *capture_ch_bufs[PHUD_MAX_CAPTURE_CHANNELS];
 #endif
 } duplex_ctx_t;
 
@@ -491,20 +502,69 @@ static int print_status_json(void) {
 }
 
 static const char *SAVED_AUDIO_UID_FILE = "/tmp/armux-saved-audio-uids.txt";
+static pthread_mutex_t g_audio_route_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool g_bridge_owns_isolation = false;
+static time_t g_pending_restore_since = 0;
 
-static void save_current_non_blackhole_audio_uids(void) {
+static void ensure_blackhole_unmuted_and_audible(AudioDeviceID dev_id) {
+    if (dev_id == kAudioObjectUnknown) return;
+    const AudioObjectPropertyScope scopes[2] = {
+        kAudioDevicePropertyScopeOutput,
+        kAudioDevicePropertyScopeInput
+    };
+    const AudioObjectPropertyElement elems[3] = {
+        kAudioObjectPropertyElementMain,
+        1u,
+        2u
+    };
+    for (size_t s = 0; s < 2u; s++) {
+        for (size_t e = 0; e < 3u; e++) {
+            AudioObjectPropertyAddress mute_addr = {
+                kAudioDevicePropertyMute,
+                scopes[s],
+                elems[e]
+            };
+            Boolean settable = false;
+            if (AudioObjectHasProperty(dev_id, &mute_addr) &&
+                AudioObjectIsPropertySettable(dev_id, &mute_addr, &settable) == noErr &&
+                settable) {
+                UInt32 muted = 0;
+                UInt32 msz = sizeof(muted);
+                if (AudioObjectGetPropertyData(dev_id, &mute_addr, 0, NULL, &msz, &muted) == noErr && muted != 0) {
+                    UInt32 unmute = 0;
+                    (void)AudioObjectSetPropertyData(dev_id, &mute_addr, 0, NULL, sizeof(unmute), &unmute);
+                }
+            }
+
+            AudioObjectPropertyAddress vol_addr = {
+                kAudioDevicePropertyVolumeScalar,
+                scopes[s],
+                elems[e]
+            };
+            settable = false;
+            if (AudioObjectHasProperty(dev_id, &vol_addr) &&
+                AudioObjectIsPropertySettable(dev_id, &vol_addr, &settable) == noErr &&
+                settable) {
+                Float32 vol = 1.0f;
+                UInt32 vsz = sizeof(vol);
+                if (AudioObjectGetPropertyData(dev_id, &vol_addr, 0, NULL, &vsz, &vol) == noErr && vol < 0.20f) {
+                    Float32 full_vol = 1.0f;
+                    (void)AudioObjectSetPropertyData(dev_id, &vol_addr, 0, NULL, sizeof(full_vol), &full_vol);
+                }
+            }
+        }
+    }
+}
+
+static void save_current_non_blackhole_audio_uids_locked(bool preserve_existing) {
     AudioDeviceID cur_in = get_default_device(kAudioHardwarePropertyDefaultInputDevice);
     AudioDeviceID cur_out = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
     AudioDeviceID cur_sys = get_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice);
 
-    char in_name[256] = {0}, out_name[256] = {0};
+    char in_name[256] = {0}, out_name[256] = {0}, sys_name[256] = {0};
     if (cur_in != kAudioObjectUnknown) copy_device_name(cur_in, in_name, sizeof(in_name));
     if (cur_out != kAudioObjectUnknown) copy_device_name(cur_out, out_name, sizeof(out_name));
-
-    /* Only snapshot user's real audio devices when NOT already pointing at BlackHole */
-    if (strstr(in_name, "BlackHole") != NULL && strstr(out_name, "BlackHole") != NULL) {
-        return;
-    }
+    if (cur_sys != kAudioObjectUnknown) copy_device_name(cur_sys, sys_name, sizeof(sys_name));
 
     char prev_in_uid[256] = {0}, prev_out_uid[256] = {0}, prev_sys_uid[256] = {0};
     FILE *ef = fopen(SAVED_AUDIO_UID_FILE, "r");
@@ -513,54 +573,81 @@ static void save_current_non_blackhole_audio_uids(void) {
         while (fgets(line, sizeof(line), ef)) {
             size_t l = strlen(line);
             while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
-            if (strncmp(line, "in=", 3) == 0) snprintf(prev_in_uid, sizeof(prev_in_uid), "%s", line + 3);
-            else if (strncmp(line, "out=", 4) == 0) snprintf(prev_out_uid, sizeof(prev_out_uid), "%s", line + 4);
-            else if (strncmp(line, "sys=", 4) == 0) snprintf(prev_sys_uid, sizeof(prev_sys_uid), "%s", line + 4);
+            if (strncmp(line, "in=", 3) == 0) snprintf(prev_in_uid, sizeof(prev_in_uid), "%.255s", line + 3);
+            else if (strncmp(line, "out=", 4) == 0) snprintf(prev_out_uid, sizeof(prev_out_uid), "%.255s", line + 4);
+            else if (strncmp(line, "sys=", 4) == 0) snprintf(prev_sys_uid, sizeof(prev_sys_uid), "%.255s", line + 4);
         }
         fclose(ef);
     }
 
+    /* Only snapshot user's real audio devices when NOT already pointing at BlackHole */
+    if (strstr(in_name, "BlackHole") != NULL && strstr(out_name, "BlackHole") != NULL) {
+        return;
+    }
+
     char in_uid[256] = {0}, out_uid[256] = {0}, sys_uid[256] = {0};
-    if (cur_in != kAudioObjectUnknown && strstr(in_name, "BlackHole") == NULL) {
+    if (preserve_existing && prev_in_uid[0] != '\0') {
+        snprintf(in_uid, sizeof(in_uid), "%s", prev_in_uid);
+    } else if (cur_in != kAudioObjectUnknown && strstr(in_name, "BlackHole") == NULL) {
         copy_device_uid(cur_in, in_uid, sizeof(in_uid));
     } else {
         snprintf(in_uid, sizeof(in_uid), "%s", prev_in_uid);
     }
-    if (cur_out != kAudioObjectUnknown && strstr(out_name, "BlackHole") == NULL) {
+
+    if (preserve_existing && prev_out_uid[0] != '\0') {
+        snprintf(out_uid, sizeof(out_uid), "%s", prev_out_uid);
+    } else if (cur_out != kAudioObjectUnknown && strstr(out_name, "BlackHole") == NULL) {
         copy_device_uid(cur_out, out_uid, sizeof(out_uid));
     } else {
         snprintf(out_uid, sizeof(out_uid), "%s", prev_out_uid);
     }
-    char sys_name[256] = {0};
-    if (cur_sys != kAudioObjectUnknown) copy_device_name(cur_sys, sys_name, sizeof(sys_name));
-    if (cur_sys != kAudioObjectUnknown && strstr(sys_name, "BlackHole") == NULL) {
+
+    if (preserve_existing && prev_sys_uid[0] != '\0') {
+        snprintf(sys_uid, sizeof(sys_uid), "%s", prev_sys_uid);
+    } else if (cur_sys != kAudioObjectUnknown && strstr(sys_name, "BlackHole") == NULL) {
         copy_device_uid(cur_sys, sys_uid, sizeof(sys_uid));
     } else {
         snprintf(sys_uid, sizeof(sys_uid), "%s", out_uid[0] ? out_uid : prev_sys_uid);
     }
 
-    FILE *wf = fopen(SAVED_AUDIO_UID_FILE, "w");
+    char tmp_uid_path[300];
+    snprintf(tmp_uid_path, sizeof(tmp_uid_path), "%s.tmp", SAVED_AUDIO_UID_FILE);
+    FILE *wf = fopen(tmp_uid_path, "w");
     if (wf) {
         fprintf(wf, "in=%s\nout=%s\nsys=%s\n", in_uid, out_uid, sys_uid);
         fclose(wf);
+        rename(tmp_uid_path, SAVED_AUDIO_UID_FILE);
     }
 }
 
-static int configure_dual_blackhole(void) {
+static bool apply_dual_blackhole_locked(bool preserve_existing_saved) {
     AudioDeviceID bh2_in = find_audio_device_by_substring("BlackHole 2ch", false, true);
     AudioDeviceID bh16_out = find_audio_device_by_substring("BlackHole 16ch", true, false);
     if (bh2_in == kAudioObjectUnknown || bh16_out == kAudioObjectUnknown) {
-        fprintf(stderr, "[ARMux] BlackHole 2ch or BlackHole 16ch not found in CoreAudio.\n");
-        return 1;
+        fprintf(
+            stderr,
+            "[ARMux] BlackHole virtual driver missing (BlackHole 2ch=%s, BlackHole 16ch=%s).\n",
+            bh2_in != kAudioObjectUnknown ? "found" : "MISSING",
+            bh16_out != kAudioObjectUnknown ? "found" : "MISSING");
+        return false;
     }
-    save_current_non_blackhole_audio_uids();
+    save_current_non_blackhole_audio_uids_locked(preserve_existing_saved);
+    ensure_blackhole_unmuted_and_audible(bh2_in);
+    ensure_blackhole_unmuted_and_audible(bh16_out);
     bool ok_in = set_default_device(kAudioHardwarePropertyDefaultInputDevice, bh2_in);
     bool ok_out = set_default_device(kAudioHardwarePropertyDefaultOutputDevice, bh16_out);
     set_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice, bh16_out);
-    return (ok_in && ok_out) ? print_status_json() : 1;
+    return ok_in && ok_out;
 }
 
-static int restore_physical_audio(void) {
+static int configure_dual_blackhole(void) {
+    pthread_mutex_lock(&g_audio_route_mu);
+    bool ok = apply_dual_blackhole_locked(true);
+    pthread_mutex_unlock(&g_audio_route_mu);
+    return ok ? print_status_json() : 1;
+}
+
+static void restore_physical_audio_locked(void) {
     char saved_in[256] = {0}, saved_out[256] = {0}, saved_sys[256] = {0};
     FILE *rf = fopen(SAVED_AUDIO_UID_FILE, "r");
     if (rf) {
@@ -568,9 +655,9 @@ static int restore_physical_audio(void) {
         while (fgets(line, sizeof(line), rf)) {
             size_t l = strlen(line);
             while (l > 0 && (line[l - 1] == '\n' || line[l - 1] == '\r')) line[--l] = '\0';
-            if (strncmp(line, "in=", 3) == 0) snprintf(saved_in, sizeof(saved_in), "%s", line + 3);
-            else if (strncmp(line, "out=", 4) == 0) snprintf(saved_out, sizeof(saved_out), "%s", line + 4);
-            else if (strncmp(line, "sys=", 4) == 0) snprintf(saved_sys, sizeof(saved_sys), "%s", line + 4);
+            if (strncmp(line, "in=", 3) == 0) snprintf(saved_in, sizeof(saved_in), "%.255s", line + 3);
+            else if (strncmp(line, "out=", 4) == 0) snprintf(saved_out, sizeof(saved_out), "%.255s", line + 4);
+            else if (strncmp(line, "sys=", 4) == 0) snprintf(saved_sys, sizeof(saved_sys), "%.255s", line + 4);
         }
         fclose(rf);
     }
@@ -610,6 +697,14 @@ static int restore_physical_audio(void) {
         set_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice, target_sys);
     }
     unlink(SAVED_AUDIO_UID_FILE);
+}
+
+static int restore_physical_audio(void) {
+    pthread_mutex_lock(&g_audio_route_mu);
+    g_bridge_owns_isolation = false;
+    g_pending_restore_since = 0;
+    restore_physical_audio_locked();
+    pthread_mutex_unlock(&g_audio_route_mu);
     return print_status_json();
 }
 
@@ -626,7 +721,7 @@ static OSStatus hal_uplink_render_cb(
 
     duplex_ctx_t *ctx = (duplex_ctx_t *)inRefCon;
     if (!ctx || !ioData || ioData->mNumberBuffers == 0) return noErr;
-    UInt32 frames = inNumberFrames > 4096u ? 4096u : inNumberFrames;
+    UInt32 frames = inNumberFrames > PHUD_MAX_IO_FRAMES ? PHUD_MAX_IO_FRAMES : inNumberFrames;
 
     phud_resampler_render(
         &ctx->uplink_resampler,
@@ -639,6 +734,7 @@ static OSStatus hal_uplink_render_cb(
         float *dst = (float *)ioData->mBuffers[b].mData;
         UInt32 nch = ioData->mBuffers[b].mNumberChannels;
         if (!dst) continue;
+        ioData->mBuffers[b].mDataByteSize = frames * nch * (UInt32)sizeof(float);
         if (nch == 1u) {
             memcpy(dst, ctx->render_scratch, frames * sizeof(float));
         } else {
@@ -660,42 +756,57 @@ static OSStatus hal_downlink_input_cb(
     UInt32 inBusNumber,
     UInt32 inNumberFrames,
     AudioBufferList *ioData) {
+    (void)inBusNumber;
     (void)ioData;
     duplex_ctx_t *ctx = (duplex_ctx_t *)inRefCon;
-    if (!ctx || !ctx->in_unit || !ctx->capture_abl || inNumberFrames == 0 || inNumberFrames > 4096u) {
+    if (!ctx || !ctx->in_unit || !ctx->capture_abl || inNumberFrames == 0 || inNumberFrames > PHUD_MAX_IO_FRAMES) {
         return noErr;
     }
 
-    for (UInt32 b = 0; b < ctx->capture_abl->mNumberBuffers; b++) {
-        ctx->capture_abl->mBuffers[b].mDataByteSize = inNumberFrames * sizeof(float);
+    UInt32 nbuf = ctx->capture_abl->mNumberBuffers;
+    for (UInt32 b = 0; b < nbuf; b++) {
+        ctx->capture_abl->mBuffers[b].mNumberChannels = 1u;
+        ctx->capture_abl->mBuffers[b].mDataByteSize = inNumberFrames * (UInt32)sizeof(float);
+        ctx->capture_abl->mBuffers[b].mData = ctx->capture_ch_bufs[b];
     }
 
     OSStatus st = AudioUnitRender(
         ctx->in_unit,
         ioActionFlags,
         inTimeStamp,
-        inBusNumber,
+        1u,
         inNumberFrames,
         ctx->capture_abl);
     if (st != noErr) {
+        atomic_fetch_add_explicit(&ctx->in_render_err_streak, 1u, memory_order_relaxed);
         return noErr;
     }
+    atomic_store_explicit(&ctx->in_render_err_streak, 0u, memory_order_relaxed);
 
     if (atomic_load_explicit(&g_active_client_fd, memory_order_relaxed) < 0) {
         return noErr;
     }
 
-    UInt32 nbuf = ctx->capture_abl->mNumberBuffers;
-    const float *ch0 = nbuf >= 1 ? (const float *)ctx->capture_abl->mBuffers[0].mData : NULL;
-    const float *ch1 = nbuf >= 2 ? (const float *)ctx->capture_abl->mBuffers[1].mData : NULL;
+    const float *ch0 = nbuf >= 1u ? (const float *)ctx->capture_abl->mBuffers[0].mData : NULL;
+    const float *ch1 = nbuf >= 2u ? (const float *)ctx->capture_abl->mBuffers[1].mData : NULL;
+    const float *ch2 = nbuf >= 3u ? (const float *)ctx->capture_abl->mBuffers[2].mData : NULL;
     if (!ch0) return noErr;
 
     if (ch1) {
         for (UInt32 i = 0; i < inNumberFrames; i++) {
-            ctx->capture_mix_scratch[i] = 0.5f * (ch0[i] + ch1[i]);
+            float m = 0.5f * (ch0[i] + ch1[i]);
+            if (ch2) m += 0.5f * ch2[i];
+            if (m > 1.0f) m = 1.0f;
+            else if (m < -1.0f) m = -1.0f;
+            ctx->capture_mix_scratch[i] = m;
         }
     } else {
-        memcpy(ctx->capture_mix_scratch, ch0, inNumberFrames * sizeof(float));
+        for (UInt32 i = 0; i < inNumberFrames; i++) {
+            float m = ch0[i];
+            if (m > 1.0f) m = 1.0f;
+            else if (m < -1.0f) m = -1.0f;
+            ctx->capture_mix_scratch[i] = m;
+        }
     }
 
     phud_downlink_push_float_resampled(
@@ -707,22 +818,51 @@ static OSStatus hal_downlink_input_cb(
     return noErr;
 }
 
-static bool setup_coreaudio_duplex(duplex_ctx_t *ctx) {
-    AudioDeviceID bh2_dev = kAudioObjectUnknown;
-    AudioDeviceID bh16_dev = kAudioObjectUnknown;
-
-    while (g_running && (bh2_dev == kAudioObjectUnknown || bh16_dev == kAudioObjectUnknown)) {
-        bh2_dev = find_audio_device_by_substring("BlackHole 2ch", true, false);
-        bh16_dev = find_audio_device_by_substring("BlackHole 16ch", false, true);
-        if (bh2_dev == kAudioObjectUnknown || bh16_dev == kAudioObjectUnknown) {
-            fprintf(stderr, "[PocketHUD-Voice] Waiting for BlackHole 2ch & BlackHole 16ch...\n");
-            sleep(2);
+static void teardown_coreaudio_duplex(duplex_ctx_t *ctx) {
+    ctx->duplex_ready = false;
+    if (ctx->in_unit) {
+        AudioOutputUnitStop(ctx->in_unit);
+        AudioUnitUninitialize(ctx->in_unit);
+        AudioComponentInstanceDispose(ctx->in_unit);
+        ctx->in_unit = NULL;
+    }
+    if (ctx->out_unit) {
+        AudioOutputUnitStop(ctx->out_unit);
+        AudioUnitUninitialize(ctx->out_unit);
+        AudioComponentInstanceDispose(ctx->out_unit);
+        ctx->out_unit = NULL;
+    }
+    for (UInt32 b = 0; b < PHUD_MAX_CAPTURE_CHANNELS; b++) {
+        if (ctx->capture_ch_bufs[b]) {
+            free(ctx->capture_ch_bufs[b]);
+            ctx->capture_ch_bufs[b] = NULL;
         }
     }
-    if (!g_running) return false;
+    if (ctx->capture_abl) {
+        free(ctx->capture_abl);
+        ctx->capture_abl = NULL;
+    }
+    ctx->bh2_dev = kAudioObjectUnknown;
+    ctx->bh16_dev = kAudioObjectUnknown;
+}
 
+static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
+    teardown_coreaudio_duplex(ctx);
+
+    AudioDeviceID bh2_dev = find_audio_device_by_substring("BlackHole 2ch", true, false);
+    AudioDeviceID bh16_dev = find_audio_device_by_substring("BlackHole 16ch", false, true);
+    if (bh2_dev == kAudioObjectUnknown || bh16_dev == kAudioObjectUnknown) {
+        return false;
+    }
+
+    ensure_blackhole_unmuted_and_audible(bh2_dev);
+    ensure_blackhole_unmuted_and_audible(bh16_dev);
+
+    ctx->bh2_dev = bh2_dev;
+    ctx->bh16_dev = bh16_dev;
     ctx->out_dev_sr = get_device_sample_rate(bh2_dev);
     ctx->in_dev_sr = get_device_sample_rate(bh16_dev);
+    atomic_store_explicit(&ctx->in_render_err_streak, 0u, memory_order_relaxed);
 
     AudioComponentDescription desc = {
         .componentType = kAudioUnitType_Output,
@@ -734,10 +874,25 @@ static bool setup_coreaudio_duplex(duplex_ctx_t *ctx) {
     AudioComponent comp = AudioComponentFindNext(NULL, &desc);
     if (!comp) return false;
 
-    if (AudioComponentInstanceNew(comp, &ctx->out_unit) != noErr || !ctx->out_unit) return false;
-    if (AudioUnitSetProperty(ctx->out_unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &bh2_dev, sizeof(bh2_dev)) != noErr) {
+    UInt32 max_frames = PHUD_MAX_IO_FRAMES;
+
+    if (AudioComponentInstanceNew(comp, &ctx->out_unit) != noErr || !ctx->out_unit) {
+        teardown_coreaudio_duplex(ctx);
         return false;
     }
+    if (AudioUnitSetProperty(ctx->out_unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &bh2_dev, sizeof(bh2_dev)) != noErr) {
+        teardown_coreaudio_duplex(ctx);
+        return false;
+    }
+    AudioStreamBasicDescription hw_out_asbd;
+    UInt32 out_asbd_sz = sizeof(hw_out_asbd);
+    memset(&hw_out_asbd, 0, sizeof(hw_out_asbd));
+    if (AudioUnitGetProperty(ctx->out_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &hw_out_asbd, &out_asbd_sz) == noErr &&
+        hw_out_asbd.mSampleRate >= 8000.0) {
+        ctx->out_dev_sr = hw_out_asbd.mSampleRate;
+    }
+    AudioUnitSetProperty(ctx->out_unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &max_frames, sizeof(max_frames));
+
     AudioStreamBasicDescription out_asbd;
     memset(&out_asbd, 0, sizeof(out_asbd));
     out_asbd.mSampleRate = ctx->out_dev_sr;
@@ -749,20 +904,26 @@ static bool setup_coreaudio_duplex(duplex_ctx_t *ctx) {
     out_asbd.mBytesPerFrame = sizeof(float);
     out_asbd.mBytesPerPacket = sizeof(float);
     if (AudioUnitSetProperty(ctx->out_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &out_asbd, sizeof(out_asbd)) != noErr) {
+        teardown_coreaudio_duplex(ctx);
         return false;
     }
     AURenderCallbackStruct out_cb = { .inputProc = hal_uplink_render_cb, .inputProcRefCon = ctx };
     AudioUnitSetProperty(ctx->out_unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &out_cb, sizeof(out_cb));
     if (AudioUnitInitialize(ctx->out_unit) != noErr || AudioOutputUnitStart(ctx->out_unit) != noErr) {
+        teardown_coreaudio_duplex(ctx);
         return false;
     }
 
-    if (AudioComponentInstanceNew(comp, &ctx->in_unit) != noErr || !ctx->in_unit) return false;
+    if (AudioComponentInstanceNew(comp, &ctx->in_unit) != noErr || !ctx->in_unit) {
+        teardown_coreaudio_duplex(ctx);
+        return false;
+    }
     UInt32 enable_io = 1;
     UInt32 disable_io = 0;
     AudioUnitSetProperty(ctx->in_unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enable_io, sizeof(enable_io));
     AudioUnitSetProperty(ctx->in_unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &disable_io, sizeof(disable_io));
     if (AudioUnitSetProperty(ctx->in_unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &bh16_dev, sizeof(bh16_dev)) != noErr) {
+        teardown_coreaudio_duplex(ctx);
         return false;
     }
 
@@ -774,7 +935,11 @@ static bool setup_coreaudio_duplex(duplex_ctx_t *ctx) {
         ctx->in_dev_sr = hw_in_asbd.mSampleRate;
         ctx->in_dev_channels = hw_in_asbd.mChannelsPerFrame;
     } else {
-        ctx->in_dev_channels = 16;
+        uint32_t dev_ch = count_device_channels(bh16_dev, kAudioDevicePropertyScopeInput);
+        ctx->in_dev_channels = dev_ch >= 1u ? dev_ch : 16u;
+    }
+    if (ctx->in_dev_channels > PHUD_MAX_CAPTURE_CHANNELS) {
+        ctx->in_dev_channels = PHUD_MAX_CAPTURE_CHANNELS;
     }
 
     AudioStreamBasicDescription client_in_asbd;
@@ -788,50 +953,199 @@ static bool setup_coreaudio_duplex(duplex_ctx_t *ctx) {
     client_in_asbd.mBytesPerFrame = sizeof(float);
     client_in_asbd.mBytesPerPacket = sizeof(float);
     if (AudioUnitSetProperty(ctx->in_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &client_in_asbd, sizeof(client_in_asbd)) != noErr) {
-        return false;
+        /* Fallback: request 2 non-interleaved Float32 channels explicitly mapped to BlackHole L/R (0, 1) */
+        ctx->in_dev_channels = 2u;
+        client_in_asbd.mChannelsPerFrame = 2u;
+        if (AudioUnitSetProperty(ctx->in_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &client_in_asbd, sizeof(client_in_asbd)) != noErr) {
+            teardown_coreaudio_duplex(ctx);
+            return false;
+        }
+        SInt32 ch_map[2] = { 0, 1 };
+        (void)AudioUnitSetProperty(ctx->in_unit, kAudioOutputUnitProperty_ChannelMap, kAudioUnitScope_Output, 1, ch_map, sizeof(ch_map));
     }
 
-    UInt32 max_frames = 4096;
     AudioUnitSetProperty(ctx->in_unit, kAudioUnitProperty_MaximumFramesPerSlice, kAudioUnitScope_Global, 0, &max_frames, sizeof(max_frames));
 
     size_t abl_bytes = offsetof(AudioBufferList, mBuffers) + (size_t)ctx->in_dev_channels * sizeof(AudioBuffer);
     ctx->capture_abl = (AudioBufferList *)calloc(1, abl_bytes);
-    if (!ctx->capture_abl) return false;
+    if (!ctx->capture_abl) {
+        teardown_coreaudio_duplex(ctx);
+        return false;
+    }
     ctx->capture_abl->mNumberBuffers = ctx->in_dev_channels;
     for (UInt32 b = 0; b < ctx->in_dev_channels; b++) {
-        ctx->capture_abl->mBuffers[b].mNumberChannels = 1;
-        ctx->capture_abl->mBuffers[b].mDataByteSize = 4096 * sizeof(float);
-        ctx->capture_abl->mBuffers[b].mData = calloc(4096, sizeof(float));
+        ctx->capture_ch_bufs[b] = (float *)calloc(PHUD_MAX_IO_FRAMES, sizeof(float));
+        if (!ctx->capture_ch_bufs[b]) {
+            teardown_coreaudio_duplex(ctx);
+            return false;
+        }
+        ctx->capture_abl->mBuffers[b].mNumberChannels = 1u;
+        ctx->capture_abl->mBuffers[b].mDataByteSize = PHUD_MAX_IO_FRAMES * (UInt32)sizeof(float);
+        ctx->capture_abl->mBuffers[b].mData = ctx->capture_ch_bufs[b];
     }
 
     AURenderCallbackStruct in_cb = { .inputProc = hal_downlink_input_cb, .inputProcRefCon = ctx };
     AudioUnitSetProperty(ctx->in_unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &in_cb, sizeof(in_cb));
     if (AudioUnitInitialize(ctx->in_unit) != noErr || AudioOutputUnitStart(ctx->in_unit) != noErr) {
+        teardown_coreaudio_duplex(ctx);
         return false;
     }
+
+    ctx->duplex_ready = true;
     return true;
 }
 
-static void teardown_coreaudio_duplex(duplex_ctx_t *ctx) {
-    if (ctx->in_unit) {
-        AudioOutputUnitStop(ctx->in_unit);
-        AudioUnitUninitialize(ctx->in_unit);
-        AudioComponentInstanceDispose(ctx->in_unit);
-        ctx->in_unit = NULL;
-    }
-    if (ctx->out_unit) {
-        AudioOutputUnitStop(ctx->out_unit);
-        AudioUnitUninitialize(ctx->out_unit);
-        AudioComponentInstanceDispose(ctx->out_unit);
-        ctx->out_unit = NULL;
-    }
-    if (ctx->capture_abl) {
-        for (UInt32 b = 0; b < ctx->capture_abl->mNumberBuffers; b++) {
-            free(ctx->capture_abl->mBuffers[b].mData);
+static bool setup_coreaudio_duplex(duplex_ctx_t *ctx) {
+    for (int attempt = 0; attempt < 4 && g_running; attempt++) {
+        if (setup_coreaudio_duplex_once(ctx)) {
+            return true;
         }
-        free(ctx->capture_abl);
-        ctx->capture_abl = NULL;
+        fprintf(stderr, "[PocketHUD-Voice] Waiting for BlackHole 2ch & BlackHole 16ch (%d/4)...\n", attempt + 1);
+        usleep(500000);
     }
+    return ctx->duplex_ready;
+}
+
+static void bridge_on_session_connected(duplex_ctx_t *ctx, bool *out_missing_bh) {
+    if (out_missing_bh) *out_missing_bh = false;
+    if (!ctx || !ctx->manage_system_audio) return;
+
+    pthread_mutex_lock(&g_audio_route_mu);
+    g_pending_restore_since = 0;
+
+    AudioDeviceID cur_out = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
+    char out_name[256] = {0};
+    if (cur_out != kAudioObjectUnknown) copy_device_name(cur_out, out_name, sizeof(out_name));
+    if (strstr(out_name, "BlackHole 16ch") == NULL) {
+        g_bridge_owns_isolation = true;
+    }
+
+    if (!ctx->duplex_ready) {
+        (void)setup_coreaudio_duplex_once(ctx);
+    }
+    bool routed = apply_dual_blackhole_locked(true);
+    if (out_missing_bh) {
+        *out_missing_bh = (!routed || !ctx->duplex_ready);
+    }
+    pthread_mutex_unlock(&g_audio_route_mu);
+}
+
+static void bridge_on_session_periodic_check(duplex_ctx_t *ctx, bool *out_missing_bh) {
+    if (out_missing_bh) *out_missing_bh = false;
+    if (!ctx || !ctx->manage_system_audio) return;
+
+    pthread_mutex_lock(&g_audio_route_mu);
+    if (!ctx->duplex_ready) {
+        (void)setup_coreaudio_duplex_once(ctx);
+    }
+
+    AudioDeviceID cur_out = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
+    AudioDeviceID cur_sys = get_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice);
+    AudioDeviceID cur_in = get_default_device(kAudioHardwarePropertyDefaultInputDevice);
+
+    char out_name[256] = {0}, sys_name[256] = {0}, in_name[256] = {0};
+    if (cur_out != kAudioObjectUnknown) copy_device_name(cur_out, out_name, sizeof(out_name));
+    if (cur_sys != kAudioObjectUnknown) copy_device_name(cur_sys, sys_name, sizeof(sys_name));
+    if (cur_in != kAudioObjectUnknown) copy_device_name(cur_in, in_name, sizeof(in_name));
+
+    bool out_ok = (strstr(out_name, "BlackHole 16ch") != NULL);
+    bool sys_ok = (strstr(sys_name, "BlackHole 16ch") != NULL);
+    bool in_ok = (strstr(in_name, "BlackHole 2ch") != NULL);
+
+    if (!out_ok || !sys_ok || !in_ok) {
+        if (!out_ok) g_bridge_owns_isolation = true;
+        if (apply_dual_blackhole_locked(true)) {
+            fprintf(
+                stderr,
+                "[ARMux] Re-locked drifted Mac audio route (out='%s', sys='%s', in='%s') -> BlackHole 16ch/2ch\n",
+                out_name, sys_name, in_name);
+        }
+    } else if (ctx->bh16_dev != kAudioObjectUnknown) {
+        ensure_blackhole_unmuted_and_audible(ctx->bh16_dev);
+    }
+
+    if (ctx->duplex_ready) {
+        AudioDeviceID live_bh16 = find_audio_device_by_substring("BlackHole 16ch", false, true);
+        AudioDeviceID live_bh2 = find_audio_device_by_substring("BlackHole 2ch", true, false);
+        double live_in_sr = (live_bh16 != kAudioObjectUnknown) ? get_device_sample_rate(live_bh16) : ctx->in_dev_sr;
+        double live_out_sr = (live_bh2 != kAudioObjectUnknown) ? get_device_sample_rate(live_bh2) : ctx->out_dev_sr;
+        unsigned int err_streak = atomic_load_explicit(&ctx->in_render_err_streak, memory_order_relaxed);
+
+        if (live_bh16 != ctx->bh16_dev ||
+            live_bh2 != ctx->bh2_dev ||
+            fabs(live_in_sr - ctx->in_dev_sr) > 1.0 ||
+            fabs(live_out_sr - ctx->out_dev_sr) > 1.0 ||
+            err_streak > 25u) {
+            fprintf(
+                stderr,
+                "[ARMux] Rebuilding CoreAudio duplex units (in_sr %.0f->%.0f, out_sr %.0f->%.0f, err=%u)\n",
+                ctx->in_dev_sr, live_in_sr, ctx->out_dev_sr, live_out_sr, err_streak);
+            (void)setup_coreaudio_duplex_once(ctx);
+        }
+    }
+
+    if (out_missing_bh) {
+        *out_missing_bh = !ctx->duplex_ready;
+    }
+    pthread_mutex_unlock(&g_audio_route_mu);
+}
+
+static void bridge_on_session_ended_explicit(duplex_ctx_t *ctx) {
+    if (!ctx || !ctx->manage_system_audio) return;
+    pthread_mutex_lock(&g_audio_route_mu);
+    g_pending_restore_since = 0;
+    if (g_bridge_owns_isolation) {
+        g_bridge_owns_isolation = false;
+        restore_physical_audio_locked();
+    }
+    pthread_mutex_unlock(&g_audio_route_mu);
+}
+
+static void bridge_on_session_dropped(duplex_ctx_t *ctx) {
+    if (!ctx || !ctx->manage_system_audio) return;
+    pthread_mutex_lock(&g_audio_route_mu);
+    if (g_bridge_owns_isolation) {
+        g_pending_restore_since = time(NULL);
+    }
+    pthread_mutex_unlock(&g_audio_route_mu);
+}
+
+static void bridge_on_idle_tick(duplex_ctx_t *ctx) {
+    if (!ctx || !ctx->manage_system_audio) return;
+    if (atomic_load_explicit(&g_active_client_fd, memory_order_acquire) >= 0) return;
+
+    pthread_mutex_lock(&g_audio_route_mu);
+    if (atomic_load_explicit(&g_active_client_fd, memory_order_acquire) < 0 &&
+        g_bridge_owns_isolation &&
+        g_pending_restore_since > 0) {
+        time_t now = time(NULL);
+        if ((now - g_pending_restore_since) >= 4) {
+            g_bridge_owns_isolation = false;
+            g_pending_restore_since = 0;
+            restore_physical_audio_locked();
+        }
+    }
+    pthread_mutex_unlock(&g_audio_route_mu);
+}
+
+#else
+
+static void bridge_on_session_connected(duplex_ctx_t *ctx, bool *out_missing_bh) {
+    (void)ctx;
+    if (out_missing_bh) *out_missing_bh = false;
+}
+
+static void bridge_on_session_periodic_check(duplex_ctx_t *ctx, bool *out_missing_bh) {
+    (void)ctx;
+    if (out_missing_bh) *out_missing_bh = false;
+}
+
+static void bridge_on_session_ended_explicit(duplex_ctx_t *ctx) {
+    (void)ctx;
+}
+
+static void bridge_on_session_dropped(duplex_ctx_t *ctx) {
+    (void)ctx;
 }
 
 #endif /* __APPLE__ */
@@ -842,6 +1156,8 @@ typedef struct voice_session {
     unsigned long session_id;
     pthread_mutex_t write_mu;
     volatile int alive;
+    bool warned_missing_bh;
+    bool explicit_end_requested;
     char auth_hex[96];
     char status_file[256];
     char meta_file[256];
@@ -852,6 +1168,12 @@ static pthread_mutex_t g_active_mu = PTHREAD_MUTEX_INITIALIZER;
 static voice_session_t *g_active_session = NULL;
 static unsigned long g_session_counter = 0;
 static unsigned long g_cmd_counter = 0;
+
+static uint64_t monotonic_ms_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 static void write_status_json_locked(
     const char *status_file,
@@ -919,10 +1241,30 @@ static void *downlink_sender_thread(void *arg) {
     uint8_t wire_buf[PHV1_FRAME_HEADER_BYTES + PHUD_HEADER_BYTES + 960u];
     uint32_t seq = 0;
     unsigned int poll_ticks = 0;
+    uint64_t last_route_check_ms = monotonic_ms_now();
 
     while (g_running && sess->alive) {
         if ((poll_ticks++ % 12u) == 0u) {
             maybe_push_meta_file(sess);
+
+            uint64_t now_ms = monotonic_ms_now();
+            if (now_ms >= last_route_check_ms + 1500ULL) {
+                last_route_check_ms = now_ms;
+                bool is_active_sess = false;
+                pthread_mutex_lock(&g_active_mu);
+                is_active_sess = (g_active_session == sess && sess->alive != 0);
+                pthread_mutex_unlock(&g_active_mu);
+                if (is_active_sess) {
+                    bool missing_bh = false;
+                    bridge_on_session_periodic_check(ctx, &missing_bh);
+                    if (missing_bh && !sess->warned_missing_bh) {
+                        const char *warn_msg = "FEISHU_STATE:AUDIO_WARN:⚠️ Mac 未检测到 BlackHole 16ch/2ch 虚拟声卡，请重装 Mac 端 ARMux-Safe.pkg";
+                        if (send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)warn_msg, (uint16_t)strlen(warn_msg))) {
+                            sess->warned_missing_bh = true;
+                        }
+                    }
+                }
+            }
         }
 
         if (phud_downlink_pop_frame(&ctx->downlink_ring, pcm_buf, samples_20ms)) {
@@ -1005,6 +1347,16 @@ static void run_voice_session(voice_session_t *sess) {
     write_status_json_locked(sess->status_file, true, sess->session_id, "CONNECTED", ++g_cmd_counter);
     pthread_mutex_unlock(&g_active_mu);
 
+    /* Immediately switch Mac default output -> BlackHole 16ch & default input -> BlackHole 2ch inside C11! */
+    bool missing_bh = false;
+    bridge_on_session_connected(ctx, &missing_bh);
+    if (missing_bh && !sess->warned_missing_bh) {
+        const char *warn_msg = "FEISHU_STATE:AUDIO_WARN:⚠️ Mac 未检测到 BlackHole 16ch/2ch 虚拟声卡，请重装 Mac 端 ARMux-Safe.pkg";
+        if (send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)warn_msg, (uint16_t)strlen(warn_msg))) {
+            sess->warned_missing_bh = true;
+        }
+    }
+
     atomic_store_explicit(
         &ctx->downlink_ring.read_idx,
         atomic_load_explicit(&ctx->downlink_ring.write_idx, memory_order_acquire),
@@ -1051,20 +1403,21 @@ static void run_voice_session(voice_session_t *sess) {
                        strcmp(cmd_str, "START_FEISHU_SHARE") == 0 ||
                        strcmp(cmd_str, "STOP_FEISHU_SHARE") == 0 ||
                        strcmp(cmd_str, "END_SESSION") == 0) {
+                if (strcmp(cmd_str, "END_SESSION") == 0) {
+                    sess->explicit_end_requested = true;
+                    sess->alive = 0;
+                    break;
+                }
                 pthread_mutex_lock(&g_active_mu);
                 if (g_active_session == sess) {
                     write_status_json_locked(
                         sess->status_file,
-                        strcmp(cmd_str, "END_SESSION") != 0,
+                        true,
                         sess->session_id,
                         cmd_str,
                         ++g_cmd_counter);
                 }
                 pthread_mutex_unlock(&g_active_mu);
-                if (strcmp(cmd_str, "END_SESSION") == 0) {
-                    sess->alive = 0;
-                    break;
-                }
             }
         } else if (ftype == PHV1_TYPE_PING) {
             if (!send_phv1_frame_locked(sess, PHV1_TYPE_PONG, NULL, 0u)) {
@@ -1079,13 +1432,29 @@ static void run_voice_session(voice_session_t *sess) {
         pthread_join(sender_tid, NULL);
     }
 
+    bool became_idle = false;
+    bool explicit_end = sess->explicit_end_requested;
     pthread_mutex_lock(&g_active_mu);
     if (g_active_session == sess) {
         g_active_session = NULL;
         atomic_store_explicit(&g_active_client_fd, -1, memory_order_release);
-        write_status_json_locked(sess->status_file, false, sess->session_id, "DISCONNECTED", ++g_cmd_counter);
+        write_status_json_locked(
+            sess->status_file,
+            false,
+            sess->session_id,
+            explicit_end ? "END_SESSION" : "DISCONNECTED",
+            ++g_cmd_counter);
+        became_idle = true;
     }
     pthread_mutex_unlock(&g_active_mu);
+
+    if (became_idle) {
+        if (explicit_end) {
+            bridge_on_session_ended_explicit(ctx);
+        } else {
+            bridge_on_session_dropped(ctx);
+        }
+    }
 }
 
 static void *detached_session_entry(void *arg) {
@@ -1129,6 +1498,7 @@ static void spawn_session_worker(
     pthread_attr_destroy(&attr);
 }
 
+#ifdef __APPLE__
 typedef struct {
     int udp_fd;
     char disc_tag[64];
@@ -1164,6 +1534,7 @@ static void *udp_discovery_thread(void *arg) {
     }
     return NULL;
 }
+#endif
 
 typedef struct {
     duplex_ctx_t *ctx;
@@ -1230,8 +1601,40 @@ static int run_self_test(void) {
     phud_float_ring_init(&ctx->uplink_ring, PHUD_UPLINK_SAMPLE_RATE);
     phud_resampler_state_init(&ctx->uplink_resampler);
     phud_downlink_ring_init(&ctx->downlink_ring);
+    atomic_init(&ctx->in_render_err_streak, 0u);
     ctx->out_dev_sr = 48000.0;
     ctx->in_dev_sr = 48000.0;
+
+    /* Verify multi-rate (44.1kHz and 96kHz -> 24kHz) downlink resampling fidelity */
+    {
+        const double test_rates[2] = { 44100.0, 96000.0 };
+        for (size_t r = 0; r < 2u; r++) {
+            phud_downlink_ring_init(&ctx->downlink_ring);
+            size_t in_n = (size_t)(test_rates[r] * 0.025);
+            float wave[2400];
+            for (size_t i = 0; i < in_n; i++) {
+                wave[i] = 0.55f * sinf((float)i * 0.05f);
+            }
+            phud_downlink_push_float_resampled(&ctx->downlink_ring, wave, in_n, test_rates[r], 24000.0);
+            int16_t out_24k[480];
+            if (!phud_downlink_pop_frame(&ctx->downlink_ring, out_24k, 480u)) {
+                fprintf(stderr, "[FAIL] Downlink resampler failed at %.0f Hz\n", test_rates[r]);
+                free(ctx);
+                return 1;
+            }
+            int32_t peak = 0;
+            for (size_t i = 0; i < 480u; i++) {
+                int32_t a = out_24k[i] < 0 ? -(int32_t)out_24k[i] : (int32_t)out_24k[i];
+                if (a > peak) peak = a;
+            }
+            if (peak < 10000) {
+                fprintf(stderr, "[FAIL] Downlink resampled peak too low at %.0f Hz: %d\n", test_rates[r], (int)peak);
+                free(ctx);
+                return 1;
+            }
+        }
+        phud_downlink_ring_init(&ctx->downlink_ring);
+    }
 
     char meta_tmp[] = "/tmp/phud_selftest_meta_XXXXXX";
     int mfd = mkstemp(meta_tmp);
@@ -1438,12 +1841,11 @@ int main(int argc, char **argv) {
     phud_float_ring_init(&ctx->uplink_ring, PHUD_UPLINK_SAMPLE_RATE);
     phud_resampler_state_init(&ctx->uplink_resampler);
     phud_downlink_ring_init(&ctx->downlink_ring);
+    atomic_init(&ctx->in_render_err_streak, 0u);
+    ctx->manage_system_audio = true;
 
     if (!setup_coreaudio_duplex(ctx)) {
-        fprintf(stderr, "[PocketHUD-Voice] Failed to initialize CoreAudio BlackHole 2ch/16ch duplex units\n");
-        teardown_coreaudio_duplex(ctx);
-        free(ctx);
-        return 1;
+        fprintf(stderr, "[PocketHUD-Voice] Warning: BlackHole 2ch/16ch not ready at startup; will auto-retry on session connect.\n");
     }
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
@@ -1504,6 +1906,7 @@ int main(int argc, char **argv) {
         socklen_t clen = sizeof(cli);
         int cfd = accept(lfd, (struct sockaddr *)&cli, &clen);
         if (cfd < 0) {
+            bridge_on_idle_tick(ctx);
             continue;
         }
         uint32_t hip = ntohl(cli.sin_addr.s_addr);

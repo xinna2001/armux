@@ -110,10 +110,39 @@ class CorpVoiceEditionTest(unittest.TestCase):
             scene_cfgs["UIWindowSceneSessionRoleExternalDisplayNonInteractive"][0]["UISceneDelegateClassName"],
             "ExternalGlassesSceneDelegate",
         )
-        # Ensure zero EasyTier / Sunshine / ScreenCaptureKit in corporate safe edition
+        # Ensure zero EasyTier / Sunshine P2P tunnels in corporate safe edition while verifying native 60fps VideoToolbox + Cursor Handoff
         self.assertNotIn("easytier", swift_src.lower())
         self.assertNotIn("sunshine", swift_src.lower())
-        self.assertNotIn("screencapturekit", swift_src.lower())
+        self.assertIn("IntranetH264DesktopServer", swift_src)
+        self.assertIn("ScreenCaptureKit", swift_src)
+        self.assertIn("VTCompressionSessionCreate", swift_src)
+        self.assertIn("CGPreflightScreenCaptureAccess", swift_src)
+        self.assertIn("OK PHDV1", swift_src)
+        self.assertIn("Privacy_ScreenCapture", swift_src)
+        self.assertIn("v1.6.4-beta2", swift_src)
+
+        with (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/Info.plist").open("rb") as mpf:
+            mac_plist = plistlib.load(mpf)
+        self.assertIn("NSScreenCaptureUsageDescription", mac_plist)
+
+        self.assertIn("IOSHardwareVideoEngine", ios_src)
+        self.assertIn("AVSampleBufferDisplayLayer", ios_src)
+        self.assertIn("kCMSampleAttachmentKey_DisplayImmediately", ios_src)
+        self.assertIn("remoteCursorLayer", ios_src)
+        self.assertIn("userTouchingCursor", ios_src)
+        self.assertIn("v1.6.4-beta2", ios_src)
+        self.assertNotIn("prefer16BitTurbo", ios_src)
+
+        ios_sh_src = (CORP_VOICE_DIR / "ios/build-ios-ipa.sh").read_text(encoding="utf-8")
+        self.assertIn("-framework ScreenCaptureKit", pkg_sh_src)
+        self.assertIn("-framework VideoToolbox", pkg_sh_src)
+        self.assertIn("-framework CoreMedia", ios_sh_src)
+        self.assertIn("-framework VideoToolbox", ios_sh_src)
+        self.assertIn("-framework QuartzCore", ios_sh_src)
+
+        wf_src = (REPO_ROOT / ".github/workflows/build-voice-release.yml").read_text(encoding="utf-8")
+        self.assertIn("ARMux-Safe-${VER}-macos-app.zip", wf_src)
+        self.assertIn("ARMux-Safe-*-macos-app.zip", wf_src)
 
     def test_c11_full_duplex_voice_bridge_loopback_e2e(self) -> None:
         cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")

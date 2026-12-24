@@ -47,7 +47,7 @@ done
 
 swiftc -O \
   -target arm64-apple-macos13.0 \
-  -framework Cocoa -framework Foundation -framework CryptoKit -framework Network -framework Security -framework ApplicationServices -framework CoreGraphics \
+  -framework Cocoa -framework Foundation -framework CryptoKit -framework Network -framework Security -framework ApplicationServices -framework CoreGraphics -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
   "${SCRIPT_DIR}/PocketHUDVoiceApp/main.swift" \
   -o "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
 chmod 755 "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"

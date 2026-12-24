@@ -33,7 +33,7 @@ xcrun --sdk iphoneos swiftc -O \
   -target arm64-apple-ios16.0 \
   -parse-as-library \
   -import-objc-header "${COMMON_DIR}/phud_rfb_ard.h" \
-  -framework UIKit -framework SwiftUI -framework AVFoundation -framework Network -framework CryptoKit -framework CoreGraphics \
+  -framework UIKit -framework SwiftUI -framework AVFoundation -framework Network -framework CryptoKit -framework CoreGraphics -framework CoreMedia -framework VideoToolbox -framework QuartzCore \
   "${SCRIPT_DIR}/PocketHUDVoiceiOS/AppMain.swift" \
   "${WORK}/phud_rfb_ard.o" \
   -lz \

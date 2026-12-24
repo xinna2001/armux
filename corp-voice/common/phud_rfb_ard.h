@@ -63,6 +63,10 @@ int phud_rfb_request_update(phud_rfb_client_t *cli, uint8_t incremental);
 uint64_t phud_rfb_frame_seq(phud_rfb_client_t *cli);
 int phud_rfb_get_dimensions(phud_rfb_client_t *cli, int *out_w, int *out_h);
 
+/* Thread-safe read of latest server-pushed cursor position from RFB PointerPos (-232) pseudo-encoding.
+ * Returns 1 if server has sent at least one PointerPos update (seq > 0), 0 otherwise. */
+int phud_rfb_get_server_cursor(phud_rfb_client_t *cli, int *out_x, int *out_y, uint64_t *out_seq);
+
 /* Thread-safe copy of BGRA pixels (little-endian [B, G, R, 255] = 0xFFRRGGBB uint32).
  * Returns required byte size if dst_bgra is NULL or dst_cap is smaller than w*h*4, otherwise copies and returns w*h*4. */
 size_t phud_rfb_copy_bgra(
