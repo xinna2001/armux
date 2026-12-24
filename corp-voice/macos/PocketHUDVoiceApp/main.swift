@@ -1014,8 +1014,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var isWritingVideoNow: Bool = false
     private var droppedReferenceFrame: Bool = false
     private var pendingControlPackets: [Data] = []
-    private var pendingVideoBundle: Data?
-    private var pendingVideoIsKeyframe: Bool = false
+    private var pendingVideoFrames: [Data] = []
     private var pendingCursorPacket: Data?
 
     var hasActiveClient: Bool {
@@ -1243,8 +1242,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         phoneTouchActive = false
         droppedReferenceFrame = false
         pendingControlPackets.removeAll()
-        pendingVideoBundle = nil
-        pendingVideoIsKeyframe = false
+        pendingVideoFrames.removeAll()
         pendingCursorPacket = nil
         sendSlotLock.unlock()
     }
@@ -1583,10 +1581,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: Int32(120)))
-        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: Double(2.0)))
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: Float(0.86)))
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: Int32(1800)))
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: Double(30.0)))
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: Int32(60)))
-        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: Int32(8_500_000)))
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: Int32(16_000_000)))
+        let burstLimits: [NSNumber] = [NSNumber(value: Int32(4_000_000)), NSNumber(value: Double(1.0))]
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: burstLimits as CFArray)
         _ = VTCompressionSessionPrepareToEncodeFrames(vt)
 
         vtSession = vt
@@ -1759,26 +1760,23 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
 
         sendSlotLock.lock()
         if isKeyframe {
-            // Keyframe always supersedes stale frames and heals reference chain
-            pendingVideoBundle = bundle
-            pendingVideoIsKeyframe = true
+            // Keyframe supersedes any stale queued P-frames and heals reference chain cleanly
+            pendingVideoFrames.removeAll(keepingCapacity: true)
+            pendingVideoFrames.append(bundle)
             droppedReferenceFrame = false
             if !isDrainingSendQueue {
                 isDrainingSendQueue = true
                 shouldKick = true
             }
         } else {
-            // Bounded 1-frame non-blocking P-frame slot: never accumulate latency on weak cellular VPN!
-            if droppedReferenceFrame || isWritingVideoNow || pendingVideoBundle != nil {
-                if pendingVideoBundle != nil && !pendingVideoIsKeyframe {
-                    pendingVideoBundle = nil
-                }
+            // 6-frame (~100ms) elastic TCP queue prevents P-frame drops & blurry IDR storms during UI bursts!
+            if droppedReferenceFrame || pendingVideoFrames.count >= 6 {
+                pendingVideoFrames.removeAll(keepingCapacity: true)
                 droppedReferenceFrame = true
                 forceNextKeyframe = true
                 triggerImmediateIdr = true
             } else {
-                pendingVideoBundle = bundle
-                pendingVideoIsKeyframe = false
+                pendingVideoFrames.append(bundle)
                 if !isDrainingSendQueue {
                     isDrainingSendQueue = true
                     shouldKick = true
@@ -1788,7 +1786,6 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         sendSlotLock.unlock()
 
         if triggerImmediateIdr {
-            // Ensure recovery IDR is generated even if Mac desktop stops changing right after congestion!
             captureQueue.async { [weak self] in
                 guard let self = self else { return }
                 if self.consumeForceKeyframeFlag() {
@@ -1810,10 +1807,8 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             sendSlotLock.lock()
             if !pendingControlPackets.isEmpty {
                 nextControl = pendingControlPackets.removeFirst()
-            } else if let vid = pendingVideoBundle {
-                nextVideo = vid
-                pendingVideoBundle = nil
-                pendingVideoIsKeyframe = false
+            } else if !pendingVideoFrames.isEmpty {
+                nextVideo = pendingVideoFrames.removeFirst()
                 isWritingVideoNow = true
             } else if let cur = pendingCursorPacket {
                 nextCursor = cur
@@ -1834,7 +1829,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 isWritingVideoNow = false
                 isDrainingSendQueue = false
                 pendingControlPackets.removeAll()
-                pendingVideoBundle = nil
+                pendingVideoFrames.removeAll()
                 pendingCursorPacket = nil
                 sendSlotLock.unlock()
                 return
@@ -1854,11 +1849,213 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 sendSlotLock.lock()
                 isDrainingSendQueue = false
                 pendingControlPackets.removeAll()
-                pendingVideoBundle = nil
+                pendingVideoFrames.removeAll()
                 pendingCursorPacket = nil
                 sendSlotLock.unlock()
                 return
             }
+        }
+    }
+}
+
+// MARK: - Idempotent OpenAI Skydive Voice Controller (AXMenuBar Session -> Start Voice / Auto-Sleep)
+
+final class SkydiveVoiceController {
+    private let queue = DispatchQueue(label: "com.pockethud.voice.skydive.ax", qos: .userInitiated)
+    private var didPromptAxTrust = false
+
+    func wakeVoice(allowFallbackShortcut: Bool) {
+        queue.async { [weak self] in
+            self?.wakeVoiceSync(allowFallbackShortcut: allowFallbackShortcut)
+        }
+    }
+
+    func sleepVoice() {
+        queue.async { [weak self] in
+            self?.sleepVoiceSync()
+        }
+    }
+
+    private func ensureAxTrustPromptedOnce() -> Bool {
+        if AXIsProcessTrusted() { return true }
+        if !didPromptAxTrust {
+            didPromptAxTrust = true
+            DispatchQueue.main.async {
+                let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+                _ = AXIsProcessTrustedWithOptions(opts)
+            }
+        }
+        return false
+    }
+
+    private func findOrLaunchSkydive(launchIfNeeded: Bool) -> NSRunningApplication? {
+        if let app = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.sky.dive").first {
+            return app
+        }
+        guard launchIfNeeded else { return nil }
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.codex/skydive/Skydive.app",
+            "/Applications/Skydive.app"
+        ]
+        for path in candidates where FileManager.default.fileExists(atPath: path) {
+            let cfg = NSWorkspace.OpenConfiguration()
+            cfg.activates = true
+            let sem = DispatchSemaphore(value: 0)
+            NSWorkspace.shared.openApplication(at: URL(fileURLWithPath: path), configuration: cfg) { _, _ in
+                sem.signal()
+            }
+            _ = sem.wait(timeout: .now() + 1.2)
+            usleep(280_000)
+            if let launched = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.sky.dive").first {
+                return launched
+            }
+        }
+        return nil
+    }
+
+    private static func axString(_ el: AXUIElement, _ attr: String) -> String {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success, let val = ref else { return "" }
+        return (val as? String) ?? ""
+    }
+
+    private static func axBool(_ el: AXUIElement, _ attr: String, default defVal: Bool = true) -> Bool {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &ref) == .success, let val = ref else { return defVal }
+        if let b = val as? Bool { return b }
+        if let n = val as? NSNumber { return n.boolValue }
+        return defVal
+    }
+
+    private static func axChildren(_ el: AXUIElement) -> [AXUIElement] {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &ref) == .success,
+              let arr = ref as? [AXUIElement] else {
+            return []
+        }
+        return arr
+    }
+
+    private static func sessionMenuItems(appEl: AXUIElement) -> [AXUIElement] {
+        var mbRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXMenuBarAttribute as CFString, &mbRef) == .success,
+              let mb = mbRef else {
+            return []
+        }
+        let menuBar = mb as! AXUIElement
+        for barItem in axChildren(menuBar) {
+            let t = axString(barItem, kAXTitleAttribute).lowercased()
+            if t == "session" || t == "会话" {
+                for subMenu in axChildren(barItem) {
+                    let items = axChildren(subMenu)
+                    if !items.isEmpty { return items }
+                }
+            }
+        }
+        return []
+    }
+
+    private static func collectWindowButtons(root: AXUIElement, depth: Int = 0, out: inout [AXUIElement]) {
+        if depth > 9 || out.count > 120 { return }
+        if axString(root, kAXRoleAttribute) == (kAXButtonRole as String) {
+            out.append(root)
+        }
+        for child in axChildren(root) {
+            collectWindowButtons(root: child, depth: depth + 1, out: &out)
+        }
+    }
+
+    private static func postRightOptionTap() {
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: 61, keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: 61, keyDown: false) else { return }
+        down.flags = .maskAlternate
+        down.post(tap: .cghidEventTap)
+        usleep(40_000)
+        up.flags = []
+        up.post(tap: .cghidEventTap)
+    }
+
+    private func wakeVoiceSync(allowFallbackShortcut: Bool) {
+        guard ensureAxTrustPromptedOnce() else {
+            if allowFallbackShortcut { Self.postRightOptionTap() }
+            return
+        }
+        guard let skydive = findOrLaunchSkydive(launchIfNeeded: true) else {
+            if allowFallbackShortcut { Self.postRightOptionTap() }
+            return
+        }
+
+        let appEl = AXUIElementCreateApplication(skydive.processIdentifier)
+        let items = Self.sessionMenuItems(appEl: appEl)
+        for item in items where Self.axBool(item, kAXEnabledAttribute, default: true) {
+            let low = Self.axString(item, kAXTitleAttribute).lowercased()
+            if low.contains("start voice") || low.contains("resume voice") || low == "unmute" || low.contains("unmute ") ||
+               low.contains("开启语音") || low.contains("开始语音") || low.contains("取消静音") {
+                _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                return
+            }
+        }
+
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winRef) == .success,
+           let wins = winRef as? [AXUIElement] {
+            var btns: [AXUIElement] = []
+            for w in wins { Self.collectWindowButtons(root: w, out: &btns) }
+            for btn in btns where Self.axBool(btn, kAXEnabledAttribute, default: true) {
+                let label = (Self.axString(btn, kAXTitleAttribute) + " " + Self.axString(btn, kAXDescriptionAttribute)).lowercased()
+                if label.contains("start voice") || label.contains("unmute") || label.contains("开启语音") || label.contains("取消静音") {
+                    _ = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+                    return
+                }
+            }
+        }
+    }
+
+    private func sleepVoiceSync() {
+        guard AXIsProcessTrusted(),
+              let skydive = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.sky.dive").first else {
+            return
+        }
+        let appEl = AXUIElementCreateApplication(skydive.processIdentifier)
+        let items = Self.sessionMenuItems(appEl: appEl)
+
+        var stopSkydiveItem: AXUIElement?
+        for item in items where Self.axBool(item, kAXEnabledAttribute, default: false) {
+            let low = Self.axString(item, kAXTitleAttribute).lowercased()
+            if low.contains("start voice") || low.contains("开启语音") || low.contains("开始语音") {
+                // Voice is already OFF — never toggle it ON!
+                return
+            }
+            if (low.contains("stop voice") || low.contains("end voice") || low.contains("pause voice") ||
+                (low.contains("mute") && !low.contains("unmute")) ||
+                low.contains("停止语音") || (low.contains("静音") && !low.contains("取消静音"))) {
+                _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
+                return
+            }
+            if low.contains("stop skydive") || low.contains("停止 skydive") {
+                stopSkydiveItem = item
+            }
+        }
+
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winRef) == .success,
+           let wins = winRef as? [AXUIElement] {
+            var btns: [AXUIElement] = []
+            for w in wins { Self.collectWindowButtons(root: w, out: &btns) }
+            for btn in btns where Self.axBool(btn, kAXEnabledAttribute, default: true) {
+                let label = (Self.axString(btn, kAXTitleAttribute) + " " + Self.axString(btn, kAXDescriptionAttribute)).lowercased()
+                if (label.contains("mute") && !label.contains("unmute")) ||
+                   label.contains("stop voice") || label.contains("end voice") ||
+                   (label.contains("静音") && !label.contains("取消静音")) {
+                    _ = AXUIElementPerformAction(btn, kAXPressAction as CFString)
+                    return
+                }
+            }
+        }
+
+        if let stopItem = stopSkydiveItem {
+            _ = AXUIElementPerformAction(stopItem, kAXPressAction as CFString)
         }
     }
 }
@@ -1873,9 +2070,10 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let lockController = MacSessionLockController()
     private let caffeinate = CaffeinateSupervisor()
     private let feishuAutomator = FeishuMeetingAutomator()
+    private let skydiveController = SkydiveVoiceController()
 
     private var config: PocketHudVoiceConfig!
-    private var preferLanCodeDisplay: Bool = true
+    private var preferLanCodeDisplay: Bool = false
     private var manualAudioIsolationPinned: Bool = false
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
@@ -1912,11 +2110,17 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in }
         }
+        if !CGPreflightScreenCaptureAccess(),
+           !MacSessionLockController.isScreenLocked(),
+           !UserDefaults.standard.bool(forKey: "armux_prompted_sc_access_v1") {
+            UserDefaults.standard.set(true, forKey: "armux_prompted_sc_access_v1")
+            _ = CGRequestScreenCaptureAccess()
+        }
         startAllServices()
         refreshFullUiStatus()
         showWindow()
 
-        fastPollTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: true) { [weak self] _ in
+        fastPollTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
             self?.pollSessionEventsAndStatus()
         }
     }
@@ -1982,9 +2186,21 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 let nowDimmed = backlight.toggleManual()
                 manualRevealOverride = !nowDimmed
             } else if snap.cmd == "LOCK_MAC_NOW" {
+                skydiveController.sleepVoice()
                 feishuAutomator.endMeetingIfStartedByUs(force: false)
                 backlight.restoreOriginal()
+                usleep(60_000)
                 lockController.lockScreenAndSleepDisplay()
+            } else if snap.cmd == "MAC_UNLOCKED_DIM_NOW" {
+                if config.isAutoMacBlackoutEnabled && !manualRevealOverride {
+                    backlight.dimToZero()
+                }
+            } else if snap.cmd == "AI_AUTO_WAKE" {
+                skydiveController.wakeVoice(allowFallbackShortcut: false)
+            } else if snap.cmd == "AI_MANUAL_WAKE" {
+                skydiveController.wakeVoice(allowFallbackShortcut: true)
+            } else if snap.cmd == "AI_AUTO_SLEEP" {
+                skydiveController.sleepVoice()
             } else if snap.cmd == "START_FEISHU_SHARE" {
                 feishuAutomator.launchMeetingAndShareAsync { [weak self] in
                     guard let self = self else { return }
@@ -1998,7 +2214,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     guard let self = self else { return }
                     self.feishuAutomator.endMeetingIfStartedByUs(force: true)
-                    let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: true)
+                    let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: false)
                     self.supervisor.writeVncUserMeta(allIps: ips.all)
                 }
             } else if snap.cmd == "END_SESSION" {
@@ -2037,13 +2253,14 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         } else if !activeNow && wasConnected {
             wasConnected = false
             manualRevealOverride = false
+            skydiveController.sleepVoice()
             if explicitEndRequested {
                 pendingBrightnessRestoreAt = nil
                 pendingAutoRelockAt = nil
                 DispatchQueue.global(qos: .userInitiated).async { [weak self] in
                     guard let self = self else { return }
                     self.feishuAutomator.endMeetingIfStartedByUs(force: false)
-                    let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: true)
+                    let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: false)
                     self.supervisor.writeVncUserMeta(allIps: ips.all)
                 }
                 if !manualAudioIsolationPinned {
@@ -2051,13 +2268,14 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 }
                 backlight.restoreOriginal()
                 if config.isAutoLockOnDisconnectEnabled {
+                    usleep(60_000)
                     lockController.lockScreenAndSleepDisplay()
                 }
             } else {
                 // Debounce unexpected brief network/socket jitter by 3.0s so Mac screen & audio never flicker on transient reconnect!
                 pendingBrightnessRestoreAt = Date().addingTimeInterval(3.0)
                 if config.isAutoLockOnDisconnectEnabled {
-                    pendingAutoRelockAt = Date().addingTimeInterval(10.0)
+                    pendingAutoRelockAt = Date().addingTimeInterval(8.0)
                 }
             }
             refreshFullUiStatus()
@@ -2080,13 +2298,14 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 pendingAutoRelockAt = nil
                 if config.isAutoLockOnDisconnectEnabled {
                     backlight.restoreOriginal()
+                    usleep(60_000)
                     lockController.lockScreenAndSleepDisplay()
                 }
             }
         }
 
         uiRefreshTicks += 1
-        if uiRefreshTicks % 4 == 0 {
+        if uiRefreshTicks % 16 == 0 {
             refreshFullUiStatus()
         }
     }
@@ -2114,7 +2333,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         vncPrefItem.target = self
         settingsMenu.addItem(vncPrefItem)
 
-        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.4-beta2)...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
+        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.4-beta3)...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
         updateItem.target = self
         settingsMenu.addItem(updateItem)
 
@@ -2181,7 +2400,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             backing: .buffered,
             defer: false
         )
-        window.title = "ARMux 安全版 v1.6.4-beta2（60帧硬件极速投屏 + 飞书回退 + AI 语音）"
+        window.title = "ARMux"
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
@@ -2191,11 +2410,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let root = NSView(frame: rect)
         window.contentView = root
 
-        let titleLbl = makeLabel("🕶️ ARMux 安全版 v1.6.4-beta2", size: 16, bold: true, color: .white)
+        let titleLbl = makeLabel("🕶️ ARMux", size: 16, bold: true, color: .white)
         titleLbl.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(titleLbl)
 
-        let gearBtn = NSButton(title: "⚙️ 设置", target: self, action: #selector(popMenu(_:)))
+        let gearBtn = NSButton(title: "⚙️", target: self, action: #selector(popMenu(_:)))
         gearBtn.bezelStyle = .rounded
         gearBtn.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(gearBtn)
@@ -2209,7 +2428,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         card.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(card)
 
-        hintLabel = makeLabel("手机只装 ARMux 一个软件即可 · 电脑账号: \(NSUserName())", size: 11.5, color: NSColor(calibratedWhite: 0.78, alpha: 1.0))
+        hintLabel = makeLabel("复制连接码到手机即可一键直连", size: 12, color: NSColor(calibratedWhite: 0.78, alpha: 1.0))
         hintLabel.alignment = .center
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
 
@@ -2218,7 +2437,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         codeLabel.isSelectable = true
         codeLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        copyAppCodeButton = NSButton(title: "📋 复制 ARMux 连接码", target: self, action: #selector(copySmartLink))
+        copyAppCodeButton = NSButton(title: "📋 复制连接码", target: self, action: #selector(copySmartLink))
         copyAppCodeButton.bezelStyle = .rounded
         copyAppCodeButton.keyEquivalent = "\r"
         copyAppCodeButton.controlSize = .large
@@ -2238,7 +2457,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             ])
         }
 
-        statusLabel = makeLabel("正在检测飞连内网与屏幕共享状态...", size: 12.5, color: .secondaryLabelColor)
+        statusLabel = makeLabel("", size: 12.5, color: .secondaryLabelColor)
         statusLabel.alignment = .center
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(statusLabel)
@@ -2262,7 +2481,6 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let cfgSnap = self.config!
         let keepAwakeOn = caffeinate.isRunning
         let dimmed = backlight.isDimmedByApp
-        let localUser = NSUserName()
 
         let preferLan = self.preferLanCodeDisplay
         DispatchQueue.global(qos: .utility).async { [weak self] in
@@ -2275,46 +2493,38 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             let snap = self.supervisor.readSessionSnapshot()
             let vnc = MacSessionLockController.queryVncPortState()
             let scPerm = CGPreflightScreenCaptureAccess()
-            let videoStreaming = self.videoServer.hasActiveClient
-            let connected = snap.connected || videoStreaming
+            let connected = snap.connected || self.videoServer.hasActiveClient
             let audioJson = self.supervisor.runAudioFlag("--status-json")
             let isolated = audioJson.contains("\"isolated\":true")
 
             DispatchQueue.main.async {
                 self.codeLabel.stringValue = cfgSnap.displayCode(primaryIp: ips.primary)
-                let modeTag = (ips.sealIp != nil && ips.primary == ips.sealIp) ? "飞连IP" : "局域网IP"
-                self.hintLabel.stringValue = "同网/跨网飞连 60 帧硬件直连 · 账号 \(localUser) (\(modeTag): \(ips.primary))"
+                self.hintLabel.stringValue = "复制连接码到手机即可一键直连"
                 self.autoBlackoutItem.state = cfgSnap.isAutoMacBlackoutEnabled ? .on : .off
                 self.autoRelockItem.state = cfgSnap.isAutoLockOnDisconnectEnabled ? .on : .off
                 self.keepAwakeItem.state = keepAwakeOn ? .on : .off
                 self.audioIsolatedItem.state = isolated ? .on : .off
 
-                if connected {
-                    let streamTag = videoStreaming ? "60帧极速投屏" : "全双工语音"
-                    let dimTag = dimmed ? "电脑屏幕已压至 0 亮度" : "电脑外放已静音"
-                    let lockTag = cfgSnap.isAutoLockOnDisconnectEnabled ? "断开自动回锁" : "断开自动恢复亮度"
-                    self.statusLabel.stringValue = "🟢 \(streamTag)在线 · \(dimTag)（\(lockTag)）"
-                    self.statusLabel.textColor = .systemGreen
-                    self.statusItem.button?.title = "🕶️🟢 ARMux"
-                } else if running && ips.primary != "127.0.0.1" {
-                    if scPerm {
-                        self.statusLabel.stringValue = "🔵 60帧硬件投屏与语音待命中 (\(ips.primary)) · 同Wi-Fi与跨飞连直连就绪"
-                        self.statusLabel.textColor = .systemCyan
-                    } else if vnc.listening {
-                        self.statusLabel.stringValue = "🟡 同网 VNC 已就绪 (\(ips.primary)) · 点 ⚙️ 开启「屏幕录制」享跨网 60 帧投屏"
-                        self.statusLabel.textColor = .systemYellow
-                    } else {
-                        self.statusLabel.stringValue = "🟡 语音已就绪 (\(ips.primary)) · 请点 ⚙️ 开启「屏幕录制 (60帧)」与「屏幕共享」"
-                        self.statusLabel.textColor = .systemYellow
-                    }
-                    self.statusItem.button?.title = "🕶️ ARMux"
-                } else if running {
-                    self.statusLabel.stringValue = "🟡 语音服务已启动 · 请连接公司 Wi-Fi 或打开飞连 (Seal)"
-                    self.statusLabel.textColor = .systemYellow
-                    self.statusItem.button?.title = "🕶️ ARMux"
-                } else {
-                    self.statusLabel.stringValue = "🟠 语音桥未运行 · 请点右上角 ⚙️ 选择「重启本地语音服务」"
+                if !running {
+                    self.statusLabel.stringValue = "⚠️ 本地语音服务未启动，请点右上角 ⚙️ 重启服务"
                     self.statusLabel.textColor = .systemOrange
+                    self.statusItem.button?.title = "🕶️ ARMux"
+                } else if ips.primary == "127.0.0.1" {
+                    self.statusLabel.stringValue = "⚠️ 未检测到网络，请连接 Wi-Fi 或打开飞连"
+                    self.statusLabel.textColor = .systemOrange
+                    self.statusItem.button?.title = "🕶️ ARMux"
+                } else if connected {
+                    if !scPerm && !vnc.listening {
+                        self.statusLabel.stringValue = "⚠️ 请在系统设置「录屏与系统录音」中开启 ARMux"
+                        self.statusLabel.textColor = .systemOrange
+                    } else {
+                        self.statusLabel.stringValue = dimmed ? "🟢 已连接 · 电脑屏幕已熄屏" : "🟢 已连接"
+                        self.statusLabel.textColor = .systemGreen
+                    }
+                    self.statusItem.button?.title = "🕶️🟢 ARMux"
+                } else {
+                    // Minimalist ready state: zero clutter, only surface errors when something actually needs attention!
+                    self.statusLabel.stringValue = ""
                     self.statusItem.button?.title = "🕶️ ARMux"
                 }
             }
@@ -2387,12 +2597,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func copySmartLink() {
         let ips = supervisor.detectIntranetIpv4s(preferLanOverSeal: preferLanCodeDisplay)
-        let link = config.buildSmartLink(primaryIp: ips.primary, allIps: ips.all)
+        let code = config.displayCode(primaryIp: ips.primary)
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(link, forType: .string)
-        copyAppCodeButton.title = "✅ 已复制连接码"
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-            self?.copyAppCodeButton.title = "📋 复制 ARMux 连接码"
+        NSPasteboard.general.setString(code, forType: .string)
+        copyAppCodeButton.title = "✅ 已复制"
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+            self?.copyAppCodeButton.title = "📋 复制连接码"
         }
     }
 

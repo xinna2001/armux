@@ -31,7 +31,8 @@ clang -O2 -Wall -Wextra -std=c11 \
   -target arm64-apple-macos13.0 \
   -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework ApplicationServices \
   "${SCRIPT_DIR}/VoiceBridge/pockethud_voice_bridge.c" \
-  -lpthread -lm \
+  "${SCRIPT_DIR}/../common/phud_rfb_ard.c" \
+  -lpthread -lm -lz \
   -o "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
 chmod 755 "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
 if [[ "$(uname -m)" == "arm64" ]]; then
@@ -41,7 +42,8 @@ else
     -target x86_64-apple-macos13.0 \
     -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework ApplicationServices \
     "${SCRIPT_DIR}/VoiceBridge/pockethud_voice_bridge.c" \
-    -lpthread -lm \
+    "${SCRIPT_DIR}/../common/phud_rfb_ard.c" \
+    -lpthread -lm -lz \
     -o "${WORK}/bridge-selftest-x86_64"
   "${WORK}/bridge-selftest-x86_64" --self-test
 fi

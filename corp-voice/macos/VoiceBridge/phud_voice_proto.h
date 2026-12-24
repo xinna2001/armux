@@ -204,6 +204,33 @@ static inline bool phud_float_ring_ingest_packet(
     return true;
 }
 
+static inline void phud_float_ring_ingest_floats_unclamped(
+    phud_float_ring_t *ring,
+    const float *mono,
+    size_t count,
+    uint32_t sample_rate) {
+    if (!ring || !mono || count == 0u) return;
+    if (sample_rate >= 8000u && sample_rate <= 48000u) {
+        atomic_store_explicit(&ring->src_rate, sample_rate, memory_order_release);
+    }
+    uint32_t max_preroll_keep = 28672u; /* ~1.79s @ 16kHz inside 32768-sample ring */
+    if (count > (size_t)max_preroll_keep) {
+        mono += (count - (size_t)max_preroll_keep);
+        count = (size_t)max_preroll_keep;
+    }
+    uint32_t w = atomic_load_explicit(&ring->write_idx, memory_order_relaxed);
+    uint32_t r = atomic_load_explicit(&ring->read_idx, memory_order_acquire);
+    uint32_t avail = w - r;
+    if (avail + (uint32_t)count > max_preroll_keep) {
+        uint32_t new_r = (w + (uint32_t)count) - max_preroll_keep;
+        atomic_store_explicit(&ring->read_idx, new_r, memory_order_release);
+    }
+    for (size_t i = 0; i < count; i++) {
+        ring->samples[(w + (uint32_t)i) & PHUD_RING_MASK] = mono[i];
+    }
+    atomic_store_explicit(&ring->write_idx, w + (uint32_t)count, memory_order_release);
+}
+
 static inline bool phud_float_ring_pop_one(phud_float_ring_t *ring, float *out) {
     uint32_t r = atomic_load_explicit(&ring->read_idx, memory_order_relaxed);
     uint32_t w = atomic_load_explicit(&ring->write_idx, memory_order_acquire);
@@ -262,6 +289,10 @@ static inline void phud_resampler_render(
     }
 
     double step = (double)src_sr / (dst_sample_rate > 1000.0 ? dst_sample_rate : 48000.0);
+    /* Smooth 1.16x catch-up when pre-roll wake buffer (>180ms) is draining back to real-time 40ms latency */
+    if (avail > ((src_sr * 180u) / 1000u)) {
+        step *= 1.16;
+    }
     for (size_t i = 0; i < frames; i++) {
         while (rs->frac_pos >= 1.0) {
             rs->frac_pos -= 1.0;

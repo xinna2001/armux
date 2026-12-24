@@ -119,7 +119,10 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("CGPreflightScreenCaptureAccess", swift_src)
         self.assertIn("OK PHDV1", swift_src)
         self.assertIn("Privacy_ScreenCapture", swift_src)
-        self.assertIn("v1.6.4-beta2", swift_src)
+        self.assertIn("v1.6.4-beta3", swift_src)
+        self.assertIn("SkydiveVoiceController", swift_src)
+        self.assertIn("com.openai.sky.dive", swift_src)
+        self.assertIn("kVTCompressionPropertyKey_Quality", swift_src)
 
         with (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/Info.plist").open("rb") as mpf:
             mac_plist = plistlib.load(mpf)
@@ -130,7 +133,12 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("kCMSampleAttachmentKey_DisplayImmediately", ios_src)
         self.assertIn("remoteCursorLayer", ios_src)
         self.assertIn("userTouchingCursor", ios_src)
-        self.assertIn("v1.6.4-beta2", ios_src)
+        self.assertIn("v1.6.4-beta3", ios_src)
+        self.assertIn("cleanShortCode", ios_src)
+        self.assertIn("UNLOCK_MAC:", ios_src)
+        self.assertIn("MUTE_AI_NOW", ios_src)
+        self.assertIn("省额待命", ios_src)
+        self.assertIn('"一键连接"', ios_src)
         self.assertNotIn("prefer16BitTurbo", ios_src)
 
         ios_sh_src = (CORP_VOICE_DIR / "ios/build-ios-ipa.sh").read_text(encoding="utf-8")
@@ -158,8 +166,10 @@ class CorpVoiceEditionTest(unittest.TestCase):
                 "-Wall",
                 "-Wextra",
                 str(CORP_VOICE_DIR / "macos/VoiceBridge/pockethud_voice_bridge.c"),
+                str(CORP_VOICE_DIR / "common/phud_rfb_ard.c"),
                 "-lpthread",
                 "-lm",
+                "-lz",
                 "-o",
                 str(out_bin),
             ]

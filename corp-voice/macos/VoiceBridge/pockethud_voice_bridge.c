@@ -1,6 +1,7 @@
 #define _DARWIN_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #include "phud_voice_proto.h"
+#include "../../common/phud_rfb_ard.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -1191,19 +1192,123 @@ static void bridge_on_session_dropped(duplex_ctx_t *ctx) {
 
 #endif /* __APPLE__ */
 
+#define PHUD_AI_SLEEP      0
+#define PHUD_AI_WAKING     1
+#define PHUD_AI_ACTIVE     2
+#define PHUD_AI_HARD_MUTED 3
+#define PHUD_PREROLL_CAP   28000u
+#define PHUD_PREROLL_IDLE  13600u /* 0.85s rolling pre-roll @ 16kHz */
+#define PHUD_IDLE_SLEEP_MS 10000ULL
+#define PHUD_WAKE_DELAY_MS 340ULL
+
 typedef struct voice_session {
     duplex_ctx_t *ctx;
     int fd;
     unsigned long session_id;
     pthread_mutex_t write_mu;
+    pthread_mutex_t preroll_mu;
     volatile int alive;
     bool warned_missing_bh;
     bool explicit_end_requested;
+    bool power_save_enabled;
+    atomic_int ai_state;
+    atomic_ullong last_activity_ms;
+    uint64_t wake_started_ms;
+    float noise_rms;
+    uint16_t speech_hist_bits;
+    size_t preroll_head;
+    size_t preroll_len;
+    float preroll_buf[PHUD_PREROLL_CAP];
     char auth_hex[96];
     char status_file[256];
     char meta_file[256];
     char last_sent_meta[512];
 } voice_session_t;
+
+static void preroll_clear_locked(voice_session_t *sess) {
+    sess->preroll_head = 0u;
+    sess->preroll_len = 0u;
+}
+
+static void preroll_push_samples(voice_session_t *sess, const float *mono, size_t n, size_t max_keep) {
+    if (!sess || !mono || n == 0u) return;
+    if (max_keep > PHUD_PREROLL_CAP) max_keep = PHUD_PREROLL_CAP;
+    pthread_mutex_lock(&sess->preroll_mu);
+    for (size_t i = 0; i < n; i++) {
+        size_t write_pos = (sess->preroll_head + sess->preroll_len) % PHUD_PREROLL_CAP;
+        sess->preroll_buf[write_pos] = mono[i];
+        if (sess->preroll_len < max_keep) {
+            sess->preroll_len++;
+        } else {
+            sess->preroll_head = (sess->preroll_head + 1u) % PHUD_PREROLL_CAP;
+        }
+    }
+    while (sess->preroll_len > max_keep) {
+        sess->preroll_head = (sess->preroll_head + 1u) % PHUD_PREROLL_CAP;
+        sess->preroll_len--;
+    }
+    pthread_mutex_unlock(&sess->preroll_mu);
+}
+
+static void preroll_flush_to_uplink(voice_session_t *sess, uint32_t sample_rate) {
+    if (!sess || !sess->ctx) return;
+    pthread_mutex_lock(&sess->preroll_mu);
+    size_t n = sess->preroll_len;
+    if (n == 0u) {
+        pthread_mutex_unlock(&sess->preroll_mu);
+        return;
+    }
+    float *linear = (float *)malloc(n * sizeof(float));
+    if (linear) {
+        for (size_t i = 0; i < n; i++) {
+            linear[i] = sess->preroll_buf[(sess->preroll_head + i) % PHUD_PREROLL_CAP];
+        }
+    }
+    preroll_clear_locked(sess);
+    pthread_mutex_unlock(&sess->preroll_mu);
+
+    if (linear) {
+        phud_float_ring_ingest_floats_unclamped(&sess->ctx->uplink_ring, linear, n, sample_rate);
+        free(linear);
+    }
+}
+
+static unsigned int popcount_u16(uint16_t v) {
+    unsigned int c = 0u;
+    while (v) {
+        v &= (uint16_t)(v - 1u);
+        c++;
+    }
+    return c;
+}
+
+static bool query_mac_cursor_moved(double *inout_x, double *inout_y, bool *inout_init) {
+#ifdef __APPLE__
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return false;
+    CGPoint pt = CGEventGetLocation(ev);
+    CFRelease(ev);
+    if (!(*inout_init)) {
+        *inout_x = (double)pt.x;
+        *inout_y = (double)pt.y;
+        *inout_init = true;
+        return false;
+    }
+    double dx = (double)pt.x - *inout_x;
+    double dy = (double)pt.y - *inout_y;
+    if ((dx * dx + dy * dy) >= 4.0) {
+        *inout_x = (double)pt.x;
+        *inout_y = (double)pt.y;
+        return true;
+    }
+    return false;
+#else
+    (void)inout_x;
+    (void)inout_y;
+    (void)inout_init;
+    return false;
+#endif
+}
 
 static pthread_mutex_t g_active_mu = PTHREAD_MUTEX_INITIALIZER;
 static voice_session_t *g_active_session = NULL;
@@ -1273,6 +1378,101 @@ static void maybe_push_meta_file(voice_session_t *sess) {
     }
 }
 
+static bool is_mac_screen_locked_c(void) {
+#ifdef __APPLE__
+    CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
+    if (!dict) return false;
+    bool locked = false;
+    CFTypeRef val = CFDictionaryGetValue(dict, CFSTR("CGSSessionScreenIsLocked"));
+    if (val) {
+        if (CFGetTypeID(val) == CFBooleanGetTypeID()) {
+            locked = CFBooleanGetValue((CFBooleanRef)val);
+        } else if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+            int iv = 0;
+            if (CFNumberGetValue((CFNumberRef)val, kCFNumberIntType, &iv)) {
+                locked = (iv != 0);
+            }
+        }
+    }
+    CFRelease(dict);
+    return locked;
+#else
+    return false;
+#endif
+}
+
+typedef struct {
+    voice_session_t *sess;
+    char user[96];
+    char pass[128];
+} unlock_worker_arg_t;
+
+static void *local_unlock_worker_thread(void *arg) {
+    unlock_worker_arg_t *ua = (unlock_worker_arg_t *)arg;
+    voice_session_t *sess = ua->sess;
+#ifdef __APPLE__
+    if (is_mac_screen_locked_c() && ua->pass[0] != '\0') {
+        /* Wake display server briefly so loginwindow accepts ARD auth while main.swift clamps brightness to 0 */
+        pid_t cpid = fork();
+        if (cpid == 0) {
+            char *const argv_caff[] = { "/usr/bin/caffeinate", "-u", "-t", "2", NULL };
+            execv("/usr/bin/caffeinate", argv_caff);
+            _exit(0);
+        }
+        usleep(90000);
+
+        phud_rfb_client_t *cli = phud_rfb_create();
+        if (cli) {
+            char err_buf[256] = {0};
+            const char *u = ua->user[0] ? ua->user : "bytedance";
+            int rc = phud_rfb_connect_ex(cli, "127.0.0.1", 5900, u, ua->pass, 1, 1800, err_buf, sizeof(err_buf));
+            if (rc == 0) {
+                (void)phud_rfb_request_update(cli, 0);
+                for (int i = 0; i < 3; i++) {
+                    if (phud_rfb_has_pending_data(cli) == 1) {
+                        (void)phud_rfb_step(cli);
+                    }
+                    usleep(25000);
+                }
+                if (is_mac_screen_locked_c()) {
+                    /* Type password + Return into loginwindow session via localhost ARD */
+                    (void)phud_rfb_send_key(cli, 1, 0xFF0Du);
+                    usleep(12000);
+                    (void)phud_rfb_send_key(cli, 0, 0xFF0Du);
+                    usleep(90000);
+                    if (is_mac_screen_locked_c()) {
+                        (void)phud_rfb_send_ascii_text(cli, ua->pass);
+                        usleep(30000);
+                        (void)phud_rfb_send_key(cli, 1, 0xFF0Du);
+                        usleep(12000);
+                        (void)phud_rfb_send_key(cli, 0, 0xFF0Du);
+                    }
+                }
+                for (int w = 0; w < 12 && is_mac_screen_locked_c(); w++) {
+                    usleep(80000);
+                }
+                pthread_mutex_lock(&g_active_mu);
+                if (g_active_session == sess && sess->alive) {
+                    write_status_json_locked(sess->status_file, true, sess->session_id, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
+                }
+                pthread_mutex_unlock(&g_active_mu);
+            } else if (rc == -2) {
+                const char *pw_err = "FEISHU_STATE:UNLOCK_ERR:⚠️ 电脑开机密码错误，请核对后重连";
+                if (sess->alive) {
+                    (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)pw_err, (uint16_t)strlen(pw_err));
+                }
+            }
+            phud_rfb_destroy(cli);
+        }
+    }
+#else
+    (void)sess;
+#endif
+    memset(ua->pass, 0, sizeof(ua->pass));
+    free(ua);
+    return NULL;
+}
+
 static void *downlink_sender_thread(void *arg) {
     voice_session_t *sess = (voice_session_t *)arg;
     duplex_ctx_t *ctx = sess->ctx;
@@ -1283,12 +1483,51 @@ static void *downlink_sender_thread(void *arg) {
     uint32_t seq = 0;
     unsigned int poll_ticks = 0;
     uint64_t last_route_check_ms = monotonic_ms_now();
+    double last_cx = 0.0, last_cy = 0.0;
+    bool cursor_init = false;
+    bool sent_initial_ai_state = false;
 
     while (g_running && sess->alive) {
         if ((poll_ticks++ % 12u) == 0u) {
             maybe_push_meta_file(sess);
+            if (!sent_initial_ai_state && sess->power_save_enabled) {
+                const char *init_st = "AI_STATE:SLEEP";
+                if (send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)init_st, (uint16_t)strlen(init_st))) {
+                    sent_initial_ai_state = true;
+                }
+            }
 
             uint64_t now_ms = monotonic_ms_now();
+            if (sess->power_save_enabled) {
+                if (query_mac_cursor_moved(&last_cx, &last_cy, &cursor_init)) {
+                    atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)now_ms, memory_order_relaxed);
+                }
+                int cur_ai = atomic_load_explicit(&sess->ai_state, memory_order_acquire);
+                if (cur_ai == PHUD_AI_ACTIVE) {
+                    uint64_t last_act = (uint64_t)atomic_load_explicit(&sess->last_activity_ms, memory_order_relaxed);
+                    if (now_ms >= last_act + PHUD_IDLE_SLEEP_MS) {
+                        int expected = PHUD_AI_ACTIVE;
+                        if (atomic_compare_exchange_strong_explicit(
+                                &sess->ai_state, &expected, PHUD_AI_SLEEP,
+                                memory_order_acq_rel, memory_order_relaxed)) {
+                            pthread_mutex_lock(&sess->preroll_mu);
+                            preroll_clear_locked(sess);
+                            sess->speech_hist_bits = 0u;
+                            pthread_mutex_unlock(&sess->preroll_mu);
+
+                            pthread_mutex_lock(&g_active_mu);
+                            if (g_active_session == sess && sess->alive) {
+                                write_status_json_locked(sess->status_file, true, sess->session_id, "AI_AUTO_SLEEP", ++g_cmd_counter);
+                            }
+                            pthread_mutex_unlock(&g_active_mu);
+
+                            const char *sleep_meta = "AI_STATE:SLEEP";
+                            (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)sleep_meta, (uint16_t)strlen(sleep_meta));
+                        }
+                    }
+                }
+            }
+
             if (now_ms >= last_route_check_ms + 1500ULL) {
                 last_route_check_ms = now_ms;
                 bool is_active_sess = false;
@@ -1309,6 +1548,17 @@ static void *downlink_sender_thread(void *arg) {
         }
 
         if (phud_downlink_pop_frame(&ctx->downlink_ring, pcm_buf, samples_20ms)) {
+            if (sess->power_save_enabled) {
+                double sq_sum = 0.0;
+                for (size_t i = 0; i < samples_20ms; i++) {
+                    double v = (double)pcm_buf[i] / 32768.0;
+                    sq_sum += v * v;
+                }
+                double dl_rms = sqrt(sq_sum / (double)samples_20ms);
+                if (dl_rms >= 0.0055) {
+                    atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)monotonic_ms_now(), memory_order_relaxed);
+                }
+            }
             size_t phud_len = phud_encode_pcm_packet(
                 wire_buf + PHV1_FRAME_HEADER_BYTES,
                 sizeof(wire_buf) - PHV1_FRAME_HEADER_BYTES,
@@ -1426,13 +1676,139 @@ static void run_voice_session(voice_session_t *sess) {
 
         if (ftype == PHV1_TYPE_AUDIO_UP) {
             if (atomic_load_explicit(&g_active_client_fd, memory_order_relaxed) == cfd) {
-                phud_float_ring_ingest_packet(&ctx->uplink_ring, payload, flen);
+                if (!sess->power_save_enabled) {
+                    phud_float_ring_ingest_packet(&ctx->uplink_ring, payload, flen);
+                } else {
+                    phud_pcm_header_t phdr;
+                    if (phud_decode_pcm_header(payload, flen, &phdr) && phdr.pcm_samples <= 2048u) {
+                        float mono_pkt[2048];
+                        double sq = 0.0;
+                        const uint8_t *pcm = payload + PHUD_HEADER_BYTES;
+                        for (size_t i = 0; i < phdr.pcm_samples; i++) {
+                            float m = 0.0f;
+                            if (phdr.channels == 1u) {
+                                int16_t s = (int16_t)((uint16_t)pcm[i * 2] | ((uint16_t)pcm[i * 2 + 1] << 8));
+                                m = (float)s / 32768.0f;
+                            } else {
+                                int16_t s0 = (int16_t)((uint16_t)pcm[i * 4] | ((uint16_t)pcm[i * 4 + 1] << 8));
+                                int16_t s1 = (int16_t)((uint16_t)pcm[i * 4 + 2] | ((uint16_t)pcm[i * 4 + 3] << 8));
+                                m = 0.5f * (((float)s0 + (float)s1) / 32768.0f);
+                            }
+                            mono_pkt[i] = m;
+                            sq += (double)m * (double)m;
+                        }
+                        float pkt_rms = (float)sqrt(sq / (double)phdr.pcm_samples);
+                        bool is_speech = (pkt_rms >= 0.019f && pkt_rms >= sess->noise_rms * 2.5f);
+                        if (!is_speech && pkt_rms < 0.03f) {
+                            sess->noise_rms = 0.992f * sess->noise_rms + 0.008f * pkt_rms;
+                            if (sess->noise_rms < 0.002f) sess->noise_rms = 0.002f;
+                            if (sess->noise_rms > 0.024f) sess->noise_rms = 0.024f;
+                        }
+                        sess->speech_hist_bits = (uint16_t)(((sess->speech_hist_bits << 1) | (is_speech ? 1u : 0u)) & 0x3FFFu);
+                        unsigned int sp_cnt = popcount_u16(sess->speech_hist_bits);
+                        uint64_t now_ms = monotonic_ms_now();
+                        int cur_st = atomic_load_explicit(&sess->ai_state, memory_order_acquire);
+
+                        if (cur_st == PHUD_AI_HARD_MUTED) {
+                            /* User explicitly muted mic: neither buffer nor wake */
+                        } else if (cur_st == PHUD_AI_SLEEP) {
+                            preroll_push_samples(sess, mono_pkt, phdr.pcm_samples, PHUD_PREROLL_IDLE);
+                            if (sp_cnt >= 9u) {
+                                sess->wake_started_ms = now_ms;
+                                atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)now_ms, memory_order_relaxed);
+                                atomic_store_explicit(&sess->ai_state, PHUD_AI_WAKING, memory_order_release);
+
+                                pthread_mutex_lock(&g_active_mu);
+                                if (g_active_session == sess && sess->alive) {
+                                    write_status_json_locked(sess->status_file, true, sess->session_id, "AI_AUTO_WAKE", ++g_cmd_counter);
+                                }
+                                pthread_mutex_unlock(&g_active_mu);
+
+                                const char *act_meta = "AI_STATE:ACTIVE";
+                                (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)act_meta, (uint16_t)strlen(act_meta));
+                            }
+                        } else if (cur_st == PHUD_AI_WAKING) {
+                            preroll_push_samples(sess, mono_pkt, phdr.pcm_samples, PHUD_PREROLL_CAP);
+                            if (is_speech) {
+                                atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)now_ms, memory_order_relaxed);
+                            }
+                            if (now_ms >= sess->wake_started_ms + PHUD_WAKE_DELAY_MS) {
+                                preroll_flush_to_uplink(sess, (uint32_t)phdr.sample_rate);
+                                atomic_store_explicit(&sess->ai_state, PHUD_AI_ACTIVE, memory_order_release);
+                            }
+                        } else {
+                            phud_float_ring_ingest_packet(&ctx->uplink_ring, payload, flen);
+                            if (is_speech) {
+                                atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)now_ms, memory_order_relaxed);
+                            }
+                        }
+                    }
+                }
             }
         } else if (ftype == PHV1_TYPE_CMD_KEY) {
             const char *cmd_str = (const char *)payload;
-            if (strcmp(cmd_str, "WAKE_OPTION") == 0 ||
-                strcmp(cmd_str, "DOUBLE_ESC") == 0 ||
-                strcmp(cmd_str, "OPT_SPACE") == 0) {
+            if (strcmp(cmd_str, "WAKE_OPTION") == 0) {
+                uint64_t now_ms = monotonic_ms_now();
+                atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)now_ms, memory_order_relaxed);
+                if (sess->power_save_enabled) {
+                    preroll_flush_to_uplink(sess, PHUD_UPLINK_SAMPLE_RATE);
+                    atomic_store_explicit(&sess->ai_state, PHUD_AI_ACTIVE, memory_order_release);
+                    pthread_mutex_lock(&g_active_mu);
+                    if (g_active_session == sess) {
+                        write_status_json_locked(sess->status_file, true, sess->session_id, "AI_MANUAL_WAKE", ++g_cmd_counter);
+                    }
+                    pthread_mutex_unlock(&g_active_mu);
+                    const char *act_meta = "AI_STATE:ACTIVE";
+                    (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)act_meta, (uint16_t)strlen(act_meta));
+                } else {
+                    trigger_macos_shortcut(cmd_str);
+                }
+            } else if (strcmp(cmd_str, "MUTE_AI_NOW") == 0) {
+                pthread_mutex_lock(&sess->preroll_mu);
+                preroll_clear_locked(sess);
+                sess->speech_hist_bits = 0u;
+                pthread_mutex_unlock(&sess->preroll_mu);
+                atomic_store_explicit(&sess->ai_state, PHUD_AI_HARD_MUTED, memory_order_release);
+                pthread_mutex_lock(&g_active_mu);
+                if (g_active_session == sess) {
+                    write_status_json_locked(sess->status_file, true, sess->session_id, "AI_AUTO_SLEEP", ++g_cmd_counter);
+                }
+                pthread_mutex_unlock(&g_active_mu);
+                const char *mute_meta = "AI_STATE:MUTED";
+                (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)mute_meta, (uint16_t)strlen(mute_meta));
+            } else if (strcmp(cmd_str, "UNMUTE_STANDBY") == 0) {
+                pthread_mutex_lock(&sess->preroll_mu);
+                preroll_clear_locked(sess);
+                sess->speech_hist_bits = 0u;
+                pthread_mutex_unlock(&sess->preroll_mu);
+                atomic_store_explicit(&sess->ai_state, PHUD_AI_SLEEP, memory_order_release);
+                const char *slp_meta = "AI_STATE:SLEEP";
+                (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)slp_meta, (uint16_t)strlen(slp_meta));
+            } else if (strncmp(cmd_str, "UNLOCK_MAC:", 11) == 0) {
+                const char *body = cmd_str + 11;
+                const char *tab = strchr(body, '\t');
+                if (tab && tab[1] != '\0') {
+                    unlock_worker_arg_t *ua = (unlock_worker_arg_t *)calloc(1, sizeof(unlock_worker_arg_t));
+                    if (ua) {
+                        ua->sess = sess;
+                        size_t ulen = (size_t)(tab - body);
+                        if (ulen >= sizeof(ua->user)) ulen = sizeof(ua->user) - 1u;
+                        memcpy(ua->user, body, ulen);
+                        ua->user[ulen] = '\0';
+                        snprintf(ua->pass, sizeof(ua->pass), "%s", tab + 1);
+                        pthread_t ut;
+                        pthread_attr_t uattr;
+                        pthread_attr_init(&uattr);
+                        pthread_attr_setdetachstate(&uattr, PTHREAD_CREATE_DETACHED);
+                        if (pthread_create(&ut, &uattr, local_unlock_worker_thread, ua) != 0) {
+                            memset(ua->pass, 0, sizeof(ua->pass));
+                            free(ua);
+                        }
+                        pthread_attr_destroy(&uattr);
+                    }
+                }
+            } else if (strcmp(cmd_str, "DOUBLE_ESC") == 0 ||
+                       strcmp(cmd_str, "OPT_SPACE") == 0) {
                 trigger_macos_shortcut(cmd_str);
             } else if (strncmp(cmd_str, "MOUSE_REL:", 10) == 0 ||
                        strncmp(cmd_str, "MOUSE_CLICK:", 12) == 0 ||
@@ -1501,6 +1877,7 @@ static void run_voice_session(voice_session_t *sess) {
 static void *detached_session_entry(void *arg) {
     voice_session_t *sess = (voice_session_t *)arg;
     run_voice_session(sess);
+    pthread_mutex_destroy(&sess->preroll_mu);
     pthread_mutex_destroy(&sess->write_mu);
     close(sess->fd);
     free(sess);
@@ -1521,6 +1898,11 @@ static void spawn_session_worker(
     sess->ctx = ctx;
     sess->fd = cfd;
     pthread_mutex_init(&sess->write_mu, NULL);
+    pthread_mutex_init(&sess->preroll_mu, NULL);
+    sess->power_save_enabled = (status_file != NULL && status_file[0] != '\0');
+    sess->noise_rms = 0.004f;
+    atomic_init(&sess->ai_state, sess->power_save_enabled ? PHUD_AI_SLEEP : PHUD_AI_ACTIVE);
+    atomic_init(&sess->last_activity_ms, (unsigned long long)monotonic_ms_now());
     snprintf(sess->auth_hex, sizeof(sess->auth_hex), "%s", auth_hex ? auth_hex : "");
     if (status_file) snprintf(sess->status_file, sizeof(sess->status_file), "%s", status_file);
     if (meta_file) snprintf(sess->meta_file, sizeof(sess->meta_file), "%s", meta_file);
@@ -1531,6 +1913,7 @@ static void spawn_session_worker(
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&tid, &attr, detached_session_entry, sess) != 0) {
         pthread_attr_destroy(&attr);
+        pthread_mutex_destroy(&sess->preroll_mu);
         pthread_mutex_destroy(&sess->write_mu);
         close(cfd);
         free(sess);

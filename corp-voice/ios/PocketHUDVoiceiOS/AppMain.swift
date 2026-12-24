@@ -69,6 +69,51 @@ enum IOSVoiceCodeParser {
         return nil
     }
 
+    static func cleanShortCode(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("phudvoice://"), let comps = URLComponents(string: trimmed) {
+            let code = (comps.host ?? "").uppercased()
+            let parts = code.split(separator: "-")
+            if parts.count == 2, parts[0].count == 7 {
+                let secret = String(parts[1])
+                var extra: [String] = []
+                if let ip0 = decodeIpv4(String(parts[0])) { extra.append(ip0) }
+                if let ipsStr = comps.queryItems?.first(where: { $0.name == "ips" })?.value {
+                    for h in ipsStr.split(separator: ",").map({ String($0).trimmingCharacters(in: .whitespaces) }) where !h.isEmpty && !extra.contains(h) {
+                        extra.append(h)
+                    }
+                }
+                if !extra.isEmpty {
+                    mergeSavedIps(secret: secret, ips: extra)
+                }
+                return code
+            }
+        }
+        return trimmed.replacingOccurrences(of: " ", with: "").uppercased()
+    }
+
+    static func savedIps(forSecret secret: String) -> [String] {
+        let key = "saved_mac_ips_\(secret.uppercased())"
+        return UserDefaults.standard.stringArray(forKey: key) ?? []
+    }
+
+    static func mergeSavedIps(secret: String, ips: [String]) {
+        let sec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !sec.isEmpty else { return }
+        let key = "saved_mac_ips_\(sec)"
+        var cur = UserDefaults.standard.stringArray(forKey: key) ?? []
+        for ip in ips {
+            let clean = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && clean != "127.0.0.1" && !cur.contains(clean) {
+                cur.append(clean)
+            }
+        }
+        if cur.count > 6 {
+            cur = Array(cur.suffix(6))
+        }
+        UserDefaults.standard.set(cur, forKey: key)
+    }
+
     static func authHex(secret: String) -> String {
         let digest = SHA256.hash(data: Data(("PHUD-VOICE-V1:" + secret.uppercased()).utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
@@ -1134,8 +1179,9 @@ final class IOSBuiltinVncEngine: ObservableObject {
                     }
                     raceLock.unlock()
 
-                    if shouldReportFail {
+                        if shouldReportFail {
                         let finalMsg = lastErr
+                        let wrongPass = (rc == -2)
                         DispatchQueue.main.async { [weak self] in
                             guard let self = self else { return }
                             self.ptrLock.lock()
@@ -1144,8 +1190,8 @@ final class IOSBuiltinVncEngine: ObservableObject {
                             if match {
                                 self.connecting = false
                                 self.connected = false
-                                if !SharedVoiceDesktopHub.shared.video.hasFirstFrame {
-                                    self.errorMessage = finalMsg.isEmpty ? "桌面连接失败" : finalMsg
+                                if wrongPass && !SharedVoiceDesktopHub.shared.video.hasFirstFrame {
+                                    self.errorMessage = finalMsg.isEmpty ? "锁屏密码错误" : finalMsg
                                 }
                                 self.stop()
                             }
@@ -1520,6 +1566,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         lastKnownHosts = hosts
         lastMacUser = username
         lastMacPassword = password
+        vnc.errorMessage = ""
         touchReleaseWorkItem?.cancel()
         touchReleaseWorkItem = nil
         userTouchingCursor = false
@@ -2193,6 +2240,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
     @Published var statusMessage = ""
     @Published var activeHost = ""
+    @Published var aiVoiceState = "SLEEP"
     @Published var feishuStatusMessage = ""
     @Published var lastMeetingUrl = ""
     @Published var macVncUser = UserDefaults.standard.string(forKey: "saved_mac_user") ?? "bytedance"
@@ -2343,13 +2391,24 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
     }
 
+    private var currentSecret: String = ""
+
     func connectAllInOne(rawInput: String, macUser: String, macPassword: String) {
         guard let parsed = IOSVoiceCodeParser.parse(rawInput), !parsed.hosts.isEmpty else {
-            statusMessage = "请输入电脑端显示的 14 位连接码或 IP-密钥"
+            statusMessage = "请输入电脑端显示的连接码"
             return
         }
+        let cleanCode = IOSVoiceCodeParser.cleanShortCode(rawInput)
         let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "bytedance" : macUser.trimmingCharacters(in: .whitespacesAndNewlines)
-        UserDefaults.standard.set(rawInput, forKey: "saved_voice_code")
+        currentSecret = parsed.secret.uppercased()
+
+        var allHosts = parsed.hosts
+        for cachedIp in IOSVoiceCodeParser.savedIps(forSecret: currentSecret) where !allHosts.contains(cachedIp) {
+            allHosts.append(cachedIp)
+        }
+        IOSVoiceCodeParser.mergeSavedIps(secret: currentSecret, ips: allHosts)
+
+        UserDefaults.standard.set(cleanCode, forKey: "saved_voice_code")
         UserDefaults.standard.set(cleanUser, forKey: "saved_mac_user")
         UserDefaults.standard.set(macPassword, forKey: "saved_mac_pass")
         macVncUser = cleanUser
@@ -2357,7 +2416,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         lastMeetingUrl = ""
 
         SharedVoiceDesktopHub.shared.startDesktopStreams(
-            hosts: parsed.hosts,
+            hosts: allHosts,
             voicePort: parsed.port,
             secret: parsed.secret,
             username: cleanUser,
@@ -2366,7 +2425,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
         // Fast-path: if mic permission is already granted, connect IMMEDIATELY with zero async callback delay!
         if AVAudioSession.sharedInstance().recordPermission == .granted {
-            raceCandidates(hosts: parsed.hosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
+            raceCandidates(hosts: allHosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
             return
         }
 
@@ -2374,10 +2433,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
             DispatchQueue.main.async {
                 guard let self = self else { return }
                 if !granted {
-                    self.statusMessage = "请允许麦克风权限以开启蓝牙耳机全双工语音"
+                    self.statusMessage = "请允许麦克风权限以开启蓝牙耳机语音"
                     return
                 }
-                self.raceCandidates(hosts: parsed.hosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
+                self.raceCandidates(hosts: allHosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
             }
         }
     }
@@ -2388,8 +2447,18 @@ final class IOSDuplexAudioEngine: ObservableObject {
         let attempt = voiceAttemptId
         voiceFailedCount = 0
         connecting = true
-        statusMessage = "正在极速并发连接 \(hosts[0])..."
+        statusMessage = ""
         let authHex = IOSVoiceCodeParser.authHex(secret: secret)
+
+        // Hard 3.8s watchdog so NWConnection .waiting(NWError) never leaves "取消连接" stuck forever when VPN is off
+        let timeoutSec = 3.8 + Double(max(0, hosts.count - 1)) * 0.15
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec) { [weak self] in
+            guard let self = self, self.voiceAttemptId == attempt, self.connecting, !self.connected else { return }
+            if !SharedVoiceDesktopHub.shared.video.connected {
+                SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
+                self.disconnect(message: "无法连接电脑：不同 Wi-Fi 下请确认手机已开启飞连 VPN")
+            }
+        }
 
         for (idx, host) in hosts.enumerated() {
             let delay = Double(idx) * 0.12
@@ -2454,7 +2523,17 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         self.connecting = false
                         self.connected = true
                         self.activeHost = host
+                        self.aiVoiceState = self.muted ? "MUTED" : "SLEEP"
                         self.statusMessage = ""
+
+                        // Auto-unlock locked Mac across ANY Wi-Fi / 5G via local 127.0.0.1:5900 loopback!
+                        let cleanPass = macPass.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !cleanPass.isEmpty {
+                            self.sendCommand("UNLOCK_MAC:\(macUser)\t\(cleanPass)", haptic: false)
+                        }
+                        if self.muted {
+                            self.sendCommand("MUTE_AI_NOW", haptic: false)
+                        }
 
                         SharedVoiceDesktopHub.shared.onVoiceHandshakeSucceeded(
                             host: host,
@@ -2709,6 +2788,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 let ipsRaw = String(rawRest[ipsRange.upperBound...])
                 let discovered = ipsRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                 if !discovered.isEmpty {
+                    IOSVoiceCodeParser.mergeSavedIps(secret: currentSecret, ips: discovered)
                     SharedVoiceDesktopHub.shared.updateDiscoveredMacIps(discovered)
                 }
             } else if !rawRest.isEmpty {
@@ -2720,6 +2800,11 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 lastMeetingUrl = murl
                 feishuStatusMessage = "✅ Mac 飞书会议已开启共享桌面，正在自动跳入飞书..."
                 UIApplication.shared.open(u)
+            }
+        } else if meta.hasPrefix("AI_STATE:") {
+            let st = String(meta.dropFirst("AI_STATE:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !st.isEmpty {
+                aiVoiceState = muted ? "MUTED" : st
             }
         } else if meta.hasPrefix("FEISHU_STATE:") {
             let rest = String(meta.dropFirst("FEISHU_STATE:".count))
@@ -2777,10 +2862,11 @@ final class IOSDuplexAudioEngine: ObservableObject {
         if muted {
             muted = false
         }
+        aiVoiceState = "ACTIVE"
         sendCommand("WAKE_OPTION")
     }
 
-    func userDisconnect(reason: String = "已断开（电脑已自动重新锁屏，双端恢复原亮度）") {
+    func userDisconnect(reason: String = "") {
         SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
         if connected, let conn = connection {
             let body = Array("END_SESSION".utf8)
@@ -2916,8 +3002,8 @@ struct PocketHUDVoiceRootView: View {
                     }
 
                     HStack {
-                        Text("🕶️ ARMux 安全版 v1.6.4-beta2")
-                            .font(.system(size: 20, weight: .bold))
+                        Text("🕶️ ARMux")
+                            .font(.system(size: 21, weight: .bold))
                             .foregroundColor(.white)
                         Spacer()
                         Button(action: { showUserEditor.toggle() }) {
@@ -2926,13 +3012,8 @@ struct PocketHUDVoiceRootView: View {
                         }
                     }
 
-                    Text("同网/跨飞连 60 帧硬件直连投屏 · 手指滑显 0ms 绿点 / 松手同步 Skydive 原生鼠标")
-                        .font(.system(size: 12))
-                        .foregroundColor(.gray)
-                        .multilineTextAlignment(.center)
-
-                    TextField("输入电脑 14 位连接码或 IP-密钥", text: $codeText)
-                        .font(.system(size: 16.5, weight: .medium, design: .monospaced))
+                    TextField("连接码", text: $codeText)
+                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
                         .multilineTextAlignment(.center)
                         .textInputAutocapitalization(.characters)
                         .disableAutocorrection(true)
@@ -2953,7 +3034,7 @@ struct PocketHUDVoiceRootView: View {
                             .foregroundColor(.cyan)
 
                         Button(action: { updater.check(safeEdition: true, userInitiated: true) }) {
-                            Text("🔄 检查 GitHub 新版本 (当前 v1.6.4-beta2)")
+                            Text("🔄 检查更新 (v1.6.4-beta3)")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(.cyan)
                         }
@@ -2965,7 +3046,7 @@ struct PocketHUDVoiceRootView: View {
                         }
                     }
 
-                    SecureField("Mac 锁屏密码（锁屏远程解锁用，已解锁跨飞连可留空）", text: $macPassText)
+                    SecureField("电脑开机密码（未锁屏可留空）", text: $macPassText)
                         .font(.system(size: 14.5, design: .monospaced))
                         .multilineTextAlignment(.center)
                         .padding(13)
@@ -2975,14 +3056,16 @@ struct PocketHUDVoiceRootView: View {
 
                     Button(action: {
                         if voice.connecting || video.connecting || vnc.connecting {
-                            voice.userDisconnect(reason: "已取消连接")
+                            voice.userDisconnect()
                         } else {
                             dismissFeishuCard = false
+                            let cleaned = IOSVoiceCodeParser.cleanShortCode(codeText)
+                            if cleaned != codeText { codeText = cleaned }
                             voice.connectAllInOne(rawInput: codeText, macUser: macUserText, macPassword: macPassText)
                         }
                     }) {
-                        Text((voice.connecting || video.connecting || vnc.connecting) ? "取消连接" : "🚀 一键连接（60帧硬件桌面 + 飞书回退 + 全双工语音）")
-                            .font(.system(size: 15.5, weight: .bold))
+                        Text((voice.connecting || video.connecting || vnc.connecting) ? "取消连接" : "一键连接")
+                            .font(.system(size: 16, weight: .bold))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
@@ -3212,34 +3295,57 @@ struct PocketHUDVoiceRootView: View {
                 if !pocketLocked {
                     VStack(spacing: 0) {
                         HStack(spacing: 6) {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(Color(red: 0.06, green: 0.73, blue: 0.51))
-                                    .shadow(color: Color(red: 0.06, green: 0.73, blue: 0.51), radius: 4)
-                                    .frame(width: 7, height: 7)
-                                Text(hub.externalGlassesConnected
-                                     ? (video.hasFirstFrame ? "双屏60帧在线" : "双屏头显在线")
-                                     : (video.hasFirstFrame ? "60帧直连在线" : "全双工在线"))
+                            Button(action: {
+                                voice.wakeAiEnsuringUnmuted()
+                            }) {
+                                HStack(spacing: 6) {
+                                    let isHardMuted = voice.muted || voice.aiVoiceState == "MUTED"
+                                    let isAiActive = !isHardMuted && voice.aiVoiceState == "ACTIVE"
+                                    Circle()
+                                        .fill(
+                                            isHardMuted
+                                                ? Color(red: 0.58, green: 0.64, blue: 0.72)
+                                                : (isAiActive
+                                                    ? Color(red: 0.06, green: 0.85, blue: 0.58)
+                                                    : Color(red: 0.22, green: 0.74, blue: 0.97))
+                                        )
+                                        .shadow(
+                                            color: isAiActive ? Color(red: 0.06, green: 0.85, blue: 0.58) : .clear,
+                                            radius: 4
+                                        )
+                                        .frame(width: 7, height: 7)
+                                    Text(
+                                        isHardMuted
+                                            ? "🔇 已闭麦"
+                                            : (isAiActive ? "🎙️ AI 工作中" : "🍃 省额待命")
+                                    )
                                     .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                                    .foregroundColor(
+                                        isHardMuted
+                                            ? Color(red: 0.65, green: 0.71, blue: 0.78)
+                                            : (isAiActive
+                                                ? Color(red: 0.43, green: 0.91, blue: 0.72)
+                                                : Color(red: 0.56, green: 0.88, blue: 0.98))
+                                    )
                                     .lineLimit(1)
-                                if !voice.activeHost.isEmpty {
-                                    Text("· \(voice.activeHost)")
-                                        .font(.system(size: 11, weight: .regular))
-                                        .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72))
-                                        .lineLimit(1)
                                 }
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(red: 0.05, green: 0.10, blue: 0.13).opacity(0.84))
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .stroke(
+                                            (voice.aiVoiceState == "ACTIVE" && !voice.muted)
+                                                ? Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.38)
+                                                : Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.24),
+                                            lineWidth: 1
+                                        )
+                                )
                             }
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(
-                                Capsule()
-                                    .fill(Color(red: 0.05, green: 0.10, blue: 0.13).opacity(0.82))
-                            )
-                            .overlay(
-                                Capsule()
-                                    .stroke(Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.28), lineWidth: 1)
-                            )
+                            .buttonStyle(.plain)
 
                             Spacer(minLength: 4)
 
@@ -3289,6 +3395,13 @@ struct PocketHUDVoiceRootView: View {
                             ) {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 voice.muted.toggle()
+                                if voice.muted {
+                                    voice.aiVoiceState = "MUTED"
+                                    voice.sendCommand("MUTE_AI_NOW", haptic: false)
+                                } else {
+                                    voice.aiVoiceState = "SLEEP"
+                                    voice.sendCommand("UNMUTE_STANDBY", haptic: false)
+                                }
                             }
 
                             Button(action: {
@@ -3537,14 +3650,22 @@ struct PocketHUDVoiceRootView: View {
             .padding()
         }
         .onAppear {
+            if !codeText.isEmpty {
+                let cleaned = IOSVoiceCodeParser.cleanShortCode(codeText)
+                if cleaned != codeText {
+                    codeText = cleaned
+                    UserDefaults.standard.set(cleaned, forKey: "saved_voice_code")
+                }
+            }
             updater.check(safeEdition: true)
             ExternalDisplayWindowRegistry.shared.reconcileConnectedScenes()
             if !hub.incomingDeepLink.isEmpty {
                 let link = hub.incomingDeepLink
                 hub.incomingDeepLink = ""
-                codeText = link
+                let cleaned = IOSVoiceCodeParser.cleanShortCode(link)
+                codeText = cleaned
                 if !macPassText.isEmpty {
-                    voice.connectAllInOne(rawInput: codeText, macUser: macUserText, macPassword: macPassText)
+                    voice.connectAllInOne(rawInput: link, macUser: macUserText, macPassword: macPassText)
                 }
             }
         }
