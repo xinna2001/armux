@@ -243,7 +243,9 @@ typedef struct {
     double in_dev_sr;
     uint32_t in_dev_channels;
     bool manage_system_audio;
-    bool duplex_ready;
+    atomic_bool duplex_ready;
+    atomic_bool duplex_setup_inflight;
+    atomic_bool duplex_force_rebuild;
     atomic_uint in_render_err_streak;
     float render_scratch[PHUD_MAX_IO_FRAMES];
     float capture_mix_scratch[PHUD_MAX_IO_FRAMES];
@@ -818,8 +820,10 @@ static OSStatus hal_downlink_input_cb(
     return noErr;
 }
 
+static pthread_mutex_t g_duplex_unit_mu = PTHREAD_MUTEX_INITIALIZER;
+
 static void teardown_coreaudio_duplex(duplex_ctx_t *ctx) {
-    ctx->duplex_ready = false;
+    atomic_store_explicit(&ctx->duplex_ready, false, memory_order_release);
     if (ctx->in_unit) {
         AudioOutputUnitStop(ctx->in_unit);
         AudioUnitUninitialize(ctx->in_unit);
@@ -874,7 +878,7 @@ static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
     AudioComponent comp = AudioComponentFindNext(NULL, &desc);
     if (!comp) return false;
 
-    UInt32 max_frames = PHUD_MAX_IO_FRAMES;
+    UInt32 max_frames = 4096u;
 
     if (AudioComponentInstanceNew(comp, &ctx->out_unit) != noErr || !ctx->out_unit) {
         teardown_coreaudio_duplex(ctx);
@@ -991,19 +995,45 @@ static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
         return false;
     }
 
-    ctx->duplex_ready = true;
+    atomic_store_explicit(&ctx->duplex_ready, true, memory_order_release);
     return true;
 }
 
-static bool setup_coreaudio_duplex(duplex_ctx_t *ctx) {
-    for (int attempt = 0; attempt < 4 && g_running; attempt++) {
-        if (setup_coreaudio_duplex_once(ctx)) {
-            return true;
+static void *coreaudio_async_setup_worker(void *arg) {
+    duplex_ctx_t *ctx = (duplex_ctx_t *)arg;
+    while (g_running) {
+        bool want_rebuild = atomic_exchange_explicit(&ctx->duplex_force_rebuild, false, memory_order_acq_rel);
+        pthread_mutex_lock(&g_duplex_unit_mu);
+        if (g_running && (want_rebuild || !atomic_load_explicit(&ctx->duplex_ready, memory_order_acquire))) {
+            (void)setup_coreaudio_duplex_once(ctx);
         }
-        fprintf(stderr, "[PocketHUD-Voice] Waiting for BlackHole 2ch & BlackHole 16ch (%d/4)...\n", attempt + 1);
-        usleep(500000);
+        pthread_mutex_unlock(&g_duplex_unit_mu);
+        if (!atomic_load_explicit(&ctx->duplex_force_rebuild, memory_order_acquire)) {
+            break;
+        }
     }
-    return ctx->duplex_ready;
+    atomic_store_explicit(&ctx->duplex_setup_inflight, false, memory_order_release);
+    return NULL;
+}
+
+static void trigger_async_duplex_setup(duplex_ctx_t *ctx, bool force_rebuild) {
+    if (!ctx || !g_running) return;
+    if (force_rebuild) {
+        atomic_store_explicit(&ctx->duplex_force_rebuild, true, memory_order_release);
+    }
+    bool expected = false;
+    if (atomic_compare_exchange_strong_explicit(
+            &ctx->duplex_setup_inflight, &expected, true,
+            memory_order_acq_rel, memory_order_relaxed)) {
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&tid, &attr, coreaudio_async_setup_worker, ctx) != 0) {
+            atomic_store_explicit(&ctx->duplex_setup_inflight, false, memory_order_release);
+        }
+        pthread_attr_destroy(&attr);
+    }
 }
 
 static void bridge_on_session_connected(duplex_ctx_t *ctx, bool *out_missing_bh) {
@@ -1020,25 +1050,23 @@ static void bridge_on_session_connected(duplex_ctx_t *ctx, bool *out_missing_bh)
         g_bridge_owns_isolation = true;
     }
 
-    if (!ctx->duplex_ready) {
-        (void)setup_coreaudio_duplex_once(ctx);
-    }
     bool routed = apply_dual_blackhole_locked(true);
     if (out_missing_bh) {
-        *out_missing_bh = (!routed || !ctx->duplex_ready);
+        *out_missing_bh = !routed;
     }
     pthread_mutex_unlock(&g_audio_route_mu);
+
+    if (!atomic_load_explicit(&ctx->duplex_ready, memory_order_acquire)) {
+        trigger_async_duplex_setup(ctx, false);
+    }
 }
 
 static void bridge_on_session_periodic_check(duplex_ctx_t *ctx, bool *out_missing_bh) {
     if (out_missing_bh) *out_missing_bh = false;
     if (!ctx || !ctx->manage_system_audio) return;
 
+    bool routed = true;
     pthread_mutex_lock(&g_audio_route_mu);
-    if (!ctx->duplex_ready) {
-        (void)setup_coreaudio_duplex_once(ctx);
-    }
-
     AudioDeviceID cur_out = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
     AudioDeviceID cur_sys = get_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice);
     AudioDeviceID cur_in = get_default_device(kAudioHardwarePropertyDefaultInputDevice);
@@ -1054,40 +1082,53 @@ static void bridge_on_session_periodic_check(duplex_ctx_t *ctx, bool *out_missin
 
     if (!out_ok || !sys_ok || !in_ok) {
         if (!out_ok) g_bridge_owns_isolation = true;
-        if (apply_dual_blackhole_locked(true)) {
+        routed = apply_dual_blackhole_locked(true);
+        if (routed) {
             fprintf(
                 stderr,
                 "[ARMux] Re-locked drifted Mac audio route (out='%s', sys='%s', in='%s') -> BlackHole 16ch/2ch\n",
                 out_name, sys_name, in_name);
         }
-    } else if (ctx->bh16_dev != kAudioObjectUnknown) {
-        ensure_blackhole_unmuted_and_audible(ctx->bh16_dev);
-    }
-
-    if (ctx->duplex_ready) {
-        AudioDeviceID live_bh16 = find_audio_device_by_substring("BlackHole 16ch", false, true);
-        AudioDeviceID live_bh2 = find_audio_device_by_substring("BlackHole 2ch", true, false);
-        double live_in_sr = (live_bh16 != kAudioObjectUnknown) ? get_device_sample_rate(live_bh16) : ctx->in_dev_sr;
-        double live_out_sr = (live_bh2 != kAudioObjectUnknown) ? get_device_sample_rate(live_bh2) : ctx->out_dev_sr;
-        unsigned int err_streak = atomic_load_explicit(&ctx->in_render_err_streak, memory_order_relaxed);
-
-        if (live_bh16 != ctx->bh16_dev ||
-            live_bh2 != ctx->bh2_dev ||
-            fabs(live_in_sr - ctx->in_dev_sr) > 1.0 ||
-            fabs(live_out_sr - ctx->out_dev_sr) > 1.0 ||
-            err_streak > 25u) {
-            fprintf(
-                stderr,
-                "[ARMux] Rebuilding CoreAudio duplex units (in_sr %.0f->%.0f, out_sr %.0f->%.0f, err=%u)\n",
-                ctx->in_dev_sr, live_in_sr, ctx->out_dev_sr, live_out_sr, err_streak);
-            (void)setup_coreaudio_duplex_once(ctx);
+    } else {
+        AudioDeviceID bh16 = find_audio_device_by_substring("BlackHole 16ch", true, false);
+        if (bh16 != kAudioObjectUnknown) {
+            ensure_blackhole_unmuted_and_audible(bh16);
         }
     }
-
     if (out_missing_bh) {
-        *out_missing_bh = !ctx->duplex_ready;
+        *out_missing_bh = !routed;
     }
     pthread_mutex_unlock(&g_audio_route_mu);
+
+    if (!atomic_load_explicit(&ctx->duplex_ready, memory_order_acquire)) {
+        trigger_async_duplex_setup(ctx, false);
+        return;
+    }
+
+    if (pthread_mutex_trylock(&g_duplex_unit_mu) == 0) {
+        if (atomic_load_explicit(&ctx->duplex_ready, memory_order_acquire)) {
+            AudioDeviceID live_bh16 = find_audio_device_by_substring("BlackHole 16ch", false, true);
+            AudioDeviceID live_bh2 = find_audio_device_by_substring("BlackHole 2ch", true, false);
+            double live_in_sr = (live_bh16 != kAudioObjectUnknown) ? get_device_sample_rate(live_bh16) : ctx->in_dev_sr;
+            double live_out_sr = (live_bh2 != kAudioObjectUnknown) ? get_device_sample_rate(live_bh2) : ctx->out_dev_sr;
+            unsigned int err_streak = atomic_load_explicit(&ctx->in_render_err_streak, memory_order_relaxed);
+            bool need_rebuild = (live_bh16 != ctx->bh16_dev ||
+                                 live_bh2 != ctx->bh2_dev ||
+                                 fabs(live_in_sr - ctx->in_dev_sr) > 1.0 ||
+                                 fabs(live_out_sr - ctx->out_dev_sr) > 1.0 ||
+                                 err_streak > 25u);
+            pthread_mutex_unlock(&g_duplex_unit_mu);
+            if (need_rebuild) {
+                fprintf(
+                    stderr,
+                    "[ARMux] Scheduling async rebuild of CoreAudio duplex units (in_sr=%.0f, out_sr=%.0f, err=%u)\n",
+                    live_in_sr, live_out_sr, err_streak);
+                trigger_async_duplex_setup(ctx, true);
+            }
+        } else {
+            pthread_mutex_unlock(&g_duplex_unit_mu);
+        }
+    }
 }
 
 static void bridge_on_session_ended_explicit(duplex_ctx_t *ctx) {
@@ -1601,6 +1642,9 @@ static int run_self_test(void) {
     phud_float_ring_init(&ctx->uplink_ring, PHUD_UPLINK_SAMPLE_RATE);
     phud_resampler_state_init(&ctx->uplink_resampler);
     phud_downlink_ring_init(&ctx->downlink_ring);
+    atomic_init(&ctx->duplex_ready, false);
+    atomic_init(&ctx->duplex_setup_inflight, false);
+    atomic_init(&ctx->duplex_force_rebuild, false);
     atomic_init(&ctx->in_render_err_streak, 0u);
     ctx->out_dev_sr = 48000.0;
     ctx->in_dev_sr = 48000.0;
@@ -1841,16 +1885,15 @@ int main(int argc, char **argv) {
     phud_float_ring_init(&ctx->uplink_ring, PHUD_UPLINK_SAMPLE_RATE);
     phud_resampler_state_init(&ctx->uplink_resampler);
     phud_downlink_ring_init(&ctx->downlink_ring);
+    atomic_init(&ctx->duplex_ready, false);
+    atomic_init(&ctx->duplex_setup_inflight, false);
+    atomic_init(&ctx->duplex_force_rebuild, false);
     atomic_init(&ctx->in_render_err_streak, 0u);
     ctx->manage_system_audio = true;
 
-    if (!setup_coreaudio_duplex(ctx)) {
-        fprintf(stderr, "[PocketHUD-Voice] Warning: BlackHole 2ch/16ch not ready at startup; will auto-retry on session connect.\n");
-    }
-
+    /* Bind TCP & UDP :48020 FIRST before touching CoreAudio so TCC Microphone prompts NEVER block socket listen! */
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
-        teardown_coreaudio_duplex(ctx);
         free(ctx);
         return 1;
     }
@@ -1867,7 +1910,6 @@ int main(int argc, char **argv) {
     if (bind(lfd, (struct sockaddr *)&baddr, sizeof(baddr)) != 0 || listen(lfd, 8) != 0) {
         perror("bind TCP 48020");
         close(lfd);
-        teardown_coreaudio_duplex(ctx);
         free(ctx);
         return 1;
     }
@@ -1891,8 +1933,11 @@ int main(int argc, char **argv) {
         }
     }
 
-    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.6.3 listening on TCP/UDP :%u\n", (unsigned)port);
+    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.6.4 listening on TCP/UDP :%u\n", (unsigned)port);
     fflush(stdout);
+
+    /* Kick off CoreAudio BlackHole 2ch/16ch duplex AUHAL setup asynchronously in background */
+    trigger_async_duplex_setup(ctx, false);
 
     pid_t launch_ppid = getppid();
 
@@ -1928,9 +1973,12 @@ int main(int argc, char **argv) {
     close(lfd);
     if (ufd >= 0) close(ufd);
     if (udp_started) pthread_join(utid, NULL);
-    teardown_coreaudio_duplex(ctx);
     restore_physical_audio();
-    free(ctx);
+    if (pthread_mutex_trylock(&g_duplex_unit_mu) == 0) {
+        teardown_coreaudio_duplex(ctx);
+        pthread_mutex_unlock(&g_duplex_unit_mu);
+        free(ctx);
+    }
     return 0;
 #else
     (void)port;

@@ -1,3 +1,4 @@
+import AVFoundation
 import ApplicationServices
 import Cocoa
 import CoreGraphics
@@ -1908,6 +1909,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         setupMinimalWindow()
         setupTerminationSignalGuards()
         caffeinate.setEnabled(config.isKeepAwakeEnabled)
+        if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+            AVCaptureDevice.requestAccess(for: .audio) { _ in }
+        }
         startAllServices()
         refreshFullUiStatus()
         showWindow()
