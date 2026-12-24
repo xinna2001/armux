@@ -556,6 +556,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
     @Published var connecting = false
     @Published var hasFirstFrame = false
     @Published var permissionNeeded = false
+    @Published var axPermissionNeeded = false
     @Published var logicalSize = CGSize(width: 1440, height: 900)
     @Published var encodedSize = CGSize(width: 1920, height: 1080)
 
@@ -740,6 +741,16 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     DispatchQueue.main.async {
                         self.permissionNeeded = true
                         SharedVoiceDesktopHub.shared.onVideoPermissionNeeded()
+                    }
+                } else if ptype == 0x05 {
+                    let scNeed = (pflags & 0x01) != 0
+                    let axNeed = (pflags & 0x02) != 0
+                    DispatchQueue.main.async {
+                        self.permissionNeeded = scNeed
+                        self.axPermissionNeeded = axNeed
+                        if scNeed {
+                            SharedVoiceDesktopHub.shared.onVideoPermissionNeeded()
+                        }
                     }
                 }
                 self.receiveNextHeader(conn: conn, attempt: attempt)
@@ -1059,6 +1070,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
         connecting = false
         hasFirstFrame = false
         permissionNeeded = false
+        axPermissionNeeded = false
         SharedVoiceDesktopHub.shared.onHardwareVideoStopped()
     }
 }
@@ -2109,7 +2121,17 @@ final class ExternalDisplayAppDelegate: UIResponder, UIApplicationDelegate {
 // MARK: - GitHub Release Version Checker (v1.6.4)
 
 final class IOSGitHubUpdater: ObservableObject {
-    static let currentVersion = "1.6.4"
+    static let currentVersion: String = {
+        if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+           !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return v
+        }
+        return "1.6.4"
+    }()
+    static let displayVersion: String = {
+        if currentVersion != "1.6.4" { return currentVersion }
+        return "1.6.4-beta4"
+    }()
     @Published var hasUpdate = false
     @Published var latestVersion = ""
     @Published var ipaDownloadUrl = ""
@@ -3001,10 +3023,13 @@ struct PocketHUDVoiceRootView: View {
                         }
                     }
 
-                    HStack {
+                    HStack(alignment: .firstTextBaseline, spacing: 7) {
                         Text("🕶️ ARMux")
                             .font(.system(size: 21, weight: .bold))
                             .foregroundColor(.white)
+                        Text("v\(IOSGitHubUpdater.displayVersion)")
+                            .font(.system(size: 12, weight: .medium, design: .monospaced))
+                            .foregroundColor(Color.white.opacity(0.45))
                         Spacer()
                         Button(action: { showUserEditor.toggle() }) {
                             Text("⚙️")
@@ -3034,7 +3059,7 @@ struct PocketHUDVoiceRootView: View {
                             .foregroundColor(.cyan)
 
                         Button(action: { updater.check(safeEdition: true, userInitiated: true) }) {
-                            Text("🔄 检查更新 (v1.6.4-beta3)")
+                            Text("🔄 检查更新 (v\(IOSGitHubUpdater.displayVersion))")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(.cyan)
                         }
@@ -3381,6 +3406,17 @@ struct PocketHUDVoiceRootView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.top, 6)
+
+                        if video.axPermissionNeeded {
+                            Text("⚠️ 电脑未开启「辅助功能」权限，暂无法触控与唤醒语音")
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(.orange)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color.black.opacity(0.78)))
+                                .padding(.top, 6)
+                                .allowsHitTesting(false)
+                        }
 
                         Spacer()
 

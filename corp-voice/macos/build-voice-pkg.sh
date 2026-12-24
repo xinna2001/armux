@@ -102,8 +102,9 @@ BH16_DRV="$(find "${WORK}/bh16_exp" -type d -name "BlackHole16ch.driver" | head 
 codesign --verify --deep --strict "${BH16_DRV}"
 ditto "${BH16_DRV}" "${WORK}/pkgroot/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver"
 
-codesign --force --sign - "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
-codesign --force --deep --sign - "${APP_BUNDLE}"
+SIGN_IDENTITY="${POCKETHUD_CODESIGN_IDENTITY:--}"
+codesign --force --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
+codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
 codesign --verify --deep "${APP_BUNDLE}"
 
 if [[ -n "${OUT_APP_ZIP}" ]]; then

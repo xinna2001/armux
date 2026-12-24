@@ -822,6 +822,7 @@ enum PhdvWireCodec {
     static let typeVideoConfig: UInt8 = 0x02
     static let typeCursorSync: UInt8 = 0x03
     static let typePermNeeded: UInt8 = 0x04
+    static let typePermState: UInt8 = 0x05
 
     static let typeReqIdr: UInt8 = 0x10
     static let typeTouchActive: UInt8 = 0x11
@@ -1000,6 +1001,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var lastSentCursorX: UInt16 = 0xFFFF
     private var lastSentCursorY: UInt16 = 0xFFFF
     private var sentPermNeededForCurrentClient = false
+    private var lastSentPermBits: UInt8 = 0xFF
 
     // Click double-tap state
     private var lastLeftClickTime: CFAbsoluteTime = 0
@@ -1372,9 +1374,11 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         guard isCurrent else { return }
 
         sentPermNeededForCurrentClient = false
+        lastSentPermBits = 0xFF
         lastSentCursorX = 0xFFFF
         lastSentCursorY = 0xFFFF
         currentShowsCursor = !isPhoneTouchActiveNow()
+        pushPermStateIfChangedOnCaptureQueue()
         startPollTimerOnCaptureQueue()
 
         if scStream != nil {
@@ -1413,6 +1417,9 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
 
         pollTickCounter &+= 1
+        if pollTickCounter % 15 == 0 {
+            pushPermStateIfChangedOnCaptureQueue()
+        }
         // Retry capture setup every ~0.66s if screen was locked at connect time or permission was just granted
         if scStream == nil && !isStartingCapture && (pollTickCounter % 20 == 0) {
             attemptStartCaptureOrNotifyPermOnCaptureQueue()
@@ -1436,6 +1443,17 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                     enqueueCursorSync(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeCursorSync, payload: payload))
                 }
             }
+        }
+    }
+
+    private func pushPermStateIfChangedOnCaptureQueue() {
+        guard hasActiveClient else { return }
+        let scMissing = !CGPreflightScreenCaptureAccess()
+        let axMissing = !AXIsProcessTrusted()
+        let bits: UInt8 = (scMissing ? 0x01 : 0x00) | (axMissing ? 0x02 : 0x00)
+        if bits != lastSentPermBits {
+            lastSentPermBits = bits
+            enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typePermState, flags: bits))
         }
     }
 
@@ -2020,7 +2038,6 @@ final class SkydiveVoiceController {
         let appEl = AXUIElementCreateApplication(skydive.processIdentifier)
         let items = Self.sessionMenuItems(appEl: appEl)
 
-        var stopSkydiveItem: AXUIElement?
         for item in items where Self.axBool(item, kAXEnabledAttribute, default: false) {
             let low = Self.axString(item, kAXTitleAttribute).lowercased()
             if low.contains("start voice") || low.contains("开启语音") || low.contains("开始语音") {
@@ -2032,9 +2049,6 @@ final class SkydiveVoiceController {
                 low.contains("停止语音") || (low.contains("静音") && !low.contains("取消静音"))) {
                 _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
                 return
-            }
-            if low.contains("stop skydive") || low.contains("停止 skydive") {
-                stopSkydiveItem = item
             }
         }
 
@@ -2053,16 +2067,22 @@ final class SkydiveVoiceController {
                 }
             }
         }
-
-        if let stopItem = stopSkydiveItem {
-            _ = AXUIElementPerformAction(stopItem, kAXPressAction as CFString)
-        }
     }
 }
 
-// MARK: - Ultra-Minimalist Corporate Window (v1.4.0 VNC + Auto-Blackout + Auto-Relock)
+// MARK: - Ultra-Minimalist Corporate Window (v1.6.4 Dynamic Menu + Version Badge)
 
 final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    static var appDisplayVersion: String {
+        if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
+            let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && clean != "1.6.4" {
+                return clean
+            }
+        }
+        return "1.6.4-beta4"
+    }
+
     private let store = VoiceConfigStore()
     private let supervisor = VoiceBridgeSupervisor()
     private let videoServer = IntranetH264DesktopServer()
@@ -2074,7 +2094,6 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private var config: PocketHudVoiceConfig!
     private var preferLanCodeDisplay: Bool = false
-    private var manualAudioIsolationPinned: Bool = false
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
     private var lastHandledSessionId: UInt64 = 0
@@ -2087,10 +2106,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     private var statusItem: NSStatusItem!
     private var settingsMenu: NSMenu!
+    private var showPanelItem: NSMenuItem!
+    private var scPermItem: NSMenuItem!
+    private var axPermItem: NSMenuItem!
+    private var permSeparatorItem: NSMenuItem!
     private var autoBlackoutItem: NSMenuItem!
     private var autoRelockItem: NSMenuItem!
-    private var keepAwakeItem: NSMenuItem!
-    private var audioIsolatedItem: NSMenuItem!
 
     private var window: NSWindow!
     private var hintLabel: NSTextField!
@@ -2153,11 +2174,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     func windowWillClose(_ notification: Notification) {
-        if !wasConnected && manualAudioIsolationPinned {
-            manualAudioIsolationPinned = false
-            _ = supervisor.runAudioFlag("--restore-audio")
-            refreshFullUiStatus()
-        }
+        refreshDynamicMenuVisibility()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -2263,9 +2280,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: false)
                     self.supervisor.writeVncUserMeta(allIps: ips.all)
                 }
-                if !manualAudioIsolationPinned {
-                    _ = supervisor.runAudioFlag("--restore-audio")
-                }
+                _ = supervisor.runAudioFlag("--restore-audio")
                 backlight.restoreOriginal()
                 if config.isAutoLockOnDisconnectEnabled {
                     usleep(60_000)
@@ -2284,9 +2299,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         if !activeNow, let restoreAt = pendingBrightnessRestoreAt, Date() >= restoreAt {
             pendingBrightnessRestoreAt = nil
-            if !manualAudioIsolationPinned {
-                _ = supervisor.runAudioFlag("--restore-audio")
-            }
+            _ = supervisor.runAudioFlag("--restore-audio")
             backlight.restoreOriginal()
             refreshFullUiStatus()
         }
@@ -2305,79 +2318,70 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
 
         uiRefreshTicks += 1
-        if uiRefreshTicks % 16 == 0 {
+        if uiRefreshTicks % 4 == 0 {
             refreshFullUiStatus()
         }
     }
 
     private func setupMenus() {
-        settingsMenu = NSMenu(title: "ARMux 安全版设置")
+        settingsMenu = NSMenu(title: "ARMux 设置")
 
-        let showItem = NSMenuItem(title: "打开 ARMux 连接面板", action: #selector(showWindow), keyEquivalent: "p")
-        showItem.target = self
-        settingsMenu.addItem(showItem)
+        showPanelItem = NSMenuItem(title: "打开 ARMux 面板", action: #selector(showWindow), keyEquivalent: "p")
+        showPanelItem.target = self
+        settingsMenu.addItem(showPanelItem)
 
-        let switchIpItem = NSMenuItem(title: "切换面板显示：局域网码 / 飞连内网码", action: #selector(toggleDisplayedIpMode), keyEquivalent: "i")
-        switchIpItem.target = self
-        settingsMenu.addItem(switchIpItem)
-
-        let feishuTestItem = NSMenuItem(title: "📹 测试一键发起飞书会议桌面共享", action: #selector(manualTestFeishuShare), keyEquivalent: "f")
-        feishuTestItem.target = self
-        settingsMenu.addItem(feishuTestItem)
-
-        let scPermItem = NSMenuItem(title: "🖥️ 开启 60 帧极速投屏权限（系统屏幕录制）...", action: #selector(openSystemScreenRecordingSettings), keyEquivalent: "")
+        scPermItem = NSMenuItem(title: "⚠️ 开启「录屏与系统录音」权限...", action: #selector(openSystemScreenRecordingSettings), keyEquivalent: "")
         scPermItem.target = self
         settingsMenu.addItem(scPermItem)
 
-        let vncPrefItem = NSMenuItem(title: "打开系统「屏幕共享 (VNC)」设置...", action: #selector(openSystemScreenSharingSettings), keyEquivalent: "")
-        vncPrefItem.target = self
-        settingsMenu.addItem(vncPrefItem)
+        axPermItem = NSMenuItem(title: "⚠️ 开启「辅助功能」权限（自动语音唤醒）...", action: #selector(openSystemAccessibilitySettings), keyEquivalent: "")
+        axPermItem.target = self
+        settingsMenu.addItem(axPermItem)
 
-        let updateItem = NSMenuItem(title: "🔄 检查 GitHub 新版本 (当前 v1.6.4-beta3)...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
-        updateItem.target = self
-        settingsMenu.addItem(updateItem)
+        permSeparatorItem = NSMenuItem.separator()
+        settingsMenu.addItem(permSeparatorItem)
 
-        settingsMenu.addItem(.separator())
-
-        autoBlackoutItem = NSMenuItem(title: "连接及远程解锁时自动把电脑压至 0 亮度", action: #selector(toggleAutoBlackout), keyEquivalent: "")
+        autoBlackoutItem = NSMenuItem(title: "连接时电脑自动黑屏", action: #selector(toggleAutoBlackout), keyEquivalent: "")
         autoBlackoutItem.target = self
         settingsMenu.addItem(autoBlackoutItem)
 
-        autoRelockItem = NSMenuItem(title: "手机断开或断网失联时自动重新锁屏", action: #selector(toggleAutoRelock), keyEquivalent: "")
+        autoRelockItem = NSMenuItem(title: "断开时电脑自动锁屏", action: #selector(toggleAutoRelock), keyEquivalent: "")
         autoRelockItem.target = self
         settingsMenu.addItem(autoRelockItem)
 
-        keepAwakeItem = NSMenuItem(title: "锁屏不断网保活守护 (caffeinate -i -s)", action: #selector(toggleKeepAwake), keyEquivalent: "")
-        keepAwakeItem.target = self
-        settingsMenu.addItem(keepAwakeItem)
-
         settingsMenu.addItem(.separator())
 
-        audioIsolatedItem = NSMenuItem(title: "开启零回声静音模式（输入 2ch / 输出 16ch）", action: #selector(applyAudioIsolation), keyEquivalent: "")
-        audioIsolatedItem.target = self
-        settingsMenu.addItem(audioIsolatedItem)
-
-        let restoreItem = NSMenuItem(title: "恢复电脑外放与屏幕原亮度", action: #selector(restorePhysicalAudioAndBrightness), keyEquivalent: "")
-        restoreItem.target = self
-        settingsMenu.addItem(restoreItem)
-
-        let regenItem = NSMenuItem(title: "重新生成语音密钥", action: #selector(regenerateSecret), keyEquivalent: "")
+        let regenItem = NSMenuItem(title: "重置连接码", action: #selector(regenerateSecret), keyEquivalent: "")
         regenItem.target = self
         settingsMenu.addItem(regenItem)
 
-        let restartItem = NSMenuItem(title: "重启本地语音服务", action: #selector(restartService), keyEquivalent: "r")
+        let restartItem = NSMenuItem(title: "重启服务并恢复外放/亮度", action: #selector(restartService), keyEquivalent: "r")
         restartItem.target = self
         settingsMenu.addItem(restartItem)
 
         settingsMenu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "退出并恢复默认声卡与亮度", action: #selector(quitAndRestore), keyEquivalent: "q")
+        let updateItem = NSMenuItem(title: "检查更新 (v\(Self.appDisplayVersion))...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
+        updateItem.target = self
+        settingsMenu.addItem(updateItem)
+
+        let quitItem = NSMenuItem(title: "退出 ARMux", action: #selector(quitAndRestore), keyEquivalent: "q")
         quitItem.target = self
         settingsMenu.addItem(quitItem)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.title = "🕶️ ARMux"
         statusItem.menu = settingsMenu
+    }
+
+    private func refreshDynamicMenuVisibility() {
+        let scGranted = CGPreflightScreenCaptureAccess()
+        let axGranted = AXIsProcessTrusted()
+        let panelVisible = (window != nil && window.isVisible)
+        showPanelItem?.isHidden = panelVisible
+        scPermItem?.isHidden = scGranted
+        axPermItem?.isHidden = axGranted
+        permSeparatorItem?.isHidden = panelVisible && scGranted && axGranted
     }
 
     private func makeLabel(_ text: String, size: CGFloat, bold: Bool = false, mono: Bool = false, color: NSColor = .labelColor) -> NSTextField {
@@ -2393,31 +2397,36 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func setupMinimalWindow() {
-        let rect = NSRect(x: 0, y: 0, width: 456, height: 274)
+        let rect = NSRect(x: 0, y: 0, width: 444, height: 214)
         window = NSWindow(
             contentRect: rect,
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered,
             defer: false
         )
-        window.title = "ARMux"
+        window.title = "ARMux  v\(Self.appDisplayVersion)"
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
         window.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.09, blue: 0.11, alpha: 1.0)
         window.center()
 
+        let gearAcc = NSTitlebarAccessoryViewController()
+        gearAcc.layoutAttribute = .trailing
+        let accWrap = NSView(frame: NSRect(x: 0, y: 0, width: 34, height: 24))
+        let gearBtn = NSButton(frame: NSRect(x: 2, y: 1, width: 28, height: 22))
+        gearBtn.title = "⚙️"
+        gearBtn.bezelStyle = .recessed
+        gearBtn.isBordered = false
+        gearBtn.font = NSFont.systemFont(ofSize: 13.5)
+        gearBtn.target = self
+        gearBtn.action = #selector(popMenu(_:))
+        accWrap.addSubview(gearBtn)
+        gearAcc.view = accWrap
+        window.addTitlebarAccessoryViewController(gearAcc)
+
         let root = NSView(frame: rect)
         window.contentView = root
-
-        let titleLbl = makeLabel("🕶️ ARMux", size: 16, bold: true, color: .white)
-        titleLbl.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(titleLbl)
-
-        let gearBtn = NSButton(title: "⚙️", target: self, action: #selector(popMenu(_:)))
-        gearBtn.bezelStyle = .rounded
-        gearBtn.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(gearBtn)
 
         let card = NSBox()
         card.boxType = .custom
@@ -2450,36 +2459,31 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             NSLayoutConstraint.activate([
                 hintLabel.topAnchor.constraint(equalTo: cv.topAnchor, constant: 15),
                 hintLabel.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
-                codeLabel.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 12),
+                codeLabel.topAnchor.constraint(equalTo: hintLabel.bottomAnchor, constant: 11),
                 codeLabel.centerXAnchor.constraint(equalTo: cv.centerXAnchor),
-                copyAppCodeButton.topAnchor.constraint(equalTo: codeLabel.bottomAnchor, constant: 14),
+                copyAppCodeButton.topAnchor.constraint(equalTo: codeLabel.bottomAnchor, constant: 13),
                 copyAppCodeButton.centerXAnchor.constraint(equalTo: cv.centerXAnchor)
             ])
         }
 
-        statusLabel = makeLabel("", size: 12.5, color: .secondaryLabelColor)
+        statusLabel = makeLabel("", size: 12, color: .secondaryLabelColor)
         statusLabel.alignment = .center
         statusLabel.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(statusLabel)
 
         NSLayoutConstraint.activate([
-            titleLbl.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
-            titleLbl.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
-            gearBtn.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            gearBtn.centerYAnchor.constraint(equalTo: titleLbl.centerYAnchor),
             card.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             card.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
-            card.topAnchor.constraint(equalTo: titleLbl.bottomAnchor, constant: 14),
-            card.heightAnchor.constraint(equalToConstant: 158),
-            statusLabel.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 14),
-            statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 18),
-            statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -18)
+            card.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
+            card.heightAnchor.constraint(equalToConstant: 152),
+            statusLabel.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 12),
+            statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16)
         ])
     }
 
     private func refreshFullUiStatus() {
         let cfgSnap = self.config!
-        let keepAwakeOn = caffeinate.isRunning
         let dimmed = backlight.isDimmedByApp
 
         let preferLan = self.preferLanCodeDisplay
@@ -2491,19 +2495,16 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             }
             let running = self.supervisor.isBridgeRunning()
             let snap = self.supervisor.readSessionSnapshot()
-            let vnc = MacSessionLockController.queryVncPortState()
             let scPerm = CGPreflightScreenCaptureAccess()
+            let axPerm = AXIsProcessTrusted()
             let connected = snap.connected || self.videoServer.hasActiveClient
-            let audioJson = self.supervisor.runAudioFlag("--status-json")
-            let isolated = audioJson.contains("\"isolated\":true")
 
             DispatchQueue.main.async {
                 self.codeLabel.stringValue = cfgSnap.displayCode(primaryIp: ips.primary)
                 self.hintLabel.stringValue = "复制连接码到手机即可一键直连"
                 self.autoBlackoutItem.state = cfgSnap.isAutoMacBlackoutEnabled ? .on : .off
                 self.autoRelockItem.state = cfgSnap.isAutoLockOnDisconnectEnabled ? .on : .off
-                self.keepAwakeItem.state = keepAwakeOn ? .on : .off
-                self.audioIsolatedItem.state = isolated ? .on : .off
+                self.refreshDynamicMenuVisibility()
 
                 if !running {
                     self.statusLabel.stringValue = "⚠️ 本地语音服务未启动，请点右上角 ⚙️ 重启服务"
@@ -2513,17 +2514,24 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     self.statusLabel.stringValue = "⚠️ 未检测到网络，请连接 Wi-Fi 或打开飞连"
                     self.statusLabel.textColor = .systemOrange
                     self.statusItem.button?.title = "🕶️ ARMux"
+                } else if !scPerm && !axPerm {
+                    self.statusLabel.stringValue = "⚠️ 未就绪：请先开启「录屏」与「辅助功能」权限"
+                    self.statusLabel.textColor = .systemOrange
+                    self.statusItem.button?.title = "🕶️ ARMux"
+                } else if !scPerm {
+                    self.statusLabel.stringValue = "⚠️ 未就绪：请开启「录屏与系统录音」（刚勾选请点复制重启生效）"
+                    self.statusLabel.textColor = .systemOrange
+                    self.statusItem.button?.title = "🕶️ ARMux"
+                } else if !axPerm {
+                    self.statusLabel.stringValue = "⚠️ 未就绪：请开启「辅助功能」权限"
+                    self.statusLabel.textColor = .systemOrange
+                    self.statusItem.button?.title = "🕶️ ARMux"
                 } else if connected {
-                    if !scPerm && !vnc.listening {
-                        self.statusLabel.stringValue = "⚠️ 请在系统设置「录屏与系统录音」中开启 ARMux"
-                        self.statusLabel.textColor = .systemOrange
-                    } else {
-                        self.statusLabel.stringValue = dimmed ? "🟢 已连接 · 电脑屏幕已熄屏" : "🟢 已连接"
-                        self.statusLabel.textColor = .systemGreen
-                    }
+                    self.statusLabel.stringValue = dimmed ? "🟢 已连接 · 电脑屏幕已熄屏" : "🟢 已连接"
+                    self.statusLabel.textColor = .systemGreen
                     self.statusItem.button?.title = "🕶️🟢 ARMux"
                 } else {
-                    // Minimalist ready state: zero clutter, only surface errors when something actually needs attention!
+                    // Both permissions granted & network ready: 100% blank!
                     self.statusLabel.stringValue = ""
                     self.statusItem.button?.title = "🕶️ ARMux"
                 }
@@ -2532,15 +2540,17 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func popMenu(_ sender: NSButton) {
+        refreshDynamicMenuVisibility()
         settingsMenu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.height + 4), in: sender)
     }
 
     @objc private func showWindow() {
-        refreshFullUiStatus()
         NSApp.activate(ignoringOtherApps: true)
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
         window.orderFrontRegardless()
+        refreshDynamicMenuVisibility()
+        refreshFullUiStatus()
     }
 
     @objc private func openSystemScreenRecordingSettings() {
@@ -2549,8 +2559,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
     }
 
-    @objc private func openSystemScreenSharingSettings() {
-        if let u = URL(string: "x-apple.systempreferences:com.apple.Sharing-Settings.extension") {
+    @objc private func openSystemAccessibilitySettings() {
+        if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(u)
         }
     }
@@ -2572,23 +2582,6 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         refreshFullUiStatus()
     }
 
-    @objc private func toggleKeepAwake() {
-        let next = !config.isKeepAwakeEnabled
-        config.keepAwakeCaffeinate = next
-        store.save(config)
-        caffeinate.setEnabled(next)
-        refreshFullUiStatus()
-    }
-
-    @objc private func toggleDisplayedIpMode() {
-        preferLanCodeDisplay.toggle()
-        refreshFullUiStatus()
-    }
-
-    @objc private func manualTestFeishuShare() {
-        feishuAutomator.launchMeetingAndShareAsync(onBeforeShare: nil)
-    }
-
     @objc private func openGithubReleasesPage() {
         if let u = URL(string: "https://github.com/xinna2001/armux/releases") {
             NSWorkspace.shared.open(u)
@@ -2596,7 +2589,17 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func copySmartLink() {
+        let scPerm = CGPreflightScreenCaptureAccess()
+        let axPerm = AXIsProcessTrusted()
+        if !scPerm || !axPerm {
+            showMissingPermissionsGateAlert(scGranted: scPerm, axGranted: axPerm)
+            return
+        }
         let ips = supervisor.detectIntranetIpv4s(preferLanOverSeal: preferLanCodeDisplay)
+        if ips.primary == "127.0.0.1" {
+            refreshFullUiStatus()
+            return
+        }
         let code = config.displayCode(primaryIp: ips.primary)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(code, forType: .string)
@@ -2606,17 +2609,45 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
     }
 
-    @objc private func applyAudioIsolation() {
-        manualAudioIsolationPinned = true
-        supervisor.runAudioFlag("--configure-audio")
-        refreshFullUiStatus()
+    private func showMissingPermissionsGateAlert(scGranted: Bool, axGranted: Bool) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "系统权限尚未全部生效，暂不复制连接码"
+        let scLine = scGranted
+            ? "✅ 录屏与系统录音：已就绪"
+            : "❌ 录屏与系统录音：未生效（勾选后需重启本软件）"
+        let axLine = axGranted
+            ? "✅ 辅助功能：已就绪"
+            : "❌ 辅助功能：未开启（用于鼠标触控与唤醒语音）"
+        alert.informativeText = "\(scLine)\n\(axLine)"
+
+        if !scGranted {
+            alert.addButton(withTitle: "去开启「录屏与系统录音」")
+        } else {
+            alert.addButton(withTitle: "去开启「辅助功能」")
+        }
+        alert.addButton(withTitle: "刚勾选完？立即重启生效")
+        alert.addButton(withTitle: "取消")
+
+        let resp = alert.runModal()
+        if resp == .alertFirstButtonReturn {
+            if !scGranted {
+                openSystemScreenRecordingSettings()
+            } else {
+                openSystemAccessibilitySettings()
+            }
+        } else if resp == .alertSecondButtonReturn {
+            relaunchSelfApp()
+        }
     }
 
-    @objc private func restorePhysicalAudioAndBrightness() {
-        manualAudioIsolationPinned = false
-        backlight.restoreOriginal()
-        supervisor.runAudioFlag("--restore-audio")
-        refreshFullUiStatus()
+    private func relaunchSelfApp() {
+        let bundlePath = Bundle.main.bundleURL.path
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", "sleep 0.35; open -n \"\(bundlePath)\""]
+        try? proc.run()
+        quitAndRestore()
     }
 
     @objc private func regenerateSecret() {
@@ -2627,6 +2658,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func restartService() {
+        if !wasConnected {
+            backlight.restoreOriginal()
+            _ = supervisor.runAudioFlag("--restore-audio")
+        }
+        caffeinate.setEnabled(config.isKeepAwakeEnabled)
         startAllServices()
         refreshFullUiStatus()
     }
@@ -2697,7 +2733,7 @@ func runSelfTest() -> Int32 {
     _ = MacSessionLockController.isScreenLocked()
     _ = MacSessionLockController.queryVncPortState()
 
-    print("[OK] ARMux-Safe v1.6.4-beta2 60fps VideoToolbox + ARD VNC + Feishu Fallback + Auto-Blackout self-test passed.")
+    print("[OK] ARMux-Safe v\(VoiceAppDelegate.appDisplayVersion) 60fps VideoToolbox + Skydive Voice + ARD Unlock self-test passed.")
     return 0
 }
 
