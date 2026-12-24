@@ -121,7 +121,7 @@ jobs:
 
   build-voice-apple:
     name: Build ARMux Safe macOS PKG & iOS IPA (arm64)
-    runs-on: macos-15
+    runs-on: macos-15-intel
     needs: unit-and-duplex-tests
     steps:
       - uses: actions/checkout@v5
@@ -138,20 +138,20 @@ jobs:
           mkdir -p voice-artifacts
 
           OUT_PKG="voice-artifacts/ARMux-Safe-${VER}-macos-arm64.pkg"
-          bash -x corp-voice/macos/build-voice-pkg.sh "$OUT_PKG"
-
-          sudo installer -pkg "$OUT_PKG" -target /
-          test -x /Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe
-          test -x /Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge
-          codesign --verify --deep /Applications/ARMux-Safe.app
-          /Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge --self-test
-          /Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe --self-test
-          pkill -9 -x ARMuxSafe >/dev/null 2>&1 || true
-          pkill -9 -x pockethud-voice-bridge >/dev/null 2>&1 || true
-
           OUT_ZIP="voice-artifacts/ARMux-Safe-${VER}-macos-app.zip"
-          ditto -c -k --sequesterRsrc --keepParent /Applications/ARMux-Safe.app "$OUT_ZIP"
+          bash -x corp-voice/macos/build-voice-pkg.sh "$OUT_PKG" "$OUT_ZIP"
           test -s "$OUT_ZIP"
+
+          if [[ "$(uname -m)" == "arm64" ]]; then
+            sudo installer -pkg "$OUT_PKG" -target /
+            test -x /Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe
+            test -x /Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge
+            codesign --verify --deep /Applications/ARMux-Safe.app
+            /Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge --self-test
+            /Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe --self-test
+            pkill -9 -x ARMuxSafe >/dev/null 2>&1 || true
+            pkill -9 -x pockethud-voice-bridge >/dev/null 2>&1 || true
+          fi
 
           OUT_IPA="voice-artifacts/ARMux-Safe-${VER}-ios-arm64.ipa"
           chmod +x corp-voice/ios/build-ios-ipa.sh

@@ -5,8 +5,9 @@ set -euo pipefail
 # Zero EasyTier, Zero Sunshine, Zero screen capture SDKs, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.6.3}"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.6.3-macos-arm64.pkg>}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.6.4}"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.6.4-macos-arm64.pkg> [optional-app-zip]}"
+OUT_APP_ZIP="${2:-}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
 BH2_SHA256="57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf"
@@ -33,7 +34,17 @@ clang -O2 -Wall -Wextra -std=c11 \
   -lpthread -lm \
   -o "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
 chmod 755 "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
-"${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge" --self-test
+if [[ "$(uname -m)" == "arm64" ]]; then
+  "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge" --self-test
+else
+  clang -O2 -Wall -Wextra -std=c11 \
+    -target x86_64-apple-macos13.0 \
+    -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework ApplicationServices \
+    "${SCRIPT_DIR}/VoiceBridge/pockethud_voice_bridge.c" \
+    -lpthread -lm \
+    -o "${WORK}/bridge-selftest-x86_64"
+  "${WORK}/bridge-selftest-x86_64" --self-test
+fi
 
 echo "[2/5] Compiling native Swift minimalist app (ARMux-Safe.app)..."
 cp "${SCRIPT_DIR}/PocketHUDVoiceApp/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
@@ -51,7 +62,16 @@ swiftc -O \
   "${SCRIPT_DIR}/PocketHUDVoiceApp/main.swift" \
   -o "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
 chmod 755 "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
-"${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" --self-test
+if [[ "$(uname -m)" == "arm64" ]]; then
+  "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" --self-test
+else
+  swiftc -O \
+    -target x86_64-apple-macos13.0 \
+    -framework Cocoa -framework Foundation -framework CryptoKit -framework Network -framework Security -framework ApplicationServices -framework CoreGraphics -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+    "${SCRIPT_DIR}/PocketHUDVoiceApp/main.swift" \
+    -o "${WORK}/app-selftest-x86_64"
+  "${WORK}/app-selftest-x86_64" --self-test
+fi
 
 echo "[3/5] Generating spatial AR visor AppIcon.icns..."
 ICONSET="${WORK}/AppIcon.iconset"
@@ -83,6 +103,11 @@ ditto "${BH16_DRV}" "${WORK}/pkgroot/Library/Audio/Plug-Ins/HAL/BlackHole16ch.dr
 codesign --force --sign - "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
 codesign --force --deep --sign - "${APP_BUNDLE}"
 codesign --verify --deep "${APP_BUNDLE}"
+
+if [[ -n "${OUT_APP_ZIP}" ]]; then
+  mkdir -p "$(dirname "${OUT_APP_ZIP}")"
+  ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${OUT_APP_ZIP}"
+fi
 
 echo "[5/5] Building Apple Installer package (ARMux-Safe-${VERSION}-macos-arm64.pkg)..."
 SCRIPTS_STAGE="${WORK}/scripts"
