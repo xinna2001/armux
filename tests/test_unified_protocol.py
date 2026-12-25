@@ -83,8 +83,8 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         for plist_rel, exp_ver in (
             ("unified/macos/PocketHUDApp/Info.plist", "1.6.3"),
             ("unified/ios/PocketHUDiOS/Info.plist", "1.6.3"),
-            ("corp-voice/macos/PocketHUDVoiceApp/Info.plist", "1.7.1"),
-            ("corp-voice/ios/PocketHUDVoiceiOS/Info.plist", "1.7.1"),
+            ("corp-voice/macos/PocketHUDVoiceApp/Info.plist", "1.7.2"),
+            ("corp-voice/ios/PocketHUDVoiceiOS/Info.plist", "1.7.2"),
         ):
             with (REPO_ROOT / plist_rel).open("rb") as pf:
                 pdata = plistlib.load(pf)

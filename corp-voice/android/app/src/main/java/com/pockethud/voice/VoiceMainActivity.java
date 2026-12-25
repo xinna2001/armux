@@ -125,9 +125,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && codeInput != null && codeInput.getText().toString().trim().isEmpty()) {
-            tryPasteFromClipboard();
-        }
+        // Never auto-snoop clipboard on focus change; respect user input & explicit clear!
     }
 
     @Override
@@ -226,7 +224,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("🕶️ ARMux 安全版 v1.7.1");
+        title.setText("🕶️ ARMux 安全版 v1.7.2");
         title.setTextSize(20.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.WHITE);
@@ -260,7 +258,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         setupCard.addView(updateBannerBtn, upLp);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("同网段内置原生 VNC 桌面 · 跨飞连自动支持飞书会议投屏回退\n插头显自动双屏（眼镜亮桌面 · 手机纯黑触控板 + OpenAI 双向语音）");
+        subtitle.setText("复制电脑连接码即可直连 · 自动记忆电脑状态\n插头显自动满屏桌面 + 手机纯黑触控板 + 双向 AI 语音");
         subtitle.setTextSize(12f);
         subtitle.setTextColor(0xFF94A3B8);
         subtitle.setGravity(Gravity.CENTER);
@@ -306,20 +304,21 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         passOptRow.setOrientation(LinearLayout.HORIZONTAL);
         passOptRow.setGravity(Gravity.CENTER_VERTICAL);
         rememberPassCheck = new CheckBox(this);
-        rememberPassCheck.setText("记住密码（Keystore 加密）");
+        rememberPassCheck.setText("记住连接码与密码");
         rememberPassCheck.setTextSize(12f);
         rememberPassCheck.setTextColor(0xFF94A3B8);
         rememberPassCheck.setChecked(saved.rememberPassword);
         passOptRow.addView(rememberPassCheck, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-        Button clearPassBtn = styledButton("🗑️ 清除", 0xFF1E293B, 11.5f, 6);
+        Button clearPassBtn = styledButton("清除记录", 0xFF1E293B, 11.5f, 6);
         clearPassBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                codeInput.setText("");
                 macPassInput.setText("");
-                rememberPassCheck.setChecked(false);
                 VoiceCodeConfig.clearSavedPassword(VoiceMainActivity.this);
-                Toast.makeText(VoiceMainActivity.this, "已清除本机保存的开机密码", Toast.LENGTH_SHORT).show();
+                rememberPassCheck.setChecked(false);
+                Toast.makeText(VoiceMainActivity.this, "已清除连接码与密码记录", Toast.LENGTH_SHORT).show();
             }
         });
         passOptRow.addView(clearPassBtn);
@@ -433,6 +432,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             @Override
             public void onClick(View v) {
                 hideFeishuCardManually = true;
+                manualPhoneBlackout = true;
                 refreshUiState();
             }
         });
@@ -490,16 +490,14 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
         });
 
-        screenModeBtn = styledButton("🕶️ 黑屏板", 0xFF0F172A, 12f, 9);
+        screenModeBtn = styledButton("🕹️ 触控板", 0xFF0F172A, 12f, 9);
         screenModeBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (VncDesktopController.get().isPresentationShowing()) {
-                    VncDesktopController.get().toggleGlassesFillFullScreen();
-                } else {
+                if (!VncDesktopController.get().isPresentationShowing()) {
                     manualPhoneBlackout = !manualPhoneBlackout;
+                    refreshUiState();
                 }
-                refreshUiState();
             }
         });
 
@@ -521,17 +519,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
         });
 
-        Button feishuQuickBtn = styledButton("📹 飞书", 0xFF0284C7, 12f, 9);
-        feishuQuickBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                hideFeishuCardManually = false;
-                feishuFallbackCard.setVisibility(View.VISIBLE);
-                triggerOrOpenFeishuMeeting();
-            }
-        });
-
-        Button stopBtn = styledButton("🔒 断开", 0xFF334155, 12f, 9);
+        Button stopBtn = styledButton("✕ 断开", 0xFF334155, 12f, 9);
         stopBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -539,7 +527,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
         });
 
-        View[] btns = new View[]{wakeBtn, escBtn, kbdBtn, feishuQuickBtn, screenModeBtn, muteToggleBtn, pocketBtn, stopBtn};
+        View[] btns = new View[]{wakeBtn, escBtn, kbdBtn, screenModeBtn, muteToggleBtn, pocketBtn, stopBtn};
         for (int i = 0; i < btns.length; i++) {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
             if (i > 0) lp.leftMargin = dp(4);
@@ -709,45 +697,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     }
 
     private void showMacUserSettingsDialog() {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(10), dp(18), dp(4));
-
-        final EditText userEd = styledInput("Mac 登录用户名（默认 bytedance）", false);
-        userEd.setText(customMacUser);
-        box.addView(userEd);
-
-        Button chkBtn = styledButton("🔄 检查 GitHub 新版本 (当前 v" + AppUpdateManager.CURRENT_VERSION + ")", 0xFF0284C7, 13.5f, 11);
-        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cLp.topMargin = dp(12);
-        chkBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                checkGithubUpdateSilently(true);
-            }
-        });
-        box.addView(chkBtn, cLp);
-
-        new AlertDialog.Builder(this)
-                .setTitle("ARMux 设置与更新")
-                .setMessage("默认使用你电脑的用户名 bytedance，如需修改可在下方填写：")
-                .setView(box)
-                .setPositiveButton("保存", new DialogInterface.OnClickListener() {
-                    @Override
-                    public void onClick(DialogInterface d, int w) {
-                        String u = userEd.getText().toString().trim();
-                        customMacUser = u.isEmpty() ? "bytedance" : u;
-                        macPassInput.setHint("Mac 锁屏密码（账号 " + customMacUser + "，本机记住）");
-                        VoiceCodeConfig.saveAll(
-                                VoiceMainActivity.this,
-                                codeInput.getText().toString(),
-                                customMacUser,
-                                macPassInput.getText().toString());
-                    }
-                })
-                .setNegativeButton("取消", null)
-                .show();
+        checkGithubUpdateSilently(true);
     }
 
     private void showQuickKeyboardDialog() {
@@ -1008,33 +958,24 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 openFeishuDeepLink(fUrl);
             }
 
-            if (vncConn) {
-                feishuFallbackCard.setVisibility(View.GONE);
-            } else if (voiceConn && (vnc.isPort5900Blocked() || !vncConnecting) && !hideFeishuCardManually) {
-                feishuFallbackCard.setVisibility(View.VISIBLE);
-                if (!fState.isEmpty()) {
-                    feishuFallbackStatus.setText(fState);
-                }
-                feishuLaunchBtn.setText(!fUrl.isEmpty() ? "🎥 打开飞书观看桌面画面" : "📹 一键拉起 Mac 飞书会议投屏");
-            } else if (!voiceConn) {
-                feishuFallbackCard.setVisibility(View.GONE);
-            }
+            feishuFallbackCard.setVisibility(View.GONE);
+            screenModeBtn.setVisibility(extHmd ? View.GONE : View.VISIBLE);
 
             if (!vncConn && !voiceConn) {
                 hudTopBadge.setText("🔵 正在连接办公 Mac 并验证锁屏密码...");
-                screenModeBtn.setText("🕶️ 黑屏板");
+                screenModeBtn.setText("🕹️ 触控板");
             } else if (!vncConn && voiceConn) {
-                hudTopBadge.setText("🟢 语音与触控在线 (" + host + ") · 点「📹 飞书」看桌面");
-                screenModeBtn.setText(manualPhoneBlackout ? "🖥️ 面板" : "🕶️ 黑屏板");
+                String st = !fState.isEmpty() ? (" · " + fState) : "";
+                hudTopBadge.setText("🟢 语音与触控板在线 (" + host + ")" + st);
+                screenModeBtn.setText(manualPhoneBlackout ? "🖥️ 看画面" : "🕹️ 触控板");
             } else if (extHmd) {
-                hudTopBadge.setText("🕶️ 双屏头显在线 (" + host + ") · 眼镜满屏 + 手机纯黑触控");
-                screenModeBtn.setText(vnc.isGlassesFillFullScreen() ? "🖥️ 满屏" : "📐 等比");
+                hudTopBadge.setText("🕶️ 头显满屏在线 (" + host + ") · 手机纯黑触控");
             } else if (manualPhoneBlackout) {
                 hudTopBadge.setText("🌑 纯黑触控板 (" + host + ") · 点下方切回画面");
                 screenModeBtn.setText("🖥️ 看画面");
             } else {
                 hudTopBadge.setText("🟢 桌面+双工语音在线 (" + host + ")");
-                screenModeBtn.setText("🕶️ 黑屏板");
+                screenModeBtn.setText("🕹️ 触控板");
             }
 
             boolean muted = VoiceDuplexService.isMicMuted();

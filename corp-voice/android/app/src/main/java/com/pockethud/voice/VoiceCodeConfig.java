@@ -53,6 +53,7 @@ public final class VoiceCodeConfig {
     public final String macPassword;
     public final boolean rememberPassword;
 
+    private static volatile String transientSessionCode = "";
     private static volatile String transientSessionPassword = "";
 
     private VoiceCodeConfig(
@@ -247,7 +248,14 @@ public final class VoiceCodeConfig {
             String secPart = mIp.group(3).toUpperCase(Locale.US);
             hosts.add(mIp.group(1));
             if (mIp.group(2) != null && !mIp.group(2).isEmpty()) {
-                try { port = Integer.parseInt(mIp.group(2)); } catch (Throwable ignored) {}
+                try {
+                    port = Integer.parseInt(mIp.group(2));
+                    if (port <= 0 || port >= 65535) {
+                        return new VoiceCodeConfig(false, trimmed, "", DEFAULT_PORT, new ArrayList<String>(), "bytedance", "", false);
+                    }
+                } catch (Throwable ex) {
+                    return new VoiceCodeConfig(false, trimmed, "", DEFAULT_PORT, new ArrayList<String>(), "bytedance", "", false);
+                }
             } else if (ctx != null) {
                 port = loadSavedPortForSecret(ctx, secPart);
             }
@@ -372,14 +380,22 @@ public final class VoiceCodeConfig {
     }
 
     public static void clearSavedPassword(Context ctx) {
+        transientSessionCode = "";
         transientSessionPassword = "";
         if (ctx == null) return;
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit()
-                .remove(KEY_MAC_PASS_LEGACY)
-                .remove(KEY_MAC_PASS_ENC)
-                .putBoolean(KEY_REMEMBER_PASS, false)
-                .apply();
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences.Editor ed = sp.edit();
+        ed.remove(KEY_RAW_INPUT);
+        ed.remove(KEY_MAC_USER);
+        ed.remove(KEY_MAC_PASS_LEGACY);
+        ed.remove(KEY_MAC_PASS_ENC);
+        for (String k : sp.getAll().keySet()) {
+            if (k.startsWith("saved_ips_") || k.startsWith("saved_port_")) {
+                ed.remove(k);
+            }
+        }
+        ed.putBoolean(KEY_REMEMBER_PASS, false);
+        ed.apply();
     }
 
     public static VoiceCodeConfig load(Context ctx) {
@@ -397,9 +413,10 @@ public final class VoiceCodeConfig {
             }
             mig.apply();
         }
-        VoiceCodeConfig base = parseWithContext(ctx, sp.getString(KEY_RAW_INPUT, ""), false);
+        boolean remember = sp.contains(KEY_REMEMBER_PASS) ? sp.getBoolean(KEY_REMEMBER_PASS, true) : true;
+        String storedCode = remember ? sp.getString(KEY_RAW_INPUT, "") : transientSessionCode;
+        VoiceCodeConfig base = parseWithContext(ctx, storedCode, false);
         String u = sp.getString(KEY_MAC_USER, "bytedance");
-        boolean remember = sp.getBoolean(KEY_REMEMBER_PASS, false);
         String p = "";
         if (remember) {
             p = decryptWithKeystore(sp.getString(KEY_MAC_PASS_ENC, ""));
@@ -412,31 +429,44 @@ public final class VoiceCodeConfig {
 
     public static void save(Context ctx, String rawInput) {
         String disp = cleanDisplayCode(ctx, rawInput);
-        ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit()
-                .putString(KEY_RAW_INPUT, disp)
-                .apply();
+        transientSessionCode = disp;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if (!sp.contains(KEY_REMEMBER_PASS) || sp.getBoolean(KEY_REMEMBER_PASS, true)) {
+            sp.edit().putString(KEY_RAW_INPUT, disp).apply();
+        }
     }
 
     public static void saveAll(Context ctx, String rawInput, String macUser, String macPass, boolean rememberPass) {
         String cleanUser = (macUser == null || macUser.trim().isEmpty()) ? "bytedance" : macUser.trim();
         String disp = cleanDisplayCode(ctx, rawInput);
+        transientSessionCode = disp;
         transientSessionPassword = (macPass == null) ? "" : macPass;
 
-        SharedPreferences.Editor ed = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
-        ed.putString(KEY_RAW_INPUT, disp);
-        ed.putString(KEY_MAC_USER, cleanUser);
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences.Editor ed = sp.edit();
         ed.remove(KEY_MAC_PASS_LEGACY);
         ed.putBoolean(KEY_REMEMBER_PASS, rememberPass);
-        if (rememberPass && macPass != null && !macPass.isEmpty()) {
-            String enc = encryptWithKeystore(macPass);
-            if (!enc.isEmpty()) {
-                ed.putString(KEY_MAC_PASS_ENC, enc);
+        if (rememberPass) {
+            ed.putString(KEY_RAW_INPUT, disp);
+            ed.putString(KEY_MAC_USER, cleanUser);
+            if (macPass != null && !macPass.isEmpty()) {
+                String enc = encryptWithKeystore(macPass);
+                if (!enc.isEmpty()) {
+                    ed.putString(KEY_MAC_PASS_ENC, enc);
+                } else {
+                    ed.remove(KEY_MAC_PASS_ENC);
+                }
             } else {
                 ed.remove(KEY_MAC_PASS_ENC);
             }
         } else {
+            ed.remove(KEY_RAW_INPUT);
             ed.remove(KEY_MAC_PASS_ENC);
+            for (String k : sp.getAll().keySet()) {
+                if (k.startsWith("saved_ips_") || k.startsWith("saved_port_")) {
+                    ed.remove(k);
+                }
+            }
         }
         ed.apply();
     }

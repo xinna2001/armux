@@ -5,10 +5,10 @@ set -euo pipefail
 # Zero EasyTier, Zero Sunshine, Zero screen capture SDKs, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.7.1}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.7.2}"
 BUILD_NUM="$(printf '%s' "${VERSION}" | tr -cd '0-9')"
-[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="171"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.7.1-macos-arm64.pkg> [optional-app-zip]}"
+[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="172"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.7.2-macos-arm64.pkg> [optional-app-zip]}"
 OUT_APP_ZIP="${2:-}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"

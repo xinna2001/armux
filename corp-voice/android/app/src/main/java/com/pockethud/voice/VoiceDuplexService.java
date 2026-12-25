@@ -650,6 +650,8 @@ public class VoiceDuplexService extends Service {
                                 parsedPub = tok.substring(4, 68);
                             } else if (tok.startsWith("SMAC=") && tok.length() >= 69) {
                                 parsedSmac = tok.substring(5, 69);
+                            } else if (tok.startsWith("USER=") && tok.length() > 5) {
+                                activeMacUser = tok.substring(5);
                             }
                         }
                         if (!VoiceCodeConfig.verifyServerPubMac(authHex, parsedNonce, parsedPub, parsedSmac)) {
@@ -891,13 +893,6 @@ public class VoiceDuplexService extends Service {
                         if (!u.isEmpty()) {
                             activeMacUser = u;
                         }
-                    } else if (meta.startsWith("MEETING_URL:")) {
-                        String url = meta.substring("MEETING_URL:".length()).trim();
-                        if (!url.isEmpty()) {
-                            activeFeishuMeetingUrl = url;
-                            activeFeishuStateText = "🟢 Mac 飞书会议共享已开启，正在跳转飞书...";
-                            feishuEventSeq++;
-                        }
                     } else if (meta.startsWith("MAC_LOCK_STATE:")) {
                         String st = meta.substring("MAC_LOCK_STATE:".length()).trim();
                         if ("LOCKED".equals(st) && !macPass.isEmpty() && !activeServerNonceHex.isEmpty() && !activeServerEphPubHex.isEmpty()) {
@@ -1100,7 +1095,7 @@ public class VoiceDuplexService extends Service {
                 : new Notification.Builder(this);
 
         b.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("ARMux 全双工语音与远程触控 v1.7.1")
+                .setContentTitle("ARMux 全双工语音与远程触控 v1.7.2")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)

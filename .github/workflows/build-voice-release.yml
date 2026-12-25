@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading prefix (e.g. 1.7.1)'
+        description: 'Version number without leading prefix (e.g. 1.7.2)'
         required: false
-        default: '1.7.1'
+        default: '1.7.2'
 
 permissions:
   contents: write
@@ -50,12 +50,17 @@ jobs:
           gradle-version: '8.10.2'
 
       - name: Provision Android SDK 35 & Build Signed APK
+        env:
+          ARMUX_ANDROID_KEYSTORE_B64: ${{ secrets.ARMUX_ANDROID_KEYSTORE_B64 }}
+          ARMUX_ANDROID_KEYSTORE_PASS: ${{ secrets.ARMUX_ANDROID_KEYSTORE_PASS }}
+          ARMUX_ANDROID_KEY_ALIAS: ${{ secrets.ARMUX_ANDROID_KEY_ALIAS }}
+          ARMUX_ANDROID_KEY_PASS: ${{ secrets.ARMUX_ANDROID_KEY_PASS }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.7.1' }}"
+            VER="${{ inputs.version || '1.7.2' }}"
           fi
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -82,19 +87,26 @@ jobs:
           export ANDROID_SDK_ROOT="$SDK_ROOT"
 
           KEYSTORE_FILE="$RUNNER_TEMP/armux-safe.p12"
-          keytool -genkeypair -noprompt \
-            -keystore "$KEYSTORE_FILE" \
-            -storetype PKCS12 \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -alias pockethudvoice \
-            -storepass PocketHudVoiceKey2026 \
-            -keypass PocketHudVoiceKey2026 \
-            -dname "CN=ARMuxSafe, OU=CorpCompliant, O=ARMux, L=Beijing, ST=Beijing, C=CN"
-
-          export POCKETHUD_KEYSTORE_PATH="$KEYSTORE_FILE"
-          export POCKETHUD_KEYSTORE_PASSWORD="PocketHudVoiceKey2026"
-          export POCKETHUD_KEY_ALIAS="pockethudvoice"
-          export POCKETHUD_KEY_PASSWORD="PocketHudVoiceKey2026"
+          if [[ -n "${ARMUX_ANDROID_KEYSTORE_B64:-}" ]]; then
+            printf '%s' "$ARMUX_ANDROID_KEYSTORE_B64" | base64 -d > "$KEYSTORE_FILE"
+            export POCKETHUD_KEYSTORE_PATH="$KEYSTORE_FILE"
+            export POCKETHUD_KEYSTORE_PASSWORD="${ARMUX_ANDROID_KEYSTORE_PASS:-PocketHudVoiceKey2026}"
+            export POCKETHUD_KEY_ALIAS="${ARMUX_ANDROID_KEY_ALIAS:-pockethudvoice}"
+            export POCKETHUD_KEY_PASSWORD="${ARMUX_ANDROID_KEY_PASS:-PocketHudVoiceKey2026}"
+          else
+            keytool -genkeypair -noprompt \
+              -keystore "$KEYSTORE_FILE" \
+              -storetype PKCS12 \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias pockethudvoice \
+              -storepass PocketHudVoiceKey2026 \
+              -keypass PocketHudVoiceKey2026 \
+              -dname "CN=ARMuxSafe, OU=CorpCompliant, O=ARMux, L=Beijing, ST=Beijing, C=CN"
+            export POCKETHUD_KEYSTORE_PATH="$KEYSTORE_FILE"
+            export POCKETHUD_KEYSTORE_PASSWORD="PocketHudVoiceKey2026"
+            export POCKETHUD_KEY_ALIAS="pockethudvoice"
+            export POCKETHUD_KEY_PASSWORD="PocketHudVoiceKey2026"
+          fi
 
           pushd corp-voice/android
           gradle :app:assembleRelease --no-daemon --stacktrace \
@@ -131,7 +143,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.7.1' }}"
+            VER="${{ inputs.version || '1.7.2' }}"
           fi
           export POCKETHUD_VOICE_VERSION="$VER"
           mkdir -p voice-artifacts
@@ -190,7 +202,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.7.1' }}"
+            VER="${{ inputs.version || '1.7.2' }}"
           fi
           TAG="voice-v${VER}"
           TITLE="🕶️ ARMux 合规版 v${VER}"

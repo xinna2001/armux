@@ -11,7 +11,7 @@ import SwiftUI
 import UIKit
 import VideoToolbox
 
-// MARK: - PocketHUD-Voice iOS v1.7.1 All-in-One (60fps Hardware H.264 + Per-Canvas Zero-Drop Bootstrap + Multi-Touch Trackpad)
+// MARK: - PocketHUD-Voice iOS v1.7.2 All-in-One (60fps Hardware H.264 + Keychain Pairing Persistence + Multi-Touch Trackpad)
 
 enum IOSVoiceCodeParser {
     static let alphabet: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -69,16 +69,13 @@ enum IOSVoiceCodeParser {
                 }
                 let p: UInt16
                 if let pStr = comps.queryItems?.first(where: { $0.name == "port" })?.value {
-                    guard let parsedPort = UInt16(pStr), parsedPort > 0, parsedPort < UInt16.max else { return nil }
+                    guard let parsedPort = UInt16(pStr), parsedPort > 0, parsedPort < 65535 else { return nil }
                     p = parsedPort
-                    savePort(secret: secret, port: p)
                 } else {
                     p = 48020
-                    savePort(secret: secret, port: p)
                 }
                 if !hosts.isEmpty {
-                    mergeSavedIps(secret: secret, ips: hosts)
-                    return (hosts, p, secret)
+                    return (Array(hosts.prefix(6)), p, secret)
                 }
             }
         }
@@ -88,31 +85,37 @@ enum IOSVoiceCodeParser {
         if parts.count == 2 {
             let left = String(parts[0])
             let right = String(parts[1]).uppercased()
+            guard right.count >= 4, right.count <= 16, right.allSatisfy({ $0.isLetter || $0.isNumber }) else {
+                return nil
+            }
             let cachedPort = savedPort(forSecret: right)
             if left.count == 7, let ip = decodeIpv4(left.uppercased()) {
                 var hosts = [ip]
                 for extra in savedIps(forSecret: right) where !hosts.contains(extra) {
                     hosts.append(extra)
                 }
-                return (hosts, cachedPort, right)
+                return (Array(hosts.prefix(6)), cachedPort, right)
             }
             if left.contains(":") {
                 let hp = left.split(separator: ":")
                 if hp.count == 2,
                    hp[0].split(separator: ".").compactMap({ UInt8($0) }).count == 4,
-                   let explicitPort = UInt16(hp[1]), explicitPort > 0,
-                   right.count >= 4 {
-                    savePort(secret: right, port: explicitPort)
-                    return ([String(hp[0])], explicitPort, right)
+                   let explicitPort = UInt16(hp[1]), explicitPort > 0, explicitPort < 65535 {
+                    var hosts = [String(hp[0])]
+                    for extra in savedIps(forSecret: right) where !hosts.contains(extra) {
+                        hosts.append(extra)
+                    }
+                    return (Array(hosts.prefix(6)), explicitPort, right)
                 }
+                return nil
             }
             let octets = left.split(separator: ".").compactMap { UInt8($0) }
-            if octets.count == 4 && right.count >= 4 {
+            if octets.count == 4 {
                 var hosts = [left]
                 for extra in savedIps(forSecret: right) where !hosts.contains(extra) {
                     hosts.append(extra)
                 }
-                return (hosts, cachedPort, right)
+                return (Array(hosts.prefix(6)), cachedPort, right)
             }
         }
         return nil
@@ -120,30 +123,24 @@ enum IOSVoiceCodeParser {
 
     static func cleanShortCode(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("phudvoice://"), let comps = URLComponents(string: trimmed) {
+        if trimmed.lowercased().hasPrefix("phudvoice://") {
+            guard let parsed = parse(trimmed),
+                  let comps = URLComponents(string: trimmed) else {
+                return trimmed
+            }
             let code = (comps.host ?? "").uppercased()
-            let parts = code.split(separator: "-")
-            if parts.count == 2, parts[0].count == 7 {
-                let secret = String(parts[1])
-                var extra: [String] = []
-                if let ip0 = decodeIpv4(String(parts[0])) { extra.append(ip0) }
-                if let ipsStr = comps.queryItems?.first(where: { $0.name == "ips" })?.value {
-                    for h in ipsStr.split(separator: ",").map({ String($0).trimmingCharacters(in: .whitespaces) }) where !h.isEmpty && !extra.contains(h) {
-                        extra.append(h)
-                    }
-                }
-                if let pStr = comps.queryItems?.first(where: { $0.name == "port" })?.value, let pVal = UInt16(pStr), pVal > 0 {
-                    savePort(secret: secret, port: pVal)
-                } else {
-                    savePort(secret: secret, port: 48020)
-                }
-                if !extra.isEmpty {
-                    mergeSavedIps(secret: secret, ips: extra)
-                }
+            if !code.isEmpty {
                 return code
             }
+            if let ip0 = parsed.hosts.first, let tok = encodeIpv4(ip0) {
+                return "\(tok)-\(parsed.secret)"
+            }
+            return trimmed
         }
-        return trimmed.replacingOccurrences(of: " ", with: "").uppercased()
+        if parse(trimmed) != nil {
+            return trimmed.replacingOccurrences(of: " ", with: "").uppercased()
+        }
+        return trimmed
     }
 
     static func savedPort(forSecret secret: String) -> UInt16 {
@@ -336,25 +333,28 @@ enum IOSVoiceCodeParser {
     }
 }
 
-/// Hardware-backed iOS Keychain Vault (`WhenUnlockedThisDeviceOnly`) — NEVER writes Mac login password into UserDefaults!
+/// Hardware-backed iOS Keychain Pairing + Password Vault (`WhenUnlockedThisDeviceOnly`).
+/// Persists Connection Code + Candidate LAN/Feilian IPs + Port + Mac Password across app updates AND reinstalls (same Team/Access Group),
+/// and never writes plaintext password into UserDefaults!
 enum IOSMacPasswordVault {
-    private static let service = "com.pockethud.voice.ios.macpass"
-    private static let account = "default_mac_unlock"
+    struct SavedMacProfile: Codable {
+        var rememberEnabled: Bool
+        var shortCode: String
+        var secret: String
+        var candidateIps: [String]
+        var port: UInt16
+        var macUser: String
+        var macPassword: String
+    }
+
+    private static let legacyService = "com.pockethud.voice.ios.macpass"
+    private static let legacyAccount = "default_mac_unlock"
+    private static let profileService = "com.pockethud.voice.ios.pairing_v2"
+    private static let profileAccount = "active_mac_profile"
     private static let rememberKey = "remember_mac_pass_v1"
     private static let legacyPlainKey = "saved_mac_pass"
 
-    static func load() -> (password: String, remember: Bool) {
-        // One-time migration: scrub any legacy plaintext password from UserDefaults into Keychain
-        if let legacy = UserDefaults.standard.string(forKey: legacyPlainKey) {
-            UserDefaults.standard.removeObject(forKey: legacyPlainKey)
-            if !legacy.isEmpty {
-                saveOrClear(password: legacy, remember: true)
-                return (legacy, true)
-            }
-        }
-        let remember = UserDefaults.standard.bool(forKey: rememberKey)
-        guard remember else { return ("", false) }
-
+    private static func readKeychainData(service: String, account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -364,30 +364,244 @@ enum IOSMacPasswordVault {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        if status == errSecSuccess, let data = item as? Data, let str = String(data: data, encoding: .utf8) {
-            return (str, true)
-        }
-        return ("", remember)
+        return (status == errSecSuccess) ? (item as? Data) : nil
     }
 
-    static func saveOrClear(password: String, remember: Bool) {
-        UserDefaults.standard.removeObject(forKey: legacyPlainKey)
-        UserDefaults.standard.set(remember, forKey: rememberKey)
+    @discardableResult
+    private static func writeKeychainData(service: String, account: String, data: Data) -> Bool {
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
         SecItemDelete(baseQuery as CFDictionary)
-        guard remember, !password.isEmpty, let data = password.data(using: .utf8) else { return }
         var addQuery = baseQuery
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        _ = SecItemAdd(addQuery as CFDictionary, nil)
+        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+    }
+
+    private static func deleteKeychainItem(service: String, account: String) {
+        let baseQuery: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        SecItemDelete(baseQuery as CFDictionary)
+    }
+
+    static func loadProfile() -> SavedMacProfile {
+        let ud = UserDefaults.standard
+        let legacyPlain = ud.string(forKey: legacyPlainKey) ?? ""
+        if ud.object(forKey: legacyPlainKey) != nil {
+            ud.removeObject(forKey: legacyPlainKey)
+        }
+
+        if let data = readKeychainData(service: profileService, account: profileAccount),
+           var prof = try? JSONDecoder().decode(SavedMacProfile.self, from: data) {
+            if !legacyPlain.isEmpty && prof.macPassword.isEmpty && prof.rememberEnabled {
+                prof.macPassword = legacyPlain
+                if let enc = try? JSONEncoder().encode(prof) {
+                    _ = writeKeychainData(service: profileService, account: profileAccount, data: enc)
+                }
+            }
+            if prof.rememberEnabled {
+                if !prof.shortCode.isEmpty && (ud.string(forKey: "saved_voice_code") ?? "").isEmpty {
+                    ud.set(prof.shortCode, forKey: "saved_voice_code")
+                }
+                if !prof.secret.isEmpty {
+                    if !prof.candidateIps.isEmpty {
+                        IOSVoiceCodeParser.mergeSavedIps(secret: prof.secret, ips: prof.candidateIps)
+                    }
+                    if prof.port > 0 && prof.port < 65535 {
+                        IOSVoiceCodeParser.savePort(secret: prof.secret, port: prof.port)
+                    }
+                }
+                if !prof.macUser.isEmpty && (ud.string(forKey: "saved_mac_user") ?? "").isEmpty {
+                    ud.set(prof.macUser, forKey: "saved_mac_user")
+                }
+            } else {
+                prof.shortCode = ""
+                prof.secret = ""
+                prof.candidateIps = []
+                prof.macPassword = ""
+            }
+            return prof
+        }
+
+        // One-time migration from v1.7.0/v1.7.1 UserDefaults + legacy Keychain (works even if UserDefaults was wiped on reinstall!)
+        let explicitRememberObj = ud.object(forKey: rememberKey) as? Bool
+        let legacyKcPass: String = {
+            guard let d = readKeychainData(service: legacyService, account: legacyAccount),
+                  let s = String(data: d, encoding: .utf8) else { return "" }
+            return s
+        }()
+        let migratedPass = !legacyPlain.isEmpty ? legacyPlain : legacyKcPass
+        let udCode = IOSVoiceCodeParser.cleanShortCode(ud.string(forKey: "saved_voice_code") ?? "")
+        let parsedUd = IOSVoiceCodeParser.parse(udCode)
+        let sec = parsedUd?.secret ?? ""
+        let ips = parsedUd?.hosts ?? (sec.isEmpty ? [] : IOSVoiceCodeParser.savedIps(forSecret: sec))
+        let port = parsedUd?.port ?? 48020
+        let udUser = ud.string(forKey: "saved_mac_user") ?? ""
+
+        let remember: Bool
+        if let exp = explicitRememberObj {
+            remember = exp || !udCode.isEmpty
+        } else {
+            // Fresh install OR reinstalled after uninstall: default ON so code & password persist naturally!
+            remember = true
+        }
+
+        let prof = SavedMacProfile(
+            rememberEnabled: remember,
+            shortCode: remember ? (parsedUd != nil ? udCode : "") : "",
+            secret: remember ? sec : "",
+            candidateIps: remember ? ips : [],
+            port: port,
+            macUser: remember ? udUser : "",
+            macPassword: (remember && explicitRememberObj != false) ? migratedPass : ""
+        )
+        if (!prof.shortCode.isEmpty || !prof.macPassword.isEmpty),
+           let enc = try? JSONEncoder().encode(prof),
+           writeKeychainData(service: profileService, account: profileAccount, data: enc) {
+            deleteKeychainItem(service: legacyService, account: legacyAccount)
+        }
+        return prof
+    }
+
+    static func load() -> (password: String, remember: Bool) {
+        let p = loadProfile()
+        return (p.rememberEnabled ? p.macPassword : "", p.rememberEnabled)
+    }
+
+    static func savePairing(
+        shortCode: String,
+        secret: String,
+        ips: [String],
+        port: UInt16,
+        macUser: String,
+        password: String,
+        remember: Bool
+    ) {
+        let ud = UserDefaults.standard
+        ud.removeObject(forKey: legacyPlainKey)
+        ud.set(remember, forKey: rememberKey)
+
+        if !remember {
+            clearSavedPreferencesOnly()
+            let disabledProf = SavedMacProfile(
+                rememberEnabled: false,
+                shortCode: "",
+                secret: "",
+                candidateIps: [],
+                port: 48020,
+                macUser: "",
+                macPassword: ""
+            )
+            if let enc = try? JSONEncoder().encode(disabledProf) {
+                _ = writeKeychainData(service: profileService, account: profileAccount, data: enc)
+            }
+            deleteKeychainItem(service: legacyService, account: legacyAccount)
+            return
+        }
+
+        let cleanSec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        var mergedIps: [String] = []
+        for ip in ips {
+            let c = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !c.isEmpty && c != "127.0.0.1" && !mergedIps.contains(c) {
+                mergedIps.append(c)
+            }
+        }
+        if !cleanSec.isEmpty {
+            for cached in IOSVoiceCodeParser.savedIps(forSecret: cleanSec) where !mergedIps.contains(cached) {
+                mergedIps.append(cached)
+            }
+        }
+        mergedIps = Array(mergedIps.prefix(6))
+        let validPort = (port > 0 && port < 65535) ? port : 48020
+        let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let prof = SavedMacProfile(
+            rememberEnabled: true,
+            shortCode: shortCode,
+            secret: cleanSec,
+            candidateIps: mergedIps,
+            port: validPort,
+            macUser: cleanUser,
+            macPassword: password
+        )
+        if let enc = try? JSONEncoder().encode(prof),
+           writeKeychainData(service: profileService, account: profileAccount, data: enc) {
+            deleteKeychainItem(service: legacyService, account: legacyAccount)
+        }
+        if !shortCode.isEmpty {
+            ud.set(shortCode, forKey: "saved_voice_code")
+        }
+        if !cleanUser.isEmpty {
+            ud.set(cleanUser, forKey: "saved_mac_user")
+        }
+        if !cleanSec.isEmpty {
+            IOSVoiceCodeParser.mergeSavedIps(secret: cleanSec, ips: mergedIps)
+            IOSVoiceCodeParser.savePort(secret: cleanSec, port: validPort)
+        }
+    }
+
+    static func saveOrClear(password: String, remember: Bool) {
+        let cur = loadProfile()
+        savePairing(
+            shortCode: cur.shortCode,
+            secret: cur.secret,
+            ips: cur.candidateIps,
+            port: cur.port,
+            macUser: cur.macUser,
+            password: password,
+            remember: remember
+        )
+    }
+
+    static func updateDiscoveredRouteIfRemembered(secret: String, ips: [String], latestShortCode: String? = nil, macUser: String? = nil) {
+        let cleanSec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !cleanSec.isEmpty else { return }
+        var cur = loadProfile()
+        guard cur.rememberEnabled, cur.secret.uppercased() == cleanSec else { return }
+        for ip in ips {
+            let c = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !c.isEmpty && c != "127.0.0.1" && !cur.candidateIps.contains(c) {
+                cur.candidateIps.insert(c, at: 0)
+            }
+        }
+        cur.candidateIps = Array(cur.candidateIps.prefix(6))
+        if let sc = latestShortCode, !sc.isEmpty {
+            cur.shortCode = sc
+            UserDefaults.standard.set(sc, forKey: "saved_voice_code")
+        }
+        if let mu = macUser?.trimmingCharacters(in: .whitespacesAndNewlines), !mu.isEmpty {
+            cur.macUser = mu
+            UserDefaults.standard.set(mu, forKey: "saved_mac_user")
+        }
+        if let enc = try? JSONEncoder().encode(cur) {
+            _ = writeKeychainData(service: profileService, account: profileAccount, data: enc)
+        }
+    }
+
+    private static func clearSavedPreferencesOnly() {
+        let ud = UserDefaults.standard
+        ud.removeObject(forKey: legacyPlainKey)
+        ud.removeObject(forKey: "saved_voice_code")
+        ud.removeObject(forKey: "saved_mac_user")
+        for k in ud.dictionaryRepresentation().keys {
+            if k.hasPrefix("saved_mac_ips_") || k.hasPrefix("saved_mac_port_") {
+                ud.removeObject(forKey: k)
+            }
+        }
     }
 
     static func clear() {
-        saveOrClear(password: "", remember: false)
+        clearSavedPreferencesOnly()
+        UserDefaults.standard.set(false, forKey: rememberKey)
+        deleteKeychainItem(service: profileService, account: profileAccount)
+        deleteKeychainItem(service: legacyService, account: legacyAccount)
     }
 }
 
@@ -463,6 +677,7 @@ final class DesktopCanvasUIView: UIView {
     }
 
     private var logicalSize = CGSize(width: 1440, height: 900)
+    private var viewportZoomScale: CGFloat = 1.0
     private var normCursor = CGPoint(x: 0.5, y: 0.5)
     private var hasVideoFrame = false
     private var hasVncFrame = false
@@ -818,26 +1033,64 @@ final class DesktopCanvasUIView: UIView {
         CATransaction.commit()
     }
 
+    func setViewportZoom(scale: CGFloat) {
+        let clamped = max(1.0, min(3.5, scale))
+        viewportZoomScale = clamped
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        applyGeometryNoTransaction()
+        CATransaction.commit()
+    }
+
+    func currentDisplayedContentRect() -> CGRect {
+        return computeContentRect()
+    }
+
     private func computeContentRect() -> CGRect {
         let W = bounds.width
         let H = bounds.height
         guard W > 1, H > 1 else { return .zero }
+        let baseW: CGFloat
+        let baseH: CGFloat
         if fillFullScreen {
-            return CGRect(x: 0, y: 0, width: W, height: H)
+            baseW = W
+            baseH = H
+        } else {
+            let fw = max(1.0, logicalSize.width)
+            let fh = max(1.0, logicalSize.height)
+            let baseScale = min(W / fw, H / fh)
+            baseW = fw * baseScale
+            baseH = fh * baseScale
         }
-        let fw = max(1.0, logicalSize.width)
-        let fh = max(1.0, logicalSize.height)
-        let scale = min(W / fw, H / fh)
-        let dw = fw * scale
-        let dh = fh * scale
-        return CGRect(x: (W - dw) * 0.5, y: (H - dh) * 0.5, width: dw, height: dh)
+        let z = max(1.0, min(3.5, viewportZoomScale))
+        let dw = baseW * z
+        let dh = baseH * z
+        var ox = (W - dw) * 0.5
+        var oy = (H - dh) * 0.5
+        if z > 1.001 {
+            // Smoothly follow cursor across the zoomed desktop on both AR glasses & phone!
+            let nx = max(0.0, min(1.0, normCursor.x))
+            let ny = max(0.0, min(1.0, normCursor.y))
+            if dw > W {
+                ox = min(0, max(W - dw, W * 0.5 - nx * dw))
+            }
+            if dh > H {
+                oy = min(0, max(H - dh, H * 0.5 - ny * dh))
+            }
+        }
+        return CGRect(x: ox, y: oy, width: dw, height: dh)
     }
 
     private func applyGeometryNoTransaction() {
         guard bounds.width > 1, bounds.height > 1 else { return }
-        videoLayer.frame = bounds
-        videoLayer.videoGravity = fillFullScreen ? .resize : .resizeAspect
         let cr = computeContentRect()
+        if viewportZoomScale > 1.001 {
+            videoLayer.frame = cr
+            videoLayer.videoGravity = .resize
+        } else {
+            videoLayer.frame = bounds
+            videoLayer.videoGravity = fillFullScreen ? .resize : .resizeAspect
+        }
         imageLayer.frame = cr
         let pt = CGPoint(
             x: cr.minX + max(0.0, min(1.0, normCursor.x)) * cr.width,
@@ -848,6 +1101,10 @@ final class DesktopCanvasUIView: UIView {
     }
 
     private func applyCursorPositionNoTransaction() {
+        if viewportZoomScale > 1.001 {
+            applyGeometryNoTransaction()
+            return
+        }
         let cr = imageLayer.frame.isEmpty ? computeContentRect() : imageLayer.frame
         guard cr.width > 1, cr.height > 1 else { return }
         let pt = CGPoint(
@@ -913,12 +1170,20 @@ final class DesktopCanvasUIView: UIView {
     }
 }
 
-/// Full Multi-Touch Magic-Trackpad Gesture Surface:
-/// - 1-finger glide = 0ms cursor move; 1-finger tap = Left Click;
-/// - 1-finger double-tap & hold-drag = Left Mouse Drag (window move / text select / video scrub);
-/// - 2-finger pan = silky pixel-level 2D scroll (Douyin / IDE / Feishu docs);
-/// - 2-finger tap OR clean 0.52s stationary long-press = Right Click (never fires a stray left-click on finger lift!).
-final class MultiTouchTrackpadUIView: UIView, UIGestureRecognizerDelegate {
+/// Pure Hardware-Style Multi-Touch Trackpad Surface (Zero UIGestureRecognizer Contention!):
+/// - 1-finger glide = 0ms cursor move;
+/// - 1-finger tap = Left Click; rapid double-tap = true macOS Double-Click (`clickState = 2`);
+/// - 1-finger double-tap & hold/drag = Left Mouse Drag (window move / text select / video scrub);
+/// - 2-finger parallel slide = silky continuous 2D scroll + inertial flick;
+/// - 2-finger spread/pinch = smooth 1.0x–3.5x desktop zoom on BOTH AR glasses & phone;
+/// - 2-finger tap OR 0.50s stationary 1-finger hold = Right Click.
+final class MultiTouchTrackpadUIView: UIView {
+    private enum TwoFingerMode {
+        case undecided
+        case scroll
+        case pinchZoom
+    }
+
     var isBlackoutMode: Bool = false
     var hasDesktopFrame: Bool = false
     var onGlidePointChanged: ((CGPoint?) -> Void)?
@@ -930,148 +1195,174 @@ final class MultiTouchTrackpadUIView: UIView, UIGestureRecognizerDelegate {
     private var touchDownTime: CFAbsoluteTime = 0
     private var maxMoveDist: CGFloat = 0
     private var longPressTimer: Timer?
+    private var doubleTapDragTimer: Timer?
     private var didFireLongPressRightClick = false
+    private var potentialDoubleTapDrag = false
     private var isLeftDragActive = false
     private var lastSingleTapEndTime: CFAbsoluteTime = 0
     private var lastSingleTapEndPos: CGPoint = .zero
-    private var twoFingerLastScrollTranslation: CGPoint = .zero
+
+    private var twoFingerMode: TwoFingerMode = .undecided
+    private var twoFingerDownTime: CFAbsoluteTime = 0
+    private var twoFingerInitialMid: CGPoint = .zero
+    private var twoFingerPrevMid: CGPoint = .zero
+    private var twoFingerInitialSpan: CGFloat = 0
+    private var pinchAnchorSpan: CGFloat = 100
+    private var pinchAnchorZoom: CGFloat = 1.0
+    private var lastScrollMoveTime: CFAbsoluteTime = 0
+    private var lastScrollVelocityY: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .clear
         isOpaque = false
         isMultipleTouchEnabled = true
-
-        let twoFingerPan = UIPanGestureRecognizer(target: self, action: #selector(onTwoFingerScroll(_:)))
-        twoFingerPan.minimumNumberOfTouches = 2
-        twoFingerPan.maximumNumberOfTouches = 2
-        twoFingerPan.delegate = self
-        addGestureRecognizer(twoFingerPan)
-
-        let twoFingerTap = UITapGestureRecognizer(target: self, action: #selector(onTwoFingerTap(_:)))
-        twoFingerTap.numberOfTouchesRequired = 2
-        twoFingerTap.numberOfTapsRequired = 1
-        twoFingerTap.delegate = self
-        addGestureRecognizer(twoFingerTap)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        return true
-    }
-
-    @objc private func onTwoFingerTap(_ gr: UITapGestureRecognizer) {
-        if gr.state == .ended {
-            cancelLongPressTimer()
-            didFireLongPressRightClick = true
-            SharedVoiceDesktopHub.shared.routeMouseClick(rightButton: true)
-        }
-    }
-
-    @objc private func onTwoFingerScroll(_ gr: UIPanGestureRecognizer) {
-        switch gr.state {
-        case .began:
-            cancelLongPressTimer()
-            if isLeftDragActive {
-                isLeftDragActive = false
-                SharedVoiceDesktopHub.shared.routeMouseDragEnd()
-            }
-            onGlidePointChanged?(nil)
-            twoFingerLastScrollTranslation = .zero
-        case .changed:
-            let tr = gr.translation(in: self)
-            let dy = tr.y - twoFingerLastScrollTranslation.y
-            let dx = tr.x - twoFingerLastScrollTranslation.x
-            if abs(dy) >= 1.0 || abs(dx) >= 1.0 {
-                twoFingerLastScrollTranslation = tr
-                // Natural scrolling matching iOS & MacBook Magic Trackpad: swipe up -> content moves up (wheel negative)
-                let scaledDy = Int16(clamping: Int((dy * 1.85).rounded()))
-                let scaledDx = Int16(clamping: Int((dx * 1.45).rounded()))
-                SharedVoiceDesktopHub.shared.routePixelScroll(dyPx: scaledDy, dxPx: scaledDx)
-            }
-        case .ended:
-            let vel = gr.velocity(in: self)
-            // Short natural inertial flick tail for effortless Douyin / code scrolling
-            if abs(vel.y) > 420 {
-                let flickStep = Int16(clamping: Int((vel.y * 0.045).rounded()))
-                if flickStep != 0 {
-                    for i in 1...4 {
-                        let decayed = Int16(Double(flickStep) * pow(0.68, Double(i)))
-                        if decayed == 0 { break }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.028) {
-                            SharedVoiceDesktopHub.shared.routePixelScroll(dyPx: decayed, dxPx: 0)
-                        }
-                    }
-                }
-            }
-        default:
-            break
-        }
-    }
-
-    private func cancelLongPressTimer() {
+    private func cancelTimers() {
         longPressTimer?.invalidate()
         longPressTimer = nil
+        doubleTapDragTimer?.invalidate()
+        doubleTapDragTimer = nil
+    }
+
+    private func liveTouches(from touches: Set<UITouch>, event: UIEvent?) -> [UITouch] {
+        if let all = event?.allTouches {
+            let inView = all.filter { ($0.view === self || $0.view == nil) && $0.phase != .ended && $0.phase != .cancelled }
+            if !inView.isEmpty { return Array(inView) }
+        }
+        return touches.filter { $0.phase != .ended && $0.phase != .cancelled }
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let allTouches = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled } ?? touches
-        activeTouchesCount = allTouches.count
+        let active = liveTouches(from: touches, event: event)
+        activeTouchesCount = active.count
         maxSimultaneousTouches = max(maxSimultaneousTouches, activeTouchesCount)
+        let now = CFAbsoluteTimeGetCurrent()
 
         if activeTouchesCount >= 2 {
-            cancelLongPressTimer()
+            cancelTimers()
+            potentialDoubleTapDrag = false
             lastSinglePos = nil
             onGlidePointChanged?(nil)
             if isLeftDragActive {
                 isLeftDragActive = false
                 SharedVoiceDesktopHub.shared.routeMouseDragEnd()
             }
+            let p0 = active[0].location(in: self)
+            let p1 = active[1].location(in: self)
+            let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+            let span = max(12.0, hypot(p1.x - p0.x, p1.y - p0.y))
+            twoFingerMode = .undecided
+            twoFingerDownTime = now
+            twoFingerInitialMid = mid
+            twoFingerPrevMid = mid
+            twoFingerInitialSpan = span
+            pinchAnchorSpan = span
+            pinchAnchorZoom = SharedVoiceDesktopHub.shared.desktopZoomScale
+            lastScrollVelocityY = 0
+            lastScrollMoveTime = now
             return
         }
 
-        guard let t = allTouches.first else { return }
+        guard let t = active.first else { return }
         let loc = t.location(in: self)
-        let now = CFAbsoluteTimeGetCurrent()
         touchDownPos = loc
         lastSinglePos = loc
         touchDownTime = now
         maxMoveDist = 0
         didFireLongPressRightClick = false
+        cancelTimers()
 
-        // Double-tap & hold within 0.28s engages Left-Button Drag (window move / text selection / video progress scrub)!
-        if (now - lastSingleTapEndTime) < 0.28 && hypot(loc.x - lastSingleTapEndPos.x, loc.y - lastSingleTapEndPos.y) < 26.0 {
-            isLeftDragActive = true
-            lastSingleTapEndTime = 0
-            UISelectionFeedbackGenerator().selectionChanged()
-            SharedVoiceDesktopHub.shared.routeMouseDragBegin()
-            if isBlackoutMode || !hasDesktopFrame {
-                onGlidePointChanged?(loc)
+        // Rapid 2nd touch (< 0.36s): DO NOT swallow into drag immediately — allow quick lift to fire true Double-Click,
+        // and only engage Left-Button Drag if finger holds >= 0.22s OR drags >= 7pt!
+        if (now - lastSingleTapEndTime) < 0.36 && hypot(loc.x - lastSingleTapEndPos.x, loc.y - lastSingleTapEndPos.y) < 28.0 {
+            potentialDoubleTapDrag = true
+            doubleTapDragTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: false) { [weak self] _ in
+                guard let self = self,
+                      self.activeTouchesCount == 1,
+                      self.maxSimultaneousTouches == 1,
+                      self.potentialDoubleTapDrag,
+                      !self.isLeftDragActive else { return }
+                self.potentialDoubleTapDrag = false
+                self.isLeftDragActive = true
+                self.lastSingleTapEndTime = 0
+                UISelectionFeedbackGenerator().selectionChanged()
+                SharedVoiceDesktopHub.shared.routeMouseDragBegin()
             }
             return
         }
 
-        cancelLongPressTimer()
-        longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.52, repeats: false) { [weak self] _ in
+        potentialDoubleTapDrag = false
+        longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.50, repeats: false) { [weak self] _ in
             guard let self = self,
                   self.activeTouchesCount == 1,
                   self.maxSimultaneousTouches == 1,
                   !self.isLeftDragActive,
-                  self.maxMoveDist < 7.0 else { return }
+                  self.maxMoveDist < 8.0 else { return }
             self.didFireLongPressRightClick = true
             SharedVoiceDesktopHub.shared.routeMouseClick(rightButton: true)
         }
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
-        let allTouches = event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled } ?? touches
-        activeTouchesCount = allTouches.count
+        let active = liveTouches(from: touches, event: event)
+        activeTouchesCount = active.count
         maxSimultaneousTouches = max(maxSimultaneousTouches, activeTouchesCount)
-        guard activeTouchesCount == 1, maxSimultaneousTouches == 1, let t = allTouches.first else {
-            cancelLongPressTimer()
+        let now = CFAbsoluteTimeGetCurrent()
+
+        if activeTouchesCount >= 2 {
+            cancelTimers()
+            lastSinglePos = nil
+            onGlidePointChanged?(nil)
+            let p0 = active[0].location(in: self)
+            let p1 = active[1].location(in: self)
+            let mid = CGPoint(x: (p0.x + p1.x) * 0.5, y: (p0.y + p1.y) * 0.5)
+            let span = max(12.0, hypot(p1.x - p0.x, p1.y - p0.y))
+            let midDist = hypot(mid.x - twoFingerInitialMid.x, mid.y - twoFingerInitialMid.y)
+            let spanDelta = abs(span - twoFingerInitialSpan)
+
+            if twoFingerMode == .undecided {
+                if spanDelta > 20.0 && spanDelta > midDist * 1.15 {
+                    twoFingerMode = .pinchZoom
+                    pinchAnchorSpan = span
+                    pinchAnchorZoom = SharedVoiceDesktopHub.shared.desktopZoomScale
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                } else if midDist > 4.5 {
+                    twoFingerMode = .scroll
+                    twoFingerPrevMid = mid
+                    lastScrollMoveTime = now
+                }
+            }
+
+            if twoFingerMode == .pinchZoom {
+                let ratio = span / max(12.0, pinchAnchorSpan)
+                let targetZoom = max(1.0, min(3.5, pinchAnchorZoom * ratio))
+                SharedVoiceDesktopHub.shared.setDesktopZoom(scale: targetZoom < 1.04 ? 1.0 : targetZoom)
+            } else if twoFingerMode == .scroll {
+                let dy = mid.y - twoFingerPrevMid.y
+                let dx = mid.x - twoFingerPrevMid.x
+                let dt = max(0.004, now - lastScrollMoveTime)
+                if abs(dy) >= 0.8 || abs(dx) >= 0.8 {
+                    lastScrollVelocityY = dy / CGFloat(dt)
+                    lastScrollMoveTime = now
+                    twoFingerPrevMid = mid
+                    let scaledDy = Int16(clamping: Int((dy * 2.35).rounded()))
+                    let scaledDx = Int16(clamping: Int((dx * 1.65).rounded()))
+                    if scaledDy != 0 || scaledDx != 0 {
+                        SharedVoiceDesktopHub.shared.routePixelScroll(dyPx: scaledDy, dxPx: scaledDx)
+                    }
+                }
+            }
+            return
+        }
+
+        guard activeTouchesCount == 1, maxSimultaneousTouches == 1, let t = active.first else {
+            cancelTimers()
             lastSinglePos = nil
             onGlidePointChanged?(nil)
             return
@@ -1081,8 +1372,15 @@ final class MultiTouchTrackpadUIView: UIView, UIGestureRecognizerDelegate {
         if totalDist > maxMoveDist {
             maxMoveDist = totalDist
         }
-        if totalDist >= 7.0 {
-            cancelLongPressTimer()
+        if totalDist >= 8.0 {
+            cancelTimers()
+            if potentialDoubleTapDrag && !isLeftDragActive {
+                potentialDoubleTapDrag = false
+                isLeftDragActive = true
+                lastSingleTapEndTime = 0
+                UISelectionFeedbackGenerator().selectionChanged()
+                SharedVoiceDesktopHub.shared.routeMouseDragBegin()
+            }
         }
         if let prev = lastSinglePos {
             SharedVoiceDesktopHub.shared.routePointerDelta(
@@ -1098,42 +1396,72 @@ final class MultiTouchTrackpadUIView: UIView, UIGestureRecognizerDelegate {
     }
 
     override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
-        cancelLongPressTimer()
-        let remaining = (event?.allTouches?.filter { $0.phase != .ended && $0.phase != .cancelled }.count) ?? 0
+        let active = liveTouches(from: touches, event: event)
+        let remaining = active.count
         activeTouchesCount = remaining
+        let now = CFAbsoluteTimeGetCurrent()
+
+        if remaining > 0 {
+            return
+        }
+
+        cancelTimers()
         onGlidePointChanged?(nil)
         lastSinglePos = nil
         SharedVoiceDesktopHub.shared.onFingerGestureEnded()
 
         if isLeftDragActive {
             isLeftDragActive = false
+            potentialDoubleTapDrag = false
             SharedVoiceDesktopHub.shared.routeMouseDragEnd()
-            if remaining == 0 { maxSimultaneousTouches = 0 }
+            maxSimultaneousTouches = 0
             return
         }
 
-        // CRITICAL FIX [C4]: If Long-Press or 2-Finger Right-Click already fired, NEVER fire a Left-Click on finger lift!
-        if !didFireLongPressRightClick && maxSimultaneousTouches == 1 && maxMoveDist < 8.0 {
-            let now = CFAbsoluteTimeGetCurrent()
+        if maxSimultaneousTouches == 2 {
+            if twoFingerMode == .undecided && (now - twoFingerDownTime) < 0.28 {
+                didFireLongPressRightClick = true
+                SharedVoiceDesktopHub.shared.routeMouseClick(rightButton: true)
+            } else if twoFingerMode == .scroll && abs(lastScrollVelocityY) > 380 && (now - lastScrollMoveTime) < 0.08 {
+                let flickStep = Int16(clamping: Int((lastScrollVelocityY * 0.048).rounded()))
+                if flickStep != 0 {
+                    for i in 1...5 {
+                        let decayed = Int16(Double(flickStep) * pow(0.68, Double(i)))
+                        if decayed == 0 { break }
+                        DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.026) {
+                            SharedVoiceDesktopHub.shared.routePixelScroll(dyPx: decayed, dxPx: 0)
+                        }
+                    }
+                }
+            }
+            twoFingerMode = .undecided
+            maxSimultaneousTouches = 0
+            didFireLongPressRightClick = false
+            return
+        }
+
+        potentialDoubleTapDrag = false
+        if !didFireLongPressRightClick && maxSimultaneousTouches == 1 && maxMoveDist < 10.0 {
             if let t = touches.first {
                 let loc = t.location(in: self)
                 lastSingleTapEndTime = now
                 lastSingleTapEndPos = loc
                 if !isBlackoutMode && hasDesktopFrame {
-                    let sz = SharedVoiceDesktopHub.shared.activeLogicalSize
-                    let fw = max(1.0, sz.width)
-                    let fh = max(1.0, sz.height)
-                    let scale = min(bounds.width / fw, bounds.height / fh)
-                    let dw = fw * scale
-                    let dh = fh * scale
-                    let ox = (bounds.width - dw) * 0.5
-                    let oy = (bounds.height - dh) * 0.5
-                    if loc.x >= ox && loc.x <= ox + dw && loc.y >= oy && loc.y <= oy + dh {
+                    // On direct desktop screen view, check if user tapped directly on a Floating Corner Keyboard key or desktop pixel!
+                    if bounds.width > 1 && bounds.height > 1 {
+                        let viewNorm = CGPoint(x: loc.x / bounds.width, y: loc.y / bounds.height)
+                        if SharedVoiceDesktopHub.shared.handleHudOverlayClickIfHit(atNorm: viewNorm) {
+                            maxSimultaneousTouches = 0
+                            return
+                        }
+                    }
+                    let cr = SharedVoiceDesktopHub.shared.phoneDisplayedContentRect(fallbackBounds: bounds.size)
+                    if cr.width > 1 && cr.height > 1 && loc.x >= cr.minX && loc.x <= cr.maxX && loc.y >= cr.minY && loc.y <= cr.maxY {
                         SharedVoiceDesktopHub.shared.routeMouseClick(
                             rightButton: false,
-                            atNormPoint: CGPoint(x: (loc.x - ox) / dw, y: (loc.y - oy) / dh)
+                            atNormPoint: CGPoint(x: (loc.x - cr.minX) / cr.width, y: (loc.y - cr.minY) / cr.height)
                         )
-                        if remaining == 0 { maxSimultaneousTouches = 0 }
+                        maxSimultaneousTouches = 0
                         return
                     }
                 }
@@ -1141,16 +1469,16 @@ final class MultiTouchTrackpadUIView: UIView, UIGestureRecognizerDelegate {
             SharedVoiceDesktopHub.shared.routeMouseClick(rightButton: false)
         }
 
-        if remaining == 0 {
-            maxSimultaneousTouches = 0
-            didFireLongPressRightClick = false
-        }
+        maxSimultaneousTouches = 0
+        didFireLongPressRightClick = false
     }
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
-        cancelLongPressTimer()
+        cancelTimers()
         activeTouchesCount = 0
         maxSimultaneousTouches = 0
+        potentialDoubleTapDrag = false
+        twoFingerMode = .undecided
         lastSinglePos = nil
         onGlidePointChanged?(nil)
         if isLeftDragActive {
@@ -1292,7 +1620,7 @@ final class PocketLockAbsorberUIView: UIView {
                 let work = DispatchWorkItem {
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     SharedVoiceDesktopHub.shared.voice.wakeAiEnsuringUnmuted()
-                    SharedVoiceDesktopHub.shared.showGlassesToast("🎙️ 已唤醒 AI")
+                    SharedVoiceDesktopHub.shared.showGlassesToast("🎙️ 已发送唤醒指令")
                 }
                 blindPendingTapWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
@@ -2559,17 +2887,284 @@ final class IOSBuiltinVncEngine: ObservableObject {
         }
     }
 
-    func sendKeysym(_ keysym: UInt32) {
+    func sendKeysym(_ keysym: UInt32, withShift: Bool = false) {
         inputQueue.async { [weak self] in
             guard let self = self else { return }
             self.ptrLock.lock()
             let p = self.rfbPtr
             self.ptrLock.unlock()
             if let cli = p {
+                if withShift { _ = phud_rfb_send_key(cli, 1, 0xFFE1) }
                 _ = phud_rfb_send_key(cli, 1, keysym)
                 usleep(10_000)
                 _ = phud_rfb_send_key(cli, 0, keysym)
+                if withShift { _ = phud_rfb_send_key(cli, 0, 0xFFE1) }
                 _ = phud_rfb_request_update(cli, 1)
+            }
+        }
+    }
+
+    func sendCommandCombo(_ combo: String) {
+        let map: [String: (mod: UInt32, shift: Bool, key: UInt32)] = [
+            "CMD_C": (0xFFE7, false, 0x0063),
+            "CMD_V": (0xFFE7, false, 0x0076),
+            "CMD_X": (0xFFE7, false, 0x0078),
+            "CMD_Z": (0xFFE7, false, 0x007A),
+            "CMD_A": (0xFFE7, false, 0x0061),
+            "CMD_S": (0xFFE7, false, 0x0073),
+            "CMD_W": (0xFFE7, false, 0x0077),
+            "CMD_SHIFT_Z": (0xFFE7, true, 0x007A),
+            "CTRL_SPACE": (0xFFE3, false, 0x0020),
+            "CTRL_C": (0xFFE3, false, 0x0063)
+        ]
+        guard let spec = map[combo] else { return }
+        inputQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.ptrLock.lock()
+            let p = self.rfbPtr
+            self.ptrLock.unlock()
+            if let cli = p {
+                _ = phud_rfb_send_key(cli, 1, spec.mod)
+                if spec.shift { _ = phud_rfb_send_key(cli, 1, 0xFFE1) }
+                _ = phud_rfb_send_key(cli, 1, spec.key)
+                usleep(12_000)
+                _ = phud_rfb_send_key(cli, 0, spec.key)
+                if spec.shift { _ = phud_rfb_send_key(cli, 0, 0xFFE1) }
+                _ = phud_rfb_send_key(cli, 0, spec.mod)
+                _ = phud_rfb_request_update(cli, 1)
+            }
+        }
+    }
+}
+
+// MARK: - Floating Desktop Corner Virtual Keyboard (Operated Directly via Trackpad Cursor Slide + Click!)
+
+struct CornerVirtualKey: Identifiable {
+    enum Action {
+        case vk(code: UInt16, normalChar: String, shiftedChar: String)
+        case special(name: String, keysym: UInt32)
+        case combo(String)
+        case toggleShift
+        case switchCorner
+        case closeKeyboard
+    }
+    let id: String
+    let label: String
+    let normRect: CGRect
+    let isAccent: Bool
+    let isDanger: Bool
+    let action: Action
+}
+
+enum DesktopCornerKeyboardSpec {
+    static let miniToggleRectRight = CGRect(x: 0.938, y: 0.932, width: 0.050, height: 0.054)
+
+    static func panelNormRect(rightAligned: Bool) -> CGRect {
+        let w: CGFloat = 0.54
+        let h: CGFloat = 0.42
+        let x: CGFloat = rightAligned ? (0.988 - w) : 0.012
+        let y: CGFloat = 0.982 - h
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    static func buildKeys(rightAligned: Bool, shifted: Bool) -> [CornerVirtualKey] {
+        let box = panelNormRect(rightAligned: rightAligned)
+        let padX: CGFloat = 0.006
+        let padY: CGFloat = 0.008
+        let inner = box.insetBy(dx: padX, dy: padY)
+        let rows: [[(id: String, lbl: String, wt: CGFloat, accent: Bool, danger: Bool, act: CornerVirtualKey.Action)]] = [
+            [
+                ("ime", "🌐中/英", 1.35, true, false, .combo("CTRL_SPACE")),
+                ("cmdc", "⌘C", 1.0, false, false, .combo("CMD_C")),
+                ("cmdv", "⌘V", 1.0, false, false, .combo("CMD_V")),
+                ("cmdz", "⌘Z", 1.0, false, false, .combo("CMD_Z")),
+                ("cmda", "⌘A", 1.0, false, false, .combo("CMD_A")),
+                ("cmdw", "⌘W", 1.0, false, false, .combo("CMD_W")),
+                ("ctrlc", "^C", 0.95, false, false, .combo("CTRL_C")),
+                ("esc", "Esc", 1.0, false, false, .special(name: "ESC", keysym: 0xFF1B)),
+                ("flip", rightAligned ? "↙左角" : "↘右角", 1.15, false, false, .switchCorner),
+                ("close", "✕收起", 1.15, false, true, .closeKeyboard)
+            ],
+            [
+                ("grv", shifted ? "~" : "`", 0.9, false, false, .vk(code: 50, normalChar: "`", shiftedChar: "~")),
+                ("1", shifted ? "!" : "1", 1.0, false, false, .vk(code: 18, normalChar: "1", shiftedChar: "!")),
+                ("2", shifted ? "@" : "2", 1.0, false, false, .vk(code: 19, normalChar: "2", shiftedChar: "@")),
+                ("3", shifted ? "#" : "3", 1.0, false, false, .vk(code: 20, normalChar: "3", shiftedChar: "#")),
+                ("4", shifted ? "$" : "4", 1.0, false, false, .vk(code: 21, normalChar: "4", shiftedChar: "$")),
+                ("5", shifted ? "%" : "5", 1.0, false, false, .vk(code: 23, normalChar: "5", shiftedChar: "%")),
+                ("6", shifted ? "^" : "6", 1.0, false, false, .vk(code: 22, normalChar: "6", shiftedChar: "^")),
+                ("7", shifted ? "&" : "7", 1.0, false, false, .vk(code: 26, normalChar: "7", shiftedChar: "&")),
+                ("8", shifted ? "*" : "8", 1.0, false, false, .vk(code: 28, normalChar: "8", shiftedChar: "*")),
+                ("9", shifted ? "(" : "9", 1.0, false, false, .vk(code: 25, normalChar: "9", shiftedChar: "(")),
+                ("0", shifted ? ")" : "0", 1.0, false, false, .vk(code: 29, normalChar: "0", shiftedChar: ")")),
+                ("min", shifted ? "_" : "-", 0.95, false, false, .vk(code: 27, normalChar: "-", shiftedChar: "_")),
+                ("eql", shifted ? "+" : "=", 0.95, false, false, .vk(code: 24, normalChar: "=", shiftedChar: "+")),
+                ("bksp", "⌫", 1.45, false, false, .special(name: "BACKSPACE", keysym: 0xFF08))
+            ],
+            [
+                ("tab", "Tab", 1.35, false, false, .special(name: "TAB", keysym: 0xFF09)),
+                ("q", shifted ? "Q" : "q", 1.0, false, false, .vk(code: 12, normalChar: "q", shiftedChar: "Q")),
+                ("w", shifted ? "W" : "w", 1.0, false, false, .vk(code: 13, normalChar: "w", shiftedChar: "W")),
+                ("e", shifted ? "E" : "e", 1.0, false, false, .vk(code: 14, normalChar: "e", shiftedChar: "E")),
+                ("r", shifted ? "R" : "r", 1.0, false, false, .vk(code: 15, normalChar: "r", shiftedChar: "R")),
+                ("t", shifted ? "T" : "t", 1.0, false, false, .vk(code: 17, normalChar: "t", shiftedChar: "T")),
+                ("y", shifted ? "Y" : "y", 1.0, false, false, .vk(code: 16, normalChar: "y", shiftedChar: "Y")),
+                ("u", shifted ? "U" : "u", 1.0, false, false, .vk(code: 32, normalChar: "u", shiftedChar: "U")),
+                ("i", shifted ? "I" : "i", 1.0, false, false, .vk(code: 34, normalChar: "i", shiftedChar: "I")),
+                ("o", shifted ? "O" : "o", 1.0, false, false, .vk(code: 31, normalChar: "o", shiftedChar: "O")),
+                ("p", shifted ? "P" : "p", 1.0, false, false, .vk(code: 35, normalChar: "p", shiftedChar: "P")),
+                ("lb", shifted ? "{" : "[", 0.95, false, false, .vk(code: 33, normalChar: "[", shiftedChar: "{")),
+                ("rb", shifted ? "}" : "]", 0.95, false, false, .vk(code: 30, normalChar: "]", shiftedChar: "}")),
+                ("bs", shifted ? "|" : "\\", 0.95, false, false, .vk(code: 42, normalChar: "\\", shiftedChar: "|"))
+            ],
+            [
+                ("shf", shifted ? "⇧大写" : "⇧", 1.45, shifted, false, .toggleShift),
+                ("a", shifted ? "A" : "a", 1.0, false, false, .vk(code: 0, normalChar: "a", shiftedChar: "A")),
+                ("s", shifted ? "S" : "s", 1.0, false, false, .vk(code: 1, normalChar: "s", shiftedChar: "S")),
+                ("d", shifted ? "D" : "d", 1.0, false, false, .vk(code: 2, normalChar: "d", shiftedChar: "D")),
+                ("f", shifted ? "F" : "f", 1.0, false, false, .vk(code: 3, normalChar: "f", shiftedChar: "F")),
+                ("g", shifted ? "G" : "g", 1.0, false, false, .vk(code: 5, normalChar: "g", shiftedChar: "G")),
+                ("h", shifted ? "H" : "h", 1.0, false, false, .vk(code: 4, normalChar: "h", shiftedChar: "H")),
+                ("j", shifted ? "J" : "j", 1.0, false, false, .vk(code: 38, normalChar: "j", shiftedChar: "J")),
+                ("k", shifted ? "K" : "k", 1.0, false, false, .vk(code: 40, normalChar: "k", shiftedChar: "K")),
+                ("l", shifted ? "L" : "l", 1.0, false, false, .vk(code: 37, normalChar: "l", shiftedChar: "L")),
+                ("sc", shifted ? ":" : ";", 0.95, false, false, .vk(code: 41, normalChar: ";", shiftedChar: ":")),
+                ("qt", shifted ? "\"" : "'", 0.95, false, false, .vk(code: 39, normalChar: "'", shiftedChar: "\"")),
+                ("ret", "⏎回车", 1.85, true, false, .special(name: "RETURN", keysym: 0xFF0D))
+            ],
+            [
+                ("z", shifted ? "Z" : "z", 1.0, false, false, .vk(code: 6, normalChar: "z", shiftedChar: "Z")),
+                ("x", shifted ? "X" : "x", 1.0, false, false, .vk(code: 7, normalChar: "x", shiftedChar: "X")),
+                ("c", shifted ? "C" : "c", 1.0, false, false, .vk(code: 8, normalChar: "c", shiftedChar: "C")),
+                ("v", shifted ? "V" : "v", 1.0, false, false, .vk(code: 9, normalChar: "v", shiftedChar: "V")),
+                ("b", shifted ? "B" : "b", 1.0, false, false, .vk(code: 11, normalChar: "b", shiftedChar: "B")),
+                ("n", shifted ? "N" : "n", 1.0, false, false, .vk(code: 45, normalChar: "n", shiftedChar: "N")),
+                ("m", shifted ? "M" : "m", 1.0, false, false, .vk(code: 46, normalChar: "m", shiftedChar: "M")),
+                ("cm", shifted ? "<" : ",", 0.95, false, false, .vk(code: 43, normalChar: ",", shiftedChar: "<")),
+                ("dt", shifted ? ">" : ".", 0.95, false, false, .vk(code: 47, normalChar: ".", shiftedChar: ">")),
+                ("sl", shifted ? "?" : "/", 0.95, false, false, .vk(code: 44, normalChar: "/", shiftedChar: "?")),
+                ("spc", "空格", 2.35, false, false, .special(name: "SPACE", keysym: 0x0020)),
+                ("lft", "←", 0.9, false, false, .special(name: "LEFT", keysym: 0xFF51)),
+                ("up", "↑", 0.9, false, false, .special(name: "UP", keysym: 0xFF52)),
+                ("dn", "↓", 0.9, false, false, .special(name: "DOWN", keysym: 0xFF54)),
+                ("rgt", "→", 0.9, false, false, .special(name: "RIGHT", keysym: 0xFF53))
+            ]
+        ]
+
+        var out: [CornerVirtualKey] = []
+        let rowCount = CGFloat(rows.count)
+        let rowH = inner.height / rowCount
+        for (rIdx, row) in rows.enumerated() {
+            let totalWt = row.reduce(CGFloat(0)) { $0 + $1.wt }
+            var curX = inner.minX
+            let y = inner.minY + CGFloat(rIdx) * rowH
+            for item in row {
+                let w = inner.width * (item.wt / max(0.01, totalWt))
+                let rect = CGRect(x: curX, y: y, width: w, height: rowH)
+                out.append(CornerVirtualKey(
+                    id: item.id,
+                    label: item.lbl,
+                    normRect: rect,
+                    isAccent: item.accent,
+                    isDanger: item.danger,
+                    action: item.act
+                ))
+                curX += w
+            }
+        }
+        return out
+    }
+}
+
+struct DesktopCornerKeyboardOverlay: View {
+    @ObservedObject var hub: SharedVoiceDesktopHub
+
+    var body: some View {
+        GeometryReader { geo in
+            let W = max(1.0, geo.size.width)
+            let H = max(1.0, geo.size.height)
+            let cur = hub.hudCursorNorm
+
+            if hub.desktopKeyboardVisible {
+                let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: hub.keyboardRightAligned)
+                let keys = DesktopCornerKeyboardSpec.buildKeys(rightAligned: hub.keyboardRightAligned, shifted: hub.keyboardShifted)
+
+                ZStack(alignment: .topLeading) {
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color(red: 0.04, green: 0.08, blue: 0.11).opacity(0.86))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.38), lineWidth: 1.2)
+                        )
+                        .shadow(color: Color.black.opacity(0.65), radius: 12, x: 0, y: 6)
+                        .frame(width: panel.width * W, height: panel.height * H)
+                        .position(x: panel.midX * W, y: panel.midY * H)
+
+                    ForEach(keys) { key in
+                        let hovered = key.normRect.contains(cur)
+                        let kw = max(8.0, key.normRect.width * W - 3.0)
+                        let kh = max(8.0, key.normRect.height * H - 3.0)
+                        Button(action: {
+                            hub.executeCornerVirtualKey(key)
+                        }) {
+                            Text(key.label)
+                                .font(.system(size: min(14.5, max(9.5, kh * 0.34)), weight: hovered || key.isAccent ? .bold : .semibold, design: .rounded))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.55)
+                                .foregroundColor(
+                                    hovered ? Color.black :
+                                    (key.isDanger ? Color(red: 1.0, green: 0.68, blue: 0.68) :
+                                     (key.isAccent ? Color(red: 0.43, green: 0.94, blue: 0.78) : Color.white.opacity(0.92)))
+                                )
+                                .frame(width: kw, height: kh)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(
+                                            hovered ? Color(red: 0.32, green: 0.93, blue: 0.80) :
+                                            (key.isDanger ? Color(red: 0.65, green: 0.16, blue: 0.16).opacity(0.50) :
+                                             (key.isAccent ? Color(red: 0.06, green: 0.56, blue: 0.68).opacity(0.45) : Color.white.opacity(0.11)))
+                                        )
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .stroke(hovered ? Color.white : Color.white.opacity(0.14), lineWidth: hovered ? 1.5 : 0.8)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                        .position(x: key.normRect.midX * W, y: key.normRect.midY * H)
+                    }
+
+                    // Crisp glowing cursor dot when cursor glides inside the floating keyboard!
+                    if panel.contains(cur) {
+                        Circle()
+                            .fill(Color.white)
+                            .frame(width: 9, height: 9)
+                            .shadow(color: Color.cyan, radius: 4)
+                            .position(x: cur.x * W, y: cur.y * H)
+                            .allowsHitTesting(false)
+                    }
+                }
+            } else {
+                // Subtle corner keyboard launcher pill in bottom-right of desktop (can be clicked by cursor OR toggled via phone ⌨️ button!)
+                let pill = DesktopCornerKeyboardSpec.miniToggleRectRight
+                let hovered = pill.contains(cur)
+                Button(action: {
+                    hub.toggleDesktopKeyboard()
+                }) {
+                    Text("⌨️")
+                        .font(.system(size: min(16, max(11, pill.height * H * 0.48))))
+                        .frame(width: max(26, pill.width * W), height: max(24, pill.height * H))
+                        .background(
+                            Capsule()
+                                .fill(hovered ? Color(red: 0.20, green: 0.80, blue: 0.72).opacity(0.85) : Color.black.opacity(0.48))
+                        )
+                        .overlay(
+                            Capsule()
+                                .stroke(hovered ? Color.white : Color.white.opacity(0.18), lineWidth: 1)
+                        )
+                }
+                .buttonStyle(.plain)
+                .position(x: pill.midX * W, y: pill.midY * H)
             }
         }
     }
@@ -2585,12 +3180,12 @@ final class SharedVoiceDesktopHub: ObservableObject {
     let vnc = IOSBuiltinVncEngine()
     @Published var externalGlassesConnected: Bool = (UIScreen.screens.count > 1)
     @Published var externalResolutionLabel: String = ""
-    @Published var glassesFillFullScreen: Bool = {
-        if UserDefaults.standard.object(forKey: "armux_glasses_fill_16_9") == nil {
-            return true
-        }
-        return UserDefaults.standard.bool(forKey: "armux_glasses_fill_16_9")
-    }()
+    let glassesFillFullScreen: Bool = true
+    @Published var desktopZoomScale: CGFloat = 1.0
+    @Published var desktopKeyboardVisible: Bool = false
+    @Published var keyboardRightAligned: Bool = true
+    @Published var keyboardShifted: Bool = false
+    @Published var hudCursorNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
     @Published var phonePocketLocked: Bool = false
     @Published var phoneManualBlackout: Bool = false
     @Published var hidePhoneSystemBars: Bool = false
@@ -2896,11 +3491,6 @@ final class SharedVoiceDesktopHub: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
     }
 
-    func toggleGlassesFillMode() {
-        glassesFillFullScreen.toggle()
-        UserDefaults.standard.set(glassesFillFullScreen, forKey: "armux_glasses_fill_16_9")
-    }
-
     func setPhoneSystemBarsHidden(_ hidden: Bool) {
         if hidePhoneSystemBars != hidden {
             hidePhoneSystemBars = hidden
@@ -2988,8 +3578,14 @@ final class SharedVoiceDesktopHub: ObservableObject {
         let nx = max(0.0, min(1.0, normCursor.x + dx / fw))
         let ny = max(0.0, min(1.0, normCursor.y + dy / fh))
         normCursor = CGPoint(x: nx, y: ny)
+        hudCursorNorm = normCursor
         for canvas in canvases.allObjects {
             canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: true)
+        }
+
+        // While hovering over the open Floating Desktop Corner Keyboard, keep Mac window underneath undisturbed!
+        if desktopKeyboardVisible && DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned).contains(normCursor) {
+            return
         }
 
         if video.connected {
@@ -3005,13 +3601,99 @@ final class SharedVoiceDesktopHub: ObservableObject {
         }
     }
 
+    func setDesktopZoom(scale: CGFloat) {
+        let clamped = max(1.0, min(3.5, scale))
+        if abs(desktopZoomScale - clamped) > 0.004 {
+            desktopZoomScale = clamped
+        }
+        for canvas in canvases.allObjects {
+            canvas.setViewportZoom(scale: clamped)
+        }
+    }
+
+    func phoneDisplayedContentRect(fallbackBounds: CGSize) -> CGRect {
+        let phoneScr = phoneScreen ?? UIScreen.main
+        for canvas in canvases.allObjects {
+            let isOnPhone = (canvas.window?.windowScene?.screen === phoneScr) || (canvas.window == nil)
+            if isOnPhone && canvas.enableHIDInput {
+                let cr = canvas.currentDisplayedContentRect()
+                if cr.width > 1 && cr.height > 1 { return cr }
+            }
+        }
+        let sz = activeLogicalSize
+        let fw = max(1.0, sz.width)
+        let fh = max(1.0, sz.height)
+        let sc = min(fallbackBounds.width / fw, fallbackBounds.height / fh)
+        let dw = fw * sc
+        let dh = fh * sc
+        return CGRect(x: (fallbackBounds.width - dw) * 0.5, y: (fallbackBounds.height - dh) * 0.5, width: dw, height: dh)
+    }
+
+    func toggleDesktopKeyboard() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        desktopKeyboardVisible.toggle()
+        if !desktopKeyboardVisible {
+            keyboardShifted = false
+        }
+    }
+
+    func executeCornerVirtualKey(_ key: CornerVirtualKey) {
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        switch key.action {
+        case .vk(let code, let normalChar, let shiftedChar):
+            let useShift = keyboardShifted
+            routeKeyVk(code: code, shift: useShift, fallbackChar: useShift ? shiftedChar : normalChar)
+            if keyboardShifted {
+                keyboardShifted = false
+            }
+        case .special(let name, let keysym):
+            routeKeySpecial(name, keysym: keysym)
+        case .combo(let cb):
+            routeKeyCombo(cb)
+        case .toggleShift:
+            keyboardShifted.toggle()
+        case .switchCorner:
+            keyboardRightAligned.toggle()
+        case .closeKeyboard:
+            desktopKeyboardVisible = false
+            keyboardShifted = false
+        }
+    }
+
+    @discardableResult
+    func handleHudOverlayClickIfHit(atNorm pt: CGPoint) -> Bool {
+        guard video.hasFirstFrame || vnc.hasFirstFrame else { return false }
+        if desktopKeyboardVisible {
+            let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned)
+            if panel.contains(pt) {
+                let keys = DesktopCornerKeyboardSpec.buildKeys(rightAligned: keyboardRightAligned, shifted: keyboardShifted)
+                if let hit = keys.first(where: { $0.normRect.contains(pt) }) {
+                    executeCornerVirtualKey(hit)
+                }
+                return true
+            }
+            return false
+        } else {
+            if DesktopCornerKeyboardSpec.miniToggleRectRight.contains(pt) {
+                toggleDesktopKeyboard()
+                return true
+            }
+            return false
+        }
+    }
+
     func routeMouseClick(rightButton: Bool, atNormPoint: CGPoint? = nil) {
         if let np = atNormPoint {
             normCursor = CGPoint(x: max(0.0, min(1.0, np.x)), y: max(0.0, min(1.0, np.y)))
+            hudCursorNorm = normCursor
             let sz = activeLogicalSize
             for canvas in canvases.allObjects {
                 canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: userTouchingCursor)
             }
+        }
+        // Intercept left-clicks on the Floating Desktop Corner Keyboard (or its corner launcher pill)!
+        if !rightButton && handleHudOverlayClickIfHit(atNorm: normCursor) {
+            return
         }
         if video.connected {
             UIImpactFeedbackGenerator(style: rightButton ? .medium : .light).impactOccurred()
@@ -3091,13 +3773,30 @@ final class SharedVoiceDesktopHub: ObservableObject {
         }
     }
 
+    func routeKeyVk(code: UInt16, shift: Bool, fallbackChar: String) {
+        let cmd = "KEY_VK:\(code):\(shift ? 1 : 0)"
+        if video.connected {
+            video.sendKeyCommand(cmd)
+        } else if voice.connected {
+            voice.sendCommand(cmd, haptic: false)
+        } else if vnc.connected, let scalar = fallbackChar.unicodeScalars.first {
+            vnc.sendKeysym(UInt32(scalar.value), withShift: false)
+        }
+    }
+
     func routeKeyCombo(_ combo: String) {
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        if voice.connected {
-            voice.sendCommand("KEY_COMBO:" + combo, haptic: false)
-        } else if video.connected {
+        if video.connected {
             video.sendKeyCommand("KEY_COMBO:" + combo)
+        } else if voice.connected {
+            voice.sendCommand("KEY_COMBO:" + combo, haptic: false)
+        } else if vnc.connected {
+            vnc.sendCommandCombo(combo)
         }
+    }
+
+    var fallbackCandidateHosts: [String] {
+        return lastKnownHosts
     }
 }
 
@@ -3110,16 +3809,21 @@ struct ExternalGlassesDesktopView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea(.all)
-            // Keep DesktopCanvasRepresentable permanently mounted so Frame 1 IDR NEVER races SwiftUI view mounting!
+            // Keep DesktopCanvasRepresentable permanently mounted at 100% full screen so Frame 1 IDR NEVER races SwiftUI view mounting!
             DesktopCanvasRepresentable(
                 hub: hub,
                 video: video,
                 vnc: vnc,
-                fillFullScreen: hub.glassesFillFullScreen,
+                fillFullScreen: true,
                 showImage: true,
                 enableHIDInput: false
             )
             .ignoresSafeArea(.all)
+
+            if video.hasFirstFrame || vnc.hasFirstFrame {
+                DesktopCornerKeyboardOverlay(hub: hub)
+                    .ignoresSafeArea(.all)
+            }
 
             if !video.hasFirstFrame && !vnc.hasFirstFrame {
                 if video.permissionNeeded {
@@ -3425,7 +4129,7 @@ final class IOSGitHubUpdater: ObservableObject {
            !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return v
         }
-        return "1.7.1"
+        return "1.7.2"
     }()
     static let displayVersion: String = {
         return currentVersion
@@ -3459,14 +4163,15 @@ final class IOSGitHubUpdater: ObservableObject {
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let d = data,
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code != 200 || data == nil {
+                // Fallback against GitHub anonymous API 403 rate-limit: resolve latest tag via HTML releases redirect/page!
+                self?.fallbackCheckViaReleasesWebPage(userInitiated: userInitiated, fallbackError: err?.localizedDescription ?? "HTTP \(code)")
+                return
+            }
+            guard let d = data,
                   let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else {
-                if userInitiated {
-                    DispatchQueue.main.async {
-                        self?.manualCheckFeedback = "检查失败：\(err?.localizedDescription ?? "请检查网络")"
-                    }
-                }
+                self?.fallbackCheckViaReleasesWebPage(userInitiated: userInitiated, fallbackError: "响应解析失败")
                 return
             }
             for item in arr {
@@ -3498,11 +4203,44 @@ final class IOSGitHubUpdater: ObservableObject {
                     self?.releaseUrl = htmlUrl
                     if userInitiated {
                         self?.manualCheckFeedback = newer
-                            ? "发现新版本 v\(ver)！点击上方横幅即可用 SideStore 一键覆盖更新"
+                            ? "发现新版本 v\(ver)！点击上方横幅用 SideStore 直接覆盖安装（免卸载）"
                             : "✅ 当前已是最新版本 v\(Self.currentVersion)"
                     }
                 }
                 break
+            }
+        }.resume()
+    }
+
+    private func fallbackCheckViaReleasesWebPage(userInitiated: Bool, fallbackError: String) {
+        guard let webUrl = URL(string: "https://github.com/xinna2001/armux/releases") else { return }
+        var req = URLRequest(url: webUrl, timeoutInterval: 6.5)
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
+            if let d = data, let html = String(data: d, encoding: .utf8),
+               let r = html.range(of: #"voice-v(\d+\.\d+\.\d+)"#, options: .regularExpression) {
+                let tag = String(html[r])
+                let ver = String(tag.dropFirst("voice-v".count))
+                let newer = Self.compareSemver(ver, Self.currentVersion) > 0
+                let ipa = "https://github.com/xinna2001/armux/releases/download/\(tag)/ARMux-Safe-\(ver)-ios-arm64.ipa"
+                let page = "https://github.com/xinna2001/armux/releases/tag/\(tag)"
+                DispatchQueue.main.async {
+                    self?.hasUpdate = newer
+                    self?.latestVersion = ver
+                    self?.ipaDownloadUrl = ipa
+                    self?.releaseUrl = page
+                    if userInitiated {
+                        self?.manualCheckFeedback = newer
+                            ? "发现新版本 v\(ver)！点击上方横幅用 SideStore 直接覆盖安装（免卸载）"
+                            : "✅ 当前已是最新版本 v\(Self.currentVersion)"
+                    }
+                }
+                return
+            }
+            if userInitiated {
+                DispatchQueue.main.async {
+                    self?.manualCheckFeedback = "GitHub 接口受限（\(fallbackError)），可点下方打开 GitHub 发布页直接下载覆盖安装"
+                }
             }
         }.resume()
     }
@@ -3562,9 +4300,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
     @Published var statusMessage = ""
     @Published var activeHost = ""
-    @Published var aiVoiceState = "SLEEP"
     @Published var feishuStatusMessage = ""
-    @Published var lastMeetingUrl = ""
     @Published var macVncUser = UserDefaults.standard.string(forKey: "saved_mac_user") ?? "bytedance"
     @Published var discoveredCodeUpdate = ""
     @Published var micPermissionDenied = false
@@ -3889,28 +4625,32 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
     }
 
-    func connectAllInOne(rawInput: String, macUser: String, macPassword: String, rememberPassword: Bool = false) {
+    func connectAllInOne(rawInput: String, macUser: String, macPassword: String, rememberPassword: Bool = true) {
         guard let parsed = IOSVoiceCodeParser.parse(rawInput), !parsed.hosts.isEmpty else {
             statusMessage = "请输入电脑端显示的连接码"
             return
         }
         let cleanCode = IOSVoiceCodeParser.cleanShortCode(rawInput)
-        let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "bytedance" : macUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? macVncUser : macUser.trimmingCharacters(in: .whitespacesAndNewlines)
         currentSecret = parsed.secret.uppercased()
 
         var allHosts = parsed.hosts
         for cachedIp in IOSVoiceCodeParser.savedIps(forSecret: currentSecret) where !allHosts.contains(cachedIp) {
             allHosts.append(cachedIp)
         }
-        IOSVoiceCodeParser.mergeSavedIps(secret: currentSecret, ips: allHosts)
-        IOSVoiceCodeParser.savePort(secret: currentSecret, port: parsed.port)
+        allHosts = Array(allHosts.prefix(6))
 
-        UserDefaults.standard.set(cleanCode, forKey: "saved_voice_code")
-        UserDefaults.standard.set(cleanUser, forKey: "saved_mac_user")
-        IOSMacPasswordVault.saveOrClear(password: macPassword, remember: rememberPassword)
+        IOSMacPasswordVault.savePairing(
+            shortCode: cleanCode,
+            secret: currentSecret,
+            ips: allHosts,
+            port: parsed.port,
+            macUser: cleanUser,
+            password: macPassword,
+            remember: rememberPassword
+        )
         macVncUser = cleanUser
         feishuStatusMessage = ""
-        lastMeetingUrl = ""
         micPermissionDenied = false
         sessionEstablishedOnce = false
         voiceSessionDesired = true
@@ -3929,9 +4669,13 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 self.savedVoiceHosts.insert(ip, at: 0)
             }
             SharedVoiceDesktopHub.shared.updateDiscoveredMacIps([ip])
+            var nextShort: String? = nil
             if let ipTok = IOSVoiceCodeParser.encodeIpv4(ip) {
-                self.discoveredCodeUpdate = "\(ipTok)-\(self.currentSecret)"
+                let codeUpd = "\(ipTok)-\(self.currentSecret)"
+                nextShort = codeUpd
+                self.discoveredCodeUpdate = codeUpd
             }
+            IOSMacPasswordVault.updateDiscoveredRouteIfRemembered(secret: self.currentSecret, ips: [ip], latestShortCode: nextShort)
             if !self.connected && !self.connecting {
                 self.raceCandidates(hosts: self.savedVoiceHosts, port: self.savedVoicePort, secret: self.currentSecret, macUser: self.savedVoiceUser, macPass: self.savedVoicePass)
             }
@@ -3950,10 +4694,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
             return
         }
 
-        // First-launch: finish system Microphone authorization; if user declines Mic, STILL connect 60fps desktop + trackpad!
+        // First-launch: finish system Microphone authorization; guard voiceSessionDesired so cancelling during prompt aborts cleanly!
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
-                guard let self = self else { return }
+                guard let self = self, self.voiceSessionDesired else { return }
                 SharedVoiceDesktopHub.shared.startDesktopStreams(
                     hosts: allHosts,
                     voicePort: parsed.port,
@@ -3964,7 +4708,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 if !granted {
                     self.micPermissionDenied = true
                     self.voiceSessionDesired = false
-                    self.statusMessage = "⚠️ 未开启麦克风（桌面投屏已继续连接，如需语音请点系统设置开启）"
+                    self.statusMessage = "⚠️ 未开启麦克风（桌面投屏已继续连接，点此提示可前往系统设置开启）"
                     return
                 }
                 self.raceCandidates(hosts: allHosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
@@ -4139,6 +4883,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 var effectiveNonce = srvNonceHex
                 var effectivePub = srvEphPubHex
                 var srvMacHex = ""
+                var handshakeUser = ""
                 for tok in resp.split(separator: " ") {
                     if tok.hasPrefix("NONCE="), tok.count >= 38 {
                         effectiveNonce = String(tok.dropFirst(6).prefix(32))
@@ -4146,6 +4891,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         effectivePub = String(tok.dropFirst(4).prefix(64))
                     } else if tok.hasPrefix("SMAC="), tok.count >= 69 {
                         srvMacHex = String(tok.dropFirst(5).prefix(64))
+                    } else if tok.hasPrefix("USER="), tok.count > 5 {
+                        handshakeUser = String(tok.dropFirst(5))
                     }
                 }
                 guard IOSVoiceCodeParser.verifyServerPubMac(
@@ -4180,7 +4927,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     self.activeAuthHex = authHex
                     self.activeSrvNonceHex = effectiveNonce
                     self.activeSrvEphPubHex = effectivePub
-                    self.aiVoiceState = self.muted ? "MUTED" : "SLEEP"
+                    let resolvedUser = !handshakeUser.isEmpty ? handshakeUser : macUser
+                    self.macVncUser = resolvedUser
+                    self.savedVoiceUser = resolvedUser
+                    IOSMacPasswordVault.updateDiscoveredRouteIfRemembered(secret: self.currentSecret, ips: [host], macUser: resolvedUser)
                     self.statusMessage = ""
                     self.recordInboundActivity(isPong: true)
 
@@ -4193,7 +4943,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     SharedVoiceDesktopHub.shared.onVoiceHandshakeSucceeded(
                         host: host,
                         voicePort: self.savedVoicePort,
-                        macUser: macUser,
+                        macUser: resolvedUser,
                         macPass: macPass
                     )
                     SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
@@ -4567,7 +5317,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
             let rawRest = String(meta.dropFirst("VNC_USER:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             if let ipsRange = rawRest.range(of: "|IPS:") {
                 let u = String(rawRest[..<ipsRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-                if !u.isEmpty { macVncUser = u }
+                if !u.isEmpty {
+                    macVncUser = u
+                    savedVoiceUser = u
+                }
                 let ipsRaw = String(rawRest[ipsRange.upperBound...])
                 let discovered = ipsRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                 if !discovered.isEmpty {
@@ -4576,16 +5329,11 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         savedVoiceHosts.append(ip)
                     }
                     SharedVoiceDesktopHub.shared.updateDiscoveredMacIps(discovered)
+                    IOSMacPasswordVault.updateDiscoveredRouteIfRemembered(secret: currentSecret, ips: discovered, macUser: u)
                 }
             } else if !rawRest.isEmpty {
                 macVncUser = rawRest
-            }
-        } else if meta.hasPrefix("MEETING_URL:") {
-            let murl = String(meta.dropFirst("MEETING_URL:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !murl.isEmpty, let u = URL(string: murl) {
-                lastMeetingUrl = murl
-                feishuStatusMessage = "✅ Mac 飞书会议已开启共享桌面，正在自动跳入飞书..."
-                UIApplication.shared.open(u)
+                savedVoiceUser = rawRest
             }
         } else if meta.hasPrefix("MAC_LOCK_STATE:") {
             let st = String(meta.dropFirst("MAC_LOCK_STATE:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4596,11 +5344,6 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 triggerEncryptedUnlock(force: false)
             } else {
                 feishuStatusMessage = ""
-            }
-        } else if meta.hasPrefix("AI_STATE:") {
-            let st = String(meta.dropFirst("AI_STATE:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !st.isEmpty {
-                aiVoiceState = muted ? "MUTED" : st
             }
         } else if meta.hasPrefix("FEISHU_STATE:") {
             let rest = String(meta.dropFirst("FEISHU_STATE:".count))
@@ -4660,21 +5403,18 @@ final class IOSDuplexAudioEngine: ObservableObject {
             muted = false
             sendCommand("UNMUTE_STANDBY", haptic: false)
         }
-        aiVoiceState = "ACTIVE"
         SharedVoiceDesktopHub.shared.video.sendWakeAi()
         sendCommand("WAKE_OPTION", haptic: false)
     }
 
     func interruptAndDismissSkydive() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        aiVoiceState = muted ? "MUTED" : "SLEEP"
         SharedVoiceDesktopHub.shared.video.sendStopAi()
         sendCommand("STOP_SKYDIVE", haptic: false)
     }
 
     func blindMuteAndInterrupt() {
         muted = true
-        aiVoiceState = "MUTED"
         SharedVoiceDesktopHub.shared.video.sendStopAi()
         sendCommand("MUTE_AI_NOW", haptic: false)
         sendCommand("STOP_SKYDIVE", haptic: false)
@@ -4827,18 +5567,14 @@ struct PocketHUDVoiceRootView: View {
     @StateObject private var updater = IOSGitHubUpdater()
 
     @State private var codeText: String = UserDefaults.standard.string(forKey: "saved_voice_code") ?? ""
-    @State private var macUserText: String = UserDefaults.standard.string(forKey: "saved_mac_user") ?? "bytedance"
+    @State private var rememberedSecret: String = ""
     @State private var macPassText: String = ""
-    @State private var rememberMacPass: Bool = false
+    @State private var rememberMacPass: Bool = true
     @State private var loadedVaultOnce = false
     @State private var showUserEditor = false
     @State private var manualBlackoutPad = false
-    @State private var dismissFeishuCard = false
+    @State private var dismissStatusCard = false
     @State private var pocketLocked = false
-    @State private var showKeyboardSheet = false
-    @State private var keyboardInput = ""
-    @State private var keyboardSendTip = ""
-    @FocusState private var keyboardFieldFocused: Bool
     @State private var glidePos: CGPoint?
 
     private var isWorkspaceActive: Bool {
@@ -4863,7 +5599,7 @@ struct PocketHUDVoiceRootView: View {
                         Button(action: {
                             updater.openOneTapUpdate()
                         }) {
-                            Text("⬆️ 发现新版本 v\(updater.latestVersion) · 点击用 SideStore 一键更新")
+                            Text("⬆️ 发现新版本 v\(updater.latestVersion) · 点击用 SideStore 覆盖更新（免卸载）")
                                 .font(.system(size: 12.5, weight: .bold))
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
@@ -4887,48 +5623,30 @@ struct PocketHUDVoiceRootView: View {
                         }
                     }
 
-                    HStack(spacing: 8) {
-                        TextField("连接码", text: $codeText)
-                            .font(.system(size: 17, weight: .semibold, design: .monospaced))
-                            .multilineTextAlignment(.center)
-                            .textInputAutocapitalization(.characters)
-                            .disableAutocorrection(true)
-                            .padding(13)
-                            .background(Color.black.opacity(0.5))
-                            .cornerRadius(12)
-                            .foregroundColor(.white)
-
-                        Button(action: {
-                            if let rawClip = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
-                               !rawClip.isEmpty {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                _ = IOSVoiceCodeParser.parse(rawClip)
-                                codeText = IOSVoiceCodeParser.cleanShortCode(rawClip)
+                    TextField("连接码", text: $codeText)
+                        .font(.system(size: 17, weight: .semibold, design: .monospaced))
+                        .multilineTextAlignment(.center)
+                        .textInputAutocapitalization(.characters)
+                        .disableAutocorrection(true)
+                        .padding(13)
+                        .background(Color.black.opacity(0.5))
+                        .cornerRadius(12)
+                        .foregroundColor(.white)
+                        .onChange(of: codeText) { newVal in
+                            if let parsed = IOSVoiceCodeParser.parse(newVal) {
+                                let condensed = IOSVoiceCodeParser.cleanShortCode(newVal)
+                                if condensed != newVal && newVal.lowercased().hasPrefix("phudvoice://") {
+                                    codeText = condensed
+                                }
+                                if !rememberedSecret.isEmpty && parsed.secret.uppercased() != rememberedSecret.uppercased() {
+                                    macPassText = ""
+                                }
                             }
-                        }) {
-                            Text("📋 粘贴")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(.cyan)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 13)
-                                .background(Color.black.opacity(0.5))
-                                .cornerRadius(12)
                         }
-                    }
 
                     if showUserEditor {
-                        TextField("Mac 用户名（默认 bytedance）", text: $macUserText)
-                            .font(.system(size: 15, design: .monospaced))
-                            .multilineTextAlignment(.center)
-                            .textInputAutocapitalization(.never)
-                            .disableAutocorrection(true)
-                            .padding(12)
-                            .background(Color.black.opacity(0.5))
-                            .cornerRadius(12)
-                            .foregroundColor(.cyan)
-
                         Button(action: { updater.check(safeEdition: true, userInitiated: true) }) {
-                            Text("🔄 检查更新 (v\(IOSGitHubUpdater.displayVersion))")
+                            Text("🔄 检查 GitHub 更新 (当前 v\(IOSGitHubUpdater.displayVersion))")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundColor(.cyan)
                         }
@@ -4937,6 +5655,15 @@ struct PocketHUDVoiceRootView: View {
                                 .font(.system(size: 11.5))
                                 .foregroundColor(.cyan.opacity(0.9))
                                 .multilineTextAlignment(.center)
+                            Button(action: {
+                                if let u = URL(string: updater.releaseUrl) {
+                                    UIApplication.shared.open(u)
+                                }
+                            }) {
+                                Text("🌐 打开 GitHub Releases 发布页")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundColor(.white.opacity(0.75))
+                            }
                         }
                     }
 
@@ -4952,13 +5679,25 @@ struct PocketHUDVoiceRootView: View {
                         Button(action: {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             rememberMacPass.toggle()
-                            IOSMacPasswordVault.saveOrClear(password: macPassText, remember: rememberMacPass)
+                            if let parsed = IOSVoiceCodeParser.parse(codeText) {
+                                IOSMacPasswordVault.savePairing(
+                                    shortCode: IOSVoiceCodeParser.cleanShortCode(codeText),
+                                    secret: parsed.secret,
+                                    ips: parsed.hosts,
+                                    port: parsed.port,
+                                    macUser: voice.macVncUser,
+                                    password: macPassText,
+                                    remember: rememberMacPass
+                                )
+                            } else {
+                                IOSMacPasswordVault.saveOrClear(password: macPassText, remember: rememberMacPass)
+                            }
                         }) {
                             HStack(spacing: 5) {
-                                Image(systemName: rememberMacPass ? "checkmark.shield.fill" : "shield")
-                                    .font(.system(size: 12))
-                                Text("记住密码（Keychain 加密）")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                Image(systemName: rememberMacPass ? "checkmark.circle.fill" : "circle")
+                                    .font(.system(size: 13))
+                                Text("记住连接码与密码")
+                                    .font(.system(size: 12, weight: .medium))
                             }
                             .foregroundColor(rememberMacPass ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color.white.opacity(0.55))
                         }
@@ -4966,15 +5705,18 @@ struct PocketHUDVoiceRootView: View {
 
                         Spacer()
 
-                        if !macPassText.isEmpty || rememberMacPass {
+                        if !codeText.isEmpty || !macPassText.isEmpty {
                             Button(action: {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                codeText = ""
                                 macPassText = ""
-                                rememberMacPass = false
+                                rememberedSecret = ""
+                                voice.statusMessage = ""
+                                vnc.errorMessage = ""
                                 IOSMacPasswordVault.clear()
                             }) {
-                                Text("🗑️ 清除")
-                                    .font(.system(size: 11.5, weight: .medium))
+                                Text("清除记录")
+                                    .font(.system(size: 12, weight: .medium))
                                     .foregroundColor(.orange.opacity(0.9))
                             }
                             .buttonStyle(.plain)
@@ -4986,16 +5728,19 @@ struct PocketHUDVoiceRootView: View {
                         if voice.connecting || video.connecting || vnc.connecting {
                             voice.userDisconnect()
                         } else {
-                            dismissFeishuCard = false
+                            dismissStatusCard = false
                             let rawInput = codeText
                             voice.connectAllInOne(
                                 rawInput: rawInput,
-                                macUser: macUserText,
+                                macUser: voice.macVncUser,
                                 macPassword: macPassText,
                                 rememberPassword: rememberMacPass
                             )
                             let cleaned = IOSVoiceCodeParser.cleanShortCode(rawInput)
                             if cleaned != codeText { codeText = cleaned }
+                            if let parsed = IOSVoiceCodeParser.parse(cleaned) {
+                                rememberedSecret = parsed.secret
+                            }
                         }
                     }) {
                         Text((voice.connecting || video.connecting || vnc.connecting) ? "取消连接" : "一键连接")
@@ -5069,8 +5814,8 @@ struct PocketHUDVoiceRootView: View {
                                 .tracking(1.6)
                                 .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
                             Text(hub.externalGlassesConnected
-                                 ? "眼镜独立 60 帧满屏显示桌面 · 纯黑无背光触控板\n单指移鼠 · 双指丝滑滚轮/双指点右键 · 连点按住拖拽"
-                                 : "纯黑无背光 · 单指移鼠 · 双指丝滑滚轮\n轻点左键 · 双指点/长按右键 · 连点按住拖拽")
+                                 ? "眼镜 60 帧满屏桌面 · 手机盲操触控板\n单指移鼠/双击 · 双指滚轮/捏合缩放 · 点 ⌨️ 桌面悬浮键盘"
+                                 : "纯黑无背光触控板 · 单指移鼠/双击 · 双指滚轮/捏合缩放\n轻点左键 · 双指点/长按右键 · 连点按住拖拽")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.19))
                                 .multilineTextAlignment(.center)
@@ -5078,7 +5823,8 @@ struct PocketHUDVoiceRootView: View {
                         }
                         .allowsHitTesting(false)
                     } else if hasDesktopFrame {
-                        EmptyView()
+                        DesktopCornerKeyboardOverlay(hub: hub)
+                            .ignoresSafeArea()
                     } else if (voice.connected || video.connected) && !vnc.connecting {
                         SpatialCornerBracketsShape(length: 18, radius: 8)
                             .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.18), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
@@ -5087,7 +5833,7 @@ struct PocketHUDVoiceRootView: View {
                             .padding(.bottom, 82)
                             .allowsHitTesting(false)
 
-                        if !dismissFeishuCard {
+                        if !dismissStatusCard {
                             VStack(spacing: 12) {
                                 let macLockedNoPass = (voice.macScreenLocked || hub.macReportedLocked) && !voice.hasEffectiveUnlockPassword
                                 Text(macLockedNoPass
@@ -5100,7 +5846,7 @@ struct PocketHUDVoiceRootView: View {
                                      : (macLockedNoPass
                                         ? "输入电脑开机密码即可走本机 127.0.0.1:5900 秒速解锁并继续保持电脑纯黑防窥"
                                         : (video.permissionNeeded
-                                           ? "请在 Mac 端 ARMux 点右上角 ⚙️ ->「开启录屏与系统录音权限」，授权后同网与跨飞连均可直连 60 帧原生桌面（或临时拉起飞书投屏）"
+                                           ? "请在 Mac 端 ARMux 点右上角 ⚙️ ->「开启录屏与系统录音权限」，授权后即可直连 60 帧原生桌面"
                                            : "正在自动解锁工位 Mac 桌面或等待画面首帧...\n本页黑色背景已作为远程多指触控板实时生效")))
                                     .font(.system(size: 12))
                                     .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
@@ -5116,16 +5862,16 @@ struct PocketHUDVoiceRootView: View {
                                             .cornerRadius(10)
                                             .foregroundColor(.white)
                                         Button(action: {
-                                            let trimmed = macPassText.trimmingCharacters(in: .whitespacesAndNewlines)
-                                            guard !trimmed.isEmpty else { return }
+                                            guard !macPassText.isEmpty else { return }
                                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                            IOSMacPasswordVault.saveOrClear(password: trimmed, remember: rememberMacPass)
+                                            IOSMacPasswordVault.saveOrClear(password: macPassText, remember: rememberMacPass)
                                             if voice.connected {
-                                                voice.triggerEncryptedUnlock(overridePassword: trimmed, force: true)
+                                                voice.triggerEncryptedUnlock(overridePassword: macPassText, force: true)
                                             } else if !hub.isAnySessionActive {
-                                                voice.connectAllInOne(rawInput: codeText, macUser: macUserText, macPassword: trimmed, rememberPassword: rememberMacPass)
+                                                voice.connectAllInOne(rawInput: codeText, macUser: voice.macVncUser, macPassword: macPassText, rememberPassword: rememberMacPass)
                                             } else {
-                                                vnc.start(hosts: [voice.activeHost].filter { !$0.isEmpty }, username: macUserText, password: trimmed)
+                                                let cands = !voice.activeHost.isEmpty ? [voice.activeHost] : hub.fallbackCandidateHosts
+                                                vnc.start(hosts: cands, username: voice.macVncUser, password: macPassText)
                                             }
                                         }) {
                                             Text("🔑 解锁")
@@ -5138,36 +5884,19 @@ struct PocketHUDVoiceRootView: View {
                                         }
                                     }
                                 }
-                                HStack(spacing: 8) {
-                                    Button(action: {
-                                        if !voice.lastMeetingUrl.isEmpty, let u = URL(string: voice.lastMeetingUrl) {
-                                            UIApplication.shared.open(u)
-                                        } else {
-                                            voice.sendCommand("START_FEISHU_SHARE")
-                                        }
-                                    }) {
-                                        Text(voice.lastMeetingUrl.isEmpty ? "📹 拉起飞书投屏" : "🎥 返回飞书看桌面")
-                                            .font(.system(size: 13.5, weight: .bold))
-                                            .foregroundColor(.white)
-                                            .padding(.horizontal, 16)
-                                            .padding(.vertical, 11)
-                                            .background(Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.88))
-                                            .cornerRadius(12)
-                                    }
-                                    Button(action: {
-                                        dismissFeishuCard = true
-                                        manualBlackoutPad = true
-                                        hub.phoneManualBlackout = true
-                                        hub.reapplyPhonePowerAndBrightnessPolicy()
-                                    }) {
-                                        Text("🕶️ 纯黑全屏触控")
-                                            .font(.system(size: 13, weight: .semibold))
-                                            .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
-                                            .padding(.horizontal, 14)
-                                            .padding(.vertical, 11)
-                                            .background(Color.white.opacity(0.08))
-                                            .cornerRadius(12)
-                                    }
+                                Button(action: {
+                                    dismissStatusCard = true
+                                    manualBlackoutPad = true
+                                    hub.phoneManualBlackout = true
+                                    hub.reapplyPhonePowerAndBrightnessPolicy()
+                                }) {
+                                    Text("🕹️ 收起提示 · 纯黑全屏触控")
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
+                                        .padding(.horizontal, 16)
+                                        .padding(.vertical, 10)
+                                        .background(Color.white.opacity(0.08))
+                                        .cornerRadius(12)
                                 }
                             }
                             .padding(18)
@@ -5237,13 +5966,15 @@ struct PocketHUDVoiceRootView: View {
                         HStack(spacing: 6) {
                             Spacer(minLength: 4)
 
-                            if hub.externalGlassesConnected {
-                                topMiniPill(hub.glassesFillFullScreen ? "🖥️ 满屏" : "📐 等比", danger: false) {
+                            if hub.desktopZoomScale > 1.03 {
+                                topMiniPill(String(format: "🔍 %.1fx 重置", hub.desktopZoomScale), danger: false) {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                    hub.toggleGlassesFillMode()
+                                    hub.setDesktopZoom(scale: 1.0)
                                 }
-                            } else {
-                                topMiniPill(useBlackoutTrackpad ? "🖥️ 画面" : "🕶️ 黑屏", danger: false) {
+                            }
+
+                            if !hub.externalGlassesConnected {
+                                topMiniPill(useBlackoutTrackpad ? "🖥️ 看画面" : "🕹️ 触控板", danger: false) {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     manualBlackoutPad.toggle()
                                     hub.phoneManualBlackout = manualBlackoutPad
@@ -5251,14 +5982,11 @@ struct PocketHUDVoiceRootView: View {
                                 }
                             }
 
-                            topMiniPill("📹 飞书", danger: false) {
-                                dismissFeishuCard = false
-                                voice.sendCommand("START_FEISHU_SHARE")
-                            }
-
                             topMiniPill("✕ 断开", danger: true) {
                                 manualBlackoutPad = false
                                 pocketLocked = false
+                                hub.desktopKeyboardVisible = false
+                                hub.setDesktopZoom(scale: 1.0)
                                 hub.phoneManualBlackout = false
                                 hub.phonePocketLocked = false
                                 glidePos = nil
@@ -5270,16 +5998,23 @@ struct PocketHUDVoiceRootView: View {
                         .padding(.top, 6)
 
                         if video.axPermissionNeeded || !voice.statusMessage.isEmpty {
-                            Text(video.axPermissionNeeded
-                                 ? "⚠️ 电脑未开启「辅助功能」权限，暂无法触控与唤醒语音"
-                                 : voice.statusMessage)
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundColor(.orange)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 5)
-                                .background(Capsule().fill(Color.black.opacity(0.78)))
-                                .padding(.top, 6)
-                                .allowsHitTesting(false)
+                            Button(action: {
+                                if voice.micPermissionDenied, let u = URL(string: UIApplication.openSettingsURLString) {
+                                    UIApplication.shared.open(u)
+                                }
+                            }) {
+                                Text(video.axPermissionNeeded
+                                     ? "⚠️ 电脑未开启「辅助功能」权限，暂无法触控与唤醒语音"
+                                     : voice.statusMessage)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .foregroundColor(.orange)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 5)
+                                    .background(Capsule().fill(Color.black.opacity(0.78)))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.top, 6)
+                            .allowsHitTesting(voice.micPermissionDenied)
                         }
 
                         Spacer()
@@ -5296,10 +6031,8 @@ struct PocketHUDVoiceRootView: View {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 voice.muted.toggle()
                                 if voice.muted {
-                                    voice.aiVoiceState = "MUTED"
                                     voice.sendCommand("MUTE_AI_NOW", haptic: false)
                                 } else {
-                                    voice.aiVoiceState = "SLEEP"
                                     voice.sendCommand("UNMUTE_STANDBY", haptic: false)
                                 }
                             }
@@ -5351,13 +6084,12 @@ struct PocketHUDVoiceRootView: View {
 
                             dockTileButton(
                                 icon: "⌨️",
-                                label: "键盘",
-                                fg: Color(red: 0.80, green: 0.84, blue: 0.88),
-                                bg: Color.white.opacity(0.04),
-                                border: Color.white.opacity(0.07)
+                                label: hub.desktopKeyboardVisible ? "收键盘" : "键盘",
+                                fg: hub.desktopKeyboardVisible ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color(red: 0.80, green: 0.84, blue: 0.88),
+                                bg: hub.desktopKeyboardVisible ? Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.18) : Color.white.opacity(0.04),
+                                border: hub.desktopKeyboardVisible ? Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.36) : Color.white.opacity(0.07)
                             ) {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                showKeyboardSheet = true
+                                hub.toggleDesktopKeyboard()
                             }
 
                             // Fixed Bottom-Right Pocket Lock Target (64x46 — matches 🔓 解锁 1:1!)
@@ -5482,106 +6214,28 @@ struct PocketHUDVoiceRootView: View {
             }
         }
         .preferredColorScheme(.dark)
-        .sheet(isPresented: $showKeyboardSheet) {
-            VStack(spacing: 12) {
-                Text("⌨️ 无线中英文键盘 & 快捷键")
-                    .font(.headline)
-                TextField("输入中文 / 英文 / Emoji 或命令发送到 Mac...", text: $keyboardInput)
-                    .focused($keyboardFieldFocused)
-                    .submitLabel(.send)
-                    .onSubmit {
-                        if !keyboardInput.isEmpty {
-                            if hub.routeKeyText(keyboardInput) {
-                                keyboardInput = ""
-                                keyboardSendTip = ""
-                                hub.routeKeySpecial("RETURN", keysym: 0xFF0D)
-                            } else {
-                                keyboardSendTip = "⚠️ 当前未连接电脑，输入内容已保留"
-                            }
-                        } else {
-                            hub.routeKeySpecial("RETURN", keysym: 0xFF0D)
-                        }
-                    }
-                    .textFieldStyle(.roundedBorder)
-                    .padding(.horizontal)
-
-                if !keyboardSendTip.isEmpty {
-                    Text(keyboardSendTip)
-                        .font(.system(size: 12))
-                        .foregroundColor(.orange)
-                }
-
-                HStack(spacing: 10) {
-                    Button("发送文字") {
-                        guard !keyboardInput.isEmpty else { return }
-                        if hub.routeKeyText(keyboardInput) {
-                            keyboardInput = ""
-                            keyboardSendTip = ""
-                        } else {
-                            keyboardSendTip = "⚠️ 当前未连接电脑，输入内容已保留"
-                        }
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button("发送并回车 ⏎") {
-                        if !keyboardInput.isEmpty {
-                            if hub.routeKeyText(keyboardInput) {
-                                keyboardInput = ""
-                                keyboardSendTip = ""
-                                hub.routeKeySpecial("RETURN", keysym: 0xFF0D)
-                                showKeyboardSheet = false
-                            } else {
-                                keyboardSendTip = "⚠️ 当前未连接电脑，输入内容已保留"
-                            }
-                        } else {
-                            hub.routeKeySpecial("RETURN", keysym: 0xFF0D)
-                            showKeyboardSheet = false
-                        }
-                    }
-                    .buttonStyle(.borderedProminent)
-                }
-
-                HStack(spacing: 8) {
-                    Button("⌘C 复制") { hub.routeKeyCombo("CMD_C") }.buttonStyle(.bordered)
-                    Button("⌘V 粘贴") { hub.routeKeyCombo("CMD_V") }.buttonStyle(.bordered)
-                    Button("⌘Z 撤销") { hub.routeKeyCombo("CMD_Z") }.buttonStyle(.bordered)
-                    Button("⌘A 全选") { hub.routeKeyCombo("CMD_A") }.buttonStyle(.bordered)
-                }
-
-                HStack(spacing: 8) {
-                    Button("退格 ⌫") { hub.routeKeySpecial("BACKSPACE", keysym: 0xFF08) }.buttonStyle(.bordered)
-                    Button("空格") { hub.routeKeySpecial("SPACE", keysym: 0x0020) }.buttonStyle(.bordered)
-                    Button("Tab ⇥") { hub.routeKeySpecial("TAB", keysym: 0xFF09) }.buttonStyle(.bordered)
-                    Button("Esc") { hub.routeKeySpecial("ESC", keysym: 0xFF1B) }.buttonStyle(.bordered)
-                }
-
-                HStack(spacing: 8) {
-                    Button("←") { hub.routeKeySpecial("LEFT", keysym: 0xFF51) }.buttonStyle(.bordered)
-                    Button("↑") { hub.routeKeySpecial("UP", keysym: 0xFF52) }.buttonStyle(.bordered)
-                    Button("↓") { hub.routeKeySpecial("DOWN", keysym: 0xFF54) }.buttonStyle(.bordered)
-                    Button("→") { hub.routeKeySpecial("RIGHT", keysym: 0xFF53) }.buttonStyle(.bordered)
-                    Button("完成") { showKeyboardSheet = false }.buttonStyle(.bordered)
-                }
-            }
-            .padding()
-            .onAppear {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    keyboardFieldFocused = true
-                }
-            }
-        }
         .onAppear {
             if !loadedVaultOnce {
                 loadedVaultOnce = true
-                let vault = IOSMacPasswordVault.load()
-                macPassText = vault.password
-                rememberMacPass = vault.remember
+                let prof = IOSMacPasswordVault.loadProfile()
+                rememberMacPass = prof.rememberEnabled
+                macPassText = prof.rememberEnabled ? prof.macPassword : ""
+                if !prof.shortCode.isEmpty {
+                    codeText = prof.shortCode
+                    rememberedSecret = prof.secret
+                } else if !prof.rememberEnabled {
+                    codeText = ""
+                } else if let parsed = IOSVoiceCodeParser.parse(codeText) {
+                    rememberedSecret = parsed.secret
+                }
+                if !prof.macUser.isEmpty {
+                    voice.macVncUser = prof.macUser
+                }
             }
             if !codeText.isEmpty {
                 let cleaned = IOSVoiceCodeParser.cleanShortCode(codeText)
                 if cleaned != codeText {
                     codeText = cleaned
-                    UserDefaults.standard.set(cleaned, forKey: "saved_voice_code")
                 }
             }
             updater.check(safeEdition: true)
@@ -5590,10 +6244,13 @@ struct PocketHUDVoiceRootView: View {
                 let link = hub.incomingDeepLink
                 hub.incomingDeepLink = ""
                 let cleaned = IOSVoiceCodeParser.cleanShortCode(link)
+                if let parsed = IOSVoiceCodeParser.parse(link), !rememberedSecret.isEmpty, parsed.secret.uppercased() != rememberedSecret.uppercased() {
+                    macPassText = ""
+                }
                 codeText = cleaned
                 voice.connectAllInOne(
                     rawInput: link,
-                    macUser: macUserText,
+                    macUser: voice.macVncUser,
                     macPassword: macPassText,
                     rememberPassword: rememberMacPass
                 )
@@ -5602,7 +6259,9 @@ struct PocketHUDVoiceRootView: View {
         .onChange(of: voice.discoveredCodeUpdate) { updated in
             if !updated.isEmpty && updated != codeText {
                 codeText = updated
-                UserDefaults.standard.set(updated, forKey: "saved_voice_code")
+                if rememberMacPass {
+                    UserDefaults.standard.set(updated, forKey: "saved_voice_code")
+                }
             }
         }
         .onChange(of: hub.externalGlassesConnected) { _ in
@@ -5618,6 +6277,8 @@ struct PocketHUDVoiceRootView: View {
             if !active {
                 pocketLocked = false
                 manualBlackoutPad = false
+                hub.desktopKeyboardVisible = false
+                hub.setDesktopZoom(scale: 1.0)
                 hub.phonePocketLocked = false
                 hub.phoneManualBlackout = false
                 glidePos = nil
@@ -5627,10 +6288,13 @@ struct PocketHUDVoiceRootView: View {
         .onChange(of: hub.incomingDeepLink) { link in
             guard !link.isEmpty else { return }
             hub.incomingDeepLink = ""
+            if let parsed = IOSVoiceCodeParser.parse(link), !rememberedSecret.isEmpty, parsed.secret.uppercased() != rememberedSecret.uppercased() {
+                macPassText = ""
+            }
             codeText = IOSVoiceCodeParser.cleanShortCode(link)
             voice.connectAllInOne(
                 rawInput: link,
-                macUser: macUserText,
+                macUser: voice.macVncUser,
                 macPassword: macPassText,
                 rememberPassword: rememberMacPass
             )

@@ -5,10 +5,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMMON_DIR="${SCRIPT_DIR}/../common"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.7.1}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.7.2}"
 BUILD_NUM="$(printf '%s' "${VERSION}" | tr -cd '0-9')"
-[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="171"
-OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.7.1-ios-arm64.ipa>}"
+[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="172"
+OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.7.2-ios-arm64.ipa>}"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 WORK="$(mktemp -d)"

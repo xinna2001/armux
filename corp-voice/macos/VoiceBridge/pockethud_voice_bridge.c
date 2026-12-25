@@ -11,6 +11,7 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -250,6 +251,8 @@ static void handle_remote_input_cmd(const char *cmd) {
         else if (strcmp(cb, "CMD_S") == 0) kc = 1;
         else if (strcmp(cb, "CMD_W") == 0) kc = 13;
         else if (strcmp(cb, "CMD_SHIFT_Z") == 0) { kc = 6; fl = kCGEventFlagMaskCommand | kCGEventFlagMaskShift; }
+        else if (strcmp(cb, "CTRL_SPACE") == 0) { kc = 49; fl = kCGEventFlagMaskControl; }
+        else if (strcmp(cb, "CTRL_C") == 0) { kc = 8; fl = kCGEventFlagMaskControl; }
         if (kc != 0xFFFF) {
             CGEventRef d = CGEventCreateKeyboardEvent(NULL, kc, true);
             CGEventRef u = CGEventCreateKeyboardEvent(NULL, kc, false);
@@ -257,6 +260,23 @@ static void handle_remote_input_cmd(const char *cmd) {
                 CGEventSetFlags(d, fl);
                 CGEventPost(kCGHIDEventTap, d);
                 usleep(20000);
+                CGEventSetFlags(u, 0);
+                CGEventPost(kCGHIDEventTap, u);
+            }
+            if (d) CFRelease(d);
+            if (u) CFRelease(u);
+        }
+    } else if (strncmp(cmd, "KEY_VK:", 7) == 0) {
+        int vk = -1;
+        int sh = 0;
+        if (sscanf(cmd + 7, "%d:%d", &vk, &sh) >= 1 && vk >= 0 && vk <= 127) {
+            CGEventRef d = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)vk, true);
+            CGEventRef u = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)vk, false);
+            if (d && u) {
+                CGEventFlags fl = (sh != 0) ? kCGEventFlagMaskShift : 0;
+                CGEventSetFlags(d, fl);
+                CGEventPost(kCGHIDEventTap, d);
+                usleep(14000);
                 CGEventSetFlags(u, 0);
                 CGEventPost(kCGHIDEventTap, u);
             }
@@ -1688,6 +1708,31 @@ static void rfb_clear_and_type_password_for_unlock(phud_rfb_client_t *cli, const
 }
 #endif
 
+static void resolve_local_mac_username(char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    char pwbuf[1024];
+    struct passwd pwd;
+    struct passwd *res = NULL;
+    const char *cand = NULL;
+    if (getpwuid_r(getuid(), &pwd, pwbuf, sizeof(pwbuf), &res) == 0 && res && res->pw_name && res->pw_name[0]) {
+        cand = res->pw_name;
+    } else {
+        const char *env_u = getenv("USER");
+        if (env_u && env_u[0]) cand = env_u;
+    }
+    if (!cand) return;
+    size_t j = 0;
+    for (size_t i = 0; cand[i] != '\0' && j + 1 < cap; i++) {
+        char c = cand[i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+            out[j++] = c;
+        }
+    }
+    out[j] = '\0';
+}
+
 static void *local_unlock_worker_thread(void *arg) {
     unlock_worker_arg_t *ua = (unlock_worker_arg_t *)arg;
 #ifdef __APPLE__
@@ -1711,8 +1756,16 @@ static void *local_unlock_worker_thread(void *arg) {
         phud_rfb_client_t *cli = phud_rfb_create();
         if (cli) {
             char err_buf[256] = {0};
-            const char *u = ua->user[0] ? ua->user : "bytedance";
+            char local_user[64] = {0};
+            resolve_local_mac_username(local_user, sizeof(local_user));
+            const char *u = ua->user[0] ? ua->user : (local_user[0] ? local_user : "bytedance");
+            if (local_user[0] != '\0' && strcmp(u, "bytedance") == 0 && strcmp(local_user, "bytedance") != 0) {
+                u = local_user;
+            }
             int rc = phud_rfb_connect_ex(cli, "127.0.0.1", 5900, u, ua->pass, 1, 2200, err_buf, sizeof(err_buf));
+            if (rc == -2 && local_user[0] != '\0' && strcmp(u, local_user) != 0) {
+                rc = phud_rfb_connect_ex(cli, "127.0.0.1", 5900, local_user, ua->pass, 1, 2200, err_buf, sizeof(err_buf));
+            }
             if (rc == 0) {
                 (void)phud_rfb_request_update(cli, 0);
                 for (int i = 0; i < 4; i++) {
@@ -2021,14 +2074,18 @@ static void run_voice_session(voice_session_t *sess) {
 
     char smac_hex[65];
     phud_compute_srv_pub_mac_hex(sess->auth_hex, sess->srv_nonce_hex, sess->srv_eph_pub_hex, smac_hex);
-    char ok_msg[256];
+    char local_user[64] = {0};
+    resolve_local_mac_username(local_user, sizeof(local_user));
+    const char *adv_user = local_user[0] ? local_user : "bytedance";
+    char ok_msg[320];
     int ok_len = snprintf(
         ok_msg,
         sizeof(ok_msg),
-        "OK PHV1 16000 24000 NONCE=%s PUB=%s SMAC=%s\n",
+        "OK PHV1 16000 24000 NONCE=%s PUB=%s SMAC=%s USER=%s\n",
         sess->srv_nonce_hex,
         sess->srv_eph_pub_hex,
-        smac_hex);
+        smac_hex,
+        adv_user);
     if (ok_len <= 0 || !send_all_bytes(cfd, (const uint8_t *)ok_msg, (size_t)ok_len)) {
         return;
     }
@@ -2273,7 +2330,7 @@ static void run_voice_session(voice_session_t *sess) {
                 }
                 memset(dec_pt, 0, sizeof(dec_pt));
             } else if (strncmp(cmd_str, "UNLOCK_MAC:", 11) == 0) {
-                const char *legacy_err = "FEISHU_STATE:UNLOCK_ERR:⚠️ 安全升级：请将手机端 ARMux 更新至 v1.7.1（已启用端到端加密解锁）";
+                const char *legacy_err = "FEISHU_STATE:UNLOCK_ERR:⚠️ 安全升级：请将手机端 ARMux 更新至 v1.7.2（已启用端到端加密解锁）";
                 (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)legacy_err, (uint16_t)strlen(legacy_err));
             } else if (strcmp(cmd_str, "DOUBLE_ESC") == 0 ||
                        strcmp(cmd_str, "OPT_SPACE") == 0) {
@@ -2282,12 +2339,10 @@ static void run_voice_session(voice_session_t *sess) {
                        strncmp(cmd_str, "MOUSE_CLICK:", 12) == 0 ||
                        strncmp(cmd_str, "KEY_SPECIAL:", 12) == 0 ||
                        strncmp(cmd_str, "KEY_COMBO:", 10) == 0 ||
+                       strncmp(cmd_str, "KEY_VK:", 7) == 0 ||
                        strncmp(cmd_str, "KEY_TEXT:", 9) == 0) {
                 handle_remote_input_cmd(cmd_str);
-            } else if (strcmp(cmd_str, "TOGGLE_MAC_BLACKOUT") == 0 ||
-                       strcmp(cmd_str, "LOCK_MAC_NOW") == 0 ||
-                       strcmp(cmd_str, "START_FEISHU_SHARE") == 0 ||
-                       strcmp(cmd_str, "STOP_FEISHU_SHARE") == 0 ||
+            } else if (strcmp(cmd_str, "LOCK_MAC_NOW") == 0 ||
                        strcmp(cmd_str, "END_SESSION") == 0) {
                 if (strcmp(cmd_str, "END_SESSION") == 0) {
                     sess->explicit_end_requested = true;
@@ -2939,7 +2994,7 @@ static int run_self_test(void) {
         return 1;
     }
 
-    printf("[OK] pockethud-voice-bridge v1.7.1 (16kHz Up + 24kHz Down + X25519 ECDH + SCK IPC + Poll Clean Exit + Ping/Pong) self-test passed on port %u.\n", (unsigned)port);
+    printf("[OK] pockethud-voice-bridge v1.7.2 (16kHz Up + 24kHz Down + X25519 ECDH + SCK IPC + Poll Clean Exit + Ping/Pong) self-test passed on port %u.\n", (unsigned)port);
     return 0;
 }
 
@@ -3079,7 +3134,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.7.1 listening on TCP/UDP :%u (pid=%ld)\n", (unsigned)port, (long)getpid());
+    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.7.2 listening on TCP/UDP :%u (pid=%ld)\n", (unsigned)port, (long)getpid());
     fflush(stdout);
 
     /* Do NOT start CoreAudio AUHAL I/O while idle so Mac holds zero idle audio assertions until a phone connects! */
