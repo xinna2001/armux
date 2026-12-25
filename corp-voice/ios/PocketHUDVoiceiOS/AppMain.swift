@@ -11,7 +11,7 @@ import SwiftUI
 import UIKit
 import VideoToolbox
 
-// MARK: - PocketHUD-Voice iOS v1.7.2 All-in-One (60fps Hardware H.264 + Keychain Pairing Persistence + Multi-Touch Trackpad)
+// MARK: - PocketHUD-Voice iOS v1.7.3 All-in-One (60fps Hardware H.264 + Instant 127.0.0.1 SideStore OTA + Spatial Obsidian HUD)
 
 enum IOSVoiceCodeParser {
     static let alphabet: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
@@ -708,6 +708,7 @@ final class DesktopCanvasUIView: UIView {
         layer.addSublayer(imageLayer)
 
         videoLayer.videoGravity = .resizeAspect
+        videoLayer.preventsDisplaySleepDuringVideoPlayback = true
         videoLayer.backgroundColor = UIColor.black.cgColor
         videoLayer.isOpaque = true
         videoLayer.isHidden = true
@@ -750,11 +751,29 @@ final class DesktopCanvasUIView: UIView {
         cursorLayer.shadowOffset = .zero
         cursorLayer.isHidden = true
         layer.addSublayer(cursorLayer)
+
+        syncContentsScale()
+    }
+
+    private func syncContentsScale() {
+        let scale = window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        layer.contentsScale = scale
+        videoLayer.contentsScale = scale
+        imageLayer.contentsScale = scale
+        remoteCursorLayer.contentsScale = scale
+        cursorLayer.contentsScale = scale
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        syncContentsScale()
+        updateLayerFrames()
     }
 
     override func layoutSubviews() {
         let wasEmpty = (videoLayer.frame.width <= 1 || videoLayer.frame.height <= 1)
         super.layoutSubviews()
+        syncContentsScale()
         updateLayerFrames()
         if wasEmpty && bounds.width > 1 && bounds.height > 1 && hasVideoFrame && showImage {
             if let cachedKf = SharedVoiceDesktopHub.shared.video.currentCachedKeyframe() {
@@ -1086,7 +1105,7 @@ final class DesktopCanvasUIView: UIView {
         let cr = computeContentRect()
         if viewportZoomScale > 1.001 {
             videoLayer.frame = cr
-            videoLayer.videoGravity = .resize
+            videoLayer.videoGravity = fillFullScreen ? .resize : .resizeAspect
         } else {
             videoLayer.frame = bounds
             videoLayer.videoGravity = fillFullScreen ? .resize : .resizeAspect
@@ -1615,12 +1634,12 @@ final class PocketLockAbsorberUIView: UIView {
                 blindPendingTapWork = nil
                 UINotificationFeedbackGenerator().notificationOccurred(.warning)
                 SharedVoiceDesktopHub.shared.voice.blindMuteAndInterrupt()
-                SharedVoiceDesktopHub.shared.showGlassesToast("🔇 已打断并静音")
+                SharedVoiceDesktopHub.shared.showGlassesToast("已打断并静音")
             } else if blindTapCount == 2 {
                 let work = DispatchWorkItem {
                     UINotificationFeedbackGenerator().notificationOccurred(.success)
                     SharedVoiceDesktopHub.shared.voice.wakeAiEnsuringUnmuted()
-                    SharedVoiceDesktopHub.shared.showGlassesToast("🎙️ 已发送唤醒指令")
+                    SharedVoiceDesktopHub.shared.showGlassesToast("已发送唤醒指令")
                 }
                 blindPendingTapWork = work
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
@@ -2005,7 +2024,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
             }
         }
 
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] chunk, _, isComplete, err in
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 262144) { [weak self] chunk, _, isComplete, err in
             guard let self = self, self.isCurrentActiveVideoConn(conn, attempt: attempt) else { return }
             if err != nil {
                 DispatchQueue.main.async {
@@ -2681,7 +2700,7 @@ final class IOSBuiltinVncEngine: ObservableObject {
                 if sawPixelUpdate {
                     var sw: Int32 = 0
                     var sh: Int32 = 0
-                    let minNeed = phud_rfb_copy_bgra_scaled(cli, nil, 0, 0, 1920, &sw, &sh)
+                    let minNeed = phud_rfb_copy_bgra_scaled(cli, nil, 0, 0, 2560, &sw, &sh)
                     if minNeed > 0 && sw > 0 && sh > 0 && lw > 0 && lh > 0 {
                         if bmpCtx == nil || ctxW != sw || ctxH != sh {
                             bmpCtx = CGContext(
@@ -2700,7 +2719,7 @@ final class IOSBuiltinVncEngine: ObservableObject {
                             let stride = ctx.bytesPerRow
                             let cap = stride * Int(sh)
                             let ptr = rawData.assumingMemoryBound(to: UInt8.self)
-                            _ = phud_rfb_copy_bgra_scaled(cli, ptr, cap, stride, 1920, &sw, &sh)
+                            _ = phud_rfb_copy_bgra_scaled(cli, ptr, cap, stride, 2560, &sw, &sh)
                             if let cgImg = ctx.makeImage() {
                                 scheduleFramePush(
                                     cgImg,
@@ -2949,6 +2968,7 @@ struct CornerVirtualKey: Identifiable {
         case closeKeyboard
     }
     let id: String
+    let symbolName: String?
     let label: String
     let normRect: CGRect
     let isAccent: Bool
@@ -2972,82 +2992,82 @@ enum DesktopCornerKeyboardSpec {
         let padX: CGFloat = 0.006
         let padY: CGFloat = 0.008
         let inner = box.insetBy(dx: padX, dy: padY)
-        let rows: [[(id: String, lbl: String, wt: CGFloat, accent: Bool, danger: Bool, act: CornerVirtualKey.Action)]] = [
+        let rows: [[(id: String, sym: String?, lbl: String, wt: CGFloat, accent: Bool, danger: Bool, act: CornerVirtualKey.Action)]] = [
             [
-                ("ime", "🌐中/英", 1.35, true, false, .combo("CTRL_SPACE")),
-                ("cmdc", "⌘C", 1.0, false, false, .combo("CMD_C")),
-                ("cmdv", "⌘V", 1.0, false, false, .combo("CMD_V")),
-                ("cmdz", "⌘Z", 1.0, false, false, .combo("CMD_Z")),
-                ("cmda", "⌘A", 1.0, false, false, .combo("CMD_A")),
-                ("cmdw", "⌘W", 1.0, false, false, .combo("CMD_W")),
-                ("ctrlc", "^C", 0.95, false, false, .combo("CTRL_C")),
-                ("esc", "Esc", 1.0, false, false, .special(name: "ESC", keysym: 0xFF1B)),
-                ("flip", rightAligned ? "↙左角" : "↘右角", 1.15, false, false, .switchCorner),
-                ("close", "✕收起", 1.15, false, true, .closeKeyboard)
+                ("ime", "globe", "中/英", 1.35, true, false, .combo("CTRL_SPACE")),
+                ("cmdc", nil, "⌘C", 1.0, false, false, .combo("CMD_C")),
+                ("cmdv", nil, "⌘V", 1.0, false, false, .combo("CMD_V")),
+                ("cmdz", nil, "⌘Z", 1.0, false, false, .combo("CMD_Z")),
+                ("cmda", nil, "⌘A", 1.0, false, false, .combo("CMD_A")),
+                ("cmdw", nil, "⌘W", 1.0, false, false, .combo("CMD_W")),
+                ("ctrlc", nil, "^C", 0.95, false, false, .combo("CTRL_C")),
+                ("esc", nil, "Esc", 1.0, false, false, .special(name: "ESC", keysym: 0xFF1B)),
+                ("flip", rightAligned ? "arrow.down.left" : "arrow.down.right", rightAligned ? "左角" : "右角", 1.15, false, false, .switchCorner),
+                ("close", "keyboard.chevron.compact.down", "收起", 1.15, false, true, .closeKeyboard)
             ],
             [
-                ("grv", shifted ? "~" : "`", 0.9, false, false, .vk(code: 50, normalChar: "`", shiftedChar: "~")),
-                ("1", shifted ? "!" : "1", 1.0, false, false, .vk(code: 18, normalChar: "1", shiftedChar: "!")),
-                ("2", shifted ? "@" : "2", 1.0, false, false, .vk(code: 19, normalChar: "2", shiftedChar: "@")),
-                ("3", shifted ? "#" : "3", 1.0, false, false, .vk(code: 20, normalChar: "3", shiftedChar: "#")),
-                ("4", shifted ? "$" : "4", 1.0, false, false, .vk(code: 21, normalChar: "4", shiftedChar: "$")),
-                ("5", shifted ? "%" : "5", 1.0, false, false, .vk(code: 23, normalChar: "5", shiftedChar: "%")),
-                ("6", shifted ? "^" : "6", 1.0, false, false, .vk(code: 22, normalChar: "6", shiftedChar: "^")),
-                ("7", shifted ? "&" : "7", 1.0, false, false, .vk(code: 26, normalChar: "7", shiftedChar: "&")),
-                ("8", shifted ? "*" : "8", 1.0, false, false, .vk(code: 28, normalChar: "8", shiftedChar: "*")),
-                ("9", shifted ? "(" : "9", 1.0, false, false, .vk(code: 25, normalChar: "9", shiftedChar: "(")),
-                ("0", shifted ? ")" : "0", 1.0, false, false, .vk(code: 29, normalChar: "0", shiftedChar: ")")),
-                ("min", shifted ? "_" : "-", 0.95, false, false, .vk(code: 27, normalChar: "-", shiftedChar: "_")),
-                ("eql", shifted ? "+" : "=", 0.95, false, false, .vk(code: 24, normalChar: "=", shiftedChar: "+")),
-                ("bksp", "⌫", 1.45, false, false, .special(name: "BACKSPACE", keysym: 0xFF08))
+                ("grv", nil, shifted ? "~" : "`", 0.9, false, false, .vk(code: 50, normalChar: "`", shiftedChar: "~")),
+                ("1", nil, shifted ? "!" : "1", 1.0, false, false, .vk(code: 18, normalChar: "1", shiftedChar: "!")),
+                ("2", nil, shifted ? "@" : "2", 1.0, false, false, .vk(code: 19, normalChar: "2", shiftedChar: "@")),
+                ("3", nil, shifted ? "#" : "3", 1.0, false, false, .vk(code: 20, normalChar: "3", shiftedChar: "#")),
+                ("4", nil, shifted ? "$" : "4", 1.0, false, false, .vk(code: 21, normalChar: "4", shiftedChar: "$")),
+                ("5", nil, shifted ? "%" : "5", 1.0, false, false, .vk(code: 23, normalChar: "5", shiftedChar: "%")),
+                ("6", nil, shifted ? "^" : "6", 1.0, false, false, .vk(code: 22, normalChar: "6", shiftedChar: "^")),
+                ("7", nil, shifted ? "&" : "7", 1.0, false, false, .vk(code: 26, normalChar: "7", shiftedChar: "&")),
+                ("8", nil, shifted ? "*" : "8", 1.0, false, false, .vk(code: 28, normalChar: "8", shiftedChar: "*")),
+                ("9", nil, shifted ? "(" : "9", 1.0, false, false, .vk(code: 25, normalChar: "9", shiftedChar: "(")),
+                ("0", nil, shifted ? ")" : "0", 1.0, false, false, .vk(code: 29, normalChar: "0", shiftedChar: ")")),
+                ("min", nil, shifted ? "_" : "-", 0.95, false, false, .vk(code: 27, normalChar: "-", shiftedChar: "_")),
+                ("eql", nil, shifted ? "+" : "=", 0.95, false, false, .vk(code: 24, normalChar: "=", shiftedChar: "+")),
+                ("bksp", "delete.left", "", 1.45, false, false, .special(name: "BACKSPACE", keysym: 0xFF08))
             ],
             [
-                ("tab", "Tab", 1.35, false, false, .special(name: "TAB", keysym: 0xFF09)),
-                ("q", shifted ? "Q" : "q", 1.0, false, false, .vk(code: 12, normalChar: "q", shiftedChar: "Q")),
-                ("w", shifted ? "W" : "w", 1.0, false, false, .vk(code: 13, normalChar: "w", shiftedChar: "W")),
-                ("e", shifted ? "E" : "e", 1.0, false, false, .vk(code: 14, normalChar: "e", shiftedChar: "E")),
-                ("r", shifted ? "R" : "r", 1.0, false, false, .vk(code: 15, normalChar: "r", shiftedChar: "R")),
-                ("t", shifted ? "T" : "t", 1.0, false, false, .vk(code: 17, normalChar: "t", shiftedChar: "T")),
-                ("y", shifted ? "Y" : "y", 1.0, false, false, .vk(code: 16, normalChar: "y", shiftedChar: "Y")),
-                ("u", shifted ? "U" : "u", 1.0, false, false, .vk(code: 32, normalChar: "u", shiftedChar: "U")),
-                ("i", shifted ? "I" : "i", 1.0, false, false, .vk(code: 34, normalChar: "i", shiftedChar: "I")),
-                ("o", shifted ? "O" : "o", 1.0, false, false, .vk(code: 31, normalChar: "o", shiftedChar: "O")),
-                ("p", shifted ? "P" : "p", 1.0, false, false, .vk(code: 35, normalChar: "p", shiftedChar: "P")),
-                ("lb", shifted ? "{" : "[", 0.95, false, false, .vk(code: 33, normalChar: "[", shiftedChar: "{")),
-                ("rb", shifted ? "}" : "]", 0.95, false, false, .vk(code: 30, normalChar: "]", shiftedChar: "}")),
-                ("bs", shifted ? "|" : "\\", 0.95, false, false, .vk(code: 42, normalChar: "\\", shiftedChar: "|"))
+                ("tab", nil, "Tab", 1.35, false, false, .special(name: "TAB", keysym: 0xFF09)),
+                ("q", nil, shifted ? "Q" : "q", 1.0, false, false, .vk(code: 12, normalChar: "q", shiftedChar: "Q")),
+                ("w", nil, shifted ? "W" : "w", 1.0, false, false, .vk(code: 13, normalChar: "w", shiftedChar: "W")),
+                ("e", nil, shifted ? "E" : "e", 1.0, false, false, .vk(code: 14, normalChar: "e", shiftedChar: "E")),
+                ("r", nil, shifted ? "R" : "r", 1.0, false, false, .vk(code: 15, normalChar: "r", shiftedChar: "R")),
+                ("t", nil, shifted ? "T" : "t", 1.0, false, false, .vk(code: 17, normalChar: "t", shiftedChar: "T")),
+                ("y", nil, shifted ? "Y" : "y", 1.0, false, false, .vk(code: 16, normalChar: "y", shiftedChar: "Y")),
+                ("u", nil, shifted ? "U" : "u", 1.0, false, false, .vk(code: 32, normalChar: "u", shiftedChar: "U")),
+                ("i", nil, shifted ? "I" : "i", 1.0, false, false, .vk(code: 34, normalChar: "i", shiftedChar: "I")),
+                ("o", nil, shifted ? "O" : "o", 1.0, false, false, .vk(code: 31, normalChar: "o", shiftedChar: "O")),
+                ("p", nil, shifted ? "P" : "p", 1.0, false, false, .vk(code: 35, normalChar: "p", shiftedChar: "P")),
+                ("lb", nil, shifted ? "{" : "[", 0.95, false, false, .vk(code: 33, normalChar: "[", shiftedChar: "{")),
+                ("rb", nil, shifted ? "}" : "]", 0.95, false, false, .vk(code: 30, normalChar: "]", shiftedChar: "}")),
+                ("bs", nil, shifted ? "|" : "\\", 0.95, false, false, .vk(code: 42, normalChar: "\\", shiftedChar: "|"))
             ],
             [
-                ("shf", shifted ? "⇧大写" : "⇧", 1.45, shifted, false, .toggleShift),
-                ("a", shifted ? "A" : "a", 1.0, false, false, .vk(code: 0, normalChar: "a", shiftedChar: "A")),
-                ("s", shifted ? "S" : "s", 1.0, false, false, .vk(code: 1, normalChar: "s", shiftedChar: "S")),
-                ("d", shifted ? "D" : "d", 1.0, false, false, .vk(code: 2, normalChar: "d", shiftedChar: "D")),
-                ("f", shifted ? "F" : "f", 1.0, false, false, .vk(code: 3, normalChar: "f", shiftedChar: "F")),
-                ("g", shifted ? "G" : "g", 1.0, false, false, .vk(code: 5, normalChar: "g", shiftedChar: "G")),
-                ("h", shifted ? "H" : "h", 1.0, false, false, .vk(code: 4, normalChar: "h", shiftedChar: "H")),
-                ("j", shifted ? "J" : "j", 1.0, false, false, .vk(code: 38, normalChar: "j", shiftedChar: "J")),
-                ("k", shifted ? "K" : "k", 1.0, false, false, .vk(code: 40, normalChar: "k", shiftedChar: "K")),
-                ("l", shifted ? "L" : "l", 1.0, false, false, .vk(code: 37, normalChar: "l", shiftedChar: "L")),
-                ("sc", shifted ? ":" : ";", 0.95, false, false, .vk(code: 41, normalChar: ";", shiftedChar: ":")),
-                ("qt", shifted ? "\"" : "'", 0.95, false, false, .vk(code: 39, normalChar: "'", shiftedChar: "\"")),
-                ("ret", "⏎回车", 1.85, true, false, .special(name: "RETURN", keysym: 0xFF0D))
+                ("shf", shifted ? "shift.fill" : "shift", shifted ? "大写" : "", 1.45, shifted, false, .toggleShift),
+                ("a", nil, shifted ? "A" : "a", 1.0, false, false, .vk(code: 0, normalChar: "a", shiftedChar: "A")),
+                ("s", nil, shifted ? "S" : "s", 1.0, false, false, .vk(code: 1, normalChar: "s", shiftedChar: "S")),
+                ("d", nil, shifted ? "D" : "d", 1.0, false, false, .vk(code: 2, normalChar: "d", shiftedChar: "D")),
+                ("f", nil, shifted ? "F" : "f", 1.0, false, false, .vk(code: 3, normalChar: "f", shiftedChar: "F")),
+                ("g", nil, shifted ? "G" : "g", 1.0, false, false, .vk(code: 5, normalChar: "g", shiftedChar: "G")),
+                ("h", nil, shifted ? "H" : "h", 1.0, false, false, .vk(code: 4, normalChar: "h", shiftedChar: "H")),
+                ("j", nil, shifted ? "J" : "j", 1.0, false, false, .vk(code: 38, normalChar: "j", shiftedChar: "J")),
+                ("k", nil, shifted ? "K" : "k", 1.0, false, false, .vk(code: 40, normalChar: "k", shiftedChar: "K")),
+                ("l", nil, shifted ? "L" : "l", 1.0, false, false, .vk(code: 37, normalChar: "l", shiftedChar: "L")),
+                ("sc", nil, shifted ? ":" : ";", 0.95, false, false, .vk(code: 41, normalChar: ";", shiftedChar: ":")),
+                ("qt", nil, shifted ? "\"" : "'", 0.95, false, false, .vk(code: 39, normalChar: "'", shiftedChar: "\"")),
+                ("ret", "return", "回车", 1.85, true, false, .special(name: "RETURN", keysym: 0xFF0D))
             ],
             [
-                ("z", shifted ? "Z" : "z", 1.0, false, false, .vk(code: 6, normalChar: "z", shiftedChar: "Z")),
-                ("x", shifted ? "X" : "x", 1.0, false, false, .vk(code: 7, normalChar: "x", shiftedChar: "X")),
-                ("c", shifted ? "C" : "c", 1.0, false, false, .vk(code: 8, normalChar: "c", shiftedChar: "C")),
-                ("v", shifted ? "V" : "v", 1.0, false, false, .vk(code: 9, normalChar: "v", shiftedChar: "V")),
-                ("b", shifted ? "B" : "b", 1.0, false, false, .vk(code: 11, normalChar: "b", shiftedChar: "B")),
-                ("n", shifted ? "N" : "n", 1.0, false, false, .vk(code: 45, normalChar: "n", shiftedChar: "N")),
-                ("m", shifted ? "M" : "m", 1.0, false, false, .vk(code: 46, normalChar: "m", shiftedChar: "M")),
-                ("cm", shifted ? "<" : ",", 0.95, false, false, .vk(code: 43, normalChar: ",", shiftedChar: "<")),
-                ("dt", shifted ? ">" : ".", 0.95, false, false, .vk(code: 47, normalChar: ".", shiftedChar: ">")),
-                ("sl", shifted ? "?" : "/", 0.95, false, false, .vk(code: 44, normalChar: "/", shiftedChar: "?")),
-                ("spc", "空格", 2.35, false, false, .special(name: "SPACE", keysym: 0x0020)),
-                ("lft", "←", 0.9, false, false, .special(name: "LEFT", keysym: 0xFF51)),
-                ("up", "↑", 0.9, false, false, .special(name: "UP", keysym: 0xFF52)),
-                ("dn", "↓", 0.9, false, false, .special(name: "DOWN", keysym: 0xFF54)),
-                ("rgt", "→", 0.9, false, false, .special(name: "RIGHT", keysym: 0xFF53))
+                ("z", nil, shifted ? "Z" : "z", 1.0, false, false, .vk(code: 6, normalChar: "z", shiftedChar: "Z")),
+                ("x", nil, shifted ? "X" : "x", 1.0, false, false, .vk(code: 7, normalChar: "x", shiftedChar: "X")),
+                ("c", nil, shifted ? "C" : "c", 1.0, false, false, .vk(code: 8, normalChar: "c", shiftedChar: "C")),
+                ("v", nil, shifted ? "V" : "v", 1.0, false, false, .vk(code: 9, normalChar: "v", shiftedChar: "V")),
+                ("b", nil, shifted ? "B" : "b", 1.0, false, false, .vk(code: 11, normalChar: "b", shiftedChar: "B")),
+                ("n", nil, shifted ? "N" : "n", 1.0, false, false, .vk(code: 45, normalChar: "n", shiftedChar: "N")),
+                ("m", nil, shifted ? "M" : "m", 1.0, false, false, .vk(code: 46, normalChar: "m", shiftedChar: "M")),
+                ("cm", nil, shifted ? "<" : ",", 0.95, false, false, .vk(code: 43, normalChar: ",", shiftedChar: "<")),
+                ("dt", nil, shifted ? ">" : ".", 0.95, false, false, .vk(code: 47, normalChar: ".", shiftedChar: ">")),
+                ("sl", nil, shifted ? "?" : "/", 0.95, false, false, .vk(code: 44, normalChar: "/", shiftedChar: "?")),
+                ("spc", nil, "空格", 2.35, false, false, .special(name: "SPACE", keysym: 0x0020)),
+                ("lft", nil, "←", 0.9, false, false, .special(name: "LEFT", keysym: 0xFF51)),
+                ("up", nil, "↑", 0.9, false, false, .special(name: "UP", keysym: 0xFF52)),
+                ("dn", nil, "↓", 0.9, false, false, .special(name: "DOWN", keysym: 0xFF54)),
+                ("rgt", nil, "→", 0.9, false, false, .special(name: "RIGHT", keysym: 0xFF53))
             ]
         ]
 
@@ -3063,6 +3083,7 @@ enum DesktopCornerKeyboardSpec {
                 let rect = CGRect(x: curX, y: y, width: w, height: rowH)
                 out.append(CornerVirtualKey(
                     id: item.id,
+                    symbolName: item.sym,
                     label: item.lbl,
                     normRect: rect,
                     isAccent: item.accent,
@@ -3091,10 +3112,10 @@ struct DesktopCornerKeyboardOverlay: View {
 
                 ZStack(alignment: .topLeading) {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color(red: 0.04, green: 0.08, blue: 0.11).opacity(0.86))
+                        .fill(Color(red: 0.04, green: 0.08, blue: 0.11).opacity(0.88))
                         .overlay(
                             RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.38), lineWidth: 1.2)
+                                .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.32), lineWidth: 1.0)
                         )
                         .shadow(color: Color.black.opacity(0.65), radius: 12, x: 0, y: 6)
                         .frame(width: panel.width * W, height: panel.height * H)
@@ -3104,31 +3125,40 @@ struct DesktopCornerKeyboardOverlay: View {
                         let hovered = key.normRect.contains(cur)
                         let kw = max(8.0, key.normRect.width * W - 3.0)
                         let kh = max(8.0, key.normRect.height * H - 3.0)
+                        let fSize = min(14.0, max(9.5, kh * 0.33))
                         Button(action: {
                             hub.executeCornerVirtualKey(key)
                         }) {
-                            Text(key.label)
-                                .font(.system(size: min(14.5, max(9.5, kh * 0.34)), weight: hovered || key.isAccent ? .bold : .semibold, design: .rounded))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.55)
-                                .foregroundColor(
-                                    hovered ? Color.black :
-                                    (key.isDanger ? Color(red: 1.0, green: 0.68, blue: 0.68) :
-                                     (key.isAccent ? Color(red: 0.43, green: 0.94, blue: 0.78) : Color.white.opacity(0.92)))
-                                )
-                                .frame(width: kw, height: kh)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .fill(
-                                            hovered ? Color(red: 0.32, green: 0.93, blue: 0.80) :
-                                            (key.isDanger ? Color(red: 0.65, green: 0.16, blue: 0.16).opacity(0.50) :
-                                             (key.isAccent ? Color(red: 0.06, green: 0.56, blue: 0.68).opacity(0.45) : Color.white.opacity(0.11)))
-                                        )
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                        .stroke(hovered ? Color.white : Color.white.opacity(0.14), lineWidth: hovered ? 1.5 : 0.8)
-                                )
+                            HStack(spacing: 2.5) {
+                                if let sym = key.symbolName {
+                                    Image(systemName: sym)
+                                        .font(.system(size: fSize * 0.92, weight: .semibold))
+                                }
+                                if !key.label.isEmpty {
+                                    Text(key.label)
+                                        .font(.system(size: fSize, weight: hovered || key.isAccent ? .bold : .semibold, design: .rounded))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.55)
+                                }
+                            }
+                            .foregroundColor(
+                                hovered ? Color.black :
+                                (key.isDanger ? Color(red: 1.0, green: 0.68, blue: 0.68) :
+                                 (key.isAccent ? Color(red: 0.43, green: 0.94, blue: 0.78) : Color.white.opacity(0.92)))
+                            )
+                            .frame(width: kw, height: kh)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(
+                                        hovered ? Color(red: 0.32, green: 0.93, blue: 0.80) :
+                                        (key.isDanger ? Color(red: 0.65, green: 0.16, blue: 0.16).opacity(0.45) :
+                                         (key.isAccent ? Color(red: 0.06, green: 0.56, blue: 0.68).opacity(0.40) : Color.white.opacity(0.10)))
+                                    )
+                            )
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .stroke(hovered ? Color.white : Color.white.opacity(0.12), lineWidth: hovered ? 1.4 : 0.8)
+                            )
                         }
                         .buttonStyle(.plain)
                         .position(x: key.normRect.midX * W, y: key.normRect.midY * H)
@@ -3145,22 +3175,23 @@ struct DesktopCornerKeyboardOverlay: View {
                     }
                 }
             } else {
-                // Subtle corner keyboard launcher pill in bottom-right of desktop (can be clicked by cursor OR toggled via phone ⌨️ button!)
+                // Subtle corner keyboard launcher pill in bottom-right of desktop (can be clicked by cursor OR toggled via phone keyboard button!)
                 let pill = DesktopCornerKeyboardSpec.miniToggleRectRight
                 let hovered = pill.contains(cur)
                 Button(action: {
                     hub.toggleDesktopKeyboard()
                 }) {
-                    Text("⌨️")
-                        .font(.system(size: min(16, max(11, pill.height * H * 0.48))))
+                    Image(systemName: "keyboard")
+                        .font(.system(size: min(15, max(10.5, pill.height * H * 0.44)), weight: .semibold))
+                        .foregroundColor(hovered ? Color.black : Color(red: 0.82, green: 0.86, blue: 0.91))
                         .frame(width: max(26, pill.width * W), height: max(24, pill.height * H))
                         .background(
                             Capsule()
-                                .fill(hovered ? Color(red: 0.20, green: 0.80, blue: 0.72).opacity(0.85) : Color.black.opacity(0.48))
+                                .fill(hovered ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color.black.opacity(0.52))
                         )
                         .overlay(
                             Capsule()
-                                .stroke(hovered ? Color.white : Color.white.opacity(0.18), lineWidth: 1)
+                                .stroke(hovered ? Color.white : Color.white.opacity(0.16), lineWidth: 1)
                         )
                 }
                 .buttonStyle(.plain)
@@ -3828,10 +3859,15 @@ struct ExternalGlassesDesktopView: View {
             if !video.hasFirstFrame && !vnc.hasFirstFrame {
                 if video.permissionNeeded {
                     VStack(spacing: 10) {
-                        Text("🖥️ 请在 Mac 开启「系统屏幕录制」60 帧投屏权限")
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundColor(.orange)
-                        Text("在电脑端 ARMux 右上角 ⚙️ 选择「开启录屏与系统录音权限」后即可同网/跨网 60 帧直连")
+                        HStack(spacing: 10) {
+                            Image(systemName: "display")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundColor(.orange)
+                            Text("请在 Mac 开启「系统屏幕录制」60 帧投屏权限")
+                                .font(.system(size: 24, weight: .bold))
+                                .foregroundColor(.orange)
+                        }
+                        Text("在电脑端 ARMux 右上角菜单选择「开启录屏与系统录音权限」后即可同网/跨网 60 帧直连")
                             .font(.system(size: 16))
                             .foregroundColor(Color.white.opacity(0.75))
                             .multilineTextAlignment(.center)
@@ -3839,9 +3875,12 @@ struct ExternalGlassesDesktopView: View {
                     }
                 } else if !voice.feishuStatusMessage.isEmpty {
                     VStack(spacing: 10) {
-                        Text("🔐 电脑锁屏解锁 / 投屏状态")
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundColor(.orange)
+                        HStack(spacing: 10) {
+                            SpatialGlyph(kind: .padlockClosed, size: 22, color: .orange)
+                            Text("电脑锁屏解锁 / 投屏状态")
+                                .font(.system(size: 24, weight: .bold))
+                                .foregroundColor(.orange)
+                        }
                         Text(voice.feishuStatusMessage)
                             .font(.system(size: 16))
                             .foregroundColor(Color.white.opacity(0.80))
@@ -3850,27 +3889,38 @@ struct ExternalGlassesDesktopView: View {
                     }
                 } else if video.connecting || vnc.connecting || voice.connecting {
                     VStack(spacing: 12) {
-                        Text("🕶️ ARMux 正在建立 60 帧硬件极速投屏...")
-                            .font(.system(size: 26, weight: .bold))
-                            .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                        HStack(spacing: 12) {
+                            ArmuxBrandIcon(size: 30)
+                            Text("ARMux 正在建立 60 帧硬件极速投屏...")
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                        }
                         Text("连接成功后将自动以 100% 电脑原生视野铺满头显")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundColor(Color.white.opacity(0.65))
                     }
                 } else if voice.connected || video.connected {
                     VStack(spacing: 12) {
-                        Text("🔐 正在自动解锁工位 Mac 桌面...")
-                            .font(.system(size: 26, weight: .bold))
-                            .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                        HStack(spacing: 10) {
+                            SpatialGlyph(kind: .padlockOpen, size: 23, color: Color(red: 0.43, green: 0.91, blue: 0.72))
+                            Text("正在自动解锁工位 Mac 桌面...")
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                        }
                         Text("解锁完成后将立即呈现 60 帧全屏桌面（若未填写开机密码请在手机端补充）")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundColor(Color.white.opacity(0.68))
                     }
                 } else if !vnc.errorMessage.isEmpty {
                     VStack(spacing: 10) {
-                        Text("⚠️ 暂未接通电脑桌面画面")
-                            .font(.system(size: 24, weight: .bold))
-                            .foregroundColor(.orange)
+                        HStack(spacing: 10) {
+                            Image(systemName: "exclamationmark.triangle")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundColor(.orange)
+                            Text("暂未接通电脑桌面画面")
+                                .font(.system(size: 24, weight: .bold))
+                                .foregroundColor(.orange)
+                        }
                         Text(vnc.errorMessage)
                             .font(.system(size: 16))
                             .foregroundColor(Color.white.opacity(0.75))
@@ -3879,9 +3929,12 @@ struct ExternalGlassesDesktopView: View {
                     }
                 } else {
                     VStack(spacing: 12) {
-                        Text("🕶️ ARMux 独立双屏头显已就绪")
-                            .font(.system(size: 28, weight: .bold))
-                            .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                        HStack(spacing: 12) {
+                            ArmuxBrandIcon(size: 30)
+                            Text("ARMux 独立双屏头显已就绪")
+                                .font(.system(size: 28, weight: .bold))
+                                .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                        }
                         Text("请在手机端点击「一键连接」· 开启揣兜模式后头显画面保持常亮")
                             .font(.system(size: 16.5, weight: .medium))
                             .foregroundColor(Color.white.opacity(0.68))
@@ -3891,14 +3944,20 @@ struct ExternalGlassesDesktopView: View {
 
             if !hub.glassesToastText.isEmpty || video.axPermissionNeeded {
                 VStack {
-                    Text(!hub.glassesToastText.isEmpty ? hub.glassesToastText : "⚠️ 电脑未开启「辅助功能」权限，暂无法触控与语音唤醒")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(!hub.glassesToastText.isEmpty ? Color(red: 0.43, green: 0.91, blue: 0.72) : .orange)
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 8)
-                        .background(Capsule().fill(Color.black.opacity(0.76)))
-                        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
-                        .padding(.top, 20)
+                    HStack(spacing: 6) {
+                        Image(systemName: !hub.glassesToastText.isEmpty
+                              ? (hub.glassesToastText.contains("静音") ? "mic.slash" : "waveform")
+                              : "exclamationmark.triangle")
+                            .font(.system(size: 13.5, weight: .semibold))
+                        Text(!hub.glassesToastText.isEmpty ? hub.glassesToastText : "电脑未开启「辅助功能」权限，暂无法触控与语音唤醒")
+                            .font(.system(size: 15, weight: .semibold))
+                    }
+                    .foregroundColor(!hub.glassesToastText.isEmpty ? Color(red: 0.43, green: 0.91, blue: 0.72) : .orange)
+                    .padding(.horizontal, 18)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(Color.black.opacity(0.76)))
+                    .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+                    .padding(.top, 20)
                     Spacer()
                 }
                 .allowsHitTesting(false)
@@ -4121,7 +4180,64 @@ final class ExternalDisplayAppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
-// MARK: - GitHub Release Version Checker (v1.7.0)
+// MARK: - Instant Zero-Stall 127.0.0.1 SideStore OTA & Multi-Source Release Checker (v1.7.3)
+
+private final class IpaDownloadSessionDelegate: NSObject, URLSessionDownloadDelegate {
+    private let onProgress: (Int) -> Void
+    private let onComplete: (Data?, Int, Error?) -> Void
+    private let lock = NSLock()
+    private var capturedData: Data?
+    private var capturedStatus: Int = 0
+    private var finished = false
+
+    init(
+        onProgress: @escaping (Int) -> Void,
+        onComplete: @escaping (Data?, Int, Error?) -> Void
+    ) {
+        self.onProgress = onProgress
+        self.onComplete = onComplete
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
+    ) {
+        let denom = totalBytesExpectedToWrite > 400_000 ? Double(totalBytesExpectedToWrite) : 1_500_000.0
+        let pct = Int(min(99, max(1, (Double(totalBytesWritten) * 100.0 / denom).rounded())))
+        onProgress(pct)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+        let d = (status == 200) ? (try? Data(contentsOf: location)) : nil
+        lock.lock()
+        capturedStatus = status
+        capturedData = d
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            return
+        }
+        finished = true
+        let d = capturedData
+        let st = capturedStatus != 0 ? capturedStatus : ((task.response as? HTTPURLResponse)?.statusCode ?? 0)
+        capturedData = nil
+        lock.unlock()
+        session.finishTasksAndInvalidate()
+        onComplete(d, st, error)
+    }
+}
 
 final class IOSGitHubUpdater: ObservableObject {
     static let currentVersion: String = {
@@ -4129,20 +4245,32 @@ final class IOSGitHubUpdater: ObservableObject {
            !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return v
         }
-        return "1.7.2"
+        return "1.7.3"
     }()
     static let displayVersion: String = {
         return currentVersion
     }()
+
     @Published var hasUpdate = false
     @Published var latestVersion = ""
     @Published var ipaDownloadUrl = ""
     @Published var releaseUrl = "https://github.com/xinna2001/armux/releases"
     @Published var manualCheckFeedback = ""
+    @Published var isDownloadingUpdate = false
+    @Published var downloadProgressText = ""
+    @Published var cachedLocalIpaUrl: URL? = nil
+
+    private let updaterLock = NSLock()
+    private var expectedSha256: String = ""
+    private var discoveredMacIpaUrl: String = ""
+    private var cachedLocalIpaVersion: String = ""
+    private var localOtaListenFd: Int32 = -1
+    private var localOtaShutdownWork: DispatchWorkItem?
+    private var localOtaBgTask: UIBackgroundTaskIdentifier = .invalid
 
     private static func compareSemver(_ a: String, _ b: String) -> Int {
-        let baseA = String(a.replacingOccurrences(of: "v", with: "").split(separator: "-").first ?? "")
-        let baseB = String(b.replacingOccurrences(of: "v", with: "").split(separator: "-").first ?? "")
+        let baseA = String(a.replacingOccurrences(of: "voice-v", with: "").replacingOccurrences(of: "v", with: "").split(separator: "-").first ?? "")
+        let baseB = String(b.replacingOccurrences(of: "voice-v", with: "").replacingOccurrences(of: "v", with: "").split(separator: "-").first ?? "")
         let pa = baseA.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
         let pb = baseB.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
         let n = max(pa.count, pb.count)
@@ -4154,24 +4282,226 @@ final class IOSGitHubUpdater: ObservableObject {
         return 0
     }
 
+    private static func extractSha256FromText(_ text: String, version: String? = nil) -> String {
+        let patterns: [String]
+        if let v = version, !v.isEmpty {
+            let esc = NSRegularExpression.escapedPattern(for: v)
+            patterns = [
+                "([0-9a-fA-F]{64})\\s+ARMux-Safe-\(esc)-ios-arm64\\.ipa",
+                "([0-9a-fA-F]{64})\\s+ARMux-Safe-[^\\s<`]+-ios-arm64\\.ipa"
+            ]
+        } else {
+            patterns = [
+                "([0-9a-fA-F]{64})\\s+ARMux-Safe-[^\\s<`]+-ios-arm64\\.ipa"
+            ]
+        }
+        let ns = text as NSString
+        let full = NSRange(location: 0, length: ns.length)
+        for pat in patterns {
+            if let rx = try? NSRegularExpression(pattern: pat),
+               let m = rx.firstMatch(in: text, options: [], range: full),
+               m.numberOfRanges >= 2 {
+                return ns.substring(with: m.range(at: 1)).lowercased()
+            }
+        }
+        return ""
+    }
+
+    private static func collectCandidateMacIps() -> [String] {
+        var ips: [String] = []
+        let addIp: (String) -> Void = { raw in
+            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && clean != "127.0.0.1" && !ips.contains(clean) {
+                ips.append(clean)
+            }
+        }
+        let activeHost = SharedVoiceDesktopHub.shared.voice.activeHost
+        if !activeHost.isEmpty { addIp(activeHost) }
+        for h in SharedVoiceDesktopHub.shared.fallbackCandidateHosts { addIp(h) }
+        let prof = IOSMacPasswordVault.loadProfile()
+        for h in prof.candidateIps { addIp(h) }
+        if !prof.secret.isEmpty {
+            for h in IOSVoiceCodeParser.savedIps(forSecret: prof.secret) { addIp(h) }
+        }
+        if let savedCode = UserDefaults.standard.string(forKey: "saved_voice_code"),
+           let parsed = IOSVoiceCodeParser.parse(savedCode) {
+            for h in parsed.hosts { addIp(h) }
+            for h in IOSVoiceCodeParser.savedIps(forSecret: parsed.secret) { addIp(h) }
+        }
+        return Array(ips.prefix(6))
+    }
+
+    private static func isValidIpaData(_ data: Data, expectedSha256: String, requireSha256: Bool = false) -> Bool {
+        guard data.count > 400_000 else { return false }
+        let magic = [UInt8](data.prefix(4))
+        guard magic == [0x50, 0x4B, 0x03, 0x04] else { return false }
+        let cleanSha = expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if requireSha256 && cleanSha.count != 64 {
+            return false
+        }
+        if cleanSha.count == 64 {
+            let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            guard actual == cleanSha else { return false }
+        }
+        return true
+    }
+
+    private func applyDiscoveredVersion(
+        version rawVer: String,
+        officialIpa: String,
+        macIpa: String = "",
+        htmlPage: String,
+        sha256 rawSha: String,
+        userInitiated: Bool
+    ) {
+        let ver = rawVer
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "voice-v", with: "")
+            .replacingOccurrences(of: "v", with: "")
+        guard !ver.isEmpty else { return }
+        let cleanSha = rawSha.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let validSha = (cleanSha.count == 64 && cleanSha.allSatisfy({ $0.isHexDigit })) ? cleanSha : ""
+        let resolvedOfficial = !officialIpa.isEmpty
+            ? officialIpa
+            : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa"
+        let resolvedPage = !htmlPage.isEmpty
+            ? htmlPage
+            : "https://github.com/xinna2001/armux/releases/tag/voice-v\(ver)"
+
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if !self.latestVersion.isEmpty {
+                let cmp = Self.compareSemver(ver, self.latestVersion)
+                if cmp < 0 {
+                    return
+                }
+                if cmp == 0 {
+                    self.updaterLock.lock()
+                    if !validSha.isEmpty { self.expectedSha256 = validSha }
+                    if !macIpa.isEmpty { self.discoveredMacIpaUrl = macIpa }
+                    let curSha = self.expectedSha256
+                    self.updaterLock.unlock()
+                    if !officialIpa.isEmpty { self.ipaDownloadUrl = officialIpa }
+                    if !htmlPage.isEmpty { self.releaseUrl = htmlPage }
+                    self.refreshCachedIpaOnDiskIfValid(version: ver, expectedSha: curSha)
+                    if userInitiated {
+                        let newer = Self.compareSemver(ver, Self.currentVersion) > 0
+                        self.manualCheckFeedback = newer
+                            ? "发现新版本 v\(ver)！点击上方横幅即可用 SideStore 极速覆盖安装（免卸载）"
+                            : "当前已是最新版本 v\(Self.currentVersion)"
+                    }
+                    return
+                }
+            }
+
+            self.updaterLock.lock()
+            self.expectedSha256 = validSha
+            self.discoveredMacIpaUrl = macIpa
+            self.updaterLock.unlock()
+
+            let newer = Self.compareSemver(ver, Self.currentVersion) > 0
+            self.hasUpdate = newer
+            self.latestVersion = ver
+            self.ipaDownloadUrl = resolvedOfficial
+            self.releaseUrl = resolvedPage
+            self.refreshCachedIpaOnDiskIfValid(version: ver, expectedSha: validSha)
+            if userInitiated {
+                self.manualCheckFeedback = newer
+                    ? "发现新版本 v\(ver)！点击上方横幅即可用 SideStore 极速覆盖安装（免卸载）"
+                    : "当前已是最新版本 v\(Self.currentVersion)"
+            }
+        }
+    }
+
+    private func refreshCachedIpaOnDiskIfValid(version: String, expectedSha: String) {
+        let candidateFile = FileManager.default.temporaryDirectory.appendingPathComponent("ARMux-Safe-\(version)-ios-arm64.ipa")
+        if let d = try? Data(contentsOf: candidateFile),
+           Self.isValidIpaData(d, expectedSha256: expectedSha) {
+            cachedLocalIpaVersion = version
+            cachedLocalIpaUrl = candidateFile
+        } else if cachedLocalIpaVersion != version {
+            cachedLocalIpaUrl = nil
+        }
+    }
+
     func check(safeEdition: Bool = true, userInitiated: Bool = false) {
         if userInitiated {
-            manualCheckFeedback = "正在检查 GitHub 最新版本..."
+            manualCheckFeedback = "正在检查最新版本..."
         }
-        guard let url = URL(string: "https://api.github.com/repos/xinna2001/armux/releases?per_page=30") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 6.0)
+        let stateLock = NSLock()
+        var foundAny = false
+        let markFound = {
+            stateLock.lock()
+            foundAny = true
+            stateLock.unlock()
+        }
+
+        // Source 1 (Fastest ~2ms offline-capable): Probe paired/saved Mac IPs at http://<ip>:48021/ota/latest.json
+        let macIps = Self.collectCandidateMacIps()
+        for ip in macIps {
+            guard let u = URL(string: "http://\(ip):48021/ota/latest.json") else { continue }
+            var mReq = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.8)
+            mReq.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: mReq) { [weak self] data, resp, _ in
+                guard let self = self,
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let d = data,
+                      let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                      let rawVer = obj["version"] as? String else { return }
+                let ver = rawVer
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .replacingOccurrences(of: "voice-v", with: "")
+                    .replacingOccurrences(of: "v", with: "")
+                guard !ver.isEmpty else { return }
+                let sha = (obj["sha256"] as? String) ?? ""
+                let rawPath = (obj["ipa_path"] as? String) ?? "/ota/ARMux-Safe-\(ver)-ios-arm64.ipa"
+                let macIpa: String
+                if rawPath.hasPrefix("http://") || rawPath.hasPrefix("https://") {
+                    macIpa = rawPath
+                } else if rawPath.hasPrefix("/") {
+                    macIpa = "http://\(ip):48021\(rawPath)"
+                } else {
+                    macIpa = "http://\(ip):48021/\(rawPath)"
+                }
+                markFound()
+                self.applyDiscoveredVersion(
+                    version: ver,
+                    officialIpa: "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa",
+                    macIpa: macIpa,
+                    htmlPage: "https://github.com/xinna2001/armux/releases/tag/voice-v\(ver)",
+                    sha256: sha,
+                    userInitiated: userInitiated
+                )
+            }.resume()
+        }
+
+        // Source 2: Official GitHub Releases JSON API (extracts asset URL + SHA-256 from release body/digest)
+        guard let url = URL(string: "https://api.github.com/repos/xinna2001/armux/releases?per_page=15") else { return }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5.5)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         req.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
+            guard let self = self else { return }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if code != 200 || data == nil {
-                // Fallback against GitHub anonymous API 403 rate-limit: resolve latest tag via HTML releases redirect/page!
-                self?.fallbackCheckViaReleasesWebPage(userInitiated: userInitiated, fallbackError: err?.localizedDescription ?? "HTTP \(code)")
+                self.fallbackCheckViaJsDelivrAndWeb(
+                    safeEdition: safeEdition,
+                    userInitiated: userInitiated,
+                    fallbackError: err?.localizedDescription ?? "HTTP \(code)",
+                    hasAnyResult: { stateLock.lock(); defer { stateLock.unlock() }; return foundAny },
+                    markFound: markFound
+                )
                 return
             }
             guard let d = data,
                   let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else {
-                self?.fallbackCheckViaReleasesWebPage(userInitiated: userInitiated, fallbackError: "响应解析失败")
+                self.fallbackCheckViaJsDelivrAndWeb(
+                    safeEdition: safeEdition,
+                    userInitiated: userInitiated,
+                    fallbackError: "响应解析失败",
+                    hasAnyResult: { stateLock.lock(); defer { stateLock.unlock() }; return foundAny },
+                    markFound: markFound
+                )
                 return
             }
             for item in arr {
@@ -4185,70 +4515,564 @@ final class IOSGitHubUpdater: ObservableObject {
                 }
                 if ver.isEmpty { continue }
                 let htmlUrl = (item["html_url"] as? String) ?? "https://github.com/xinna2001/armux/releases"
+                let bodyText = (item["body"] as? String) ?? ""
+                var sha = Self.extractSha256FromText(bodyText, version: ver)
                 var foundIpa = ""
                 if let assets = item["assets"] as? [[String: Any]] {
                     for asset in assets {
                         let aname = (asset["name"] as? String) ?? ""
                         if aname.hasSuffix("-ios-arm64.ipa") {
                             foundIpa = (asset["browser_download_url"] as? String) ?? ""
+                            if sha.isEmpty, let dig = asset["digest"] as? String, dig.lowercased().hasPrefix("sha256:") {
+                                let cand = String(dig.dropFirst("sha256:".count)).lowercased()
+                                if cand.count == 64 { sha = cand }
+                            }
                             break
                         }
                     }
                 }
-                let newer = Self.compareSemver(ver, Self.currentVersion) > 0
-                DispatchQueue.main.async {
-                    self?.hasUpdate = newer
-                    self?.latestVersion = ver
-                    self?.ipaDownloadUrl = foundIpa
-                    self?.releaseUrl = htmlUrl
-                    if userInitiated {
-                        self?.manualCheckFeedback = newer
-                            ? "发现新版本 v\(ver)！点击上方横幅用 SideStore 直接覆盖安装（免卸载）"
-                            : "✅ 当前已是最新版本 v\(Self.currentVersion)"
-                    }
-                }
-                break
+                markFound()
+                self.applyDiscoveredVersion(
+                    version: ver,
+                    officialIpa: foundIpa,
+                    htmlPage: htmlUrl,
+                    sha256: sha,
+                    userInitiated: userInitiated
+                )
+                return
             }
+            self.fallbackCheckViaJsDelivrAndWeb(
+                safeEdition: safeEdition,
+                userInitiated: userInitiated,
+                fallbackError: "未找到发布标签",
+                hasAnyResult: { stateLock.lock(); defer { stateLock.unlock() }; return foundAny },
+                markFound: markFound
+            )
         }.resume()
     }
 
-    private func fallbackCheckViaReleasesWebPage(userInitiated: Bool, fallbackError: String) {
-        guard let webUrl = URL(string: "https://github.com/xinna2001/armux/releases") else { return }
-        var req = URLRequest(url: webUrl, timeoutInterval: 6.5)
-        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { [weak self] data, _, _ in
-            if let d = data, let html = String(data: d, encoding: .utf8),
-               let r = html.range(of: #"voice-v(\d+\.\d+\.\d+)"#, options: .regularExpression) {
-                let tag = String(html[r])
-                let ver = String(tag.dropFirst("voice-v".count))
-                let newer = Self.compareSemver(ver, Self.currentVersion) > 0
-                let ipa = "https://github.com/xinna2001/armux/releases/download/\(tag)/ARMux-Safe-\(ver)-ios-arm64.ipa"
-                let page = "https://github.com/xinna2001/armux/releases/tag/\(tag)"
-                DispatchQueue.main.async {
-                    self?.hasUpdate = newer
-                    self?.latestVersion = ver
-                    self?.ipaDownloadUrl = ipa
-                    self?.releaseUrl = page
-                    if userInitiated {
-                        self?.manualCheckFeedback = newer
-                            ? "发现新版本 v\(ver)！点击上方横幅用 SideStore 直接覆盖安装（免卸载）"
-                            : "✅ 当前已是最新版本 v\(Self.currentVersion)"
+    /// Source 3: China-reachable jsDelivr CDN tag index (`oice-v...` / `voice-v...`) + GitHub Releases HTML fallback
+    private func fallbackCheckViaJsDelivrAndWeb(
+        safeEdition: Bool,
+        userInitiated: Bool,
+        fallbackError: String,
+        hasAnyResult: @escaping () -> Bool,
+        markFound: @escaping () -> Void
+    ) {
+        let fbGroup = DispatchGroup()
+
+        if let cdnUrl = URL(string: "https://data.jsdelivr.com/v1/package/gh/xinna2001/armux") {
+            fbGroup.enter()
+            var cdnReq = URLRequest(url: cdnUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5.0)
+            cdnReq.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: cdnReq) { [weak self] data, resp, _ in
+                defer { fbGroup.leave() }
+                guard let self = self,
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
+                      let d = data,
+                      let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                      let versions = obj["versions"] as? [String] else { return }
+                let rxFull = try? NSRegularExpression(pattern: #"voice-v(\d+\.\d+\.\d+)"#)
+                let rxStripped = try? NSRegularExpression(pattern: #"^oice-v(\d+\.\d+\.\d+)$"#)
+                var bestVer = ""
+                for entry in versions {
+                    let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let ns = trimmed as NSString
+                    let fullRange = NSRange(location: 0, length: ns.length)
+                    var extracted = ""
+                    if safeEdition {
+                        if let m = rxFull?.firstMatch(in: trimmed, options: [], range: fullRange), m.numberOfRanges >= 2 {
+                            extracted = ns.substring(with: m.range(at: 1))
+                        } else if let m2 = rxStripped?.firstMatch(in: trimmed, options: [], range: fullRange), m2.numberOfRanges >= 2 {
+                            extracted = ns.substring(with: m2.range(at: 1))
+                        }
+                    } else if let first = trimmed.first, first.isNumber {
+                        extracted = trimmed
+                    }
+                    if !extracted.isEmpty && (bestVer.isEmpty || Self.compareSemver(extracted, bestVer) > 0) {
+                        bestVer = extracted
                     }
                 }
-                return
-            }
-            if userInitiated {
-                DispatchQueue.main.async {
-                    self?.manualCheckFeedback = "GitHub 接口受限（\(fallbackError)），可点下方打开 GitHub 发布页直接下载覆盖安装"
+                if !bestVer.isEmpty {
+                    let tag = safeEdition ? "voice-v\(bestVer)" : "v\(bestVer)"
+                    markFound()
+                    self.applyDiscoveredVersion(
+                        version: bestVer,
+                        officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/ARMux-Safe-\(bestVer)-ios-arm64.ipa",
+                        htmlPage: "https://github.com/xinna2001/armux/releases/tag/\(tag)",
+                        sha256: "",
+                        userInitiated: userInitiated
+                    )
                 }
+            }.resume()
+        }
+
+        if let webUrl = URL(string: "https://github.com/xinna2001/armux/releases") {
+            fbGroup.enter()
+            var webReq = URLRequest(url: webUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
+            webReq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: webReq) { [weak self] data, _, _ in
+                defer { fbGroup.leave() }
+                guard let self = self,
+                      let d = data,
+                      let html = String(data: d, encoding: .utf8),
+                      let rx = try? NSRegularExpression(pattern: #"voice-v(\d+\.\d+\.\d+)"#) else { return }
+                let ns = html as NSString
+                let matches = rx.matches(in: html, options: [], range: NSRange(location: 0, length: ns.length))
+                var bestVer = ""
+                for m in matches where m.numberOfRanges >= 2 {
+                    let v = ns.substring(with: m.range(at: 1))
+                    if bestVer.isEmpty || Self.compareSemver(v, bestVer) > 0 {
+                        bestVer = v
+                    }
+                }
+                if !bestVer.isEmpty {
+                    let tag = "voice-v\(bestVer)"
+                    let sha = Self.extractSha256FromText(html, version: bestVer)
+                    markFound()
+                    self.applyDiscoveredVersion(
+                        version: bestVer,
+                        officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/ARMux-Safe-\(bestVer)-ios-arm64.ipa",
+                        htmlPage: "https://github.com/xinna2001/armux/releases/tag/\(tag)",
+                        sha256: sha,
+                        userInitiated: userInitiated
+                    )
+                }
+            }.resume()
+        }
+
+        fbGroup.notify(queue: .main) { [weak self] in
+            guard let self = self else { return }
+            if userInitiated && !hasAnyResult() {
+                self.manualCheckFeedback = "检查受限（\(fallbackError)），可点下方打开 GitHub 发布页直接下载覆盖安装"
             }
-        }.resume()
+        }
     }
 
     func openOneTapUpdate() {
-        if !ipaDownloadUrl.isEmpty {
+        guard !isDownloadingUpdate else { return }
+        let ver = latestVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ver.isEmpty else {
+            if let u = URL(string: releaseUrl) { UIApplication.shared.open(u) }
+            return
+        }
+
+        updaterLock.lock()
+        let currentSha = expectedSha256
+        let knownMacIpa = discoveredMacIpaUrl
+        updaterLock.unlock()
+
+        if let existingUrl = cachedLocalIpaUrl,
+           cachedLocalIpaVersion == ver,
+           let existingData = try? Data(contentsOf: existingUrl),
+           Self.isValidIpaData(existingData, expectedSha256: currentSha) {
+            launchSideStoreViaLocalLoopback(ipaData: existingData, version: ver, localFileUrl: existingUrl)
+            return
+        }
+
+        isDownloadingUpdate = true
+        downloadProgressText = "正在拉取 v\(ver) 更新包 0%..."
+
+        let officialUrlStr = !ipaDownloadUrl.isEmpty
+            ? ipaDownloadUrl
+            : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa"
+
+        probeFastMacIpaIfNeeded(knownMacIpa: knownMacIpa, version: ver) { [weak self] resolvedMacIpa, probedSha in
+            guard let self = self else { return }
+            if !probedSha.isEmpty {
+                self.updaterLock.lock()
+                if self.expectedSha256.isEmpty { self.expectedSha256 = probedSha }
+                self.updaterLock.unlock()
+            }
+
+            var candidates: [(url: URL, reqTimeout: TimeInterval, resTimeout: TimeInterval, isMirror: Bool)] = []
+            if !resolvedMacIpa.isEmpty, let mu = URL(string: resolvedMacIpa) {
+                candidates.append((mu, 2.5, 10.0, false))
+            }
+            if let gu = URL(string: officialUrlStr) {
+                candidates.append((gu, 12.0, 45.0, false))
+            }
+            if let m1 = URL(string: "https://gh-proxy.com/\(officialUrlStr)") {
+                candidates.append((m1, 10.0, 45.0, true))
+            }
+            if let m2 = URL(string: "https://ghproxy.net/\(officialUrlStr)") {
+                candidates.append((m2, 10.0, 45.0, true))
+            }
+
+            self.downloadFromCandidates(candidates, index: 0, version: ver)
+        }
+    }
+
+    private func probeFastMacIpaIfNeeded(knownMacIpa: String, version: String, completion: @escaping (String, String) -> Void) {
+        if !knownMacIpa.isEmpty {
+            completion(knownMacIpa, "")
+            return
+        }
+        let ips = Self.collectCandidateMacIps()
+        guard !ips.isEmpty else {
+            completion("", "")
+            return
+        }
+        let lock = NSLock()
+        var done = false
+        var finishedCount = 0
+        let finishOnce: (String, String) -> Void = { ipa, sha in
+            lock.lock()
+            if done {
+                lock.unlock()
+                return
+            }
+            done = true
+            lock.unlock()
+            completion(ipa, sha)
+        }
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.95) {
+            finishOnce("", "")
+        }
+
+        for ip in ips {
+            guard let u = URL(string: "http://\(ip):48021/ota/latest.json") else {
+                lock.lock()
+                finishedCount += 1
+                let allFailed = finishedCount >= ips.count
+                lock.unlock()
+                if allFailed { finishOnce("", "") }
+                continue
+            }
+            var req = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.9)
+            req.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: req) { data, resp, _ in
+                if (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let d = data,
+                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
+                   let rawVer = obj["version"] as? String {
+                    let cleanV = rawVer.trimmingCharacters(in: .whitespacesAndNewlines)
+                        .replacingOccurrences(of: "voice-v", with: "")
+                        .replacingOccurrences(of: "v", with: "")
+                    if cleanV == version {
+                        let sha = ((obj["sha256"] as? String) ?? "").lowercased()
+                        let rawPath = (obj["ipa_path"] as? String) ?? "/ota/ARMux-Safe-\(version)-ios-arm64.ipa"
+                        let macIpa = rawPath.hasPrefix("http") ? rawPath : "http://\(ip):48021\(rawPath.hasPrefix("/") ? rawPath : "/\(rawPath)")"
+                        finishOnce(macIpa, sha)
+                        return
+                    }
+                }
+                lock.lock()
+                finishedCount += 1
+                let allFailed = finishedCount >= ips.count
+                lock.unlock()
+                if allFailed { finishOnce("", "") }
+            }.resume()
+        }
+    }
+
+    private func fetchAuthenticSha256IfMissing(version: String, completion: @escaping (String) -> Void) {
+        updaterLock.lock()
+        let cur = expectedSha256
+        updaterLock.unlock()
+        if cur.count == 64 {
+            completion(cur)
+            return
+        }
+        guard let tagUrl = URL(string: "https://github.com/xinna2001/armux/releases/tag/voice-v\(version)") else {
+            completion("")
+            return
+        }
+        var req = URLRequest(url: tagUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let d = data,
+                  let html = String(data: d, encoding: .utf8) else {
+                completion("")
+                return
+            }
+            let sha = Self.extractSha256FromText(html, version: version)
+            if sha.count == 64 {
+                self?.updaterLock.lock()
+                self?.expectedSha256 = sha
+                self?.updaterLock.unlock()
+            }
+            completion(sha)
+        }.resume()
+    }
+
+    private func downloadFromCandidates(
+        _ candidates: [(url: URL, reqTimeout: TimeInterval, resTimeout: TimeInterval, isMirror: Bool)],
+        index: Int,
+        version: String
+    ) {
+        guard index < candidates.count else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.isDownloadingUpdate = false
+                self.downloadProgressText = ""
+                self.manualCheckFeedback = "当前网络未能拉取安装包，请开启代理或飞连后重试"
+                if let u = URL(string: self.releaseUrl) {
+                    UIApplication.shared.open(u)
+                }
+            }
+            return
+        }
+
+        let cand = candidates[index]
+        let startAttempt: (String) -> Void = { [weak self] activeSha in
+            guard let self = self else { return }
+            if cand.isMirror && activeSha.count != 64 {
+                self.downloadFromCandidates(candidates, index: index + 1, version: version)
+                return
+            }
+            let delegate = IpaDownloadSessionDelegate(
+                onProgress: { [weak self] pct in
+                    DispatchQueue.main.async {
+                        self?.downloadProgressText = "正在拉取 v\(version) 更新包 \(pct)%..."
+                    }
+                },
+                onComplete: { [weak self] data, status, _ in
+                    guard let self = self else { return }
+                    self.updaterLock.lock()
+                    let latestSha = !self.expectedSha256.isEmpty ? self.expectedSha256 : activeSha
+                    self.updaterLock.unlock()
+
+                    if status == 200,
+                       let validData = data,
+                       Self.isValidIpaData(validData, expectedSha256: latestSha, requireSha256: cand.isMirror) {
+                        let dstUrl = FileManager.default.temporaryDirectory.appendingPathComponent("ARMux-Safe-\(version)-ios-arm64.ipa")
+                        do {
+                            try validData.write(to: dstUrl, options: [.atomic])
+                            DispatchQueue.main.async {
+                                self.cachedLocalIpaVersion = version
+                                self.cachedLocalIpaUrl = dstUrl
+                                self.isDownloadingUpdate = false
+                                self.downloadProgressText = ""
+                                self.launchSideStoreViaLocalLoopback(ipaData: validData, version: version, localFileUrl: dstUrl)
+                            }
+                            return
+                        } catch {
+                            // Fall through to next candidate or direct local memory loopback
+                            DispatchQueue.main.async {
+                                self.isDownloadingUpdate = false
+                                self.downloadProgressText = ""
+                                self.launchSideStoreViaLocalLoopback(ipaData: validData, version: version, localFileUrl: nil)
+                            }
+                            return
+                        }
+                    }
+                    self.downloadFromCandidates(candidates, index: index + 1, version: version)
+                }
+            )
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = cand.reqTimeout
+            cfg.timeoutIntervalForResource = cand.resTimeout
+            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+            let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+            var req = URLRequest(url: cand.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: cand.reqTimeout)
+            req.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
+            session.downloadTask(with: req).resume()
+        }
+
+        if cand.isMirror {
+            fetchAuthenticSha256IfMissing(version: version, completion: startAttempt)
+        } else {
+            updaterLock.lock()
+            let curSha = expectedSha256
+            updaterLock.unlock()
+            startAttempt(curSha)
+        }
+    }
+
+    private func stopLocalOtaServerLocked() {
+        localOtaShutdownWork?.cancel()
+        localOtaShutdownWork = nil
+        if localOtaListenFd >= 0 {
+            let fd = localOtaListenFd
+            localOtaListenFd = -1
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+        if localOtaBgTask != .invalid {
+            let task = localOtaBgTask
+            localOtaBgTask = .invalid
+            UIApplication.shared.endBackgroundTask(task)
+        }
+    }
+
+    /// Starts a 127.0.0.1:<ephemeralPort> POSIX HTTP server inside a 28s background task so SideStore downloads the verified IPA
+    /// over pure kernel loopback at 0ms even after SideStore's WireGuard VPN kicks off external proxies/Feilian!
+    private func startLocalLoopbackHttpServer(ipaData: Data, version: String) -> UInt16? {
+        updaterLock.lock()
+        stopLocalOtaServerLocked()
+
+        let listenFd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard listenFd >= 0 else {
+            updaterLock.unlock()
+            return nil
+        }
+        var yes: Int32 = 1
+        _ = Darwin.setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        _ = Darwin.setsockopt(listenFd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = UInt16(0).bigEndian
+        addr.sin_addr = in_addr(s_addr: UInt32(0x7F000001).bigEndian)
+
+        let bindRc = withUnsafePointer(to: &addr) { aptr in
+            aptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.bind(listenFd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRc == 0, Darwin.listen(listenFd, 8) == 0 else {
+            Darwin.close(listenFd)
+            updaterLock.unlock()
+            return nil
+        }
+
+        var boundAddr = sockaddr_in()
+        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRc = withUnsafeMutablePointer(to: &boundAddr) { aptr in
+            aptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(listenFd, saPtr, &boundLen)
+            }
+        }
+        let actualPort = UInt16(bigEndian: boundAddr.sin_port)
+        guard nameRc == 0, actualPort > 0 else {
+            Darwin.close(listenFd)
+            updaterLock.unlock()
+            return nil
+        }
+
+        let bgId = UIApplication.shared.beginBackgroundTask(withName: "ARMuxSideStoreLocalOTA") { [weak self] in
+            guard let self = self else { return }
+            self.updaterLock.lock()
+            self.stopLocalOtaServerLocked()
+            self.updaterLock.unlock()
+        }
+        localOtaListenFd = listenFd
+        localOtaBgTask = bgId
+
+        let shutdownWork = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.updaterLock.lock()
+            if self.localOtaListenFd == listenFd {
+                self.stopLocalOtaServerLocked()
+            }
+            self.updaterLock.unlock()
+        }
+        localOtaShutdownWork = shutdownWork
+        updaterLock.unlock()
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 28.0, execute: shutdownWork)
+
+        let expectedPath = "/ARMux-Safe-\(version)-ios-arm64.ipa"
+        DispatchQueue.global(qos: .userInitiated).async {
+            while true {
+                var peer = sockaddr_in()
+                var plen = socklen_t(MemoryLayout<sockaddr_in>.size)
+                let clientFd = withUnsafeMutablePointer(to: &peer) { pptr in
+                    pptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        Darwin.accept(listenFd, saPtr, &plen)
+                    }
+                }
+                if clientFd < 0 {
+                    if errno == EINTR { continue }
+                    break
+                }
+                DispatchQueue.global(qos: .userInteractive).async {
+                    Self.serveLocalOtaClient(clientFd: clientFd, ipaData: ipaData, expectedPath: expectedPath)
+                }
+            }
+        }
+        return actualPort
+    }
+
+    private static func serveLocalOtaClient(clientFd: Int32, ipaData: Data, expectedPath: String) {
+        defer { Darwin.close(clientFd) }
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var rcvTv = timeval(tv_sec: 4, tv_usec: 0)
+        _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, socklen_t(MemoryLayout<timeval>.size))
+        var sndTv = timeval(tv_sec: 15, tv_usec: 0)
+        _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, socklen_t(MemoryLayout<timeval>.size))
+
+        var reqData = Data()
+        var buf = [UInt8](repeating: 0, count: 4096)
+        while reqData.count < 16384 {
+            let n = buf.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.recv(clientFd, base, 4096, 0)
+            }
+            if n <= 0 { break }
+            reqData.append(contentsOf: buf[0..<n])
+            if reqData.range(of: Data([0x0D, 0x0A, 0x0D, 0x0A])) != nil {
+                break
+            }
+        }
+        guard !reqData.isEmpty,
+              let reqStr = String(data: reqData, encoding: .utf8) ?? String(data: reqData, encoding: .isoLatin1),
+              let firstLine = reqStr.split(whereSeparator: \.isNewline).first else {
+            return
+        }
+        let parts = firstLine.split(separator: " ")
+        guard parts.count >= 2 else { return }
+        let method = parts[0].uppercased()
+        let rawTarget = String(parts[1])
+        let cleanPath = String(rawTarget.split(separator: "?").first ?? "")
+
+        guard (method == "GET" || method == "HEAD"),
+              (cleanPath == expectedPath || cleanPath.hasSuffix(".ipa")) else {
+            let notFound = Array("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+            _ = Self.writeAll(fd: clientFd, bytes: notFound)
+            return
+        }
+
+        let header =
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: application/octet-stream\r\n" +
+            "Content-Length: \(ipaData.count)\r\n" +
+            "Connection: close\r\n\r\n"
+        guard Self.writeAll(fd: clientFd, bytes: Array(header.utf8)) else { return }
+        if method == "GET" {
+            _ = ipaData.withUnsafeBytes { raw -> Bool in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
+                var sent = 0
+                while sent < ipaData.count {
+                    let chunk = min(131072, ipaData.count - sent)
+                    let w = Darwin.send(clientFd, base.advanced(by: sent), chunk, 0)
+                    if w <= 0 {
+                        if w < 0 && errno == EINTR { continue }
+                        return false
+                    }
+                    sent += w
+                }
+                return true
+            }
+        }
+    }
+
+    private static func writeAll(fd: Int32, bytes: [UInt8]) -> Bool {
+        return bytes.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return true }
+            var sent = 0
+            while sent < buf.count {
+                let w = Darwin.send(fd, base.advanced(by: sent), buf.count - sent, 0)
+                if w <= 0 {
+                    if w < 0 && errno == EINTR { continue }
+                    return false
+                }
+                sent += w
+            }
+            return true
+        }
+    }
+
+    private func launchSideStoreViaLocalLoopback(ipaData: Data, version: String, localFileUrl: URL?) {
+        if let port = startLocalLoopbackHttpServer(ipaData: ipaData, version: version) {
+            let loopbackUrl = "http://127.0.0.1:\(port)/ARMux-Safe-\(version)-ios-arm64.ipa"
             var comps = URLComponents()
-            comps.queryItems = [URLQueryItem(name: "url", value: ipaDownloadUrl)]
+            comps.queryItems = [URLQueryItem(name: "url", value: loopbackUrl)]
             if let encodedQuery = comps.percentEncodedQuery {
                 if let sideProbe = URL(string: "sidestore://"),
                    UIApplication.shared.canOpenURL(sideProbe),
@@ -4263,14 +5087,29 @@ final class IOSGitHubUpdater: ObservableObject {
                     return
                 }
             }
-            if let directIpa = URL(string: ipaDownloadUrl) {
-                UIApplication.shared.open(directIpa)
-                return
-            }
+        }
+        if let fileUrl = localFileUrl {
+            presentOfflineShareSheet(for: fileUrl)
+            return
         }
         if let u = URL(string: releaseUrl) {
             UIApplication.shared.open(u)
         }
+    }
+
+    func presentOfflineShareSheet(for localUrl: URL) {
+        guard let hostVC = SharedVoiceDesktopHub.shared.phoneHostingController else { return }
+        var topVC: UIViewController = hostVC
+        while let presented = topVC.presentedViewController {
+            topVC = presented
+        }
+        let activityVC = UIActivityViewController(activityItems: [localUrl], applicationActivities: nil)
+        if let pop = activityVC.popoverPresentationController {
+            pop.sourceView = topVC.view
+            pop.sourceRect = CGRect(x: topVC.view.bounds.midX, y: 80, width: 1, height: 1)
+            pop.permittedArrowDirections = []
+        }
+        topVC.present(activityVC, animated: true)
     }
 }
 
@@ -4620,7 +5459,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
             macPass: candidatePass
         ) {
             lastAutoUnlockSentTime = now
-            feishuStatusMessage = "🔐 网络已恢复，正在通过本机 127.0.0.1:5900 自动解锁电脑..."
+            feishuStatusMessage = "网络已恢复，正在通过本机 127.0.0.1:5900 自动解锁电脑..."
             sendCommand(sealedCmd, haptic: false)
         }
     }
@@ -4708,7 +5547,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 if !granted {
                     self.micPermissionDenied = true
                     self.voiceSessionDesired = false
-                    self.statusMessage = "⚠️ 未开启麦克风（桌面投屏已继续连接，点此提示可前往系统设置开启）"
+                    self.statusMessage = "未开启麦克风（桌面投屏已继续连接，点此提示可前往系统设置开启）"
                     return
                 }
                 self.raceCandidates(hosts: allHosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
@@ -5347,12 +6186,32 @@ final class IOSDuplexAudioEngine: ObservableObject {
             }
         } else if meta.hasPrefix("FEISHU_STATE:") {
             let rest = String(meta.dropFirst("FEISHU_STATE:".count))
+            let rawMsg: String
             if let colon = rest.firstIndex(of: ":") {
-                feishuStatusMessage = String(rest[rest.index(after: colon)...])
+                rawMsg = String(rest[rest.index(after: colon)...])
             } else {
-                feishuStatusMessage = rest
+                rawMsg = rest
+            }
+            feishuStatusMessage = Self.stripLeadingStatusSymbols(rawMsg)
+        }
+    }
+
+    private static func stripLeadingStatusSymbols(_ input: String) -> String {
+        var scalars = input.unicodeScalars
+        while let first = scalars.first {
+            let v = first.value
+            let isWhitespace = CharacterSet.whitespacesAndNewlines.contains(first)
+            let isLeadingEmojiOrPictograph =
+                v == 0x26A0 || v == 0xFE0F || v == 0x2705 ||
+                (v >= 0x2600 && v <= 0x27BF) ||
+                (v >= 0x1F300 && v <= 0x1FAFF)
+            if isWhitespace || isLeadingEmojiOrPictograph {
+                scalars.removeFirst()
+            } else {
+                break
             }
         }
+        return String(String.UnicodeScalarView(scalars))
     }
 
     private func enqueueDownlinkPcm(_ phud: Data) {
@@ -5525,7 +6384,348 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 }
 
-// MARK: - Phone Main UI (Setup Card + Spatial Obsidian Glass Pure-Black OLED Trackpad & Same-Spot Pocket Lock)
+// MARK: - Converged ARMux Brand Mark + 1.75pt Optical Spatial Vector Glyphs + Phone Main UI
+
+/// Converged ARMux Brand Mark: Interlocked Silver-White `A` Arch + Cyan-Sapphire Over-Under Wing
+struct ArmuxBrandIcon: View {
+    var size: CGFloat = 24
+
+    var body: some View {
+        Canvas { ctx, canvasSize in
+            let s = min(canvasSize.width, canvasSize.height)
+            let wingStroke = max(1.65, s * 0.092)
+            let archStroke = max(1.85, s * 0.106)
+            let gapStroke = max(2.7, s * 0.155)
+
+            // Exact De Casteljau split at t = 0.50 for seamless C-infinity under-left / over-right interlock!
+            let p0 = CGPoint(x: s * 0.07, y: s * 0.66)
+            let c1 = CGPoint(x: s * 0.32, y: s * 0.62)
+            let c2 = CGPoint(x: s * 0.64, y: s * 0.44)
+            let p3 = CGPoint(x: s * 0.93, y: s * 0.28)
+            let m01 = CGPoint(x: (p0.x + c1.x) * 0.5, y: (p0.y + c1.y) * 0.5)
+            let m12 = CGPoint(x: (c1.x + c2.x) * 0.5, y: (c1.y + c2.y) * 0.5)
+            let m23 = CGPoint(x: (c2.x + p3.x) * 0.5, y: (c2.y + p3.y) * 0.5)
+            let m012 = CGPoint(x: (m01.x + m12.x) * 0.5, y: (m01.y + m12.y) * 0.5)
+            let m123 = CGPoint(x: (m12.x + m23.x) * 0.5, y: (m12.y + m23.y) * 0.5)
+            let mid = CGPoint(x: (m012.x + m123.x) * 0.5, y: (m012.y + m123.y) * 0.5)
+
+            // 1. Under-pass Sapphire-Cyan Wing (passes BEHIND the Left Leg of the Silver-White A)
+            var wingUnder = Path()
+            wingUnder.move(to: CGPoint(x: s * 0.23, y: s * 0.44))
+            wingUnder.addQuadCurve(to: p0, control: CGPoint(x: s * 0.04, y: s * 0.55))
+            wingUnder.addCurve(to: mid, control1: m01, control2: m012)
+            ctx.stroke(
+                wingUnder,
+                with: .linearGradient(
+                    Gradient(colors: [
+                        Color(red: 0.01, green: 0.52, blue: 0.78),
+                        Color(red: 0.13, green: 0.83, blue: 0.93)
+                    ]),
+                    startPoint: p0,
+                    endPoint: mid
+                ),
+                style: StrokeStyle(lineWidth: wingStroke, lineCap: .round, lineJoin: .round)
+            )
+
+            // 2. Architectural Silver-White `A` Arch (passes OVER the Left Wing)
+            var arch = Path()
+            arch.move(to: CGPoint(x: s * 0.20, y: s * 0.85))
+            arch.addLine(to: CGPoint(x: s * 0.46, y: s * 0.18))
+            arch.addQuadCurve(
+                to: CGPoint(x: s * 0.54, y: s * 0.18),
+                control: CGPoint(x: s * 0.50, y: s * 0.09)
+            )
+            arch.addLine(to: CGPoint(x: s * 0.80, y: s * 0.85))
+
+            ctx.stroke(
+                arch,
+                with: .color(Color.black.opacity(0.76)),
+                style: StrokeStyle(lineWidth: gapStroke, lineCap: .round, lineJoin: .round)
+            )
+            ctx.stroke(
+                arch,
+                with: .linearGradient(
+                    Gradient(colors: [
+                        Color.white,
+                        Color(red: 0.79, green: 0.84, blue: 0.90)
+                    ]),
+                    startPoint: CGPoint(x: s * 0.50, y: s * 0.10),
+                    endPoint: CGPoint(x: s * 0.50, y: s * 0.86)
+                ),
+                style: StrokeStyle(lineWidth: archStroke, lineCap: .round, lineJoin: .round)
+            )
+
+            // 3. Over-pass Cyan-Mint-Sapphire Wing (passes OVER the Right Leg of the A)
+            var wingOverGap = Path()
+            wingOverGap.move(to: mid)
+            wingOverGap.addCurve(to: p3, control1: m123, control2: m23)
+            ctx.stroke(
+                wingOverGap,
+                with: .color(Color.black.opacity(0.72)),
+                style: StrokeStyle(lineWidth: gapStroke * 0.94, lineCap: .round, lineJoin: .round)
+            )
+
+            var wingOver = Path()
+            wingOver.move(to: mid)
+            wingOver.addCurve(to: p3, control1: m123, control2: m23)
+            ctx.stroke(
+                wingOver,
+                with: .linearGradient(
+                    Gradient(colors: [
+                        Color(red: 0.13, green: 0.83, blue: 0.93),
+                        Color(red: 0.22, green: 0.74, blue: 0.97),
+                        Color(red: 0.43, green: 0.91, blue: 0.72)
+                    ]),
+                    startPoint: mid,
+                    endPoint: p3
+                ),
+                style: StrokeStyle(lineWidth: wingStroke * 1.03, lineCap: .round, lineJoin: .round)
+            )
+        }
+        .frame(width: size, height: size)
+        .allowsHitTesting(false)
+    }
+}
+
+/// Custom 1.75pt Optical Stroke Spatial Line Glyphs (Zero Emojis!)
+struct SpatialGlyph: View {
+    enum Kind: Equatable {
+        case mic(muted: Bool)
+        case wakeAi
+        case interruptStop
+        case keyboard
+        case padlockClosed
+        case padlockOpen
+        case pocketEclipse
+        case gear
+    }
+
+    let kind: Kind
+    var size: CGFloat = 18
+    var color: Color = Color(red: 0.82, green: 0.86, blue: 0.91)
+
+    var body: some View {
+        Canvas { ctx, canvasSize in
+            let w = canvasSize.width
+            let h = canvasSize.height
+            let s = min(w, h)
+            let scale = s / 18.0
+            let stroke175 = 1.75 * scale
+
+            switch kind {
+            case .mic(let muted):
+                let capRect = CGRect(x: 6.1 * scale, y: 2.0 * scale, width: 5.8 * scale, height: 8.8 * scale)
+                let capPath = Path(roundedRect: capRect, cornerRadius: 2.9 * scale)
+                ctx.stroke(capPath, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+
+                var cradle = Path()
+                cradle.addArc(
+                    center: CGPoint(x: 9.0 * scale, y: 7.5 * scale),
+                    radius: 5.2 * scale,
+                    startAngle: .degrees(0),
+                    endAngle: .degrees(180),
+                    clockwise: false
+                )
+                cradle.move(to: CGPoint(x: 9.0 * scale, y: 12.7 * scale))
+                cradle.addLine(to: CGPoint(x: 9.0 * scale, y: 15.6 * scale))
+                cradle.move(to: CGPoint(x: 6.4 * scale, y: 15.6 * scale))
+                cradle.addLine(to: CGPoint(x: 11.6 * scale, y: 15.6 * scale))
+                ctx.stroke(cradle, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+
+                if muted {
+                    var slash = Path()
+                    slash.move(to: CGPoint(x: 3.1 * scale, y: 3.1 * scale))
+                    slash.addLine(to: CGPoint(x: 14.9 * scale, y: 14.9 * scale))
+                    ctx.stroke(slash, with: .color(Color.black.opacity(0.85)), style: StrokeStyle(lineWidth: 3.1 * scale, lineCap: .round))
+                    ctx.stroke(
+                        slash,
+                        with: .color(Color(red: 0.97, green: 0.44, blue: 0.44)),
+                        style: StrokeStyle(lineWidth: stroke175, lineCap: .round)
+                    )
+                }
+
+            case .wakeAi:
+                // 4-point optical star + sweeping brand wing arc (1.8pt stroke)
+                let sw = 1.8 * scale
+                let cx = 8.4 * scale
+                let cy = 7.7 * scale
+                let rOuter = 5.4 * scale
+                let ctrl = 1.25 * scale
+                var star = Path()
+                star.move(to: CGPoint(x: cx, y: cy - rOuter))
+                star.addQuadCurve(to: CGPoint(x: cx + rOuter, y: cy), control: CGPoint(x: cx + ctrl, y: cy - ctrl))
+                star.addQuadCurve(to: CGPoint(x: cx, y: cy + rOuter), control: CGPoint(x: cx + ctrl, y: cy + ctrl))
+                star.addQuadCurve(to: CGPoint(x: cx - rOuter, y: cy), control: CGPoint(x: cx - ctrl, y: cy + ctrl))
+                star.addQuadCurve(to: CGPoint(x: cx, y: cy - rOuter), control: CGPoint(x: cx - ctrl, y: cy - ctrl))
+                star.closeSubpath()
+                ctx.fill(star, with: .color(color.opacity(0.16)))
+                ctx.stroke(star, with: .color(color), style: StrokeStyle(lineWidth: sw, lineCap: .round, lineJoin: .round))
+
+                var wing = Path()
+                wing.move(to: CGPoint(x: 2.3 * scale, y: 14.3 * scale))
+                wing.addCurve(
+                    to: CGPoint(x: 16.2 * scale, y: 6.2 * scale),
+                    control1: CGPoint(x: 6.8 * scale, y: 15.2 * scale),
+                    control2: CGPoint(x: 12.6 * scale, y: 11.4 * scale)
+                )
+                ctx.stroke(
+                    wing,
+                    with: .linearGradient(
+                        Gradient(colors: [
+                            Color(red: 0.22, green: 0.74, blue: 0.97),
+                            Color(red: 0.43, green: 0.91, blue: 0.72)
+                        ]),
+                        startPoint: CGPoint(x: 2.3 * scale, y: 14.3 * scale),
+                        endPoint: CGPoint(x: 16.2 * scale, y: 6.2 * scale)
+                    ),
+                    style: StrokeStyle(lineWidth: sw, lineCap: .round)
+                )
+
+            case .interruptStop:
+                // Clean rounded square (rx: 2.2, NO outer gray circle!)
+                let sq = CGRect(x: 3.6 * scale, y: 3.6 * scale, width: 10.8 * scale, height: 10.8 * scale)
+                let sqPath = Path(roundedRect: sq, cornerRadius: 2.2 * scale)
+                ctx.fill(sqPath, with: .color(color.opacity(0.14)))
+                ctx.stroke(sqPath, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+
+            case .keyboard:
+                let kb = CGRect(x: 1.8 * scale, y: 3.9 * scale, width: 14.4 * scale, height: 10.2 * scale)
+                let kbPath = Path(roundedRect: kb, cornerRadius: 2.3 * scale)
+                ctx.stroke(kbPath, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+
+                let dotR = 0.78 * scale
+                for rowY in [6.8 * scale, 9.1 * scale] {
+                    for colX in [4.7 * scale, 7.5 * scale, 10.5 * scale, 13.3 * scale] {
+                        let dot = Path(ellipseIn: CGRect(x: colX - dotR, y: rowY - dotR, width: dotR * 2, height: dotR * 2))
+                        ctx.fill(dot, with: .color(color))
+                    }
+                }
+                var spc = Path()
+                spc.move(to: CGPoint(x: 5.8 * scale, y: 11.7 * scale))
+                spc.addLine(to: CGPoint(x: 12.2 * scale, y: 11.7 * scale))
+                ctx.stroke(spc, with: .color(color), style: StrokeStyle(lineWidth: 1.45 * scale, lineCap: .round))
+
+            case .padlockClosed:
+                let bodyRect = CGRect(x: 3.8 * scale, y: 8.0 * scale, width: 10.4 * scale, height: 7.6 * scale)
+                let bodyPath = Path(roundedRect: bodyRect, cornerRadius: 2.2 * scale)
+                ctx.stroke(bodyPath, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+
+                var shackle = Path()
+                shackle.move(to: CGPoint(x: 6.0 * scale, y: 8.0 * scale))
+                shackle.addLine(to: CGPoint(x: 6.0 * scale, y: 5.5 * scale))
+                shackle.addArc(
+                    center: CGPoint(x: 9.0 * scale, y: 5.5 * scale),
+                    radius: 3.0 * scale,
+                    startAngle: .degrees(180),
+                    endAngle: .degrees(0),
+                    clockwise: false
+                )
+                shackle.addLine(to: CGPoint(x: 12.0 * scale, y: 8.0 * scale))
+                ctx.stroke(shackle, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+
+                var keyhole = Path()
+                keyhole.move(to: CGPoint(x: 9.0 * scale, y: 11.0 * scale))
+                keyhole.addLine(to: CGPoint(x: 9.0 * scale, y: 12.7 * scale))
+                ctx.stroke(keyhole, with: .color(color), style: StrokeStyle(lineWidth: 1.6 * scale, lineCap: .round))
+
+            case .padlockOpen:
+                let bodyRect = CGRect(x: 3.8 * scale, y: 8.2 * scale, width: 10.4 * scale, height: 7.4 * scale)
+                let bodyPath = Path(roundedRect: bodyRect, cornerRadius: 2.2 * scale)
+                ctx.stroke(bodyPath, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+
+                var shackle = Path()
+                shackle.move(to: CGPoint(x: 6.0 * scale, y: 8.2 * scale))
+                shackle.addLine(to: CGPoint(x: 6.0 * scale, y: 5.1 * scale))
+                shackle.addArc(
+                    center: CGPoint(x: 9.0 * scale, y: 5.1 * scale),
+                    radius: 3.0 * scale,
+                    startAngle: .degrees(180),
+                    endAngle: .degrees(-18),
+                    clockwise: false
+                )
+                ctx.stroke(shackle, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+
+                var keyhole = Path()
+                keyhole.move(to: CGPoint(x: 9.0 * scale, y: 11.1 * scale))
+                keyhole.addLine(to: CGPoint(x: 9.0 * scale, y: 12.8 * scale))
+                ctx.stroke(keyhole, with: .color(color), style: StrokeStyle(lineWidth: 1.6 * scale, lineCap: .round))
+
+            case .pocketEclipse:
+                var halo = Path()
+                halo.addArc(
+                    center: CGPoint(x: 9.0 * scale, y: 9.0 * scale),
+                    radius: 7.2 * scale,
+                    startAngle: .degrees(-135),
+                    endAngle: .degrees(135),
+                    clockwise: true
+                )
+                ctx.stroke(halo, with: .color(color.opacity(0.65)), style: StrokeStyle(lineWidth: 1.4 * scale, lineCap: .round))
+
+                let lockBody = CGRect(x: 5.8 * scale, y: 8.8 * scale, width: 6.4 * scale, height: 4.8 * scale)
+                ctx.stroke(Path(roundedRect: lockBody, cornerRadius: 1.4 * scale), with: .color(color), style: StrokeStyle(lineWidth: 1.5 * scale))
+                var sh = Path()
+                sh.move(to: CGPoint(x: 7.2 * scale, y: 8.8 * scale))
+                sh.addLine(to: CGPoint(x: 7.2 * scale, y: 7.1 * scale))
+                sh.addArc(center: CGPoint(x: 9.0 * scale, y: 7.1 * scale), radius: 1.8 * scale, startAngle: .degrees(180), endAngle: .degrees(0), clockwise: false)
+                sh.addLine(to: CGPoint(x: 10.8 * scale, y: 8.8 * scale))
+                ctx.stroke(sh, with: .color(color), style: StrokeStyle(lineWidth: 1.5 * scale, lineCap: .round))
+
+            case .gear:
+                let c = CGPoint(x: 9.0 * scale, y: 9.0 * scale)
+                let innerR = 2.45 * scale
+                let midR = 5.15 * scale
+                let toothOut = 6.95 * scale
+                var ring = Path()
+                ring.addEllipse(in: CGRect(x: c.x - midR, y: c.y - midR, width: midR * 2, height: midR * 2))
+                for i in 0..<8 {
+                    let ang = Double(i) * (.pi / 4.0)
+                    let x0 = c.x + CGFloat(Darwin.cos(ang)) * midR
+                    let y0 = c.y + CGFloat(Darwin.sin(ang)) * midR
+                    let x1 = c.x + CGFloat(Darwin.cos(ang)) * toothOut
+                    let y1 = c.y + CGFloat(Darwin.sin(ang)) * toothOut
+                    ring.move(to: CGPoint(x: x0, y: y0))
+                    ring.addLine(to: CGPoint(x: x1, y: y1))
+                }
+                ctx.stroke(ring, with: .color(color), style: StrokeStyle(lineWidth: 1.65 * scale, lineCap: .round))
+                let hubCircle = Path(ellipseIn: CGRect(x: c.x - innerR, y: c.y - innerR, width: innerR * 2, height: innerR * 2))
+                ctx.stroke(hubCircle, with: .color(color), style: StrokeStyle(lineWidth: 1.55 * scale))
+            }
+        }
+        .frame(width: size, height: size)
+        .allowsHitTesting(false)
+    }
+}
+
+private struct SpatialHeroDockButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .background(
+                RoundedRectangle(cornerRadius: 17, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [
+                                Color(red: 0.05, green: 0.65, blue: 0.91).opacity(configuration.isPressed ? 0.34 : 0.16),
+                                Color(red: 0.06, green: 0.73, blue: 0.51).opacity(configuration.isPressed ? 0.34 : 0.16)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 17, style: .continuous)
+                    .stroke(
+                        Color(red: 0.28, green: 0.84, blue: 0.88).opacity(configuration.isPressed ? 0.52 : 0.22),
+                        lineWidth: 1
+                    )
+            )
+            .shadow(
+                color: Color(red: 0.06, green: 0.73, blue: 0.65).opacity(configuration.isPressed ? 0.28 : 0.10),
+                radius: configuration.isPressed ? 10 : 6
+            )
+            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+    }
+}
 
 private struct SpatialCornerBracketsShape: Shape {
     var length: CGFloat = 18
@@ -5574,6 +6774,7 @@ struct PocketHUDVoiceRootView: View {
     @State private var showUserEditor = false
     @State private var manualBlackoutPad = false
     @State private var dismissStatusCard = false
+    @State private var showScreenPermHint = false
     @State private var pocketLocked = false
     @State private var glidePos: CGPoint?
 
@@ -5589,6 +6790,20 @@ struct PocketHUDVoiceRootView: View {
         hub.externalGlassesConnected || manualBlackoutPad
     }
 
+    private var dualChannelStatusSpec: (dotColor: Color, text: String, tappableScreenHint: Bool) {
+        if video.hasFirstFrame {
+            let lbl = voice.connected ? "60fps 超清 · 语音" : "60fps 超清"
+            return (Color(red: 0.204, green: 0.827, blue: 0.600), lbl, false) // #34D399
+        }
+        if vnc.hasFirstFrame {
+            return (Color(red: 0.984, green: 0.749, blue: 0.141), "兼容画面（待开 Mac 录屏）", true) // #FBBF24
+        }
+        if voice.connected {
+            return (Color(red: 0.220, green: 0.741, blue: 0.973), "语音触控在线 · 等待画面", false) // #38BDF8
+        }
+        return (Color(red: 0.580, green: 0.639, blue: 0.722), "正在连接桌面", false)
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -5596,31 +6811,97 @@ struct PocketHUDVoiceRootView: View {
             if !isWorkspaceActive {
                 VStack(spacing: 13) {
                     if updater.hasUpdate {
-                        Button(action: {
-                            updater.openOneTapUpdate()
-                        }) {
-                            Text("⬆️ 发现新版本 v\(updater.latestVersion) · 点击用 SideStore 覆盖更新（免卸载）")
-                                .font(.system(size: 12.5, weight: .bold))
+                        VStack(spacing: 6) {
+                            Button(action: {
+                                updater.openOneTapUpdate()
+                            }) {
+                                HStack(spacing: 7) {
+                                    if updater.isDownloadingUpdate {
+                                        ProgressView()
+                                            .tint(.white)
+                                            .scaleEffect(0.78)
+                                    } else {
+                                        Image(systemName: "arrow.up.circle.fill")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                    }
+                                    Text(updater.isDownloadingUpdate
+                                         ? updater.downloadProgressText
+                                         : "发现新版本 v\(updater.latestVersion) · 点击用 SideStore 覆盖更新（免卸载）")
+                                        .font(.system(size: 12.5, weight: .bold))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.8)
+                                }
                                 .foregroundColor(.white)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 9)
-                                .background(Color.cyan.opacity(0.86))
+                                .background(
+                                    LinearGradient(
+                                        colors: [
+                                            Color(red: 0.05, green: 0.58, blue: 0.82),
+                                            Color(red: 0.06, green: 0.68, blue: 0.56)
+                                        ],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
                                 .cornerRadius(10)
+                            }
+                            .disabled(updater.isDownloadingUpdate)
+
+                            if let localUrl = updater.cachedLocalIpaUrl {
+                                Button(action: {
+                                    updater.presentOfflineShareSheet(for: localUrl)
+                                }) {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: "square.and.arrow.up")
+                                            .font(.system(size: 11, weight: .semibold))
+                                        Text("已缓存安装包 · 点此用「系统分享 -> SideStore」离线秒装")
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.78)
+                                    }
+                                    .foregroundColor(Color(red: 0.65, green: 0.95, blue: 0.85))
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 7)
+                                    .background(Color.white.opacity(0.055))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                                    )
+                                    .cornerRadius(9)
+                                }
+                                .buttonStyle(.plain)
+                            }
                         }
                     }
 
-                    HStack(alignment: .firstTextBaseline, spacing: 7) {
-                        Text("🕶️ ARMux")
+                    HStack(alignment: .center, spacing: 8) {
+                        ArmuxBrandIcon(size: 24)
+                        Text("ARMux")
                             .font(.system(size: 21, weight: .bold))
                             .foregroundColor(.white)
                         Text("v\(IOSGitHubUpdater.displayVersion)")
                             .font(.system(size: 12, weight: .medium, design: .monospaced))
                             .foregroundColor(Color.white.opacity(0.45))
                         Spacer()
-                        Button(action: { showUserEditor.toggle() }) {
-                            Text("⚙️")
-                                .font(.system(size: 19))
+                        Button(action: {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            showUserEditor.toggle()
+                        }) {
+                            ZStack {
+                                Circle()
+                                    .fill(Color.white.opacity(showUserEditor ? 0.11 : 0.045))
+                                Circle()
+                                    .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                                SpatialGlyph(
+                                    kind: .gear,
+                                    size: 15.5,
+                                    color: showUserEditor ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color(red: 0.82, green: 0.86, blue: 0.91)
+                                )
+                            }
+                            .frame(width: 32, height: 32)
                         }
+                        .buttonStyle(.plain)
                     }
 
                     TextField("连接码", text: $codeText)
@@ -5630,6 +6911,10 @@ struct PocketHUDVoiceRootView: View {
                         .disableAutocorrection(true)
                         .padding(13)
                         .background(Color.black.opacity(0.5))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        )
                         .cornerRadius(12)
                         .foregroundColor(.white)
                         .onChange(of: codeText) { newVal in
@@ -5646,10 +6931,16 @@ struct PocketHUDVoiceRootView: View {
 
                     if showUserEditor {
                         Button(action: { updater.check(safeEdition: true, userInitiated: true) }) {
-                            Text("🔄 检查 GitHub 更新 (当前 v\(IOSGitHubUpdater.displayVersion))")
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundColor(.cyan)
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text("检查 GitHub 更新 (当前 v\(IOSGitHubUpdater.displayVersion))")
+                                    .font(.system(size: 12.5, weight: .semibold))
+                            }
+                            .foregroundColor(.cyan)
                         }
+                        .buttonStyle(.plain)
+
                         if !updater.manualCheckFeedback.isEmpty {
                             Text(updater.manualCheckFeedback)
                                 .font(.system(size: 11.5))
@@ -5660,10 +6951,15 @@ struct PocketHUDVoiceRootView: View {
                                     UIApplication.shared.open(u)
                                 }
                             }) {
-                                Text("🌐 打开 GitHub Releases 发布页")
-                                    .font(.system(size: 11.5, weight: .medium))
-                                    .foregroundColor(.white.opacity(0.75))
+                                HStack(spacing: 5) {
+                                    Image(systemName: "globe")
+                                        .font(.system(size: 11, weight: .medium))
+                                    Text("打开 GitHub Releases 发布页")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                }
+                                .foregroundColor(.white.opacity(0.75))
                             }
+                            .buttonStyle(.plain)
                         }
                     }
 
@@ -5672,6 +6968,10 @@ struct PocketHUDVoiceRootView: View {
                         .multilineTextAlignment(.center)
                         .padding(13)
                         .background(Color.black.opacity(0.5))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .stroke(Color.white.opacity(0.08), lineWidth: 1)
+                        )
                         .cornerRadius(12)
                         .foregroundColor(.white)
 
@@ -5729,6 +7029,7 @@ struct PocketHUDVoiceRootView: View {
                             voice.userDisconnect()
                         } else {
                             dismissStatusCard = false
+                            showScreenPermHint = false
                             let rawInput = codeText
                             voice.connectAllInOne(
                                 rawInput: rawInput,
@@ -5748,7 +7049,7 @@ struct PocketHUDVoiceRootView: View {
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 14)
-                            .background(Color.green.opacity(0.86))
+                            .background(Color(red: 0.06, green: 0.68, blue: 0.48))
                             .cornerRadius(14)
                     }
 
@@ -5765,14 +7066,23 @@ struct PocketHUDVoiceRootView: View {
                                 UIApplication.shared.open(u)
                             }
                         }) {
-                            Text("⚙️ 前往系统设置开启麦克风权限")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundColor(.cyan)
+                            HStack(spacing: 5) {
+                                Image(systemName: "gearshape")
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                Text("前往系统设置开启麦克风权限")
+                                    .font(.system(size: 12, weight: .semibold))
+                            }
+                            .foregroundColor(.cyan)
                         }
+                        .buttonStyle(.plain)
                     }
                 }
                 .padding(22)
-                .background(Color(red: 0.05, green: 0.13, blue: 0.16))
+                .background(Color(red: 0.05, green: 0.10, blue: 0.14))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 22, style: .continuous)
+                        .stroke(Color.white.opacity(0.09), lineWidth: 1)
+                )
                 .cornerRadius(22)
                 .padding(.horizontal, 18)
             } else {
@@ -5814,7 +7124,7 @@ struct PocketHUDVoiceRootView: View {
                                 .tracking(1.6)
                                 .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
                             Text(hub.externalGlassesConnected
-                                 ? "眼镜 60 帧满屏桌面 · 手机盲操触控板\n单指移鼠/双击 · 双指滚轮/捏合缩放 · 点 ⌨️ 桌面悬浮键盘"
+                                 ? "眼镜 60 帧满屏桌面 · 手机盲操触控板\n单指移鼠/双击 · 双指滚轮/捏合缩放 · 点下方「键盘」开悬浮键盘"
                                  : "纯黑无背光触控板 · 单指移鼠/双击 · 双指滚轮/捏合缩放\n轻点左键 · 双指点/长按右键 · 连点按住拖拽")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.19))
@@ -5836,17 +7146,30 @@ struct PocketHUDVoiceRootView: View {
                         if !dismissStatusCard {
                             VStack(spacing: 12) {
                                 let macLockedNoPass = (voice.macScreenLocked || hub.macReportedLocked) && !voice.hasEffectiveUnlockPassword
-                                Text(macLockedNoPass
-                                     ? "🔒 网络重连后电脑已安全自动锁屏"
-                                     : (video.permissionNeeded ? "🖥️ 待开启 Mac 60 帧极速投屏权限" : "🟢 全双工 AI 语音与纯黑触控已接通"))
-                                    .font(.system(size: 15.5, weight: .bold))
-                                    .foregroundColor((video.permissionNeeded || macLockedNoPass) ? .orange : Color(red: 0.43, green: 0.91, blue: 0.72))
+                                HStack(spacing: 7) {
+                                    if macLockedNoPass {
+                                        SpatialGlyph(kind: .padlockClosed, size: 16, color: .orange)
+                                    } else if video.permissionNeeded {
+                                        Image(systemName: "display")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundColor(.orange)
+                                    } else {
+                                        Circle()
+                                            .fill(Color(red: 0.204, green: 0.827, blue: 0.600))
+                                            .frame(width: 8, height: 8)
+                                    }
+                                    Text(macLockedNoPass
+                                         ? "网络重连后电脑已安全自动锁屏"
+                                         : (video.permissionNeeded ? "待开启 Mac 60 帧极速投屏权限" : "全双工 AI 语音与纯黑触控已接通"))
+                                        .font(.system(size: 15.5, weight: .bold))
+                                        .foregroundColor((video.permissionNeeded || macLockedNoPass) ? .orange : Color(red: 0.43, green: 0.91, blue: 0.72))
+                                }
                                 Text(!voice.feishuStatusMessage.isEmpty
                                      ? voice.feishuStatusMessage
                                      : (macLockedNoPass
                                         ? "输入电脑开机密码即可走本机 127.0.0.1:5900 秒速解锁并继续保持电脑纯黑防窥"
                                         : (video.permissionNeeded
-                                           ? "请在 Mac 端 ARMux 点右上角 ⚙️ ->「开启录屏与系统录音权限」，授权后即可直连 60 帧原生桌面"
+                                           ? "请在 Mac 端 ARMux 点右上角菜单 ->「开启录屏与系统录音权限」，授权后即可直连 60 帧原生桌面"
                                            : "正在自动解锁工位 Mac 桌面或等待画面首帧...\n本页黑色背景已作为远程多指触控板实时生效")))
                                     .font(.system(size: 12))
                                     .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
@@ -5874,13 +7197,17 @@ struct PocketHUDVoiceRootView: View {
                                                 vnc.start(hosts: cands, username: voice.macVncUser, password: macPassText)
                                             }
                                         }) {
-                                            Text("🔑 解锁")
-                                                .font(.system(size: 13, weight: .bold))
-                                                .foregroundColor(.white)
-                                                .padding(.horizontal, 14)
-                                                .padding(.vertical, 9)
-                                                .background(Color.green.opacity(0.88))
-                                                .cornerRadius(10)
+                                            HStack(spacing: 4) {
+                                                Image(systemName: "key")
+                                                    .font(.system(size: 11.5, weight: .semibold))
+                                                Text("解锁")
+                                                    .font(.system(size: 13, weight: .bold))
+                                            }
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 9)
+                                            .background(Color(red: 0.06, green: 0.68, blue: 0.48))
+                                            .cornerRadius(10)
                                         }
                                     }
                                 }
@@ -5890,20 +7217,24 @@ struct PocketHUDVoiceRootView: View {
                                     hub.phoneManualBlackout = true
                                     hub.reapplyPhonePowerAndBrightnessPolicy()
                                 }) {
-                                    Text("🕹️ 收起提示 · 纯黑全屏触控")
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
-                                        .padding(.horizontal, 16)
-                                        .padding(.vertical, 10)
-                                        .background(Color.white.opacity(0.08))
-                                        .cornerRadius(12)
+                                    HStack(spacing: 6) {
+                                        Image(systemName: "viewfinder")
+                                            .font(.system(size: 12, weight: .semibold))
+                                        Text("收起提示 · 纯黑全屏触控")
+                                            .font(.system(size: 13, weight: .semibold))
+                                    }
+                                    .foregroundColor(Color(red: 0.82, green: 0.86, blue: 0.91))
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 10)
+                                    .background(Color.white.opacity(0.06))
+                                    .cornerRadius(12)
                                 }
                             }
                             .padding(18)
-                            .background(Color(red: 0.05, green: 0.11, blue: 0.15).opacity(0.92))
+                            .background(Color(red: 0.05, green: 0.10, blue: 0.14).opacity(0.94))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                    .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.28), lineWidth: 1)
+                                    .stroke(Color.white.opacity(0.12), lineWidth: 1)
                             )
                             .cornerRadius(18)
                             .padding(.horizontal, 24)
@@ -5964,17 +7295,53 @@ struct PocketHUDVoiceRootView: View {
                 if !pocketLocked {
                     VStack(spacing: 0) {
                         HStack(spacing: 6) {
+                            let statusSpec = dualChannelStatusSpec
+                            Button(action: {
+                                if statusSpec.tappableScreenHint {
+                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    showScreenPermHint.toggle()
+                                }
+                            }) {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(statusSpec.dotColor)
+                                        .shadow(color: statusSpec.dotColor.opacity(0.65), radius: 3)
+                                        .frame(width: 6.5, height: 6.5)
+                                    Text(statusSpec.text)
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundColor(Color(red: 0.84, green: 0.88, blue: 0.92))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.75)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(
+                                    Capsule()
+                                        .fill(Color(red: 0.06, green: 0.09, blue: 0.13).opacity(0.84))
+                                )
+                                .overlay(
+                                    Capsule()
+                                        .stroke(Color.white.opacity(0.10), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .allowsHitTesting(statusSpec.tappableScreenHint)
+
                             Spacer(minLength: 4)
 
                             if hub.desktopZoomScale > 1.03 {
-                                topMiniPill(String(format: "🔍 %.1fx 重置", hub.desktopZoomScale), danger: false) {
+                                topMiniPill(icon: "magnifyingglass", label: String(format: "%.1fx 重置", hub.desktopZoomScale), danger: false) {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     hub.setDesktopZoom(scale: 1.0)
                                 }
                             }
 
                             if !hub.externalGlassesConnected {
-                                topMiniPill(useBlackoutTrackpad ? "🖥️ 看画面" : "🕹️ 触控板", danger: false) {
+                                topMiniPill(
+                                    icon: useBlackoutTrackpad ? "display" : "viewfinder",
+                                    label: useBlackoutTrackpad ? "看画面" : "触控板",
+                                    danger: false
+                                ) {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     manualBlackoutPad.toggle()
                                     hub.phoneManualBlackout = manualBlackoutPad
@@ -5982,9 +7349,10 @@ struct PocketHUDVoiceRootView: View {
                                 }
                             }
 
-                            topMiniPill("✕ 断开", danger: true) {
+                            topMiniPill(icon: "xmark", label: "断开", danger: true) {
                                 manualBlackoutPad = false
                                 pocketLocked = false
+                                showScreenPermHint = false
                                 hub.desktopKeyboardVisible = false
                                 hub.setDesktopZoom(scale: 1.0)
                                 hub.phoneManualBlackout = false
@@ -5997,20 +7365,48 @@ struct PocketHUDVoiceRootView: View {
                         .padding(.horizontal, 14)
                         .padding(.top, 6)
 
+                        if showScreenPermHint && vnc.hasFirstFrame && !video.hasFirstFrame {
+                            Button(action: {
+                                showScreenPermHint = false
+                            }) {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "display")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text("请在 Mac 端 ARMux 菜单开启或重置「系统屏幕录制」权限，授权后自动切换 60fps 超清")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .lineLimit(2)
+                                        .multilineTextAlignment(.leading)
+                                }
+                                .foregroundColor(Color(red: 0.984, green: 0.749, blue: 0.141))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(Capsule().fill(Color.black.opacity(0.82)))
+                                .overlay(Capsule().stroke(Color(red: 0.984, green: 0.749, blue: 0.141).opacity(0.28), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .padding(.horizontal, 14)
+                            .padding(.top, 6)
+                        }
+
                         if video.axPermissionNeeded || !voice.statusMessage.isEmpty {
                             Button(action: {
                                 if voice.micPermissionDenied, let u = URL(string: UIApplication.openSettingsURLString) {
                                     UIApplication.shared.open(u)
                                 }
                             }) {
-                                Text(video.axPermissionNeeded
-                                     ? "⚠️ 电脑未开启「辅助功能」权限，暂无法触控与唤醒语音"
-                                     : voice.statusMessage)
-                                    .font(.system(size: 11.5, weight: .semibold))
-                                    .foregroundColor(.orange)
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 5)
-                                    .background(Capsule().fill(Color.black.opacity(0.78)))
+                                HStack(spacing: 5) {
+                                    Image(systemName: "exclamationmark.triangle")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(video.axPermissionNeeded
+                                         ? "电脑未开启「辅助功能」权限，暂无法触控与唤醒语音"
+                                         : voice.statusMessage)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundColor(.orange)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color.black.opacity(0.78)))
+                                .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 1))
                             }
                             .buttonStyle(.plain)
                             .padding(.top, 6)
@@ -6019,14 +7415,20 @@ struct PocketHUDVoiceRootView: View {
 
                         Spacer()
 
-                        // Frosted Obsidian Spatial Dock (5 spacious buttons; rightmost 🔒 揣兜 is fixed 64x46)
+                        // Unified 5-Tile Frosted Obsidian Spatial Dock (Subtraction Aesthetics: zero noisy inactive borders!)
+                        let silverFg = Color(red: 0.82, green: 0.86, blue: 0.91)
+                        let mutedSlate = Color(red: 0.580, green: 0.639, blue: 0.722)
+                        let litMint = Color(red: 0.431, green: 0.906, blue: 0.718)
+                        let litMintBg = Color(red: 0.063, green: 0.725, blue: 0.506).opacity(0.13)
+                        let idleTileBg = Color.white.opacity(0.025)
+
                         HStack(spacing: 6) {
                             dockTileButton(
-                                icon: voice.muted ? "🔇" : "🎙️",
+                                glyph: .mic(muted: voice.muted),
                                 label: voice.muted ? "静音" : "开麦",
-                                fg: voice.muted ? Color(red: 0.58, green: 0.64, blue: 0.72) : Color(red: 0.43, green: 0.91, blue: 0.72),
-                                bg: voice.muted ? Color.white.opacity(0.04) : Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.13),
-                                border: voice.muted ? Color.white.opacity(0.08) : Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.30)
+                                fg: voice.muted ? mutedSlate : litMint,
+                                bg: voice.muted ? idleTileBg : litMintBg,
+                                border: Color.clear
                             ) {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 voice.muted.toggle()
@@ -6040,82 +7442,70 @@ struct PocketHUDVoiceRootView: View {
                             Button(action: {
                                 voice.wakeAiEnsuringUnmuted()
                             }) {
-                                VStack(spacing: 2) {
-                                    Text("⌥")
-                                        .font(.system(size: 14.5, weight: .bold))
+                                VStack(spacing: 2.5) {
+                                    SpatialGlyph(
+                                        kind: .wakeAi,
+                                        size: 18,
+                                        color: Color(red: 0.93, green: 0.98, blue: 0.97)
+                                    )
                                     Text("唤醒 AI")
                                         .font(.system(size: 10.5, weight: .semibold))
                                         .lineLimit(1)
                                         .minimumScaleFactor(0.8)
                                 }
-                                .foregroundColor(Color(red: 0.94, green: 0.99, blue: 0.98))
+                                .foregroundColor(Color(red: 0.93, green: 0.98, blue: 0.97))
                                 .frame(minWidth: 78, maxWidth: .infinity)
                                 .frame(height: 46)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
-                                        .fill(
-                                            LinearGradient(
-                                                colors: [
-                                                    Color(red: 0.05, green: 0.65, blue: 0.91).opacity(0.36),
-                                                    Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.36)
-                                                ],
-                                                startPoint: .topLeading,
-                                                endPoint: .bottomTrailing
-                                            )
-                                        )
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
-                                        .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.50), lineWidth: 1)
-                                )
-                                .shadow(color: Color(red: 0.05, green: 0.65, blue: 0.91).opacity(0.20), radius: 8)
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SpatialHeroDockButtonStyle())
 
                             dockTileButton(
-                                icon: "⏹",
+                                glyph: .interruptStop,
                                 label: "打断",
-                                fg: Color(red: 0.80, green: 0.84, blue: 0.88),
-                                bg: Color.white.opacity(0.04),
-                                border: Color.white.opacity(0.07)
+                                fg: Color(red: 0.796, green: 0.835, blue: 0.882),
+                                bg: idleTileBg,
+                                border: Color.clear
                             ) {
                                 voice.interruptAndDismissSkydive()
                             }
 
                             dockTileButton(
-                                icon: "⌨️",
+                                glyph: .keyboard,
                                 label: hub.desktopKeyboardVisible ? "收键盘" : "键盘",
-                                fg: hub.desktopKeyboardVisible ? Color(red: 0.43, green: 0.91, blue: 0.72) : Color(red: 0.80, green: 0.84, blue: 0.88),
-                                bg: hub.desktopKeyboardVisible ? Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.18) : Color.white.opacity(0.04),
-                                border: hub.desktopKeyboardVisible ? Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.36) : Color.white.opacity(0.07)
+                                fg: hub.desktopKeyboardVisible ? litMint : silverFg,
+                                bg: hub.desktopKeyboardVisible ? litMintBg : idleTileBg,
+                                border: Color.clear
                             ) {
                                 hub.toggleDesktopKeyboard()
                             }
 
-                            // Fixed Bottom-Right Pocket Lock Target (64x46 — matches 🔓 解锁 1:1!)
+                            // Fixed Bottom-Right Pocket Lock Target (64x46 — matches unlock target 1:1!)
                             Button(action: {
                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 glidePos = nil
+                                if hub.desktopKeyboardVisible {
+                                    hub.desktopKeyboardVisible = false
+                                    hub.keyboardShifted = false
+                                }
                                 pocketLocked = true
                                 hub.phonePocketLocked = true
                                 hub.reapplyPhonePowerAndBrightnessPolicy()
                             }) {
-                                VStack(spacing: 2) {
-                                    Text("🔒")
-                                        .font(.system(size: 13.5))
+                                VStack(spacing: 2.5) {
+                                    SpatialGlyph(
+                                        kind: .padlockClosed,
+                                        size: 17,
+                                        color: Color(red: 0.85, green: 0.87, blue: 0.91)
+                                    )
                                     Text("揣兜")
-                                        .font(.system(size: 10.5, weight: .semibold))
+                                        .font(.system(size: 10.5, weight: .medium))
                                         .lineLimit(1)
                                 }
-                                .foregroundColor(Color(red: 0.99, green: 0.90, blue: 0.54))
+                                .foregroundColor(silverFg)
                                 .frame(width: 64, height: 46)
                                 .background(
                                     RoundedRectangle(cornerRadius: 17, style: .continuous)
-                                        .fill(Color(red: 0.96, green: 0.62, blue: 0.04).opacity(0.13))
-                                )
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
-                                        .stroke(Color(red: 0.98, green: 0.75, blue: 0.14).opacity(0.44), lineWidth: 1.2)
+                                        .fill(idleTileBg)
                                 )
                             }
                             .buttonStyle(.plain)
@@ -6127,8 +7517,8 @@ struct PocketHUDVoiceRootView: View {
                                 .fill(
                                     LinearGradient(
                                         colors: [
-                                            Color(red: 0.07, green: 0.12, blue: 0.15).opacity(0.88),
-                                            Color(red: 0.04, green: 0.06, blue: 0.09).opacity(0.94)
+                                            Color(red: 0.06, green: 0.10, blue: 0.14).opacity(0.90),
+                                            Color(red: 0.03, green: 0.05, blue: 0.08).opacity(0.95)
                                         ],
                                         startPoint: .top,
                                         endPoint: .bottom
@@ -6137,7 +7527,17 @@ struct PocketHUDVoiceRootView: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                                .stroke(Color.white.opacity(0.09), lineWidth: 1)
+                                .stroke(
+                                    LinearGradient(
+                                        colors: [
+                                            Color.white.opacity(0.10),
+                                            Color.white.opacity(0.04)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    ),
+                                    lineWidth: 1
+                                )
                         )
                         .shadow(color: Color.black.opacity(0.7), radius: 14, x: 0, y: 8)
                         .padding(.horizontal, 12)
@@ -6154,22 +7554,22 @@ struct PocketHUDVoiceRootView: View {
 
                     Circle()
                         .strokeBorder(style: StrokeStyle(lineWidth: 1, dash: [6, 5]))
-                        .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.18))
-                        .frame(width: 184, height: 184)
+                        .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.16))
+                        .frame(width: 196, height: 196)
                         .contentShape(Circle())
                         .overlay(
-                            VStack(spacing: 6) {
-                                Text("🌑")
-                                    .font(.system(size: 20))
-                                    .opacity(0.34)
+                            VStack(spacing: 7) {
+                                SpatialGlyph(
+                                    kind: .pocketEclipse,
+                                    size: 26,
+                                    color: Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.34)
+                                )
                                 Text("揣兜防误触已锁定")
                                     .font(.system(size: 12, weight: .semibold))
-                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
-                                Text(hub.externalGlassesConnected
-                                     ? "手机触屏已锁 · 蓝牙指环/飞鼠仍可操控\n全屏任意位置：双击唤醒 AI · 三击打断静音"
-                                     : "触控板已冻结不乱动鼠标\n全屏任意位置：双击唤醒 AI · 三击打断静音")
+                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.26))
+                                Text("双击唤醒 AI · 三击打断静音 · 点右下角解锁")
                                     .font(.system(size: 10.5))
-                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.17))
+                                    .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.18))
                                     .multilineTextAlignment(.center)
                                     .lineSpacing(2)
                             }
@@ -6177,7 +7577,7 @@ struct PocketHUDVoiceRootView: View {
                         )
                         .allowsHitTesting(false)
 
-                    // Bottom-Right EXACT SAME SPOT Unlock Pill (identical 64x46 + 8/7 + 12/8 insets as 🔒 揣兜!)
+                    // Bottom-Right EXACT SAME SPOT Unlock Pill (identical 64x46 + 8/7 + 12/8 insets as Pocket Lock!)
                     VStack(spacing: 0) {
                         Spacer()
                         HStack(spacing: 6) {
@@ -6185,22 +7585,25 @@ struct PocketHUDVoiceRootView: View {
                             Button(action: {
                                 unlockPocketMode()
                             }) {
-                                VStack(spacing: 2) {
-                                    Text("🔓")
-                                        .font(.system(size: 13.5))
+                                VStack(spacing: 2.5) {
+                                    SpatialGlyph(
+                                        kind: .padlockOpen,
+                                        size: 17,
+                                        color: Color(red: 0.431, green: 0.906, blue: 0.718).opacity(0.80)
+                                    )
                                     Text("解锁")
                                         .font(.system(size: 10.5, weight: .semibold))
                                         .lineLimit(1)
                                 }
-                                .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72).opacity(0.76))
+                                .foregroundColor(Color(red: 0.431, green: 0.906, blue: 0.718).opacity(0.80))
                                 .frame(width: 64, height: 46)
                                 .background(
                                     RoundedRectangle(cornerRadius: 17, style: .continuous)
-                                        .fill(Color(red: 0.08, green: 0.11, blue: 0.14).opacity(0.56))
+                                        .fill(Color(red: 0.07, green: 0.10, blue: 0.14).opacity(0.56))
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 17, style: .continuous)
-                                        .stroke(Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.34), lineWidth: 1.2)
+                                        .stroke(Color(red: 0.20, green: 0.83, blue: 0.60).opacity(0.26), lineWidth: 1)
                                 )
                             }
                             .buttonStyle(.plain)
@@ -6256,6 +7659,14 @@ struct PocketHUDVoiceRootView: View {
                 )
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
+            updater.check(safeEdition: true)
+        }
+        .onChange(of: video.hasFirstFrame) { hasVideo in
+            if hasVideo && showScreenPermHint {
+                showScreenPermHint = false
+            }
+        }
         .onChange(of: voice.discoveredCodeUpdate) { updated in
             if !updated.isEmpty && updated != codeText {
                 codeText = updated
@@ -6277,6 +7688,7 @@ struct PocketHUDVoiceRootView: View {
             if !active {
                 pocketLocked = false
                 manualBlackoutPad = false
+                showScreenPermHint = false
                 hub.desktopKeyboardVisible = false
                 hub.setDesktopZoom(scale: 1.0)
                 hub.phonePocketLocked = false
@@ -6308,33 +7720,37 @@ struct PocketHUDVoiceRootView: View {
         hub.reapplyPhonePowerAndBrightnessPolicy()
     }
 
-    private func topMiniPill(_ label: String, danger: Bool, action: @escaping () -> Void) -> some View {
+    private func topMiniPill(icon: String, label: String, danger: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(label)
-                .font(.system(size: 11, weight: .medium))
-                .foregroundColor(danger ? Color(red: 0.99, green: 0.65, blue: 0.65) : Color(red: 0.58, green: 0.64, blue: 0.72))
-                .lineLimit(1)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .background(
-                    Capsule()
-                        .fill(Color(red: 0.08, green: 0.12, blue: 0.16).opacity(0.80))
-                )
-                .overlay(
-                    Capsule()
-                        .stroke(
-                            danger
-                                ? Color(red: 0.97, green: 0.44, blue: 0.44).opacity(0.24)
-                                : Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.18),
-                            lineWidth: 1
-                        )
-                )
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 10, weight: .semibold))
+                Text(label)
+                    .font(.system(size: 11, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundColor(danger ? Color(red: 0.99, green: 0.65, blue: 0.65) : Color(red: 0.72, green: 0.78, blue: 0.85))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                Capsule()
+                    .fill(Color(red: 0.06, green: 0.09, blue: 0.13).opacity(0.84))
+            )
+            .overlay(
+                Capsule()
+                    .stroke(
+                        danger
+                            ? Color(red: 0.97, green: 0.44, blue: 0.44).opacity(0.24)
+                            : Color.white.opacity(0.10),
+                        lineWidth: 1
+                    )
+            )
         }
         .buttonStyle(.plain)
     }
 
     private func dockTileButton(
-        icon: String,
+        glyph: SpatialGlyph.Kind,
         label: String,
         fg: Color,
         bg: Color,
@@ -6342,9 +7758,8 @@ struct PocketHUDVoiceRootView: View {
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            VStack(spacing: 2) {
-                Text(icon)
-                    .font(.system(size: 13.5))
+            VStack(spacing: 2.5) {
+                SpatialGlyph(kind: glyph, size: 17.5, color: fg)
                 Text(label)
                     .font(.system(size: 10.5, weight: .medium))
                     .lineLimit(1)

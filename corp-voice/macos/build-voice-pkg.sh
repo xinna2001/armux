@@ -1,15 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builder for ARMux-Safe-1.6.0-macos-arm64.pkg (ByteDance Corporate Compliant Edition)
-# Zero EasyTier, Zero Sunshine, Zero screen capture SDKs, Zero root LaunchDaemons.
+# Builder for ARMux-Safe-1.7.3-macos-arm64.pkg (ByteDance Corporate Compliant Edition)
+# Zero P2P tunnels, Zero third-party screen capture SDKs, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.7.2}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.7.3}"
 BUILD_NUM="$(printf '%s' "${VERSION}" | tr -cd '0-9')"
-[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="172"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.7.2-macos-arm64.pkg> [optional-app-zip]}"
+[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="173"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.7.3-macos-arm64.pkg> [optional-app-zip] [optional-embed-ios-ipa]}"
 OUT_APP_ZIP="${2:-}"
+EMBED_IOS_IPA="${3:-}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
 BH2_SHA256="57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf"
@@ -78,7 +79,7 @@ else
   "${WORK}/app-selftest-x86_64" --self-test
 fi
 
-echo "[3/5] Generating spatial AR visor AppIcon.icns..."
+echo "[3/5] Generating converged spatial A+Wing AppIcon.icns..."
 ICONSET="${WORK}/AppIcon.iconset"
 mkdir -p "${ICONSET}"
 swift "${SCRIPT_DIR}/../../scripts/gen_armux_icon.swift" safe macos-iconset "${ICONSET}"
@@ -89,6 +90,12 @@ cp "${ICONSET}/icon_512x512.png" "${ICONSET}/icon_256x256@2x.png"
 cp "${ICONSET}/icon_1024x1024.png" "${ICONSET}/icon_512x512@2x.png"
 rm -f "${ICONSET}/icon_64x64.png" "${ICONSET}/icon_1024x1024.png"
 iconutil -c icns "${ICONSET}" -o "${APP_BUNDLE}/Contents/Resources/AppIcon.icns"
+
+if [[ -n "${EMBED_IOS_IPA}" && -s "${EMBED_IOS_IPA}" ]]; then
+  echo "[3.5/5] Embedding iOS IPA for intranet/Feilian OTA (${EMBED_IOS_IPA})..."
+  cp "${EMBED_IOS_IPA}" "${APP_BUNDLE}/Contents/Resources/ARMux-Safe-ios-latest.ipa"
+  chmod 644 "${APP_BUNDLE}/Contents/Resources/ARMux-Safe-ios-latest.ipa"
+fi
 
 echo "[4/5] Staging Apple-notarized BlackHole 2ch + BlackHole 16ch drivers..."
 curl -fsSL -L "${BH2_URL}" -o "${WORK}/dl/BlackHole2ch.pkg"
@@ -157,12 +164,20 @@ cat > "${RES_DIR}/welcome.html" <<HTML
 <meta http-equiv="Content-Type" content="text/html; charset=utf-8">
 </head>
 <body style="font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', sans-serif; padding: 14px; line-height: 1.55;">
-<h2>🕶️ 欢迎安装 ARMux 安全版 v${VERSION}</h2>
-<p>专为办公 Mac + 飞连内网 + AR 头显打造的企业安全合规空间工作站套件：</p>
+<h2 style="display: flex; align-items: center; gap: 8px; margin-top: 4px;">
+  <svg width="26" height="26" viewBox="0 0 32 32" fill="none" xmlns="http://www.w3.org/2000/svg" style="vertical-align: -5px; flex-shrink: 0;">
+    <rect x="1" y="1" width="30" height="30" rx="7" fill="#0B101C" stroke="#38BDF8" stroke-opacity="0.28"/>
+    <path d="M5.2 20.2C9.6 15.6 18.5 13.8 27.2 14.8" stroke="#38BDF8" stroke-width="3.2" stroke-linecap="round"/>
+    <path d="M8.8 24.4Q13.9 5.8 16.0 5.8Q17.5 5.8 19.6 12.6" stroke="#F8FAFC" stroke-width="3.4" stroke-linecap="round"/>
+    <path d="M21.6 19.6L23.2 24.4" stroke="#CBD5E1" stroke-width="3.4" stroke-linecap="round"/>
+  </svg>
+  <span>欢迎安装 ARMux 安全版 v${VERSION}</span>
+</h2>
+<p>专为办公 Mac + 飞连内网 + AR 头显打造的企业安全合规空间工作站套件（<code>ARMux-Safe.app</code>）：</p>
 <ul>
-  <li><b>同网段原生 VNC + 跨飞连一键飞书投屏回退</b>：同 Wi-Fi / 热点直连内置 Apple ARD 桌面与锁屏远程解锁；居家连公司跨飞连遇到 5900 端口受限时，手机一键自动拉起工位 Mac 飞书单人会议共享桌面，同时保持手机纯黑触控板操控电脑鼠标键盘。</li>
-  <li><b>零回声 AI 双向全双工语音</b>：自动配置 BlackHole 2ch / 16ch 双声卡隔离，手机蓝牙耳机直接对话电脑端 OpenAI / 豆包语音助手。</li>
-  <li><b>0 亮度黑屏与断连自动锁屏</b>：连接瞬间自动把工位电脑屏幕压至 0 亮度，断开或拔下头显自动恢复亮度并锁屏。</li>
+  <li><b>Retina 原生 60fps 硬件 H.264 超清桌面 + 锁屏加密自动解锁</b>：局域网与飞连内网自适应高码率硬件编码直连，锁屏状态支持端到端加密自动破锁并无缝切入超低延迟桌面与触控板操控。</li>
+  <li><b>零回声 AI 双向全双工语音</b>：自动配置 BlackHole 2ch / 16ch 双声卡隔离与系统内录，手机蓝牙耳机直接对话电脑端 OpenAI / 豆包语音助手。</li>
+  <li><b>0 亮度防窥黑屏与断连自动锁屏</b>：连接期间自动将工位电脑屏幕压至 0 亮度并拦截物理亮度键，断开连接先锁屏再恢复亮屏。</li>
 </ul>
 </body>
 </html>

@@ -253,7 +253,7 @@ public final class VncDesktopController {
                     connecting = false;
                     if (!port5900Blocked) {
                         port5900Blocked = true;
-                        lastError = "跨网段 :5900 屏幕共享受限，可一键拉起飞书会议投屏";
+                        lastError = "当前网络未放通 :5900 桌面画面，全双工语音与触控板仍可正常使用";
                         mainHandler.post(new Runnable() {
                             @Override
                             public void run() {

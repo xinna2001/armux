@@ -988,7 +988,9 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var serverRunning = false
     private var expectedAuthHex: String = ""
     private var activeClient: VideoClientConn?
+    private var currentClientIsVpn: Bool = false
     private var preAuthHandshakesInFlight: Int = 0
+    private var otaTransfersInFlight: Int = 0
     private var didPromptScreenCaptureOnce = false
 
     private let captureQueue = DispatchQueue(label: "com.pockethud.voice.video.capture", qos: .userInteractive)
@@ -1001,6 +1003,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var currentStreamConfig: SCStreamConfiguration?
     private var isStartingCapture = false
     private var scAudioCaptureFallbackOff = false
+    private var activeStreamIsVpn: Bool = false
     private var vtSession: VTCompressionSession?
     private var currentDisplayId: CGDirectDisplayID = CGMainDisplayID()
     private var encWidth: Int = 1920
@@ -1008,7 +1011,9 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var logicalWidth: Int = 1440
     private var logicalHeight: Int = 900
     private var lastPixelBuffer: CVPixelBuffer?
-    private var framePtsTick: Int64 = 0
+    private var lastEncodedPts: CMTime = .invalid
+    private var pacingSkipToggle: Bool = false
+    private var hasUnencodedTrailingFrame: Bool = false
     private var lastIdrReqTime: CFAbsoluteTime = 0
     private var pollTimer: DispatchSourceTimer?
     private var pollTickCounter: UInt64 = 0
@@ -1168,14 +1173,14 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             stateLock.unlock()
 
             DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.handleAcceptedSocket(cfd)
+                self?.handleAcceptedSocket(cfd, peerIp: peerIp)
             }
         }
     }
 
-    private static func readAuthLine(fd: Int32, maxLen: Int = 160) -> String? {
+    private static func readAuthLine(fd: Int32, maxLen: Int = 512) -> String? {
         var bytes: [UInt8] = []
-        bytes.reserveCapacity(80)
+        bytes.reserveCapacity(96)
         var ch: UInt8 = 0
         let deadline = CFAbsoluteTimeGetCurrent() + 4.2
         while bytes.count < maxLen {
@@ -1193,6 +1198,169 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         return String(bytes: bytes, encoding: .utf8)
     }
 
+    private static func detectIsVpnConnection(fd: Int32, peerIp: String) -> Bool {
+        var cleanPeer = (peerIp.split(separator: "%").first.map(String.init) ?? peerIp)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "[] "))
+            .lowercased()
+        if cleanPeer.hasPrefix("::ffff:") {
+            cleanPeer = String(cleanPeer.dropFirst("::ffff:".count))
+        }
+        let peerParts = cleanPeer.split(separator: ".").compactMap { Int($0) }
+        if peerParts.count == 4, peerParts[0] == 100, (64...127).contains(peerParts[1]) {
+            return true
+        }
+
+        var localSin = sockaddr_in()
+        var localLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let rc = withUnsafeMutablePointer(to: &localSin) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                Darwin.getsockname(fd, saPtr, &localLen)
+            }
+        }
+        guard rc == 0 else { return false }
+
+        var lipBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        var sinAddr = localSin.sin_addr
+        let localIp = inet_ntop(AF_INET, &sinAddr, &lipBuf, socklen_t(INET_ADDRSTRLEN)) != nil
+            ? String(cString: lipBuf)
+            : ""
+        let localParts = localIp.split(separator: ".").compactMap { Int($0) }
+        if localParts.count == 4, localParts[0] == 100, (64...127).contains(localParts[1]) {
+            return true
+        }
+
+        var ifap: UnsafeMutablePointer<ifaddrs>?
+        if Darwin.getifaddrs(&ifap) == 0, let first = ifap {
+            defer { Darwin.freeifaddrs(first) }
+            var cur: UnsafeMutablePointer<ifaddrs>? = first
+            var matchedEn = false
+            var matchedUtun = false
+            while let node = cur {
+                let ifa = node.pointee
+                if let sa = ifa.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET) {
+                    let sin = UnsafeRawPointer(sa).assumingMemoryBound(to: sockaddr_in.self).pointee
+                    if sin.sin_addr.s_addr == localSin.sin_addr.s_addr, let namePtr = ifa.ifa_name {
+                        let ifName = String(cString: namePtr)
+                        if ifName.hasPrefix("utun") || ifName.hasPrefix("ppp") || ifName.hasPrefix("ipsec") {
+                            matchedUtun = true
+                        } else if ifName.hasPrefix("en") || ifName.hasPrefix("bridge") {
+                            matchedEn = true
+                        }
+                    }
+                }
+                cur = ifa.ifa_next
+            }
+            if matchedUtun && !matchedEn {
+                return true
+            }
+        }
+        return false
+    }
+
+    @discardableResult
+    private static func sendAllFd(_ fd: Int32, _ data: Data) -> Bool {
+        guard !data.isEmpty else { return true }
+        return data.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            var offset = 0
+            while offset < data.count {
+                let n = Darwin.send(fd, base.advanced(by: offset), data.count - offset, 0)
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    return false
+                }
+                offset += n
+            }
+            return true
+        }
+    }
+
+    private static func loadLocalOtaIpaData() -> Data? {
+        let candidates: [URL] = [
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/ARMux-Safe-ios-latest.ipa"),
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pockethud-voice/ARMux-Safe-ios-latest.ipa")
+        ]
+        for url in candidates {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let fsize = (attrs[.size] as? NSNumber)?.intValue,
+               fsize > 100 * 1024,
+               let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+               data.count > 100 * 1024 {
+                return data
+            }
+        }
+        return nil
+    }
+
+    private func handleOtaHttpRequest(fd cfd: Int32, firstLine: String) {
+        stateLock.lock()
+        if otaTransfersInFlight >= 4 {
+            stateLock.unlock()
+            Darwin.close(cfd)
+            return
+        }
+        otaTransfersInFlight += 1
+        stateLock.unlock()
+        defer {
+            stateLock.lock()
+            if otaTransfersInFlight > 0 { otaTransfersInFlight -= 1 }
+            stateLock.unlock()
+            Darwin.close(cfd)
+        }
+
+        // Drain remaining HTTP request headers up to \r\n\r\n (1.5s timeout, max 8 KB)
+        var hdrTv = timeval(tv_sec: 1, tv_usec: 500_000)
+        _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &hdrTv, socklen_t(MemoryLayout<timeval>.size))
+        let drainDeadline = CFAbsoluteTimeGetCurrent() + 1.5
+        var drained = 0
+        var tail: [UInt8] = [0x0D, 0x0A] // firstLine already consumed the trailing LF of the request line
+        var ch: UInt8 = 0
+        while drained < 8192 && CFAbsoluteTimeGetCurrent() < drainDeadline {
+            let n = Darwin.recv(cfd, &ch, 1, 0)
+            if n <= 0 {
+                if n < 0 && errno == EINTR { continue }
+                break
+            }
+            drained += 1
+            tail.append(ch)
+            if tail.count > 4 {
+                tail.removeFirst(tail.count - 4)
+            }
+            if tail == [0x0D, 0x0A, 0x0D, 0x0A] || (tail.count >= 2 && tail[tail.count - 2] == 0x0A && tail[tail.count - 1] == 0x0A) {
+                break
+            }
+        }
+
+        var otaTxTv = timeval(tv_sec: 15, tv_usec: 0)
+        _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &otaTxTv, socklen_t(MemoryLayout<timeval>.size))
+
+        let isHead = firstLine.hasPrefix("HEAD /ota/")
+        if firstLine.hasPrefix("GET /ota/latest.json") || firstLine.hasPrefix("HEAD /ota/latest.json") {
+            if let ipaData = Self.loadLocalOtaIpaData() {
+                let shaHex = SHA256.hash(data: ipaData).map { String(format: "%02x", $0) }.joined()
+                let ver = VoiceAppDelegate.appDisplayVersion
+                let jsonStr = "{\"version\":\"\(ver)\",\"sha256\":\"\(shaHex)\",\"ipa_path\":\"/ota/ARMux-Safe-\(ver)-ios-arm64.ipa\"}"
+                let jsonData = Data(jsonStr.utf8)
+                let hdr = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(jsonData.count)\r\nConnection: close\r\n\r\n".utf8)
+                if Self.sendAllFd(cfd, hdr), !isHead {
+                    _ = Self.sendAllFd(cfd, jsonData)
+                }
+                return
+            }
+        } else if firstLine.contains(".ipa") {
+            if let ipaData = Self.loadLocalOtaIpaData() {
+                let hdr = Data("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: \(ipaData.count)\r\nConnection: close\r\n\r\n".utf8)
+                if Self.sendAllFd(cfd, hdr), !isHead {
+                    _ = Self.sendAllFd(cfd, ipaData)
+                }
+                return
+            }
+        }
+
+        let notFound = Data("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
+        _ = Self.sendAllFd(cfd, notFound)
+    }
+
     private func decrementPreAuthCounter() {
         stateLock.lock()
         if preAuthHandshakesInFlight > 0 {
@@ -1201,7 +1369,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         stateLock.unlock()
     }
 
-    private func handleAcceptedSocket(_ cfd: Int32) {
+    private func handleAcceptedSocket(_ cfd: Int32, peerIp: String = "") {
         var releasedPreAuth = false
         defer {
             if !releasedPreAuth {
@@ -1211,7 +1379,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         var one: Int32 = 1
         _ = Darwin.setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, socklen_t(MemoryLayout<Int32>.size))
         _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        var sndBuf: Int32 = 512 * 1024
+        var sndBuf: Int32 = 2 * 1024 * 1024
         _ = Darwin.setsockopt(cfd, SOL_SOCKET, SO_SNDBUF, &sndBuf, socklen_t(MemoryLayout<Int32>.size))
 
         var hsTv = timeval(tv_sec: 4, tv_usec: 0)
@@ -1227,10 +1395,17 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             return
         }
 
-        guard let line = Self.readAuthLine(fd: cfd) else {
+        guard let firstLine = Self.readAuthLine(fd: cfd) else {
             Darwin.close(cfd)
             return
         }
+        if firstLine.hasPrefix("GET /ota/") || firstLine.hasPrefix("HEAD /ota/") {
+            releasedPreAuth = true
+            decrementPreAuthCounter()
+            handleOtaHttpRequest(fd: cfd, firstLine: firstLine)
+            return
+        }
+        let line = firstLine
         var authed = false
         if line == "HELLO PHDV2" {
             var rng = SystemRandomNumberGenerator()
@@ -1262,6 +1437,8 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         releasedPreAuth = true
         decrementPreAuthCounter()
 
+        let isVpnPeer = Self.detectIsVpnConnection(fd: cfd, peerIp: peerIp)
+
         // Streaming timeouts: infinite recv (woken by client packet / EOF / preemption), 5s send guard
         var rxTv = timeval(tv_sec: 0, tv_usec: 0)
         var txTv = timeval(tv_sec: 5, tv_usec: 0)
@@ -1279,6 +1456,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
         let prev = activeClient
         activeClient = client
+        currentClientIsVpn = isVpnPeer
         stateLock.unlock()
         prev?.shutdownSocket()
 
@@ -1633,6 +1811,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private func onClientBecameActiveOnCaptureQueue(client: VideoClientConn) {
         stateLock.lock()
         let isCurrent = (activeClient === client)
+        let wantVpn = currentClientIsVpn
         stateLock.unlock()
         guard isCurrent else { return }
 
@@ -1640,11 +1819,18 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         lastSentPermBits = 0xFF
         lastSentCursorX = 0xFFFF
         lastSentCursorY = 0xFFFF
+        pacingSkipToggle = false
+        hasUnencodedTrailingFrame = false
         pushPermStateIfChangedOnCaptureQueue()
         startPollTimerOnCaptureQueue()
 
         if scStream != nil {
-            reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
+            if activeStreamIsVpn != wantVpn {
+                teardownCaptureOnCaptureQueue()
+                attemptStartCaptureOrNotifyPermOnCaptureQueue()
+            } else {
+                reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
+            }
         } else {
             attemptStartCaptureOrNotifyPermOnCaptureQueue()
         }
@@ -1672,6 +1858,17 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             stopPollTimerOnCaptureQueue()
             teardownCaptureOnCaptureQueue()
             return
+        }
+
+        if hasUnencodedTrailingFrame, scStream != nil, let pb = lastPixelBuffer {
+            sendSlotLock.lock()
+            let queueDrained = pendingVideoFrames.isEmpty
+            sendSlotLock.unlock()
+            if queueDrained {
+                hasUnencodedTrailingFrame = false
+                pacingSkipToggle = false
+                encodePixelBufferOnCaptureQueue(pb, forceIdrOverride: false)
+            }
         }
 
         pollTickCounter &+= 1
@@ -1811,7 +2008,9 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private func configureAndStartStreamOnCaptureQueue(display disp: SCDisplay, excludingApplications ownApps: [SCRunningApplication]) {
         stateLock.lock()
         currentDisplayId = disp.displayID
+        let isVpn = currentClientIsVpn
         stateLock.unlock()
+        activeStreamIsVpn = isVpn
         let bounds = CGDisplayBounds(disp.displayID)
         let logW = max(2, Int(bounds.width.rounded()) > 0 ? Int(bounds.width.rounded()) : disp.width)
         let logH = max(2, Int(bounds.height.rounded()) > 0 ? Int(bounds.height.rounded()) : disp.height)
@@ -1820,11 +2019,16 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         let rawW = max(disp.width, mode?.pixelWidth ?? disp.width)
         let rawH = max(disp.height, mode?.pixelHeight ?? disp.height)
 
+        let maxCapW = isVpn ? 2560 : 3024
         var targetW = rawW
         var targetH = rawH
-        if targetW > 1920 {
-            targetH = Int((Double(rawH) * 1920.0 / Double(rawW)).rounded())
-            targetW = 1920
+        if rawW >= 3840 && (rawW / 2) <= maxCapW && (rawW / 2) >= 1920 {
+            // Exact integer 2:1 Retina downsampling on 4K/5K/6K displays for razor-sharp UI & text
+            targetW = rawW / 2
+            targetH = rawH / 2
+        } else if targetW > maxCapW {
+            targetH = Int((Double(rawH) * Double(maxCapW) / Double(rawW)).rounded())
+            targetW = maxCapW
         }
         targetW = max(64, targetW & ~1)
         targetH = max(64, targetH & ~1)
@@ -1836,7 +2040,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         logicalHeight = logH
         stateLock.unlock()
 
-        guard setupCompressionSessionOnCaptureQueue(width: targetW, height: targetH) else {
+        guard setupCompressionSessionOnCaptureQueue(width: targetW, height: targetH, isVpn: isVpn) else {
             return
         }
 
@@ -1847,6 +2051,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         cfg.queueDepth = 5
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        cfg.colorSpaceName = CGColorSpace.sRGB
         // Keep system cursor permanently hidden in SCStream to avoid updateConfiguration stalls during mouse movement!
         cfg.showsCursor = false
         // Capture system audio directly via ScreenCaptureKit using native 48kHz stereo defaults (downmixed to 24kHz mono in handler);
@@ -1896,8 +2101,9 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
     }
 
-    private func setupCompressionSessionOnCaptureQueue(width: Int, height: Int) -> Bool {
+    private func setupCompressionSessionOnCaptureQueue(width: Int, height: Int, isVpn: Bool) -> Bool {
         destroyCompressionSessionOnCaptureQueue()
+        lastEncodedPts = .invalid
         var sessionOut: VTCompressionSession?
         let hwSpec: [CFString: Any] = [
             kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: true
@@ -1932,14 +2138,21 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
 
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_H264EntropyMode, value: kVTH264EntropyMode_CABAC)
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ColorPrimaries, value: kCVImageBufferColorPrimaries_ITU_R_709_2)
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_TransferFunction, value: kCVImageBufferTransferFunction_ITU_R_709_2)
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_YCbCrMatrix, value: kCVImageBufferYCbCrMatrix_ITU_R_709_2)
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: Int32(0)))
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: Int32(1800)))
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: Double(30.0)))
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: Int32(60)))
-        // Omit fixed Quality (0.86) so Apple Silicon hardware rate controller respects 10.5~14.8 Mbps cap without dropping frames or saturating VPN!
-        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: Int32(10_500_000)))
-        let burstLimits: [NSNumber] = [NSNumber(value: Int32(1_850_000)), NSNumber(value: Double(1.0))]
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: Float(isVpn ? 0.84 : 0.86)))
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: Int32(isVpn ? 18_000_000 : 26_000_000)))
+        let burstLimits: [NSNumber] = [
+            NSNumber(value: Int32(isVpn ? 4_000_000 : 6_000_000)),
+            NSNumber(value: Double(1.0))
+        ]
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: burstLimits as CFArray)
         _ = VTCompressionSessionPrepareToEncodeFrames(vt)
 
@@ -1948,6 +2161,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     private func destroyCompressionSessionOnCaptureQueue() {
+        lastEncodedPts = .invalid
         if let vt = vtSession {
             VTCompressionSessionInvalidate(vt)
             vtSession = nil
@@ -1961,6 +2175,8 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             s.stopCapture { _ in }
         }
         lastPixelBuffer = nil
+        pacingSkipToggle = false
+        hasUnencodedTrailingFrame = false
         destroyCompressionSessionOnCaptureQueue()
         scAudioQueue.async { [weak self] in
             self?.sckAudioAccum.removeAll(keepingCapacity: true)
@@ -1988,6 +2204,30 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             return
         }
         lastPixelBuffer = pixelBuffer
+
+        // Pre-encode congestion pacing: drop excess capture frames BEFORE VideoToolbox so P-frame reference chain NEVER breaks!
+        sendSlotLock.lock()
+        let queuedCount = pendingVideoFrames.count
+        let mustEncodeKeyframeNow = awaitingFirstKeyframe || forceNextKeyframe
+        sendSlotLock.unlock()
+
+        if !mustEncodeKeyframeNow {
+            if queuedCount >= 5 {
+                hasUnencodedTrailingFrame = true
+                return
+            } else if queuedCount >= 3 {
+                pacingSkipToggle.toggle()
+                if pacingSkipToggle {
+                    hasUnencodedTrailingFrame = true
+                    return
+                }
+            } else {
+                pacingSkipToggle = false
+            }
+        } else {
+            pacingSkipToggle = false
+        }
+
         encodePixelBufferOnCaptureQueue(pixelBuffer, forceIdrOverride: false)
     }
 
@@ -2193,20 +2433,28 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
 
     private func encodePixelBufferOnCaptureQueue(_ pixelBuffer: CVPixelBuffer, forceIdrOverride: Bool) {
         guard let vt = vtSession else { return }
+        hasUnencodedTrailingFrame = false
         let wantKf = forceIdrOverride || consumeForceKeyframeFlag()
         let frameProps: CFDictionary? = wantKf
             ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary)
             : nil
 
-        framePtsTick &+= 10
-        let pts = CMTime(value: framePtsTick, timescale: 600)
-        let dur = CMTime(value: 1, timescale: 60)
+        let rawHostNow = CMClockGetTime(CMClockGetHostTimeClock())
+        var pts = CMTimeConvertScale(rawHostNow, timescale: 1_000_000, method: .default)
+        if !pts.isValid {
+            pts = CMTime(value: Int64(CFAbsoluteTimeGetCurrent() * 1_000_000.0), timescale: 1_000_000)
+        }
+        if lastEncodedPts.isValid && CMTimeCompare(pts, lastEncodedPts) <= 0 {
+            pts = CMTime(value: lastEncodedPts.value + 1_000, timescale: 1_000_000)
+        }
+        lastEncodedPts = pts
+
         var flagsOut = VTEncodeInfoFlags()
         let st = VTCompressionSessionEncodeFrame(
             vt,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
-            duration: dur,
+            duration: .invalid,
             frameProperties: frameProps,
             sourceFrameRefcon: nil,
             infoFlagsOut: &flagsOut
@@ -2341,8 +2589,8 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             forceNextKeyframe = true
             triggerImmediateIdr = true
         } else {
-            // 6-frame (~100ms) elastic TCP queue prevents P-frame drops & blurry IDR storms during UI bursts!
-            if droppedReferenceFrame || pendingVideoFrames.count >= 6 {
+            // Pre-encode pacing keeps steady-state queue <= 4; 16-frame ceiling is emergency backstop only!
+            if droppedReferenceFrame || pendingVideoFrames.count >= 16 {
                 pendingVideoFrames.removeAll(keepingCapacity: true)
                 droppedReferenceFrame = true
                 forceNextKeyframe = true
@@ -2643,7 +2891,79 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 return clean
             }
         }
-        return "1.7.2"
+        return "1.7.3"
+    }
+
+    private static let menuBarIdleImage: NSImage = buildMenuBarBrandImage(connected: false)
+    private static let menuBarConnectedImage: NSImage = buildMenuBarBrandImage(connected: true)
+
+    static func makeMenuBarBrandImage(connected: Bool) -> NSImage {
+        return connected ? menuBarConnectedImage : menuBarIdleImage
+    }
+
+    private static func buildMenuBarBrandImage(connected: Bool) -> NSImage {
+        let size = NSSize(width: 22, height: 18)
+        let img = NSImage(size: size, flipped: false) { _ in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            let fg = NSColor.black.cgColor
+            ctx.setStrokeColor(fg)
+            ctx.setFillColor(fg)
+            ctx.setLineCap(.round)
+            ctx.setLineJoin(.round)
+
+            // 1. Left leg + Apex + Upper-Right leg (stops cleanly above wing for over-under negative-space break)
+            ctx.setLineWidth(2.0)
+            let archUpper = CGMutablePath()
+            archUpper.move(to: CGPoint(x: 3.8, y: 2.8))
+            archUpper.addQuadCurve(to: CGPoint(x: 9.4, y: 15.5), control: CGPoint(x: 7.5, y: 15.5))
+            archUpper.addQuadCurve(to: CGPoint(x: 12.0, y: 11.2), control: CGPoint(x: 10.8, y: 15.5))
+            ctx.addPath(archUpper)
+            ctx.strokePath()
+
+            // 2. Lower-Right leg (resumes cleanly below wing)
+            let archLower = CGMutablePath()
+            archLower.move(to: CGPoint(x: 13.9, y: 5.2))
+            archLower.addLine(to: CGPoint(x: 14.8, y: 2.8))
+            ctx.addPath(archLower)
+            ctx.strokePath()
+
+            // 3. Right-sweeping wing (tucked behind left leg, passing proudly over right leg)
+            ctx.setLineWidth(2.0)
+            let wingMain = CGMutablePath()
+            wingMain.move(to: CGPoint(x: 7.7, y: 7.0))
+            wingMain.addQuadCurve(to: CGPoint(x: 16.7, y: 8.4), control: CGPoint(x: 12.2, y: 8.6))
+            ctx.addPath(wingMain)
+            ctx.strokePath()
+
+            // 4. Subtle left tail peeking out behind left leg
+            ctx.setLineWidth(1.85)
+            let wingTail = CGMutablePath()
+            wingTail.move(to: CGPoint(x: 1.6, y: 5.2))
+            wingTail.addLine(to: CGPoint(x: 2.6, y: 5.7))
+            ctx.addPath(wingTail)
+            ctx.strokePath()
+
+            // 5. Status indicator dot at top-right (19.0, 13.8): solid = connected, hollow ring = idle
+            if connected {
+                let r: CGFloat = 2.05
+                ctx.fillEllipse(in: CGRect(x: 19.0 - r, y: 13.8 - r, width: r * 2.0, height: r * 2.0))
+            } else {
+                let r: CGFloat = 1.8
+                ctx.setLineWidth(1.25)
+                ctx.strokeEllipse(in: CGRect(x: 19.0 - r, y: 13.8 - r, width: r * 2.0, height: r * 2.0))
+            }
+            return true
+        }
+        img.isTemplate = true
+        return img
+    }
+
+    private static func symbol(_ name: String, size: CGFloat = 13, weight: NSFont.Weight = .medium) -> NSImage? {
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        let cfg = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
+        let styled = base.withSymbolConfiguration(cfg) ?? base
+        styled.isTemplate = true
+        return styled
     }
 
     private let store = VoiceConfigStore()
@@ -2692,7 +3012,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var hintLabel: NSTextField!
     private var codeLabel: NSTextField!
     private var copyAppCodeButton: NSButton!
+    private var statusIconView: NSImageView!
     private var statusLabel: NSTextField!
+    private var statusStack: NSStackView!
     private var fastPollTimer: Timer?
     private var uiRefreshTicks: Int = 0
 
@@ -3054,33 +3376,40 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         settingsMenu = NSMenu(title: "ARMux 设置")
 
         showPanelItem = NSMenuItem(title: "打开 ARMux 面板", action: #selector(showWindow), keyEquivalent: "p")
+        showPanelItem.image = Self.symbol("macwindow", size: 13)
         showPanelItem.target = self
         settingsMenu.addItem(showPanelItem)
 
-        let quickCopyItem = NSMenuItem(title: "📋 复制连接码", action: #selector(copySmartLink), keyEquivalent: "c")
+        let quickCopyItem = NSMenuItem(title: "复制连接码", action: #selector(copySmartLink), keyEquivalent: "c")
+        quickCopyItem.image = Self.symbol("doc.on.doc", size: 13)
         quickCopyItem.target = self
         settingsMenu.addItem(quickCopyItem)
 
-        let switchNetItem = NSMenuItem(title: "🌐 切换显示网卡（Wi-Fi 局域网 / 飞连内网）", action: #selector(toggleNetworkCodeDisplay), keyEquivalent: "n")
+        let switchNetItem = NSMenuItem(title: "切换显示网卡（Wi-Fi 局域网 / 飞连内网）", action: #selector(toggleNetworkCodeDisplay), keyEquivalent: "n")
+        switchNetItem.image = Self.symbol("network", size: 13)
         switchNetItem.target = self
         settingsMenu.addItem(switchNetItem)
 
-        scPermItem = NSMenuItem(title: "⚠️ 开启「录屏与系统录音」权限...", action: #selector(openSystemScreenRecordingSettings), keyEquivalent: "")
+        scPermItem = NSMenuItem(title: "开启「录屏与系统录音」权限...", action: #selector(openSystemScreenRecordingSettings), keyEquivalent: "")
+        scPermItem.image = Self.symbol("exclamationmark.triangle", size: 13)
         scPermItem.target = self
         settingsMenu.addItem(scPermItem)
 
-        axPermItem = NSMenuItem(title: "⚠️ 开启「辅助功能」权限（自动语音唤醒）...", action: #selector(openSystemAccessibilitySettings), keyEquivalent: "")
+        axPermItem = NSMenuItem(title: "开启「辅助功能」权限（自动语音唤醒）...", action: #selector(openSystemAccessibilitySettings), keyEquivalent: "")
+        axPermItem.image = Self.symbol("exclamationmark.triangle", size: 13)
         axPermItem.target = self
         settingsMenu.addItem(axPermItem)
 
-        let resetTccItem = NSMenuItem(title: "🔄 升级后权限已勾仍无效？一键重置并重授", action: #selector(resetAndRepromptPermissions), keyEquivalent: "")
+        let resetTccItem = NSMenuItem(title: "升级后权限已勾仍无效？一键重置并重授", action: #selector(resetAndRepromptPermissions), keyEquivalent: "")
+        resetTccItem.image = Self.symbol("arrow.clockwise", size: 13)
         resetTccItem.target = self
         settingsMenu.addItem(resetTccItem)
 
         permSeparatorItem = NSMenuItem.separator()
         settingsMenu.addItem(permSeparatorItem)
 
-        autoBlackoutItem = NSMenuItem(title: "🔒 连接期间电脑自动黑屏防窥（已启用）", action: nil, keyEquivalent: "")
+        autoBlackoutItem = NSMenuItem(title: "连接期间电脑自动黑屏防窥（已启用）", action: nil, keyEquivalent: "")
+        autoBlackoutItem.image = Self.symbol("lock.fill", size: 13)
         autoBlackoutItem.state = .on
         autoBlackoutItem.isEnabled = false
         settingsMenu.addItem(autoBlackoutItem)
@@ -3092,25 +3421,31 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         settingsMenu.addItem(.separator())
 
         let regenItem = NSMenuItem(title: "重置连接码", action: #selector(regenerateSecret), keyEquivalent: "")
+        regenItem.image = Self.symbol("key", size: 13)
         regenItem.target = self
         settingsMenu.addItem(regenItem)
 
         let restartItem = NSMenuItem(title: "重启服务并恢复外放/亮度", action: #selector(restartService), keyEquivalent: "r")
+        restartItem.image = Self.symbol("arrow.triangle.2.circlepath", size: 13)
         restartItem.target = self
         settingsMenu.addItem(restartItem)
 
         settingsMenu.addItem(.separator())
 
         let updateItem = NSMenuItem(title: "检查更新 (v\(Self.appDisplayVersion))...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
+        updateItem.image = Self.symbol("arrow.down.circle", size: 13)
         updateItem.target = self
         settingsMenu.addItem(updateItem)
 
         let quitItem = NSMenuItem(title: "退出 ARMux", action: #selector(quitAndRestore), keyEquivalent: "q")
+        quitItem.image = Self.symbol("power", size: 13)
         quitItem.target = self
         settingsMenu.addItem(quitItem)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.title = "🕶️ ARMux"
+        statusItem.button?.image = Self.makeMenuBarBrandImage(connected: false)
+        statusItem.button?.imagePosition = .imageLeading
+        statusItem.button?.title = " ARMux"
         statusItem.menu = settingsMenu
     }
 
@@ -3136,6 +3471,19 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return lbl
     }
 
+    private func setWindowStatus(text: String, symbolName: String?, color: NSColor) {
+        statusLabel.stringValue = text
+        statusLabel.textColor = color
+        if let sym = symbolName, !text.isEmpty, let img = Self.symbol(sym, size: 12.5, weight: .semibold) {
+            statusIconView.image = img
+            statusIconView.contentTintColor = color
+            statusIconView.isHidden = false
+        } else {
+            statusIconView.image = nil
+            statusIconView.isHidden = true
+        }
+    }
+
     private func setupMinimalWindow() {
         let rect = NSRect(x: 0, y: 0, width: 444, height: 214)
         window = NSWindow(
@@ -3148,17 +3496,19 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         window.delegate = self
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: .darkAqua)
-        window.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.09, blue: 0.11, alpha: 1.0)
+        window.backgroundColor = NSColor(calibratedRed: 0.04, green: 0.06, blue: 0.10, alpha: 1.0)
         window.center()
 
         let gearAcc = NSTitlebarAccessoryViewController()
         gearAcc.layoutAttribute = .trailing
         let accWrap = NSView(frame: NSRect(x: 0, y: 0, width: 34, height: 24))
         let gearBtn = NSButton(frame: NSRect(x: 2, y: 1, width: 28, height: 22))
-        gearBtn.title = "⚙️"
+        gearBtn.title = ""
+        gearBtn.image = Self.symbol("gearshape", size: 13.5, weight: .medium)
+        gearBtn.imagePosition = .imageOnly
+        gearBtn.contentTintColor = .secondaryLabelColor
         gearBtn.bezelStyle = .recessed
         gearBtn.isBordered = false
-        gearBtn.font = NSFont.systemFont(ofSize: 13.5)
         gearBtn.target = self
         gearBtn.action = #selector(popMenu(_:))
         accWrap.addSubview(gearBtn)
@@ -3171,22 +3521,24 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let card = NSBox()
         card.boxType = .custom
         card.cornerRadius = 14
-        card.fillColor = NSColor(calibratedRed: 0.07, green: 0.16, blue: 0.19, alpha: 1.0)
-        card.borderColor = NSColor.systemGreen.withAlphaComponent(0.42)
-        card.borderWidth = 1.2
+        card.fillColor = NSColor(calibratedRed: 0.08, green: 0.12, blue: 0.18, alpha: 1.0)
+        card.borderColor = NSColor(calibratedRed: 0.34, green: 0.72, blue: 0.96, alpha: 0.24)
+        card.borderWidth = 1.0
         card.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(card)
 
-        hintLabel = makeLabel("复制连接码到手机即可一键直连", size: 12, color: NSColor(calibratedWhite: 0.78, alpha: 1.0))
+        hintLabel = makeLabel("复制连接码到手机即可一键直连", size: 12, color: NSColor(calibratedRed: 0.64, green: 0.72, blue: 0.84, alpha: 1.0))
         hintLabel.alignment = .center
         hintLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        codeLabel = makeLabel("-------", size: 26, bold: true, mono: true, color: .systemGreen)
+        codeLabel = makeLabel("-------", size: 26, bold: true, mono: true, color: NSColor(calibratedRed: 0.38, green: 0.85, blue: 0.98, alpha: 1.0))
         codeLabel.alignment = .center
         codeLabel.isSelectable = true
         codeLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        copyAppCodeButton = NSButton(title: "📋 复制连接码", target: self, action: #selector(copySmartLink))
+        copyAppCodeButton = NSButton(title: "复制连接码", target: self, action: #selector(copySmartLink))
+        copyAppCodeButton.image = Self.symbol("doc.on.doc", size: 12.5, weight: .medium)
+        copyAppCodeButton.imagePosition = .imageLeading
         copyAppCodeButton.bezelStyle = .rounded
         copyAppCodeButton.keyEquivalent = "\r"
         copyAppCodeButton.controlSize = .large
@@ -3206,19 +3558,34 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             ])
         }
 
+        statusIconView = NSImageView()
+        statusIconView.imageScaling = .scaleProportionallyDown
+        statusIconView.isHidden = true
+        statusIconView.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            statusIconView.widthAnchor.constraint(equalToConstant: 14),
+            statusIconView.heightAnchor.constraint(equalToConstant: 14)
+        ])
+
         statusLabel = makeLabel("", size: 12, color: .secondaryLabelColor)
         statusLabel.alignment = .center
-        statusLabel.translatesAutoresizingMaskIntoConstraints = false
-        root.addSubview(statusLabel)
+
+        statusStack = NSStackView(views: [statusIconView, statusLabel])
+        statusStack.orientation = .horizontal
+        statusStack.alignment = .centerY
+        statusStack.spacing = 5
+        statusStack.translatesAutoresizingMaskIntoConstraints = false
+        root.addSubview(statusStack)
 
         NSLayoutConstraint.activate([
             card.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             card.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             card.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
             card.heightAnchor.constraint(equalToConstant: 152),
-            statusLabel.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 12),
-            statusLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
-            statusLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16)
+            statusStack.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 12),
+            statusStack.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            statusStack.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor, constant: 16),
+            statusStack.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -16)
         ])
     }
 
@@ -3241,16 +3608,21 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 self.codeLabel.stringValue = cfgSnap.displayCode(primaryIp: ips.primary)
                 self.hintLabel.stringValue = "复制连接码到手机即可一键直连"
                 if connected {
-                    self.autoBlackoutItem.title = "🔒 连接期间电脑纯黑防窥生效中"
+                    self.autoBlackoutItem.title = "连接期间电脑纯黑防窥生效中"
                     self.autoBlackoutItem.state = .on
                     self.autoBlackoutItem.isEnabled = false
                 } else {
-                    self.autoBlackoutItem.title = "🔒 连接期间电脑自动黑屏防窥（已启用）"
+                    self.autoBlackoutItem.title = "连接期间电脑自动黑屏防窥（已启用）"
                     self.autoBlackoutItem.state = .on
                     self.autoBlackoutItem.isEnabled = false
                 }
                 self.autoRelockItem.state = cfgSnap.isAutoLockOnDisconnectEnabled ? .on : .off
                 self.refreshDynamicMenuVisibility()
+
+                let menuConnected = running && scPerm && axPerm && ips.primary != "127.0.0.1" && connected
+                self.statusItem.button?.image = Self.makeMenuBarBrandImage(connected: menuConnected)
+                self.statusItem.button?.imagePosition = .imageLeading
+                self.statusItem.button?.title = " ARMux"
 
                 if !running {
                     let now = CFAbsoluteTimeGetCurrent()
@@ -3261,33 +3633,24 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                             self?.supervisor.startBridge(config: cfgSnap, preserveIsolation: keepIso)
                         }
                     }
-                    self.statusLabel.stringValue = "⚡ 正在自动拉起本地语音桥服务..."
-                    self.statusLabel.textColor = .systemOrange
-                    self.statusItem.button?.title = "🕶️ ARMux"
+                    self.setWindowStatus(text: "正在自动拉起本地语音桥服务...", symbolName: "bolt.fill", color: .systemOrange)
                 } else if ips.primary == "127.0.0.1" {
-                    self.statusLabel.stringValue = "⚠️ 未检测到网络，请连接 Wi-Fi 或打开飞连"
-                    self.statusLabel.textColor = .systemOrange
-                    self.statusItem.button?.title = "🕶️ ARMux"
+                    self.setWindowStatus(text: "未检测到网络，请连接 Wi-Fi 或打开飞连", symbolName: "exclamationmark.triangle.fill", color: .systemOrange)
                 } else if !scPerm && !axPerm {
-                    self.statusLabel.stringValue = "⚠️ 未就绪：请先开启「录屏」与「辅助功能」权限"
-                    self.statusLabel.textColor = .systemOrange
-                    self.statusItem.button?.title = "🕶️ ARMux"
+                    self.setWindowStatus(text: "未就绪：请先开启「录屏」与「辅助功能」权限", symbolName: "exclamationmark.triangle.fill", color: .systemOrange)
                 } else if !scPerm {
-                    self.statusLabel.stringValue = "⚠️ 未就绪：请开启「录屏与系统录音」（刚勾选请点复制重启生效）"
-                    self.statusLabel.textColor = .systemOrange
-                    self.statusItem.button?.title = "🕶️ ARMux"
+                    self.setWindowStatus(text: "未就绪：请开启「录屏与系统录音」（刚勾选请点复制重启生效）", symbolName: "exclamationmark.triangle.fill", color: .systemOrange)
                 } else if !axPerm {
-                    self.statusLabel.stringValue = "⚠️ 未就绪：请开启「辅助功能」权限"
-                    self.statusLabel.textColor = .systemOrange
-                    self.statusItem.button?.title = "🕶️ ARMux"
+                    self.setWindowStatus(text: "未就绪：请开启「辅助功能」权限", symbolName: "exclamationmark.triangle.fill", color: .systemOrange)
                 } else if connected {
-                    self.statusLabel.stringValue = dimmed ? "🟢 已连接 · 电脑屏幕已熄屏" : "🟢 已连接"
-                    self.statusLabel.textColor = .systemGreen
-                    self.statusItem.button?.title = "🕶️🟢 ARMux"
+                    self.setWindowStatus(
+                        text: dimmed ? "已连接 · 电脑屏幕已熄屏" : "已连接",
+                        symbolName: "checkmark.circle.fill",
+                        color: .systemGreen
+                    )
                 } else {
                     // Both permissions granted & network ready: 100% blank!
-                    self.statusLabel.stringValue = ""
-                    self.statusItem.button?.title = "🕶️ ARMux"
+                    self.setWindowStatus(text: "", symbolName: nil, color: .secondaryLabelColor)
                 }
             }
         }
@@ -3379,23 +3742,45 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let clipText = config.displayCode(primaryIp: ips.primary)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(clipText, forType: .string)
-        copyAppCodeButton.title = "✅ 已复制"
+        copyAppCodeButton.title = "已复制"
+        copyAppCodeButton.image = Self.symbol("checkmark", size: 12.5, weight: .semibold)
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
-            self?.copyAppCodeButton.title = "📋 复制连接码"
+            guard let self = self else { return }
+            self.copyAppCodeButton.title = "复制连接码"
+            self.copyAppCodeButton.image = Self.symbol("doc.on.doc", size: 12.5, weight: .medium)
         }
+    }
+
+    private func makePermissionStatusRow(granted: Bool, text: String, y: CGFloat) -> NSView {
+        let row = NSView(frame: NSRect(x: 0, y: y, width: 380, height: 22))
+        let icon = NSImageView(frame: NSRect(x: 0, y: 3, width: 16, height: 16))
+        icon.imageScaling = .scaleProportionallyDown
+        icon.image = Self.symbol(granted ? "checkmark.circle.fill" : "xmark.circle.fill", size: 13.5, weight: .semibold)
+        icon.contentTintColor = granted ? .systemGreen : .systemRed
+        row.addSubview(icon)
+
+        let lbl = makeLabel(text, size: 12.5, color: granted ? .labelColor : .secondaryLabelColor)
+        lbl.frame = NSRect(x: 22, y: 2, width: 356, height: 18)
+        row.addSubview(lbl)
+        return row
     }
 
     private func showMissingPermissionsGateAlert(scGranted: Bool, axGranted: Bool) {
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "系统权限尚未全部生效，暂不复制连接码"
-        let scLine = scGranted
-            ? "✅ 录屏与系统录音：已就绪"
-            : "❌ 录屏与系统录音：未生效（勾选后需重启本软件）"
-        let axLine = axGranted
-            ? "✅ 辅助功能：已就绪"
-            : "❌ 辅助功能：未开启（用于鼠标触控与唤醒语音）"
-        alert.informativeText = "\(scLine)\n\(axLine)"
+        alert.informativeText = "请完成以下系统权限授权后再复制连接码："
+
+        let acc = NSView(frame: NSRect(x: 0, y: 0, width: 380, height: 52))
+        let scText = scGranted
+            ? "录屏与系统录音：已就绪"
+            : "录屏与系统录音：未生效（勾选后需重启本软件）"
+        let axText = axGranted
+            ? "辅助功能：已就绪"
+            : "辅助功能：未开启（用于鼠标触控与唤醒语音）"
+        acc.addSubview(makePermissionStatusRow(granted: scGranted, text: scText, y: 28))
+        acc.addSubview(makePermissionStatusRow(granted: axGranted, text: axText, y: 2))
+        alert.accessoryView = acc
 
         if !scGranted {
             alert.addButton(withTitle: "去开启「录屏与系统录音」")
@@ -3455,7 +3840,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 }
 
-// MARK: - Self-Test (Intranet Codec + SmartLink + PHDV 60fps Framing + VNC Inspector + Feishu Meeting URL Extractor)
+// MARK: - Self-Test (Intranet Codec + SmartLink + PHDV 60fps Framing + VNC Inspector)
 
 func runSelfTest() -> Int32 {
     let testIps = ["10.37.115.130", "10.79.241.59", "100.64.12.8", "192.168.31.55"]

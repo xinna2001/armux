@@ -133,7 +133,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("setSessionDisplayAwake", swift_src)
         self.assertNotIn('["-d", "-i", "-s"]', swift_src)
         self.assertIn("kVTCompressionPropertyKey_MaxFrameDelayCount", swift_src)
-        self.assertNotIn("kVTCompressionPropertyKey_Quality", swift_src)
+        self.assertIn("kVTCompressionPropertyKey_Quality", swift_src)
+        self.assertIn("kVTH264EntropyMode_CABAC", swift_src)
         self.assertIn("lockAndIlluminateLockScreen", swift_src)
         self.assertIn("requestAudioIsolationSerial", swift_src)
         self.assertIn("cfg.capturesAudio =", swift_src)
@@ -189,7 +190,22 @@ class CorpVoiceEditionTest(unittest.TestCase):
         and_main_src = (
             CORP_VOICE_DIR / "android/app/src/main/java/com/pockethud/voice/VoiceMainActivity.java"
         ).read_text(encoding="utf-8")
+        and_upd_src = (
+            CORP_VOICE_DIR / "android/app/src/main/java/com/pockethud/voice/AppUpdateManager.java"
+        ).read_text(encoding="utf-8")
+        and_svc_src = (
+            CORP_VOICE_DIR / "android/app/src/main/java/com/pockethud/voice/VoiceDuplexService.java"
+        ).read_text(encoding="utf-8")
         self.assertIn("requestedOptionalPermsOnce", and_main_src)
+        self.assertNotIn("START_FEISHU_SHARE", and_main_src)
+        self.assertIn("SpatialIconView", and_main_src)
+        self.assertIn('CURRENT_VERSION = "1.7.3"', and_upd_src)
+        self.assertIn("data.jsdelivr.com/v1/package/gh/xinna2001/armux", and_upd_src)
+        self.assertIn("R.drawable.ic_stat_armux", and_svc_src)
+        self.assertIn("FEISHU_STATE:", and_svc_src)
+        self.assertTrue((CORP_VOICE_DIR / "android/app/src/main/res/drawable/ic_launcher_foreground.xml").exists())
+        self.assertTrue((CORP_VOICE_DIR / "android/app/src/main/res/drawable/ic_launcher_monochrome.xml").exists())
+        self.assertTrue((CORP_VOICE_DIR / "android/app/src/main/res/drawable/ic_stat_armux.xml").exists())
         self.assertIn("AndroidKeyStore", java_src)
         self.assertIn("sealUnlockEnvelope", java_src)
 
@@ -203,6 +219,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         wf_src = (REPO_ROOT / ".github/workflows/build-voice-release.yml").read_text(encoding="utf-8")
         self.assertIn("ARMux-Safe-${VER}-macos-app.zip", wf_src)
         self.assertIn("ARMux-Safe-*-macos-app.zip", wf_src)
+        self.assertIn('corp-voice/macos/build-voice-pkg.sh "$OUT_PKG" "$OUT_ZIP" "$OUT_IPA"', wf_src)
 
     def test_c11_full_duplex_voice_bridge_loopback_e2e(self) -> None:
         cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")

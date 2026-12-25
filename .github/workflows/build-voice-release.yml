@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading prefix (e.g. 1.7.2)'
+        description: 'Version number without leading prefix (e.g. 1.7.3)'
         required: false
-        default: '1.7.2'
+        default: '1.7.3'
 
 permissions:
   contents: write
@@ -60,7 +60,7 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.7.2' }}"
+            VER="${{ inputs.version || '1.7.3' }}"
           fi
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -143,14 +143,19 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.7.2' }}"
+            VER="${{ inputs.version || '1.7.3' }}"
           fi
           export POCKETHUD_VOICE_VERSION="$VER"
           mkdir -p voice-artifacts
 
+          OUT_IPA="voice-artifacts/ARMux-Safe-${VER}-ios-arm64.ipa"
+          chmod +x corp-voice/ios/build-ios-ipa.sh
+          bash -x corp-voice/ios/build-ios-ipa.sh "$OUT_IPA"
+          unzip -l "$OUT_IPA" | grep -q "Payload/PocketHUDVoiceiOS.app/PocketHUDVoiceiOS"
+
           OUT_PKG="voice-artifacts/ARMux-Safe-${VER}-macos-arm64.pkg"
           OUT_ZIP="voice-artifacts/ARMux-Safe-${VER}-macos-app.zip"
-          bash -x corp-voice/macos/build-voice-pkg.sh "$OUT_PKG" "$OUT_ZIP"
+          bash -x corp-voice/macos/build-voice-pkg.sh "$OUT_PKG" "$OUT_ZIP" "$OUT_IPA"
           test -s "$OUT_ZIP"
 
           if [[ "$(uname -m)" == "arm64" ]]; then
@@ -164,10 +169,6 @@ jobs:
             pkill -9 -x pockethud-voice-bridge >/dev/null 2>&1 || true
           fi
 
-          OUT_IPA="voice-artifacts/ARMux-Safe-${VER}-ios-arm64.ipa"
-          chmod +x corp-voice/ios/build-ios-ipa.sh
-          bash -x corp-voice/ios/build-ios-ipa.sh "$OUT_IPA"
-          unzip -l "$OUT_IPA" | grep -q "Payload/PocketHUDVoiceiOS.app/PocketHUDVoiceiOS"
           ls -lh "$OUT_PKG" "$OUT_ZIP" "$OUT_IPA"
 
       - name: Upload ARMux Safe Apple Artifacts (macOS PKG + App ZIP + iOS IPA)
@@ -202,10 +203,10 @@ jobs:
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
             VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.7.2' }}"
+            VER="${{ inputs.version || '1.7.3' }}"
           fi
           TAG="voice-v${VER}"
-          TITLE="🕶️ ARMux 合规版 v${VER}"
+          TITLE="ARMux 合规版 v${VER}"
           MAC_PKG="voice-release/ARMux-Safe-${VER}-macos-arm64.pkg"
           IOS_IPA="voice-release/ARMux-Safe-${VER}-ios-arm64.ipa"
           AND_APK="voice-release/ARMux-Safe-${VER}-android-arm64.apk"

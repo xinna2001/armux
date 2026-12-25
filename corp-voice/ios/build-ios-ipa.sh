@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Native iOS ARM64 builder for ARMux-Safe v1.6.0 (All-in-One Built-in ARD VNC + Feishu Share Fallback + Dual-Screen AR HUD + Full-Duplex Voice)
+# Native iOS ARM64 builder for ARMux-Safe v1.7.3 (60fps Hardware H.264 + Dual-Screen AR HUD + Full-Duplex Voice + Instant Local SideStore OTA)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMMON_DIR="${SCRIPT_DIR}/../common"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.7.2}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.7.3}"
 BUILD_NUM="$(printf '%s' "${VERSION}" | tr -cd '0-9')"
-[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="172"
-OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.7.2-ios-arm64.ipa>}"
+[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="173"
+OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.7.3-ios-arm64.ipa>}"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 WORK="$(mktemp -d)"

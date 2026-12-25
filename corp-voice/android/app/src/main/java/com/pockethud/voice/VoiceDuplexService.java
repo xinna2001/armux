@@ -21,7 +21,6 @@ import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.media.audiofx.NoiseSuppressor;
-import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Handler;
@@ -90,7 +89,6 @@ public class VoiceDuplexService extends Service {
     private static volatile String statusText = "未连接";
     private static volatile String activeHost = "";
     private static volatile String activeMacUser = "bytedance";
-    private static volatile String activeFeishuMeetingUrl = "";
     private static volatile String activeFeishuStateText = "";
     private static volatile long feishuEventSeq = 0L;
     private static volatile VoiceDuplexService activeInstance = null;
@@ -163,9 +161,23 @@ public class VoiceDuplexService extends Service {
     public static String getStatusText() { return statusText; }
     public static String getActiveHost() { return activeHost; }
     public static String getActiveMacUser() { return activeMacUser; }
-    public static String getActiveFeishuMeetingUrl() { return activeFeishuMeetingUrl; }
     public static String getActiveFeishuStateText() { return activeFeishuStateText; }
     public static long getFeishuEventSeq() { return feishuEventSeq; }
+
+    private static String stripLeadingWarningEmoji(String s) {
+        if (s == null || s.isEmpty()) return "";
+        int i = 0;
+        int n = s.length();
+        while (i < n) {
+            char c = s.charAt(i);
+            if (c == '\u26A0' || c == '\uFE0F' || Character.isWhitespace(c)) {
+                i++;
+            } else {
+                break;
+            }
+        }
+        return s.substring(i).trim();
+    }
 
     public static void setMicMuted(boolean muted) {
         micMuted = muted;
@@ -342,7 +354,7 @@ public class VoiceDuplexService extends Service {
             guard.setBackgroundColor(Color.TRANSPARENT);
 
             TextView hintPill = new TextView(this);
-            hintPill.setText("🛡️ 防误触已锁（长按 1.5s 解锁 · 双击唤醒AI）");
+            hintPill.setText("防误触已锁（长按 1.5s 解锁 · 双击唤醒 AI）");
             hintPill.setTextSize(10.5f);
             hintPill.setTextColor(0x55FFFFFF);
             hintPill.setPadding(24, 10, 24, 10);
@@ -389,7 +401,7 @@ public class VoiceDuplexService extends Service {
             wm.addView(guard, lp);
             overlayGuardView = guard;
             touchGuardActive = true;
-            updateNotification("🛡️ 透明防误触已锁 · 长按屏幕 1.5s 或点此断开");
+            updateNotification("透明防误触已锁 · 长按屏幕 1.5s 或点此断开");
         } catch (Throwable t) {
             Log.w(TAG, "Overlay guard warning: " + t);
         }
@@ -409,7 +421,7 @@ public class VoiceDuplexService extends Service {
         }
         touchGuardActive = false;
         if (sessionConnected) {
-            updateNotification("🟢 双工语音在线 · 可点通知栏唤醒或断开");
+            updateNotification("双工语音在线 · 可点通知栏唤醒或断开");
         }
     }
 
@@ -456,7 +468,6 @@ public class VoiceDuplexService extends Service {
         serviceRunning = true;
         micMuted = false;
         activeMacUser = "bytedance";
-        activeFeishuMeetingUrl = "";
         activeFeishuStateText = "";
         supersededByPeer.set(false);
         workerRunning.set(true);
@@ -476,7 +487,6 @@ public class VoiceDuplexService extends Service {
         serviceRunning = false;
         sessionConnected = false;
         activeHost = "";
-        activeFeishuMeetingUrl = "";
         activeFeishuStateText = "";
         closeActiveSocket();
         if (sessionThread != null && sessionThread != Thread.currentThread()) {
@@ -541,7 +551,7 @@ public class VoiceDuplexService extends Service {
             activeHost = wonHost;
             sessionConnected = true;
             statusText = "双工语音在线 (" + wonHost + ") · 双端已自动调暗";
-            updateNotification("🟢 双工语音在线 · 长按 1.5s 解锁或点此断开");
+            updateNotification("双工语音在线 · 长按 1.5s 解锁或点此断开");
 
             final boolean shouldAutoLaunchVnc = !autoLaunchedVncOnce;
             final String vncHost = wonHost;
@@ -909,7 +919,8 @@ public class VoiceDuplexService extends Service {
                     } else if (meta.startsWith("FEISHU_STATE:")) {
                         String rest = meta.substring("FEISHU_STATE:".length()).trim();
                         int sep = rest.indexOf(':');
-                        activeFeishuStateText = sep >= 0 ? rest.substring(sep + 1).trim() : rest;
+                        String rawText = sep >= 0 ? rest.substring(sep + 1).trim() : rest;
+                        activeFeishuStateText = stripLeadingWarningEmoji(rawText);
                         feishuEventSeq++;
                     }
                 }
@@ -1094,12 +1105,12 @@ public class VoiceDuplexService extends Service {
                 ? new Notification.Builder(this, CHANNEL_ID)
                 : new Notification.Builder(this);
 
-        b.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("ARMux 全双工语音与远程触控 v1.7.2")
+        b.setSmallIcon(R.drawable.ic_stat_armux)
+                .setContentTitle("ARMux 全双工语音与远程触控 v1.7.3")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)
-                .addAction(android.R.drawable.ic_media_play, "⌥ 唤醒 AI", wakePi)
+                .addAction(android.R.drawable.ic_media_play, "唤醒 AI", wakePi)
                 .addAction(android.R.drawable.ic_lock_idle_lock, touchGuardActive ? "解锁触摸" : "防误触", lockPi)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "断开锁屏", stopPi);
 

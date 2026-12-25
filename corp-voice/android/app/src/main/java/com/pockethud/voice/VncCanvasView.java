@@ -4,30 +4,40 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RadialGradient;
 import android.graphics.RectF;
+import android.graphics.Shader;
+import android.os.Build;
 import android.view.HapticFeedbackConstants;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
 import android.view.View;
 
 /**
- * Dual-Mode Mac Desktop Surface & Pure #000000 OLED Blackout Trackpad View:
+ * Dual-Mode Mac Desktop Surface & Pure #000000 Spatial OLED Trackpad View:
  * - When blackoutTrackpadMode == true (automatically enabled when AR glasses Presentation is active):
- *   Phone screen renders pure #000000 OLED black with zero backlight glare while acting as a smooth
+ *   Phone screen renders pure #000000 OLED black with subtle Spatial Corner Brackets while acting as a smooth
  *   Mac trackpad (1-finger move = cursor, tap = left click, 2-finger tap = right click, 2-finger drag = scroll).
  * - When blackoutTrackpadMode == false (handheld phone without glasses):
- *   Renders live Mac desktop with pinch-to-zoom (1.0x - 3.5x), 1-finger trackpad/pan, tap to click!
+ *   Renders live Mac desktop with pinch-to-zoom (1.0x - 3.5x), 1-finger trackpad/pan, tap to click.
  */
 public final class VncCanvasView extends View {
     private final Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint cursorPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint titlePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint hintPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint bracketPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint glideRingPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint glideDotPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path bracketPath = new Path();
     private final RectF dstRect = new RectF();
 
     private boolean blackoutTrackpadMode = false;
     private float zoomScale = 1.0f;
     private float panX = 0f;
     private float panY = 0f;
+    private Runnable onZoomChangedListener = null;
 
     private float lastTouchX;
     private float lastTouchY;
@@ -36,25 +46,50 @@ public final class VncCanvasView extends View {
     private long downTimeMs;
     private int maxPointersInGesture = 0;
     private float scrollAccumY = 0f;
+    private boolean touchGliding = false;
 
     private final ScaleGestureDetector scaleDetector;
 
     public VncCanvasView(Context context) {
         super(context);
         setBackgroundColor(Color.BLACK);
-        hintPaint.setColor(0x44FFFFFF);
+        float d = context.getResources().getDisplayMetrics().density;
+
+        titlePaint.setColor(0x3D94A3B8);
+        titlePaint.setTextAlign(Paint.Align.CENTER);
+        titlePaint.setFakeBoldText(true);
+        titlePaint.setTextSize(12.5f * d);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            titlePaint.setLetterSpacing(0.14f);
+        }
+
+        hintPaint.setColor(0x3394A3B8);
         hintPaint.setTextAlign(Paint.Align.CENTER);
-        hintPaint.setTextSize(13f * context.getResources().getDisplayMetrics().density);
+        hintPaint.setTextSize(11.5f * d);
+
+        bracketPaint.setStyle(Paint.Style.STROKE);
+        bracketPaint.setStrokeCap(Paint.Cap.ROUND);
+        bracketPaint.setStrokeJoin(Paint.Join.ROUND);
+        bracketPaint.setStrokeWidth(1.5f * d);
+        bracketPaint.setColor(0x2E38BDF8);
+
+        glideRingPaint.setStyle(Paint.Style.FILL);
+        glideDotPaint.setStyle(Paint.Style.FILL);
+        glideDotPaint.setColor(0xCC5EEAD4);
 
         scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector detector) {
                 if (blackoutTrackpadMode) return false;
+                float prev = zoomScale;
                 zoomScale = Math.max(1.0f, Math.min(3.5f, zoomScale * detector.getScaleFactor()));
                 if (zoomScale <= 1.02f) {
                     zoomScale = 1.0f;
                     panX = 0f;
                     panY = 0f;
+                }
+                if (Math.abs(zoomScale - prev) > 0.005f && onZoomChangedListener != null) {
+                    onZoomChangedListener.run();
                 }
                 invalidate();
                 return true;
@@ -71,6 +106,74 @@ public final class VncCanvasView extends View {
 
     public boolean isBlackoutTrackpadMode() {
         return blackoutTrackpadMode;
+    }
+
+    public float getZoomScale() {
+        return zoomScale;
+    }
+
+    public void resetZoom() {
+        zoomScale = 1.0f;
+        panX = 0f;
+        panY = 0f;
+        if (onZoomChangedListener != null) {
+            onZoomChangedListener.run();
+        }
+        invalidate();
+    }
+
+    public void setOnZoomChangedListener(Runnable listener) {
+        this.onZoomChangedListener = listener;
+    }
+
+    private void drawSpatialCornerBrackets(Canvas canvas, int vw, int vh) {
+        float d = getResources().getDisplayMetrics().density;
+        float left = 18f * d;
+        float right = vw - 18f * d;
+        float top = 62f * d;
+        float bottom = vh - 86f * d;
+        if (right - left < 80f * d || bottom - top < 80f * d) return;
+
+        float len = 18f * d;
+        float r = 8f * d;
+        bracketPath.reset();
+        // Top-Left
+        bracketPath.moveTo(left, top + len);
+        bracketPath.lineTo(left, top + r);
+        bracketPath.quadTo(left, top, left + r, top);
+        bracketPath.lineTo(left + len, top);
+        // Top-Right
+        bracketPath.moveTo(right - len, top);
+        bracketPath.lineTo(right - r, top);
+        bracketPath.quadTo(right, top, right, top + r);
+        bracketPath.lineTo(right, top + len);
+        // Bottom-Left
+        bracketPath.moveTo(left, bottom - len);
+        bracketPath.lineTo(left, bottom - r);
+        bracketPath.quadTo(left, bottom, left + r, bottom);
+        bracketPath.lineTo(left + len, bottom);
+        // Bottom-Right
+        bracketPath.moveTo(right - len, bottom);
+        bracketPath.lineTo(right - r, bottom);
+        bracketPath.quadTo(right, bottom, right, bottom - r);
+        bracketPath.lineTo(right, bottom - len);
+
+        canvas.drawPath(bracketPath, bracketPaint);
+    }
+
+    private void drawGlideIndicatorIfNeeded(Canvas canvas) {
+        if (!touchGliding) return;
+        float d = getResources().getDisplayMetrics().density;
+        float radius = 22f * d;
+        glideRingPaint.setShader(new RadialGradient(
+                lastTouchX,
+                lastTouchY,
+                radius,
+                new int[]{0x422DD4BF, 0x1238BDF8, 0x00000000},
+                new float[]{0.08f, 0.55f, 1.0f},
+                Shader.TileMode.CLAMP));
+        canvas.drawCircle(lastTouchX, lastTouchY, radius, glideRingPaint);
+        canvas.drawCircle(lastTouchX, lastTouchY, 3.8f * d, glideDotPaint);
     }
 
     private void computeDestRect(int vw, int vh) {
@@ -96,15 +199,18 @@ public final class VncCanvasView extends View {
         super.onDraw(canvas);
         canvas.drawColor(Color.BLACK);
 
+        float d = getResources().getDisplayMetrics().density;
         VncDesktopController ctrl = VncDesktopController.get();
         if (!ctrl.isConnected()) {
             if (VoiceDuplexService.isSessionConnected()) {
-                float d = getResources().getDisplayMetrics().density;
-                float by = getHeight() - 96f * d;
-                canvas.drawText("🕹️ 远程触控板已接通 (:48020) · 配合飞书会议投屏使用", getWidth() * 0.5f, by, hintPaint);
-                canvas.drawText("单指滑动移鼠标 · 单击左键 · 双指轻点右键 · 双指上下滚轮", getWidth() * 0.5f, by + 22f * d, hintPaint);
+                drawSpatialCornerBrackets(canvas, getWidth(), getHeight());
+                float cy = getHeight() * 0.46f;
+                canvas.drawText("SPATIAL OLED TRACKPAD", getWidth() * 0.5f, cy, titlePaint);
+                canvas.drawText("全双工语音与纯黑触控已接通", getWidth() * 0.5f, cy + 24f * d, hintPaint);
+                canvas.drawText("单指移鼠 · 轻点左键 · 双指轻点右键 · 双指滚轮", getWidth() * 0.5f, cy + 44f * d, hintPaint);
+                drawGlideIndicatorIfNeeded(canvas);
             } else {
-                String msg = ctrl.isConnecting() ? "正在连接 Mac 屏幕共享并自动验证锁屏密码..." : ctrl.getLastError();
+                String msg = ctrl.isConnecting() ? "正在连接办公 Mac 并验证锁屏密码..." : ctrl.getLastError();
                 if (msg != null && !msg.isEmpty()) {
                     canvas.drawText(msg, getWidth() * 0.5f, getHeight() * 0.5f, hintPaint);
                 }
@@ -113,15 +219,20 @@ public final class VncCanvasView extends View {
         }
 
         if (blackoutTrackpadMode) {
-            // Pure #000000 OLED trackpad mode (glasses display the desktop independently)
-            float cy = getHeight() * 0.48f;
-            canvas.drawText("🕶️ 眼镜独立显示桌面中 · 手机纯黑触控板", getWidth() * 0.5f, cy, hintPaint);
-            canvas.drawText("单指滑动移鼠标 · 单击左键 · 双指轻点右键 · 双指上下滚轮", getWidth() * 0.5f, cy + 28f * getResources().getDisplayMetrics().density, hintPaint);
+            drawSpatialCornerBrackets(canvas, getWidth(), getHeight());
+            float cy = getHeight() * 0.46f;
+            canvas.drawText("SPATIAL OLED TRACKPAD", getWidth() * 0.5f, cy, titlePaint);
+            String sub = ctrl.isPresentationShowing()
+                    ? "眼镜独立显示桌面中 · 手机盲操触控板"
+                    : "纯黑无背光触控板 · 节能防窥模式";
+            canvas.drawText(sub, getWidth() * 0.5f, cy + 24f * d, hintPaint);
+            canvas.drawText("单指移鼠 · 轻点左键 · 双指轻点右键 · 双指滚轮", getWidth() * 0.5f, cy + 44f * d, hintPaint);
+            drawGlideIndicatorIfNeeded(canvas);
             return;
         }
 
         if (!ctrl.hasFirstFrame()) {
-            canvas.drawText("🟢 已通过认证，正在加载 Mac 高清桌面首帧...", getWidth() * 0.5f, getHeight() * 0.5f, hintPaint);
+            canvas.drawText("已通过安全认证，正在加载 Mac 桌面首帧...", getWidth() * 0.5f, getHeight() * 0.5f, hintPaint);
             return;
         }
 
@@ -147,6 +258,8 @@ public final class VncCanvasView extends View {
             downTouchY = lastTouchY = ev.getY();
             downTimeMs = System.currentTimeMillis();
             scrollAccumY = 0f;
+            touchGliding = blackoutTrackpadMode || voiceBridgeTrackpad;
+            if (touchGliding) invalidate();
             return true;
         }
 
@@ -183,6 +296,7 @@ public final class VncCanvasView extends View {
                         }
                         scrollAccumY += up ? -stepPx : stepPx;
                     }
+                    if (touchGliding) invalidate();
                 }
             } else if (pCount == 1 && maxPointersInGesture == 1) {
                 float x = ev.getX();
@@ -195,19 +309,24 @@ public final class VncCanvasView extends View {
                 float sens = 1.65f / Math.max(1f, density * 0.55f);
                 if (vncReady) {
                     ctrl.moveCursorRelative(dx, dy, sens);
-                    if (!blackoutTrackpadMode) invalidate();
+                    invalidate();
                 } else {
                     int mdx = Math.round(dx * sens * 1.35f);
                     int mdy = Math.round(dy * sens * 1.35f);
                     if (mdx != 0 || mdy != 0) {
                         VoiceDuplexService.sendShortcutToMac("MOUSE_REL:" + mdx + "," + mdy);
                     }
+                    if (touchGliding) invalidate();
                 }
             }
             return true;
         }
 
         if (action == MotionEvent.ACTION_UP) {
+            if (touchGliding) {
+                touchGliding = false;
+                invalidate();
+            }
             long elapsed = System.currentTimeMillis() - downTimeMs;
             float moveDist = (float) Math.hypot(ev.getX() - downTouchX, ev.getY() - downTouchY);
             float tapSlop = 14f * getResources().getDisplayMetrics().density;
@@ -243,6 +362,10 @@ public final class VncCanvasView extends View {
         }
 
         if (action == MotionEvent.ACTION_CANCEL) {
+            if (touchGliding) {
+                touchGliding = false;
+                invalidate();
+            }
             maxPointersInGesture = 0;
         }
         return true;
