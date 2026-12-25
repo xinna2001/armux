@@ -68,7 +68,8 @@ enum IOSVoiceCodeParser {
                     }
                 }
                 let p: UInt16
-                if let pStr = comps.queryItems?.first(where: { $0.name == "port" })?.value, let parsedPort = UInt16(pStr), parsedPort > 0 {
+                if let pStr = comps.queryItems?.first(where: { $0.name == "port" })?.value {
+                    guard let parsedPort = UInt16(pStr), parsedPort > 0, parsedPort < UInt16.max else { return nil }
                     p = parsedPort
                     savePort(secret: secret, port: p)
                 } else {
@@ -148,12 +149,12 @@ enum IOSVoiceCodeParser {
     static func savedPort(forSecret secret: String) -> UInt16 {
         let key = "saved_mac_port_\(secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())"
         let v = UserDefaults.standard.integer(forKey: key)
-        return (v > 0 && v <= 65535) ? UInt16(v) : 48020
+        return (v > 0 && v < 65535) ? UInt16(v) : 48020
     }
 
     static func savePort(secret: String, port: UInt16) {
         let sec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard !sec.isEmpty, port > 0 else { return }
+        guard !sec.isEmpty, port > 0, port < UInt16.max else { return }
         UserDefaults.standard.set(Int(port), forKey: "saved_mac_port_\(sec)")
     }
 
@@ -193,6 +194,21 @@ enum IOSVoiceCodeParser {
         let symKey = deriveSessionSymmetricKey(authHex: authHex)
         let mac = HMAC<SHA256>.authenticationCode(for: Data(("AUTH2|" + srvNonceHex.lowercased()).utf8), using: symKey)
         return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func verifyServerPubMac(authHex: String, srvNonceHex: String, srvEphPubHex: String, srvMacHex: String) -> Bool {
+        guard srvNonceHex.count == 32, srvEphPubHex.count == 64, srvMacHex.count == 64 else { return false }
+        let symKey = deriveSessionSymmetricKey(authHex: authHex)
+        let expected = HMAC<SHA256>.authenticationCode(
+            for: Data("SRVPUB|\(srvNonceHex.lowercased())|\(srvEphPubHex.lowercased())".utf8),
+            using: symKey
+        ).map { String(format: "%02x", $0) }.joined()
+        let a = Array(expected.utf8)
+        let b = Array(srvMacHex.lowercased().utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count { diff |= (a[i] ^ b[i]) }
+        return diff == 0
     }
 
     private static func decodeHex(_ hex: String) -> Data? {
@@ -4058,12 +4074,24 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
                 var effectiveNonce = srvNonceHex
                 var effectivePub = srvEphPubHex
+                var srvMacHex = ""
                 for tok in resp.split(separator: " ") {
                     if tok.hasPrefix("NONCE="), tok.count >= 38 {
                         effectiveNonce = String(tok.dropFirst(6).prefix(32))
                     } else if tok.hasPrefix("PUB="), tok.count >= 68 {
                         effectivePub = String(tok.dropFirst(4).prefix(64))
+                    } else if tok.hasPrefix("SMAC="), tok.count >= 69 {
+                        srvMacHex = String(tok.dropFirst(5).prefix(64))
                     }
+                }
+                guard IOSVoiceCodeParser.verifyServerPubMac(
+                    authHex: authHex,
+                    srvNonceHex: effectiveNonce,
+                    srvEphPubHex: effectivePub,
+                    srvMacHex: srvMacHex
+                ) else {
+                    conn.cancel()
+                    return
                 }
                 let capturedRemainder = remainder
 
@@ -5131,8 +5159,10 @@ struct PocketHUDVoiceRootView: View {
                         .padding(.horizontal, 14)
                         .padding(.top, 6)
 
-                        if video.axPermissionNeeded {
-                            Text("⚠️ 电脑未开启「辅助功能」权限，暂无法触控与唤醒语音")
+                        if video.axPermissionNeeded || !voice.statusMessage.isEmpty {
+                            Text(video.axPermissionNeeded
+                                 ? "⚠️ 电脑未开启「辅助功能」权限，暂无法触控与唤醒语音"
+                                 : voice.statusMessage)
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .foregroundColor(.orange)
                                 .padding(.horizontal, 12)

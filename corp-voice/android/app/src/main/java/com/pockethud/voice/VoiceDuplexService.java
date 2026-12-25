@@ -639,16 +639,23 @@ public class VoiceDuplexService extends Service {
                 if (!hmacHex.isEmpty()) {
                     os.write(("AUTH2 " + hmacHex + "\n").getBytes(StandardCharsets.UTF_8));
                     os.flush();
-                    String okLine = readAsciiLine(is, 192);
+                    String okLine = readAsciiLine(is, 280);
                     if (okLine.startsWith("OK PHV1")) {
                         String parsedNonce = srvNonce;
                         String parsedPub = srvPub;
+                        String parsedSmac = "";
                         for (String tok : okLine.split("\\s+")) {
                             if (tok.startsWith("NONCE=") && tok.length() >= 38) {
                                 parsedNonce = tok.substring(6, 38);
                             } else if (tok.startsWith("PUB=") && tok.length() >= 68) {
                                 parsedPub = tok.substring(4, 68);
+                            } else if (tok.startsWith("SMAC=") && tok.length() >= 69) {
+                                parsedSmac = tok.substring(5, 69);
                             }
+                        }
+                        if (!VoiceCodeConfig.verifyServerPubMac(authHex, parsedNonce, parsedPub, parsedSmac)) {
+                            try { s.close(); } catch (Throwable ignored) {}
+                            return null;
                         }
                         s.setSoTimeout(12000);
                         activeServerNonceHex = parsedNonce;
@@ -932,11 +939,13 @@ public class VoiceDuplexService extends Service {
             if (am == null) return;
             am.setMode(AudioManager.MODE_IN_COMMUNICATION);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                boolean btAllowed = checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
+                        == android.content.pm.PackageManager.PERMISSION_GRANTED;
                 List<AudioDeviceInfo> devs = am.getAvailableCommunicationDevices();
                 AudioDeviceInfo chosen = null;
                 for (AudioDeviceInfo d : devs) {
                     int t = d.getType();
-                    if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || t == AudioDeviceInfo.TYPE_BLE_HEADSET) {
+                    if (btAllowed && (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || t == AudioDeviceInfo.TYPE_BLE_HEADSET)) {
                         chosen = d;
                         break;
                     }

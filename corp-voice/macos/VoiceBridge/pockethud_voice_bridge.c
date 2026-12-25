@@ -1352,6 +1352,10 @@ static void bridge_on_session_ended_explicit(duplex_ctx_t *ctx) {
     if (!ctx || !ctx->manage_system_audio) return;
     /* Restore physical audio FIRST without waiting on g_duplex_unit_mu so TCC/HAL setup can NEVER stall audio recovery! */
     pthread_mutex_lock(&g_audio_route_mu);
+    if (atomic_load_explicit(&g_active_client_fd, memory_order_acquire) >= 0) {
+        pthread_mutex_unlock(&g_audio_route_mu);
+        return;
+    }
     g_audio_isolation_desired = false;
     g_audio_route_gen++;
     g_pending_restore_since = 0;
@@ -2003,13 +2007,16 @@ static void run_voice_session(voice_session_t *sess) {
         return;
     }
 
-    char ok_msg[160];
+    char smac_hex[65];
+    phud_compute_srv_pub_mac_hex(sess->auth_hex, sess->srv_nonce_hex, sess->srv_eph_pub_hex, smac_hex);
+    char ok_msg[256];
     int ok_len = snprintf(
         ok_msg,
         sizeof(ok_msg),
-        "OK PHV1 16000 24000 NONCE=%s PUB=%s\n",
+        "OK PHV1 16000 24000 NONCE=%s PUB=%s SMAC=%s\n",
         sess->srv_nonce_hex,
-        sess->srv_eph_pub_hex);
+        sess->srv_eph_pub_hex,
+        smac_hex);
     if (ok_len <= 0 || !send_all_bytes(cfd, (const uint8_t *)ok_msg, (size_t)ok_len)) {
         return;
     }
@@ -2548,12 +2555,28 @@ static bool selftest_handshake_client(struct sockaddr_in daddr, const char *auth
         close(cfd);
         return false;
     }
-    char ok_line[180] = {0};
+    char ok_line[260] = {0};
     for (size_t i = 0; i + 1 < sizeof(ok_line); i++) {
         if (recv(cfd, &ok_line[i], 1, 0) <= 0) break;
         if (ok_line[i] == '\n') break;
     }
-    if (strncmp(ok_line, "OK PHV1", 7) != 0 || strstr(ok_line, "NONCE=") == NULL || strstr(ok_line, "PUB=") == NULL) {
+    const char *pub_tok = strstr(ok_line, "PUB=");
+    const char *smac_tok = strstr(ok_line, "SMAC=");
+    if (strncmp(ok_line, "OK PHV1", 7) != 0 || strstr(ok_line, "NONCE=") == NULL || pub_tok == NULL || smac_tok == NULL) {
+        close(cfd);
+        return false;
+    }
+    if (strlen(pub_tok + 4) < 64u || strlen(smac_tok + 5) < 64u) {
+        close(cfd);
+        return false;
+    }
+    char srv_pub[65], srv_smac[65], expected_smac[65];
+    memcpy(srv_pub, pub_tok + 4, 64u);
+    srv_pub[64] = '\0';
+    memcpy(srv_smac, smac_tok + 5, 64u);
+    srv_smac[64] = '\0';
+    phud_compute_srv_pub_mac_hex(auth_hex, srv_nonce, srv_pub, expected_smac);
+    if (!phud_ct_hex_eq_ci(srv_smac, expected_smac, 64u)) {
         close(cfd);
         return false;
     }
@@ -3124,7 +3147,11 @@ int main(int argc, char **argv) {
     if (pthread_mutex_trylock(&g_duplex_unit_mu) == 0) {
         teardown_coreaudio_duplex(ctx);
         pthread_mutex_unlock(&g_duplex_unit_mu);
-        free(ctx);
+        if (!atomic_load_explicit(&ctx->route_check_inflight, memory_order_acquire) &&
+            !atomic_load_explicit(&ctx->duplex_setup_inflight, memory_order_acquire) &&
+            atomic_load_explicit(&g_active_worker_count, memory_order_acquire) == 0) {
+            free(ctx);
+        }
     } else {
         atomic_store_explicit(&ctx->pending_hal_teardown, true, memory_order_release);
     }

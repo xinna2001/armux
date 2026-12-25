@@ -614,6 +614,32 @@ static inline void phud_compute_auth2_hex(
     memset(key, 0, sizeof(key));
 }
 
+static inline void phud_compute_srv_pub_mac_hex(
+    const char *auth_hex,
+    const char *srv_nonce_hex,
+    const char *srv_eph_pub_hex,
+    char out_hmac_hex[65]) {
+    uint8_t key[32];
+    phud_derive_session_key(auth_hex, key);
+    char msg[144];
+    size_t mlen = 0u;
+    memcpy(msg, "SRVPUB|", 7u);
+    mlen = 7u;
+    for (size_t i = 0u; srv_nonce_hex && srv_nonce_hex[i] && mlen + 1u < sizeof(msg); i++) {
+        char c = srv_nonce_hex[i];
+        msg[mlen++] = (c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : c;
+    }
+    if (mlen + 1u < sizeof(msg)) msg[mlen++] = '|';
+    for (size_t i = 0u; srv_eph_pub_hex && srv_eph_pub_hex[i] && mlen + 1u < sizeof(msg); i++) {
+        char c = srv_eph_pub_hex[i];
+        msg[mlen++] = (c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : c;
+    }
+    uint8_t mac[32];
+    phud_hmac_sha256(key, 32u, (const uint8_t *)msg, mlen, mac);
+    phud_hex_encode_lower(mac, 32u, out_hmac_hex);
+    memset(key, 0, sizeof(key));
+}
+
 /* ============================================================================
  * RFC 7748 X25519 Ephemeral ECDH (Forward Secrecy against Offline Brute-Force)
  * ============================================================================ */

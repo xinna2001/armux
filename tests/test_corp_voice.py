@@ -237,6 +237,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
                 f'#include "{(CORP_VOICE_DIR / "macos/VoiceBridge/phud_voice_proto.h").as_posix()}"\n'
                 f'#include "{(CORP_VOICE_DIR / "common/phud_rfb_ard.c").as_posix()}"\n'
                 "void c_auth2(const char *a, const char *n, char *out) { phud_compute_auth2_hex(a, n, out); }\n"
+                "void c_srv_smac(const char *a, const char *n, const char *p, char *out) { phud_compute_srv_pub_mac_hex(a, n, p, out); }\n"
                 "void c_x25519_pub(const uint8_t *priv, uint8_t *pub) { phud_x25519_public_from_private(pub, priv); }\n"
                 "void c_x25519_dh(const uint8_t *priv, const uint8_t *pub, uint8_t *out) { phud_x25519_scalarmult(out, priv, pub); }\n"
                 "int c_open_unlock(const char *a, const char *sn, const uint8_t *spriv, const char *after, char *out_pt, size_t cap) {\n"
@@ -283,6 +284,11 @@ class CorpVoiceEditionTest(unittest.TestCase):
             shared_buf = ctypes.create_string_buffer(32)
             lib.c_x25519_pub(srv_priv, srv_pub)
             lib.c_x25519_pub(cli_priv, cli_pub)
+            spub_hex = srv_pub.raw.hex()
+            py_smac = hmac.new(psk, f"SRVPUB|{srv_nonce}|{spub_hex}".encode(), hashlib.sha256).hexdigest()
+            c_smac_buf = ctypes.create_string_buffer(65)
+            lib.c_srv_smac(auth_hex.encode(), srv_nonce.encode(), spub_hex.encode(), c_smac_buf)
+            self.assertEqual(c_smac_buf.value.decode(), py_smac)
             lib.c_x25519_dh(cli_priv, srv_pub.raw, shared_buf)
             cpub_hex = cli_pub.raw.hex()
             fs_key = hmac.new(psk, shared_buf.raw + f"|{srv_nonce}|{cpub_hex}".encode(), hashlib.sha256).digest()

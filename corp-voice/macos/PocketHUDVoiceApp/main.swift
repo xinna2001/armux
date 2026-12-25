@@ -3425,10 +3425,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             refreshFullUiStatus()
             return
         }
-        // Always copy multi-IP SmartLink when multiple interfaces (LAN + 飞连) OR non-default port exist so first-time LAN/VPN race always succeeds!
-        let clipText = (ips.all.count > 1 || config.tcpPort != 48020)
-            ? config.buildSmartLink(primaryIp: ips.primary, allIps: ips.all)
-            : config.displayCode(primaryIp: ips.primary)
+        // Always copy SmartLink URI so multi-NIC fallback IPs and custom ports are preserved (mobile UI auto-condenses display to 14-char code).
+        let clipText = config.buildSmartLink(primaryIp: ips.primary, allIps: ips.all)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(clipText, forType: .string)
         copyAppCodeButton.title = "✅ 已复制"

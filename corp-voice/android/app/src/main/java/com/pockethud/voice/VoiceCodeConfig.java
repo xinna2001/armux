@@ -179,7 +179,14 @@ public final class VoiceCodeConfig {
                 auth = auth.replace("/", "").trim();
                 String portStr = uri.getQueryParameter("port");
                 if (portStr != null && !portStr.isEmpty()) {
-                    try { port = Integer.parseInt(portStr.trim()); } catch (Throwable ignored) {}
+                    try {
+                        port = Integer.parseInt(portStr.trim());
+                        if (port <= 0 || port >= 65535) {
+                            return new VoiceCodeConfig(false, trimmed, "", DEFAULT_PORT, new ArrayList<String>(), "bytedance", "", false);
+                        }
+                    } catch (Throwable ex) {
+                        return new VoiceCodeConfig(false, trimmed, "", DEFAULT_PORT, new ArrayList<String>(), "bytedance", "", false);
+                    }
                 }
                 Matcher m = SHORT_CODE_PATTERN.matcher(auth);
                 if (m.matches()) {
@@ -483,6 +490,24 @@ public final class VoiceCodeConfig {
             return toHexLower(tag);
         } catch (Throwable t) {
             return "";
+        }
+    }
+
+    public static boolean verifyServerPubMac(String authHex, String srvNonceHex, String srvEphPubHex, String srvMacHex) {
+        if (authHex == null || srvNonceHex == null || srvEphPubHex == null || srvMacHex == null) return false;
+        if (srvNonceHex.length() != 32 || srvEphPubHex.length() != 64 || srvMacHex.length() != 64) return false;
+        try {
+            byte[] key = deriveSessionKey(authHex);
+            String msg = "SRVPUB|" + srvNonceHex.toLowerCase(Locale.US) + "|" + srvEphPubHex.toLowerCase(Locale.US);
+            String expected = toHexLower(hmacSha256(key, msg.getBytes(StandardCharsets.UTF_8)));
+            String got = srvMacHex.toLowerCase(Locale.US);
+            int diff = 0;
+            for (int i = 0; i < 64; i++) {
+                diff |= (expected.charAt(i) ^ got.charAt(i));
+            }
+            return diff == 0;
+        } catch (Throwable t) {
+            return false;
         }
     }
 
