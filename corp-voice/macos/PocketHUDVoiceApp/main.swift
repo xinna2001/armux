@@ -287,7 +287,7 @@ final class MacSessionLockController {
         return false
     }
 
-    func lockScreenAndSleepDisplay() {
+    func lockScreenImmediateOnly() {
         if !Self.isScreenLocked() {
             if let fn = lockFn {
                 fn()
@@ -303,6 +303,19 @@ final class MacSessionLockController {
                 up?.post(tap: .cghidEventTap)
             }
         }
+    }
+
+    func wakeDisplayForLockScreenConfirmation() {
+        let caff = Process()
+        caff.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+        caff.arguments = ["-u", "-t", "4"]
+        caff.standardOutput = FileHandle.nullDevice
+        caff.standardError = FileHandle.nullDevice
+        try? caff.run()
+    }
+
+    func lockScreenAndSleepDisplay() {
+        lockScreenImmediateOnly()
         let pm = Process()
         pm.executableURL = URL(fileURLWithPath: "/usr/bin/pmset")
         pm.arguments = ["displaysleepnow"]
@@ -690,6 +703,7 @@ final class FeishuMeetingAutomator {
 struct BridgeSessionSnapshot {
     var connected: Bool = false
     var sessionId: UInt64 = 0
+    var bridgePid: Int32 = 0
     var cmd: String = ""
     var cmdSeq: UInt64 = 0
 }
@@ -706,8 +720,7 @@ final class VoiceBridgeSupervisor {
     }
 
     func startBridge(config: PocketHudVoiceConfig) {
-        stopBridge()
-        _ = runCapture(executable: "/usr/bin/pkill", args: ["-x", "pockethud-voice-bridge"])
+        stopBridgeAndWait(maxWaitMs: 900)
         try? FileManager.default.removeItem(atPath: statusFile)
         let detected = detectIntranetIpv4s(preferLanOverSeal: true)
         writeVncUserMeta(allIps: detected.all)
@@ -743,17 +756,15 @@ final class VoiceBridgeSupervisor {
     }
 
     func stopBridge() {
-        if let p = bridgeProcess, p.isRunning {
-            p.terminate()
-        }
-        bridgeProcess = nil
+        stopBridgeAndWait(maxWaitMs: 650)
     }
 
-    func isBridgeRunning() -> Bool {
-        if let p = bridgeProcess, p.isRunning { return true }
+    private func hasAnyBridgeProcess() -> Bool {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
         proc.arguments = ["-x", "pockethud-voice-bridge"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
         do {
             try proc.run()
             proc.waitUntilExit()
@@ -763,6 +774,45 @@ final class VoiceBridgeSupervisor {
         }
     }
 
+    private func stopBridgeAndWait(maxWaitMs: Int) {
+        if let p = bridgeProcess, p.isRunning {
+            p.terminate()
+        }
+        _ = runCapture(executable: "/usr/bin/pkill", args: ["-TERM", "-x", "pockethud-voice-bridge"])
+        let steps = max(2, maxWaitMs / 45)
+        var exited = false
+        for i in 0..<steps {
+            if !hasAnyBridgeProcess() {
+                exited = true
+                break
+            }
+            // Escalate to SIGKILL if a legacy pre-v1.7.0 bridge is wedged inside blocking accept()
+            if i == (steps * 2) / 3 {
+                _ = runCapture(executable: "/usr/bin/pkill", args: ["-KILL", "-x", "pockethud-voice-bridge"])
+            }
+            usleep(45_000)
+        }
+        if !exited {
+            _ = runCapture(executable: "/usr/bin/pkill", args: ["-KILL", "-x", "pockethud-voice-bridge"])
+            usleep(60_000)
+        }
+        bridgeProcess = nil
+    }
+
+    func isBridgeRunning() -> Bool {
+        if let p = bridgeProcess {
+            return p.isRunning
+        }
+        return false
+    }
+
+    var currentBridgePid: Int32 {
+        if let p = bridgeProcess, p.isRunning {
+            return p.processIdentifier
+        }
+        return 0
+    }
+
     func readSessionSnapshot() -> BridgeSessionSnapshot {
         guard let data = try? Data(contentsOf: URL(fileURLWithPath: statusFile)),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -770,9 +820,10 @@ final class VoiceBridgeSupervisor {
         }
         let conn = (obj["connected"] as? Bool) ?? false
         let sid = (obj["session_id"] as? NSNumber)?.uint64Value ?? 0
+        let bpid = (obj["bridge_pid"] as? NSNumber)?.int32Value ?? 0
         let cmd = (obj["cmd"] as? String) ?? ""
         let cseq = (obj["cmd_seq"] as? NSNumber)?.uint64Value ?? 0
-        return BridgeSessionSnapshot(connected: conn, sessionId: sid, cmd: cmd, cmdSeq: cseq)
+        return BridgeSessionSnapshot(connected: conn, sessionId: sid, bridgePid: bpid, cmd: cmd, cmdSeq: cseq)
     }
 
     @discardableResult
@@ -1009,6 +1060,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var didPromptScreenCaptureOnce = false
 
     private let captureQueue = DispatchQueue(label: "com.pockethud.voice.video.capture", qos: .userInteractive)
+    private let scAudioQueue = DispatchQueue(label: "com.pockethud.voice.video.scaudio", qos: .userInteractive)
     private let videoSendQueue = DispatchQueue(label: "com.pockethud.voice.video.send", qos: .userInteractive)
 
     // Capture & Encoder state (owned by captureQueue)
@@ -1023,13 +1075,20 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var logicalHeight: Int = 900
     private var lastPixelBuffer: CVPixelBuffer?
     private var framePtsTick: Int64 = 0
-    private var currentShowsCursor: Bool = true
+    private var lastIdrReqTime: CFAbsoluteTime = 0
     private var pollTimer: DispatchSourceTimer?
     private var pollTickCounter: UInt64 = 0
     private var lastSentCursorX: UInt16 = 0xFFFF
     private var lastSentCursorY: UInt16 = 0xFFFF
     private var sentPermNeededForCurrentClient = false
     private var lastSentPermBits: UInt8 = 0xFF
+
+    // ScreenCaptureKit 24kHz mono audio -> local Unix datagram IPC state (owned by scAudioQueue)
+    private var sckAudioFd: Int32 = -1
+    private var sckAudioAddr = sockaddr_un()
+    private var sckAudioAddrLen: socklen_t = 0
+    private var sckAudioAccum: [Float] = []
+    private var sckResamplePos: Double = 0.0
 
     // Click double-tap state
     private var lastLeftClickTime: CFAbsoluteTime = 0
@@ -1091,6 +1150,19 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
     }
 
+    func disconnectActiveClientImmediately() {
+        stateLock.lock()
+        let prevClient = activeClient
+        activeClient = nil
+        stateLock.unlock()
+        prevClient?.shutdownSocket()
+        resetSendSlot()
+        captureQueue.async { [weak self] in
+            self?.stopPollTimerOnCaptureQueue()
+            self?.teardownCaptureOnCaptureQueue()
+        }
+    }
+
     func stop() {
         stateLock.lock()
         serverRunning = false
@@ -1110,6 +1182,9 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         captureQueue.async { [weak self] in
             self?.stopPollTimerOnCaptureQueue()
             self?.teardownCaptureOnCaptureQueue()
+        }
+        scAudioQueue.async { [weak self] in
+            self?.closeSckAudioSocketOnQueue()
         }
     }
 
@@ -1300,9 +1375,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private func handleUpstreamPacket(type: UInt8, payload: [UInt8]) {
         switch type {
         case PhdvWireCodec.typeReqIdr:
-            setForceNextKeyframe(true)
             captureQueue.async { [weak self] in
-                self?.reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
+                guard let self = self else { return }
+                let now = CFAbsoluteTimeGetCurrent()
+                guard now - self.lastIdrReqTime >= 0.16 else { return }
+                self.lastIdrReqTime = now
+                self.setForceNextKeyframe(true)
+                self.reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
             }
         case PhdvWireCodec.typeEndSession:
             DispatchQueue.main.async { [weak self] in
@@ -1325,20 +1404,11 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 pendingCursorPacket = nil
             }
             sendSlotLock.unlock()
-            captureQueue.async { [weak self] in
-                guard let self = self else { return }
-                let wantCursor = !touching
-                if self.currentShowsCursor != wantCursor {
-                    self.currentShowsCursor = wantCursor
-                    if let stream = self.scStream, let cfg = self.currentStreamConfig {
-                        cfg.showsCursor = wantCursor
-                        stream.updateConfiguration(cfg) { _ in }
-                    }
-                }
-                if !touching {
-                    // Force fresh cursor sync immediately when phone releases touch
-                    self.lastSentCursorX = 0xFFFF
-                    self.lastSentCursorY = 0xFFFF
+            if !touching {
+                captureQueue.async { [weak self] in
+                    // Force fresh cursor coordinate sync immediately when finger lifts — NEVER call scStream.updateConfiguration!
+                    self?.lastSentCursorX = 0xFFFF
+                    self?.lastSentCursorY = 0xFFFF
                 }
             }
         case PhdvWireCodec.typePointerOp:
@@ -1417,15 +1487,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         lastSentPermBits = 0xFF
         lastSentCursorX = 0xFFFF
         lastSentCursorY = 0xFFFF
-        currentShowsCursor = !isPhoneTouchActiveNow()
         pushPermStateIfChangedOnCaptureQueue()
         startPollTimerOnCaptureQueue()
 
         if scStream != nil {
-            if let cfg = currentStreamConfig {
-                cfg.showsCursor = currentShowsCursor
-                scStream?.updateConfiguration(cfg) { _ in }
-            }
             reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
         } else {
             attemptStartCaptureOrNotifyPermOnCaptureQueue()
@@ -1436,7 +1501,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         stopPollTimerOnCaptureQueue()
         pollTickCounter = 0
         let t = DispatchSource.makeTimerSource(queue: captureQueue)
-        t.schedule(deadline: .now() + .milliseconds(33), repeating: .milliseconds(33))
+        t.schedule(deadline: .now() + .milliseconds(16), repeating: .milliseconds(16))
         t.setEventHandler { [weak self] in
             self?.onPollTickOnCaptureQueue()
         }
@@ -1457,11 +1522,11 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
 
         pollTickCounter &+= 1
-        if pollTickCounter % 15 == 0 {
+        if pollTickCounter % 30 == 0 {
             pushPermStateIfChangedOnCaptureQueue()
         }
-        // Retry capture setup every ~0.66s if screen was locked at connect time or permission was just granted
-        if scStream == nil && !isStartingCapture && (pollTickCounter % 20 == 0) {
+        // Retry capture setup every ~0.64s if screen was locked at connect time or permission was just granted
+        if scStream == nil && !isStartingCapture && (pollTickCounter % 40 == 0) {
             attemptStartCaptureOrNotifyPermOnCaptureQueue()
         }
 
@@ -1577,8 +1642,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         cfg.minimumFrameInterval = CMTime(value: 1, timescale: 60)
         cfg.queueDepth = 3
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-        currentShowsCursor = !isPhoneTouchActiveNow()
-        cfg.showsCursor = currentShowsCursor
+        // Keep system cursor permanently hidden in SCStream to avoid updateConfiguration stalls during mouse movement!
+        cfg.showsCursor = false
+        // Capture system audio directly via ScreenCaptureKit (uses Screen Recording TCC, zero Mic TCC required!)
+        cfg.capturesAudio = true
+        cfg.sampleRate = 24000
+        cfg.channelCount = 1
+        cfg.excludesCurrentProcessAudio = true
 
         let stream = SCStream(filter: filter, configuration: cfg, delegate: self)
         do {
@@ -1587,6 +1657,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             destroyCompressionSessionOnCaptureQueue()
             return
         }
+        scAudioQueue.async { [weak self] in
+            self?.resetSckAudioStateOnQueue()
+        }
+        try? stream.addStreamOutput(self, type: .audio, sampleHandlerQueue: scAudioQueue)
 
         currentStreamConfig = cfg
         scStream = stream
@@ -1639,12 +1713,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_RealTime, value: kCFBooleanTrue)
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ProfileLevel, value: kVTProfileLevel_H264_High_AutoLevel)
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AllowFrameReordering, value: kCFBooleanFalse)
-        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_Quality, value: NSNumber(value: Float(0.86)))
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxFrameDelayCount, value: NSNumber(value: Int32(0)))
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameInterval, value: NSNumber(value: Int32(1800)))
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, value: NSNumber(value: Double(30.0)))
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_ExpectedFrameRate, value: NSNumber(value: Int32(60)))
-        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: Int32(16_000_000)))
-        let burstLimits: [NSNumber] = [NSNumber(value: Int32(4_000_000)), NSNumber(value: Double(1.0))]
+        // Omit fixed Quality (0.86) so Apple Silicon hardware rate controller respects 10.5~14.8 Mbps cap without dropping frames or saturating VPN!
+        _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_AverageBitRate, value: NSNumber(value: Int32(10_500_000)))
+        let burstLimits: [NSNumber] = [NSNumber(value: Int32(1_850_000)), NSNumber(value: Double(1.0))]
         _ = VTSessionSetProperty(vt, key: kVTCompressionPropertyKey_DataRateLimits, value: burstLimits as CFArray)
         _ = VTCompressionSessionPrepareToEncodeFrames(vt)
 
@@ -1667,6 +1742,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
         lastPixelBuffer = nil
         destroyCompressionSessionOnCaptureQueue()
+        scAudioQueue.async { [weak self] in
+            self?.sckAudioAccum.removeAll(keepingCapacity: true)
+            self?.sckResamplePos = 0.0
+        }
     }
 
     func stream(_ stream: SCStream, didStopWithError error: Error) {
@@ -1677,6 +1756,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        if type == .audio {
+            handleSckAudioSampleBufferOnAudioQueue(sampleBuffer)
+            return
+        }
         guard type == .screen,
               stream === scStream,
               hasActiveClient,
@@ -1686,6 +1769,189 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
         lastPixelBuffer = pixelBuffer
         encodePixelBufferOnCaptureQueue(pixelBuffer, forceIdrOverride: false)
+    }
+
+    private func resetSckAudioStateOnQueue() {
+        sckAudioAccum.removeAll(keepingCapacity: true)
+        sckAudioAccum.reserveCapacity(1920)
+        sckResamplePos = 0.0
+        ensureSckAudioSocketOnQueue()
+    }
+
+    private func ensureSckAudioSocketOnQueue() {
+        guard sckAudioFd < 0 else { return }
+        let fd = Darwin.socket(AF_UNIX, SOCK_DGRAM, 0)
+        guard fd >= 0 else { return }
+        let fl = Darwin.fcntl(fd, F_GETFL, 0)
+        if fl >= 0 {
+            _ = Darwin.fcntl(fd, F_SETFL, fl | O_NONBLOCK)
+        }
+        var nosig: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &nosig, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_un()
+        addr.sun_family = sa_family_t(AF_UNIX)
+        let sockPathBytes = Array("/tmp/pockethud-sck-audio.sock".utf8)
+        withUnsafeMutablePointer(to: &addr.sun_path) { sunPtr in
+            let dst = UnsafeMutableRawPointer(sunPtr).assumingMemoryBound(to: UInt8.self)
+            let n = min(sockPathBytes.count, 103)
+            for i in 0..<n { dst[i] = sockPathBytes[i] }
+            dst[n] = 0
+        }
+        addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        sckAudioAddr = addr
+        sckAudioAddrLen = socklen_t(MemoryLayout<sockaddr_un>.size)
+        sckAudioFd = fd
+    }
+
+    private func closeSckAudioSocketOnQueue() {
+        if sckAudioFd >= 0 {
+            Darwin.close(sckAudioFd)
+            sckAudioFd = -1
+        }
+        sckAudioAccum.removeAll(keepingCapacity: false)
+        sckResamplePos = 0.0
+    }
+
+    private func handleSckAudioSampleBufferOnAudioQueue(_ sampleBuffer: CMSampleBuffer) {
+        guard CMSampleBufferIsValid(sampleBuffer),
+              let fmtDesc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(fmtDesc),
+              let blockBuf = CMSampleBufferGetDataBuffer(sampleBuffer) else {
+            return
+        }
+        let asbd = asbdPtr.pointee
+        guard asbd.mFormatID == kAudioFormatLinearPCM else { return }
+        let frames = CMSampleBufferGetNumSamples(sampleBuffer)
+        let totalLen = CMBlockBufferGetDataLength(blockBuf)
+        guard frames > 0, totalLen > 0, totalLen <= 512 * 1024 else { return }
+
+        let sr = asbd.mSampleRate >= 8000.0 ? asbd.mSampleRate : 24000.0
+        let ch = max(1, Int(asbd.mChannelsPerFrame))
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isSignedInt = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        let isPlanar = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let bits = Int(asbd.mBitsPerChannel)
+
+        var rawBytes = [UInt8](repeating: 0, count: totalLen)
+        let copySt = rawBytes.withUnsafeMutableBytes { dstRaw -> OSStatus in
+            guard let base = dstRaw.baseAddress else { return -1 }
+            return CMBlockBufferCopyDataBytes(blockBuf, atOffset: 0, dataLength: totalLen, destination: base)
+        }
+        guard copySt == kCMBlockBufferNoErr else { return }
+
+        var mono: [Float] = []
+        mono.reserveCapacity(frames)
+
+        if isFloat && bits == 32 {
+            let neededFloats = isPlanar ? frames : (frames * ch)
+            guard totalLen >= neededFloats * 4 else { return }
+            rawBytes.withUnsafeBytes { raw in
+                let fptr = raw.bindMemory(to: Float.self)
+                if ch == 1 {
+                    for i in 0..<frames {
+                        mono.append(max(-1.0, min(1.0, fptr[i])))
+                    }
+                } else if isPlanar {
+                    let hasSecondPlane = totalLen >= frames * 2 * 4
+                    for i in 0..<frames {
+                        let s0 = fptr[i]
+                        let s1 = hasSecondPlane ? fptr[frames + i] : s0
+                        mono.append(max(-1.0, min(1.0, 0.5 * (s0 + s1))))
+                    }
+                } else {
+                    for i in 0..<frames {
+                        let base = i * ch
+                        let s = 0.5 * (fptr[base] + fptr[base + 1])
+                        mono.append(max(-1.0, min(1.0, s)))
+                    }
+                }
+            }
+        } else if isSignedInt && bits == 16 {
+            let neededShorts = isPlanar ? frames : (frames * ch)
+            guard totalLen >= neededShorts * 2 else { return }
+            rawBytes.withUnsafeBytes { raw in
+                let iptr = raw.bindMemory(to: Int16.self)
+                if ch == 1 {
+                    for i in 0..<frames {
+                        mono.append(Float(iptr[i]) / 32768.0)
+                    }
+                } else if isPlanar {
+                    let hasSecondPlane = totalLen >= frames * 2 * 2
+                    for i in 0..<frames {
+                        let s0 = Float(iptr[i]) / 32768.0
+                        let s1 = hasSecondPlane ? (Float(iptr[frames + i]) / 32768.0) : s0
+                        mono.append(0.5 * (s0 + s1))
+                    }
+                } else {
+                    for i in 0..<frames {
+                        let base = i * ch
+                        let s = 0.5 * (Float(iptr[base]) + Float(iptr[base + 1])) / 32768.0
+                        mono.append(s)
+                    }
+                }
+            }
+        } else {
+            return
+        }
+
+        guard !mono.isEmpty else { return }
+
+        if abs(sr - 24000.0) < 1.0 {
+            sckAudioAccum.append(contentsOf: mono)
+        } else if abs(sr - 48000.0) < 1.0 {
+            var idx = 0
+            while idx + 1 < mono.count {
+                sckAudioAccum.append(0.5 * (mono[idx] + mono[idx + 1]))
+                idx += 2
+            }
+            if idx < mono.count {
+                sckAudioAccum.append(mono[idx])
+            }
+        } else {
+            let ratio = sr / 24000.0
+            let n = mono.count
+            while Int(sckResamplePos) < n {
+                let i0 = Int(sckResamplePos)
+                let i1 = min(n - 1, i0 + 1)
+                let frac = Float(sckResamplePos - Double(i0))
+                let interp = mono[i0] * (1.0 - frac) + mono[i1] * frac
+                sckAudioAccum.append(interp)
+                sckResamplePos += ratio
+            }
+            sckResamplePos -= Double(n)
+            if sckResamplePos < 0.0 { sckResamplePos = 0.0 }
+        }
+
+        ensureSckAudioSocketOnQueue()
+        guard sckAudioFd >= 0 else {
+            if sckAudioAccum.count > 4800 {
+                sckAudioAccum.removeFirst(sckAudioAccum.count - 960)
+            }
+            return
+        }
+
+        let chunkFrames = 480 // 20ms @ 24kHz
+        while sckAudioAccum.count >= chunkFrames {
+            var pkt = Data(capacity: 6 + chunkFrames * 4)
+            pkt.append(contentsOf: [0x50, 0x53, 0x43, 0x4B, 0x01, 0xE0]) // "PSCK" + 480 BE
+            sckAudioAccum.withUnsafeBufferPointer { fbuf in
+                if let fbase = fbuf.baseAddress {
+                    pkt.append(UnsafeBufferPointer(start: UnsafeRawPointer(fbase).assumingMemoryBound(to: UInt8.self), count: chunkFrames * 4))
+                }
+            }
+            sckAudioAccum.removeFirst(chunkFrames)
+
+            var dstAddr = sckAudioAddr
+            let addrLen = sckAudioAddrLen
+            _ = pkt.withUnsafeBytes { rawPkt in
+                withUnsafePointer(to: &dstAddr) { aptr in
+                    aptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
+                        Darwin.sendto(sckAudioFd, rawPkt.baseAddress, pkt.count, 0, saPtr, addrLen)
+                    }
+                }
+            }
+        }
     }
 
     private func reencodeLastPixelBufferAsKeyframeOnCaptureQueue() {
@@ -1865,12 +2131,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             sendSlotLock.lock()
             if !pendingControlPackets.isEmpty {
                 nextControl = pendingControlPackets.removeFirst()
+            } else if let cur = pendingCursorPacket {
+                // Prioritize 4-byte cursor sync ahead of queued video frames so cursor tracking never lags behind video!
+                nextCursor = cur
+                pendingCursorPacket = nil
             } else if !pendingVideoFrames.isEmpty {
                 nextVideo = pendingVideoFrames.removeFirst()
                 isWritingVideoNow = true
-            } else if let cur = pendingCursorPacket {
-                nextCursor = cur
-                pendingCursorPacket = nil
             } else {
                 isDrainingSendQueue = false
                 sendSlotLock.unlock()
@@ -2117,11 +2384,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     static var appDisplayVersion: String {
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
             let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty && clean != "1.6.4" {
+            if !clean.isEmpty {
                 return clean
             }
         }
-        return "1.6.4-beta6"
+        return "1.7.0"
     }
 
     private let store = VoiceConfigStore()
@@ -2133,12 +2400,19 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let feishuAutomator = FeishuMeetingAutomator()
     private let skydiveController = SkydiveVoiceController()
 
+    private let audioRouteQueue = DispatchQueue(label: "com.pockethud.voice.audioroute.serial", qos: .userInitiated)
+    private let audioRouteStateLock = NSLock()
+    private var desiredAudioIsolation: Bool = false
+
     private var config: PocketHudVoiceConfig!
     private var preferLanCodeDisplay: Bool = false
     private var sigTermSource: DispatchSourceSignal?
     private var sigIntSource: DispatchSourceSignal?
     private var lastHandledSessionId: UInt64 = 0
+    private var lastObservedBridgePid: Int32 = 0
     private var lastHandledCmdSeq: UInt64 = 0
+    private var ignoredVoiceSessionId: UInt64 = 0
+    private var sessionEndingCooldownUntil: CFAbsoluteTime = 0
     private var wasConnected: Bool = false
     private var wasScreenLocked: Bool = false
     private var manualRevealOverride: Bool = false
@@ -2175,10 +2449,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         videoServer.onWakeAiRequested = { [weak self] in
             guard let self = self else { return }
-            DispatchQueue.global(qos: .userInitiated).async {
-                _ = self.supervisor.runAudioFlag("--configure-audio")
-                self.skydiveController.wakeVoice(allowFallbackShortcut: true)
-            }
+            self.requestAudioIsolationSerial(isolated: true)
+            self.skydiveController.wakeVoice(allowFallbackShortcut: true)
         }
         videoServer.onStopAiRequested = { [weak self] in
             self?.skydiveController.sleepVoice()
@@ -2247,13 +2519,77 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return true
     }
 
+    private func requestAudioIsolationSerial(isolated: Bool) {
+        audioRouteStateLock.lock()
+        desiredAudioIsolation = isolated
+        audioRouteStateLock.unlock()
+
+        audioRouteQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.audioRouteStateLock.lock()
+            let want = self.desiredAudioIsolation
+            self.audioRouteStateLock.unlock()
+            if want != isolated {
+                return
+            }
+            if want {
+                _ = self.supervisor.runAudioFlag("--configure-audio")
+            } else {
+                let firstJson = self.supervisor.runAudioFlag("--restore-audio")
+                if firstJson.contains("\"isolated\":true") {
+                    usleep(120_000)
+                    self.audioRouteStateLock.lock()
+                    let stillWantRestore = !self.desiredAudioIsolation
+                    self.audioRouteStateLock.unlock()
+                    if stillWantRestore {
+                        _ = self.supervisor.runAudioFlag("--restore-audio")
+                    }
+                }
+            }
+        }
+    }
+
+    /// Locks macOS immediately while physical screen is still dimmed (0.0 brightness so unlocked desktop never flashes),
+    /// confirms session lock, then immediately restores brightness and wakes the Lock Screen so user sees it lit & locked!
+    private func lockAndIlluminateLockScreen() {
+        lockController.lockScreenImmediateOnly()
+        pollUntilLockedThenIlluminate(attempt: 0)
+    }
+
+    private func pollUntilLockedThenIlluminate(attempt: Int) {
+        if MacSessionLockController.isScreenLocked() || attempt >= 7 {
+            lockController.wakeDisplayForLockScreenConfirmation()
+            backlight.restoreOriginal()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+                guard let self = self, !self.wasConnected else { return }
+                self.backlight.restoreOriginal()
+            }
+            return
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
+            self?.pollUntilLockedThenIlluminate(attempt: attempt + 1)
+        }
+    }
+
     private func pollSessionEventsAndStatus() {
         let snap = supervisor.readSessionSnapshot()
-        let activeNow = snap.connected || videoServer.hasActiveClient
+        if snap.bridgePid > 0 && snap.bridgePid != lastObservedBridgePid {
+            lastObservedBridgePid = snap.bridgePid
+            lastHandledCmdSeq = 0
+        }
+        let liveBridgePid = supervisor.currentBridgePid
+        let snapMatchesLiveBridge = (snap.bridgePid == 0 || liveBridgePid == 0 || snap.bridgePid == liveBridgePid)
+        let nowTs = CFAbsoluteTimeGetCurrent()
+        let inEndingCooldown = (nowTs < sessionEndingCooldownUntil)
+        let voiceConnectedValid = snap.connected &&
+            snapMatchesLiveBridge &&
+            !inEndingCooldown &&
+            (ignoredVoiceSessionId == 0 || snap.sessionId != ignoredVoiceSessionId)
+        let activeNow = !inEndingCooldown && (voiceConnectedValid || videoServer.hasActiveClient)
         let lockedNow = MacSessionLockController.isScreenLocked()
 
         var explicitEndRequested = false
-        if snap.cmdSeq > lastHandledCmdSeq {
+        if snapMatchesLiveBridge && snap.cmdSeq > lastHandledCmdSeq {
             lastHandledCmdSeq = snap.cmdSeq
             if snap.cmd == "TOGGLE_MAC_BLACKOUT" {
                 let nowDimmed = backlight.toggleManual()
@@ -2261,21 +2597,15 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             } else if snap.cmd == "LOCK_MAC_NOW" {
                 executeImmediateEndSessionLock(forceLock: true)
             } else if snap.cmd == "MAC_UNLOCKED_DIM_NOW" {
-                if config.isAutoMacBlackoutEnabled && !manualRevealOverride {
+                if config.isAutoMacBlackoutEnabled && !manualRevealOverride && !inEndingCooldown {
                     backlight.dimToZero()
                 }
             } else if snap.cmd == "AI_AUTO_WAKE" {
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    guard let self = self else { return }
-                    _ = self.supervisor.runAudioFlag("--configure-audio")
-                    self.skydiveController.wakeVoice(allowFallbackShortcut: false)
-                }
+                requestAudioIsolationSerial(isolated: true)
+                skydiveController.wakeVoice(allowFallbackShortcut: false)
             } else if snap.cmd == "AI_MANUAL_WAKE" {
-                DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                    guard let self = self else { return }
-                    _ = self.supervisor.runAudioFlag("--configure-audio")
-                    self.skydiveController.wakeVoice(allowFallbackShortcut: true)
-                }
+                requestAudioIsolationSerial(isolated: true)
+                skydiveController.wakeVoice(allowFallbackShortcut: true)
             } else if snap.cmd == "AI_AUTO_SLEEP" || snap.cmd == "AI_STOP_SKYDIVE" {
                 skydiveController.sleepVoice()
             } else if snap.cmd == "START_FEISHU_SHARE" {
@@ -2297,6 +2627,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             } else if snap.cmd == "END_SESSION" {
                 explicitEndRequested = true
                 executeImmediateEndSessionLock()
+                return
             }
         }
 
@@ -2316,21 +2647,24 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         wasScreenLocked = lockedNow
 
-        if activeNow && (!wasConnected || (snap.sessionId > 0 && snap.sessionId != lastHandledSessionId)) {
+        if activeNow && (!wasConnected || (voiceConnectedValid && snap.sessionId > 0 && snap.sessionId != lastHandledSessionId)) {
             wasConnected = true
             manualRevealOverride = false
             pendingAutoRelockAt = nil
             pendingBrightnessRestoreAt = nil
-            if snap.sessionId > 0 { lastHandledSessionId = snap.sessionId }
+            if voiceConnectedValid && snap.sessionId > 0 {
+                lastHandledSessionId = snap.sessionId
+                ignoredVoiceSessionId = 0
+            }
             caffeinate.setSessionDisplayAwake(true)
-            _ = supervisor.runAudioFlag("--configure-audio")
+            requestAudioIsolationSerial(isolated: true)
             if config.isAutoMacBlackoutEnabled {
                 backlight.dimToZero()
             }
             refreshFullUiStatus()
             return
         } else if !activeNow && wasConnected {
-            if explicitEndRequested || (CFAbsoluteTimeGetCurrent() - lastExplicitLockTime < 3.0) {
+            if explicitEndRequested || (nowTs - lastExplicitLockTime < 3.0) {
                 executeImmediateEndSessionLock()
             } else {
                 wasConnected = false
@@ -2349,7 +2683,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         if !activeNow, let restoreAt = pendingBrightnessRestoreAt, Date() >= restoreAt {
             pendingBrightnessRestoreAt = nil
-            _ = supervisor.runAudioFlag("--restore-audio")
+            requestAudioIsolationSerial(isolated: false)
             backlight.restoreOriginal()
             refreshFullUiStatus()
         }
@@ -2360,9 +2694,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             if !vnc.remoteEstablished {
                 pendingAutoRelockAt = nil
                 if config.isAutoLockOnDisconnectEnabled {
+                    lockAndIlluminateLockScreen()
+                } else {
                     backlight.restoreOriginal()
-                    usleep(60_000)
-                    lockController.lockScreenAndSleepDisplay()
                 }
             }
         }
@@ -2377,29 +2711,34 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let now = CFAbsoluteTimeGetCurrent()
         let alreadyHandledRecently = (now - lastExplicitLockTime) < 2.0
         lastExplicitLockTime = now
+        sessionEndingCooldownUntil = now + 1.4
+
+        let curSnap = supervisor.readSessionSnapshot()
+        if curSnap.sessionId > 0 {
+            ignoredVoiceSessionId = curSnap.sessionId
+        }
+
+        // Immediately tear down active H.264 video socket so next 120ms poll CANNOT mistake dying video connection for a new session!
+        videoServer.disconnectActiveClientImmediately()
 
         wasConnected = false
         manualRevealOverride = false
         pendingBrightnessRestoreAt = nil
         pendingAutoRelockAt = nil
         caffeinate.setSessionDisplayAwake(false)
+        requestAudioIsolationSerial(isolated: false)
 
         guard !alreadyHandledRecently else { return }
 
         skydiveController.sleepVoice()
         if forceLock || config.isAutoLockOnDisconnectEnabled {
-            // Lock and sleep display FIRST at 0ms while screen is still dimmed so unlocked desktop NEVER flashes!
-            lockController.lockScreenAndSleepDisplay()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                self?.backlight.restoreOriginal()
-            }
+            lockAndIlluminateLockScreen()
         } else {
             backlight.restoreOriginal()
         }
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
-            _ = self.supervisor.runAudioFlag("--restore-audio")
             self.feishuAutomator.endMeetingIfStartedByUs(force: false)
             let ips = self.supervisor.detectIntranetIpv4s(preferLanOverSeal: false)
             self.supervisor.writeVncUserMeta(allIps: ips.all)

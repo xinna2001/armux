@@ -223,7 +223,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("🕶️ ARMux 安全版 v1.6.3");
+        title.setText("🕶️ ARMux 安全版 v1.7.0");
         title.setTextSize(20.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.WHITE);

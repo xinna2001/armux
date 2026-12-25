@@ -130,7 +130,17 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("stop skydive and hide composer", swift_src)
         self.assertIn("setSessionDisplayAwake", swift_src)
         self.assertNotIn('["-d", "-i", "-s"]', swift_src)
-        self.assertIn("kVTCompressionPropertyKey_Quality", swift_src)
+        self.assertIn("kVTCompressionPropertyKey_MaxFrameDelayCount", swift_src)
+        self.assertNotIn("kVTCompressionPropertyKey_Quality", swift_src)
+        self.assertIn("lockAndIlluminateLockScreen", swift_src)
+        self.assertIn("requestAudioIsolationSerial", swift_src)
+        self.assertIn("capturesAudio = true", swift_src)
+        self.assertIn("/tmp/pockethud-sck-audio.sock", swift_src)
+        self.assertIn("bridge_should_exit", c_bridge_src)
+        self.assertIn("sck_audio_rx_thread", c_bridge_src)
+        self.assertIn("sampleBufferRenderer", ios_src)
+        self.assertIn("readVoiceHandshakeLine", ios_src)
+        self.assertIn("configureAudioSessionAndRoute", ios_src)
 
         with (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/Info.plist").open("rb") as mpf:
             mac_plist = plistlib.load(mpf)

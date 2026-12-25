@@ -127,6 +127,11 @@ final class DesktopCanvasUIView: UIView {
     private let videoLayer = AVSampleBufferDisplayLayer()
     private let remoteCursorLayer = CAShapeLayer()
     private let cursorLayer = CALayer()
+    private let videoRenderQueue = DispatchQueue(label: "com.pockethud.voice.canvas.render", qos: .userInteractive)
+    private let renderStateLock = NSLock()
+    private var boxedSampleRenderer: AnyObject?
+    private var offMainRenderAllowed: Bool = false
+    private var renderEpoch: UInt64 = 0
 
     var onNeedVideoKeyframe: (() -> Void)?
 
@@ -140,10 +145,17 @@ final class DesktopCanvasUIView: UIView {
     var showImage: Bool = true {
         didSet {
             if oldValue != showImage {
+                renderStateLock.lock()
+                offMainRenderAllowed = showImage && hasVideoFrame
+                if !showImage {
+                    renderEpoch &+= 1
+                }
+                renderStateLock.unlock()
+
                 CATransaction.begin()
                 CATransaction.setDisableActions(true)
                 if !showImage {
-                    videoLayer.flushAndRemoveImage()
+                    flushVideoLayerAndRenderer(removeImage: true)
                 }
                 updateLayerVisibilityNoTransaction()
                 CATransaction.commit()
@@ -195,6 +207,9 @@ final class DesktopCanvasUIView: UIView {
         videoLayer.backgroundColor = UIColor.black.cgColor
         videoLayer.isOpaque = true
         videoLayer.isHidden = true
+        if #available(iOS 17.0, *) {
+            boxedSampleRenderer = videoLayer.sampleBufferRenderer
+        }
         layer.addSublayer(videoLayer)
 
         // Crisp white macOS vector arrow with black border (shown ONLY on VNC fallback when !userTouchingCursor)
@@ -238,6 +253,51 @@ final class DesktopCanvasUIView: UIView {
         updateLayerFrames()
     }
 
+    private func flushVideoLayerAndRenderer(removeImage: Bool) {
+        if #available(iOS 17.0, *), let renderer = boxedSampleRenderer as? AVSampleBufferVideoRenderer {
+            videoRenderQueue.async {
+                if removeImage {
+                    renderer.flush(removingDisplayedImage: true, completionHandler: nil)
+                } else {
+                    renderer.flush()
+                }
+            }
+        } else {
+            if removeImage {
+                videoLayer.flushAndRemoveImage()
+            } else {
+                videoLayer.flush()
+            }
+        }
+    }
+
+    @available(iOS 17.0, *)
+    func enqueueVideoSampleOffMain(_ sbuf: CMSampleBuffer) {
+        guard let renderer = boxedSampleRenderer as? AVSampleBufferVideoRenderer else { return }
+        renderStateLock.lock()
+        let allowed = offMainRenderAllowed
+        let epoch = renderEpoch
+        renderStateLock.unlock()
+        guard allowed else { return }
+
+        videoRenderQueue.async { [weak self] in
+            guard let self = self else { return }
+            self.renderStateLock.lock()
+            let stillAllowed = self.offMainRenderAllowed && (self.renderEpoch == epoch)
+            self.renderStateLock.unlock()
+            guard stillAllowed else { return }
+
+            if renderer.status == .failed {
+                renderer.flush()
+                DispatchQueue.main.async { [weak self] in
+                    self?.onNeedVideoKeyframe?()
+                }
+                return
+            }
+            renderer.enqueue(sbuf)
+        }
+    }
+
     func enqueueVideoSampleBuffer(
         _ sbuf: CMSampleBuffer,
         logicalSize: CGSize,
@@ -247,11 +307,12 @@ final class DesktopCanvasUIView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         let sizeChanged = (self.logicalSize != logicalSize)
+        let becameVisible = !self.hasVideoFrame
         self.logicalSize = logicalSize
         self.normCursor = normCursor
         self.userTouchingCursor = userTouching
         self.hasVideoFrame = true
-        if sizeChanged || videoLayer.frame != bounds || imageLayer.frame.isEmpty {
+        if sizeChanged || becameVisible || videoLayer.frame != bounds || imageLayer.frame.isEmpty {
             applyGeometryNoTransaction()
         } else {
             applyCursorPositionNoTransaction()
@@ -259,7 +320,15 @@ final class DesktopCanvasUIView: UIView {
         updateLayerVisibilityNoTransaction()
         CATransaction.commit()
 
+        renderStateLock.lock()
+        offMainRenderAllowed = showImage && hasVideoFrame
+        renderStateLock.unlock()
+
         guard showImage else { return }
+        if #available(iOS 17.0, *) {
+            enqueueVideoSampleOffMain(sbuf)
+            return
+        }
         if videoLayer.status == .failed {
             videoLayer.flush()
             onNeedVideoKeyframe?()
@@ -308,10 +377,15 @@ final class DesktopCanvasUIView: UIView {
     }
 
     func clearVideoFrame() {
+        renderStateLock.lock()
+        offMainRenderAllowed = false
+        renderEpoch &+= 1
+        renderStateLock.unlock()
+
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hasVideoFrame = false
-        videoLayer.flushAndRemoveImage()
+        flushVideoLayerAndRenderer(removeImage: true)
         updateLayerVisibilityNoTransaction()
         CATransaction.commit()
     }
@@ -330,7 +404,8 @@ final class DesktopCanvasUIView: UIView {
         videoLayer.isHidden = !(showImage && hasVideoFrame)
         imageLayer.isHidden = !(showImage && hasVncFrame && !hasVideoFrame)
         cursorLayer.isHidden = !(canShow && userTouchingCursor)
-        remoteCursorLayer.isHidden = !(showImage && hasVncFrame && !hasVideoFrame && !userTouchingCursor)
+        // Show crisp remote macOS arrow on BOTH 60fps H.264 video (where SCStream hides system cursor for 0-stall) & VNC fallback!
+        remoteCursorLayer.isHidden = !(canShow && !userTouchingCursor)
     }
 
     private func updateLayerFrames() {
@@ -575,6 +650,9 @@ final class IOSHardwareVideoEngine: ObservableObject {
     private var currentFormatDesc: CMFormatDescription?
     private var waitingForKeyframe = true
     private var ptsTick: Int64 = 0
+    private var rxStreamBuf = Data()
+    private var rxDeliveredFirstFrame = false
+    private var lastKeyframeReqTime: CFAbsoluteTime = 0
 
     // Coalesced 120Hz upstream pointer-move slot so weak cellular VPN never queues stale moves
     private let moveLock = NSLock()
@@ -625,7 +703,11 @@ final class IOSHardwareVideoEngine: ObservableObject {
         decoderLock.lock()
         currentFormatDesc = nil
         waitingForKeyframe = true
+        rxDeliveredFirstFrame = false
         decoderLock.unlock()
+        rxQueue.async { [weak self] in
+            self?.rxStreamBuf.removeAll(keepingCapacity: true)
+        }
 
         let hostsSnap = savedHosts
         let portSnap = savedPort
@@ -686,8 +768,32 @@ final class IOSHardwareVideoEngine: ObservableObject {
                 conn.cancel()
                 return
             }
-            conn.receive(minimumIncompleteLength: 8, maximumLength: 64) { [weak self] data, _, _, rxErr in
-                DispatchQueue.main.async {
+            self?.readHandshakeLine(conn: conn, attempt: attempt, lineBuf: Data())
+        })
+    }
+
+    /// Reads exact newline-delimited "OK PHDV1...\n" banner while preserving any coalesced binary PHDV bytes right after '\n'!
+    private func readHandshakeLine(conn: NWConnection, attempt: UInt64, lineBuf: Data) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] chunk, _, isComplete, rxErr in
+            guard let self = self else { return }
+            if rxErr != nil || ((chunk == nil || chunk!.isEmpty) && isComplete) {
+                conn.cancel()
+                return
+            }
+            var accum = lineBuf
+            if let c = chunk, !c.isEmpty {
+                accum.append(c)
+            }
+            if let nlIdx = accum.firstIndex(of: 0x0A) {
+                let lineData = accum.subdata(in: 0..<nlIdx)
+                let remainder = (nlIdx + 1 < accum.count) ? accum.subdata(in: (nlIdx + 1)..<accum.count) : Data()
+                let resp = (String(data: lineData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard resp.hasPrefix("OK PHDV1") else {
+                    conn.cancel()
+                    return
+                }
+                self.rxStreamBuf = remainder
+                DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.sessionDesired, self.attemptId == attempt else {
                         conn.cancel()
                         return
@@ -696,78 +802,105 @@ final class IOSHardwareVideoEngine: ObservableObject {
                         if self.connection !== conn { conn.cancel() }
                         return
                     }
-                    let resp = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                    if rxErr == nil && resp.hasPrefix("OK PHDV1") {
-                        for other in self.candidateConnections where other !== conn {
-                            other.cancel()
-                        }
-                        self.candidateConnections.removeAll()
-                        self.connection = conn
-                        self.connecting = false
-                        self.connected = true
+                    for other in self.candidateConnections where other !== conn {
+                        other.cancel()
+                    }
+                    self.candidateConnections.removeAll()
+                    self.connection = conn
+                    self.connecting = false
+                    self.connected = true
 
-                        self.sendTouchActive(SharedVoiceDesktopHub.shared.userTouchingCursor)
-                        self.requestImmediateKeyframe()
-                        self.receiveNextHeader(conn: conn, attempt: attempt)
-                    } else {
-                        conn.cancel()
+                    self.sendTouchActive(SharedVoiceDesktopHub.shared.userTouchingCursor)
+                    self.requestImmediateKeyframe()
+                    self.rxQueue.async { [weak self] in
+                        self?.drainAndReceiveVideoStream(conn: conn, attempt: attempt)
                     }
                 }
+                return
             }
-        })
+            if accum.count > 256 || isComplete {
+                conn.cancel()
+                return
+            }
+            self.readHandshakeLine(conn: conn, attempt: attempt, lineBuf: accum)
+        }
     }
 
-    private func receiveNextHeader(conn: NWConnection, attempt: UInt64) {
-        conn.receive(minimumIncompleteLength: 10, maximumLength: 10) { [weak self] hdrData, _, _, err in
-            guard let self = self else { return }
-            guard err == nil, let h = hdrData, h.count == 10,
-                  h[0] == 0x50, h[1] == 0x48, h[2] == 0x44, h[3] == 0x56 else {
-                DispatchQueue.main.async {
-                    self.handleStreamDisconnected(attempt: attempt)
+    private func drainAndReceiveVideoStream(conn: NWConnection, attempt: UInt64) {
+        while rxStreamBuf.count >= 10 {
+            let base = rxStreamBuf.startIndex
+            guard rxStreamBuf[base] == 0x50,
+                  rxStreamBuf[base + 1] == 0x48,
+                  rxStreamBuf[base + 2] == 0x44,
+                  rxStreamBuf[base + 3] == 0x56 else {
+                rxStreamBuf.removeAll(keepingCapacity: false)
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleStreamDisconnected(attempt: attempt)
                 }
                 return
             }
-            let ptype = h[4]
-            let pflags = h[5]
-            let plen = (Int(h[6]) << 24) | (Int(h[7]) << 16) | (Int(h[8]) << 8) | Int(h[9])
+            let ptype = rxStreamBuf[base + 4]
+            let pflags = rxStreamBuf[base + 5]
+            let plen = (Int(rxStreamBuf[base + 6]) << 24) |
+                       (Int(rxStreamBuf[base + 7]) << 16) |
+                       (Int(rxStreamBuf[base + 8]) << 8) |
+                       Int(rxStreamBuf[base + 9])
             guard plen >= 0, plen <= 8 * 1024 * 1024 else {
-                DispatchQueue.main.async {
-                    self.handleStreamDisconnected(attempt: attempt)
+                rxStreamBuf.removeAll(keepingCapacity: false)
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleStreamDisconnected(attempt: attempt)
                 }
                 return
+            }
+            let totalNeeded = 10 + plen
+            guard rxStreamBuf.count >= totalNeeded else {
+                break
             }
             if plen == 0 {
+                rxStreamBuf.removeFirst(10)
                 if ptype == 0x04 {
-                    DispatchQueue.main.async {
-                        self.permissionNeeded = true
+                    DispatchQueue.main.async { [weak self] in
+                        self?.permissionNeeded = true
                         SharedVoiceDesktopHub.shared.onVideoPermissionNeeded()
                     }
                 } else if ptype == 0x05 {
                     let scNeed = (pflags & 0x01) != 0
                     let axNeed = (pflags & 0x02) != 0
-                    DispatchQueue.main.async {
-                        self.permissionNeeded = scNeed
-                        self.axPermissionNeeded = axNeed
+                    DispatchQueue.main.async { [weak self] in
+                        self?.permissionNeeded = scNeed
+                        self?.axPermissionNeeded = axNeed
                         if scNeed {
                             SharedVoiceDesktopHub.shared.onVideoPermissionNeeded()
                         }
                     }
                 }
-                self.receiveNextHeader(conn: conn, attempt: attempt)
+            } else {
+                let payload = rxStreamBuf.subdata(in: (base + 10)..<(base + totalNeeded))
+                rxStreamBuf.removeFirst(totalNeeded)
+                processDownstreamPacket(type: ptype, flags: pflags, payload: payload)
+            }
+        }
+
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] chunk, _, isComplete, err in
+            guard let self = self else { return }
+            if err != nil {
+                DispatchQueue.main.async {
+                    self.handleStreamDisconnected(attempt: attempt)
+                }
                 return
             }
-
-            conn.receive(minimumIncompleteLength: plen, maximumLength: plen) { [weak self] payload, _, _, pErr in
-                guard let self = self else { return }
-                guard pErr == nil, let p = payload, p.count == plen else {
-                    DispatchQueue.main.async {
-                        self.handleStreamDisconnected(attempt: attempt)
-                    }
-                    return
-                }
-                self.processDownstreamPacket(type: ptype, flags: pflags, payload: p)
-                self.receiveNextHeader(conn: conn, attempt: attempt)
+            if let c = chunk, !c.isEmpty {
+                self.rxStreamBuf.append(c)
+                self.drainAndReceiveVideoStream(conn: conn, attempt: attempt)
+                return
             }
+            if isComplete {
+                DispatchQueue.main.async {
+                    self.handleStreamDisconnected(attempt: attempt)
+                }
+                return
+            }
+            self.drainAndReceiveVideoStream(conn: conn, attempt: attempt)
         }
     }
 
@@ -923,6 +1056,20 @@ final class IOSHardwareVideoEngine: ObservableObject {
             )
         }
 
+        decoderLock.lock()
+        let firstRxFrame = !rxDeliveredFirstFrame
+        if firstRxFrame {
+            rxDeliveredFirstFrame = true
+        }
+        decoderLock.unlock()
+
+        // iOS 17+ zero-main-thread fast path: steady-state 60fps frames enqueue directly onto AVSampleBufferVideoRenderer
+        // without contending with 120Hz DragGesture finger tracking on DispatchQueue.main!
+        if !firstRxFrame, #available(iOS 17.0, *) {
+            SharedVoiceDesktopHub.shared.fastDeliverHardwareVideoSampleOffMain(sbuf)
+            return
+        }
+
         DispatchQueue.main.async { [weak self] in
             guard let self = self, self.connected else { return }
             if self.permissionNeeded { self.permissionNeeded = false }
@@ -940,6 +1087,14 @@ final class IOSHardwareVideoEngine: ObservableObject {
 
     func requestImmediateKeyframe() {
         guard let conn = connection else { return }
+        let now = CFAbsoluteTimeGetCurrent()
+        decoderLock.lock()
+        if now - lastKeyframeReqTime < 0.14 {
+            decoderLock.unlock()
+            return
+        }
+        lastKeyframeReqTime = now
+        decoderLock.unlock()
         let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00])
         conn.send(content: pkt, completion: .contentProcessed { _ in })
     }
@@ -1033,14 +1188,13 @@ final class IOSHardwareVideoEngine: ObservableObject {
             guard let self = self,
                   self.sessionDesired,
                   !self.connected,
-                  !self.connecting,
-                  SharedVoiceDesktopHub.shared.voice.connected else {
+                  !self.connecting else {
                 return
             }
             self.beginConnectAttempt()
         }
         reconnectWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
     }
 
     private func cancelActiveConnectionsOnly() {
@@ -1105,7 +1259,11 @@ final class IOSHardwareVideoEngine: ObservableObject {
         decoderLock.lock()
         currentFormatDesc = nil
         waitingForKeyframe = true
+        rxDeliveredFirstFrame = false
         decoderLock.unlock()
+        rxQueue.async { [weak self] in
+            self?.rxStreamBuf.removeAll(keepingCapacity: true)
+        }
         connected = false
         connecting = false
         hasFirstFrame = false
@@ -1565,8 +1723,14 @@ final class SharedVoiceDesktopHub: ObservableObject {
     @Published var incomingDeepLink: String = ""
     @Published var userTouchingCursor: Bool = false
 
+    private struct WeakCanvasRef {
+        weak var view: DesktopCanvasUIView?
+    }
+
     private(set) var normCursor = CGPoint(x: 0.5, y: 0.5)
     private let canvases = NSHashTable<DesktopCanvasUIView>.weakObjects()
+    private let canvasSnapLock = NSLock()
+    private var offMainCanvasRefs: [WeakCanvasRef] = []
     private var touchReleaseWorkItem: DispatchWorkItem?
     private var lastKnownHosts: [String] = []
     private var lastMacUser: String = "bytedance"
@@ -1596,6 +1760,13 @@ final class SharedVoiceDesktopHub: ObservableObject {
         return video.logicalSize
     }
 
+    private func syncOffMainCanvasSnapshot() {
+        let current = canvases.allObjects
+        canvasSnapLock.lock()
+        offMainCanvasRefs = current.map { WeakCanvasRef(view: $0) }
+        canvasSnapLock.unlock()
+    }
+
     func registerCanvas(_ view: DesktopCanvasUIView) {
         let isNew = !canvases.contains(view)
         if isNew {
@@ -1603,6 +1774,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
                 self?.video.requestImmediateKeyframe()
             }
             canvases.add(view)
+            syncOffMainCanvasSnapshot()
         }
         if video.hasFirstFrame {
             view.updateCursorState(normCursor: normCursor, logicalSize: video.logicalSize, userTouching: userTouchingCursor)
@@ -1660,8 +1832,19 @@ final class SharedVoiceDesktopHub: ObservableObject {
         vnc.stop()
     }
 
+    @available(iOS 17.0, *)
+    func fastDeliverHardwareVideoSampleOffMain(_ sbuf: CMSampleBuffer) {
+        canvasSnapLock.lock()
+        let refs = offMainCanvasRefs
+        canvasSnapLock.unlock()
+        for ref in refs {
+            ref.view?.enqueueVideoSampleOffMain(sbuf)
+        }
+    }
+
     func deliverHardwareVideoSampleBuffer(_ sbuf: CMSampleBuffer, logicalSize: CGSize, isFirstFrame: Bool) {
         if isFirstFrame {
+            syncOffMainCanvasSnapshot()
             vnc.errorMessage = ""
             if vnc.connected || vnc.connecting {
                 vnc.stop()
@@ -2162,7 +2345,7 @@ final class ExternalDisplayAppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
-// MARK: - GitHub Release Version Checker (v1.6.4)
+// MARK: - GitHub Release Version Checker (v1.7.0)
 
 final class IOSGitHubUpdater: ObservableObject {
     static let currentVersion: String = {
@@ -2170,11 +2353,10 @@ final class IOSGitHubUpdater: ObservableObject {
            !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return v
         }
-        return "1.6.4"
+        return "1.7.0"
     }()
     static let displayVersion: String = {
-        if currentVersion != "1.6.4" { return currentVersion }
-        return "1.6.4-beta5"
+        return currentVersion
     }()
     @Published var hasUpdate = false
     @Published var latestVersion = ""
@@ -2334,19 +2516,29 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
     }
     private var voiceFailedCount: Int = 0
+    private let netQueue = DispatchQueue(label: "com.pockethud.voice.net", qos: .userInteractive)
     private let audioQueue = DispatchQueue(label: "com.pockethud.voice.audio", qos: .userInitiated)
-    private let audioEngine = AVAudioEngine()
-    private let playerNode = AVAudioPlayerNode()
+    private var voiceRxBuf = Data()
+    private var audioEngine = AVAudioEngine()
+    private var playerNode = AVAudioPlayerNode()
     private var audioObservers: [NSObjectProtocol] = []
     private var routeRecoveryWorkItem: DispatchWorkItem?
+    private var pendingReactivateSession = false
     private var engineConfigDirty = true
     private var initialAudioSetupDone = false
+    private var installedRouteSignature: String = ""
     private var installedTapSampleRate: Double = 0
     private var installedTapChannels: AVAudioChannelCount = 0
+    private var appliedCategoryMode: AVAudioSession.Mode? = nil
+    private var appliedCategoryOptsRaw: UInt = 0
+    private var lastPreferredInputUid: String = ""
+    private var preferredInputRetryCount: Int = 0
+    private var invalidInputRetryCount: Int = 0
     private var engineGeneration: UInt64 = 0
     private var inFlightDownlinkBuffers: Int = 0
     private var pendingStartupBuffers: [AVAudioPCMBuffer] = []
     private var upSeq: UInt32 = 0
+    private var lastInboundRxTime: CFAbsoluteTime = 0
     private var pingTimer: Timer?
     private var savedBrightness: CGFloat?
     private let downFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
@@ -2362,6 +2554,19 @@ final class IOSDuplexAudioEngine: ObservableObject {
         audioObservers.removeAll()
     }
 
+    private func recordInboundActivity() {
+        stateLock.lock()
+        lastInboundRxTime = CFAbsoluteTimeGetCurrent()
+        stateLock.unlock()
+    }
+
+    private func currentLastInboundTime() -> CFAbsoluteTime {
+        stateLock.lock()
+        let ts = lastInboundRxTime
+        stateLock.unlock()
+        return ts
+    }
+
     private func installAudioObservers() {
         let nc = NotificationCenter.default
         let session = AVAudioSession.sharedInstance()
@@ -2371,9 +2576,16 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 guard let self = self else { return }
                 let reasonRaw = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
                 let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw)
-                // Plugging XREAL USB-C AR glasses (.newDeviceAvailable -> usbAudio) or Bluetooth HFP switch requires re-asserting Bluetooth headset route & restarting engine if stopped
-                let forceCheck = (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable || reason == .noSuitableRouteForCategory || reason == .routeConfigurationChange || reason == .wakeFromSleep)
-                self.scheduleAudioRecovery(delay: 0.14, markConfigDirty: forceCheck)
+                let deviceHotSwapped = (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable)
+                if deviceHotSwapped {
+                    // Immediately pause playback when taking off Bluetooth earbuds / unplugging AR glasses so sound never blares out of phone speaker!
+                    self.audioQueue.async { [weak self] in
+                        self?.playerNode.pause()
+                        self?.preferredInputRetryCount = 0
+                    }
+                }
+                let forceCheck = (deviceHotSwapped || reason == .noSuitableRouteForCategory || reason == .routeConfigurationChange || reason == .wakeFromSleep)
+                self.scheduleAudioRecovery(delay: 0.14, markConfigDirty: forceCheck, reactivateSession: deviceHotSwapped)
             }
         )
 
@@ -2384,6 +2596,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 guard let intType = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
                 if intType == .began {
                     self.audioQueue.async { [weak self] in
+                        self?.playerNode.pause()
                         self?.engineConfigDirty = true
                     }
                 } else if intType == .ended {
@@ -2394,13 +2607,27 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
         audioObservers.append(
             nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: nil) { [weak self] _ in
-                self?.scheduleAudioRecovery(delay: 0.25, markConfigDirty: true, reactivateSession: true)
+                guard let self = self else { return }
+                self.audioQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    // Recreate AVAudioEngine & AVAudioPlayerNode cleanly after media daemon reset
+                    self.audioEngine = AVAudioEngine()
+                    self.playerNode = AVAudioPlayerNode()
+                    self.appliedCategoryMode = nil
+                    self.appliedCategoryOptsRaw = 0
+                    self.installedRouteSignature = ""
+                    self.preferredInputRetryCount = 0
+                }
+                self.scheduleAudioRecovery(delay: 0.25, markConfigDirty: true, reactivateSession: true)
             }
         )
 
         audioObservers.append(
-            nc.addObserver(forName: Notification.Name.AVAudioEngineConfigurationChange, object: audioEngine, queue: nil) { [weak self] _ in
-                self?.scheduleAudioRecovery(delay: 0.12, markConfigDirty: true)
+            nc.addObserver(forName: Notification.Name.AVAudioEngineConfigurationChange, object: nil, queue: nil) { [weak self] note in
+                guard let self = self else { return }
+                if let src = note.object as? AVAudioEngine, src === self.audioEngine {
+                    self.scheduleAudioRecovery(delay: 0.12, markConfigDirty: true)
+                }
             }
         )
     }
@@ -2412,29 +2639,80 @@ final class IOSDuplexAudioEngine: ObservableObject {
         return snap
     }
 
-    /// Ensures Bluetooth earbuds (.bluetoothHFP / .bluetoothLE) always win over XREAL USB-C AR glasses (`usbAudio`)
-    /// or built-in speaker whenever a Bluetooth headset is connected, without triggering redundant route-change loops.
-    @discardableResult
-    private func applyPreferredBluetoothRoute(_ session: AVAudioSession) -> Bool {
-        let btPortTypes: Set<AVAudioSession.Port> = [.bluetoothHFP, .bluetoothLE]
-        let curInputs = session.currentRoute.inputs
-        let curOutputs = session.currentRoute.outputs
+    /// Smart 3-Tier Audio Routing:
+    /// 1) Bluetooth Headset connected -> .voiceChat + [.allowBluetooth] + prefer .bluetoothHFP mic (zero speaker leak)
+    /// 2) Bare USB-C AR Glasses attached (no BT earbuds) -> .default + [.allowBluetooth] (NO .defaultToSpeaker!) so audio outputs to AR glasses .usbAudio temple speakers while mic uses .usbAudio or .builtInMic
+    /// 3) Standalone iPhone (neither BT earbuds nor AR glasses) -> .voiceChat + [.allowBluetooth, .defaultToSpeaker]
+    private func configureAudioSessionAndRoute(_ session: AVAudioSession, forceReactivate: Bool) throws -> (switched: Bool, routeSig: String) {
+        let initialInputs = session.availableInputs ?? []
+        let curOutTypes = session.currentRoute.outputs.map { $0.portType }
+        let hasBtInput = initialInputs.contains(where: { $0.portType == .bluetoothHFP })
+        let hasBtOutput = curOutTypes.contains(where: { $0 == .bluetoothHFP || $0 == .bluetoothLE || $0 == .bluetoothA2DP })
+        let hasUsbInput = initialInputs.contains(where: { $0.portType == .usbAudio })
+        let hasUsbOutput = curOutTypes.contains(.usbAudio)
+        let glassesConnected = SharedVoiceDesktopHub.shared.externalGlassesConnected
 
-        if let btInput = session.availableInputs?.first(where: { btPortTypes.contains($0.portType) }) {
-            let inputAlreadyBt = curInputs.contains(where: { $0.uid == btInput.uid || btPortTypes.contains($0.portType) })
-            let outputAlreadyBt = curOutputs.contains(where: { btPortTypes.contains($0.portType) || $0.portType == .bluetoothA2DP })
-            if !inputAlreadyBt || !outputAlreadyBt {
-                try? session.setPreferredInput(btInput)
-                return true
-            }
-            return false
+        let targetMode: AVAudioSession.Mode
+        let targetOpts: AVAudioSession.CategoryOptions
+        if hasBtInput || hasBtOutput {
+            targetMode = .voiceChat
+            targetOpts = [.allowBluetooth]
+        } else if hasUsbOutput || hasUsbInput || glassesConnected {
+            // Preserve .usbAudio stereo output on XREAL/Rokid/VITURE/RayNeo AR glasses temples without .defaultToSpeaker hijacking to iPhone speaker!
+            targetMode = .default
+            targetOpts = [.allowBluetooth]
         } else {
-            if session.preferredInput != nil {
-                try? session.setPreferredInput(nil)
-                return true
-            }
-            return false
+            targetMode = .voiceChat
+            targetOpts = [.allowBluetooth, .defaultToSpeaker]
         }
+
+        let needCategoryUpdate = forceReactivate || (appliedCategoryMode != targetMode) || (appliedCategoryOptsRaw != targetOpts.rawValue)
+        if needCategoryUpdate {
+            try session.setCategory(.playAndRecord, mode: targetMode, options: targetOpts)
+            appliedCategoryMode = targetMode
+            appliedCategoryOptsRaw = targetOpts.rawValue
+        }
+        if forceReactivate || needCategoryUpdate {
+            try session.setActive(true)
+        }
+
+        let liveInputs = session.availableInputs ?? []
+        let btHfpIn = liveInputs.first(where: { $0.portType == .bluetoothHFP })
+        let usbMicIn = liveInputs.first(where: { $0.portType == .usbAudio })
+
+        var didSwitchRoute = false
+        if let targetIn = btHfpIn ?? usbMicIn {
+            let alreadySelected = session.currentRoute.inputs.contains(where: { $0.uid == targetIn.uid })
+            if alreadySelected {
+                preferredInputRetryCount = 0
+                lastPreferredInputUid = targetIn.uid
+            } else {
+                if lastPreferredInputUid != targetIn.uid {
+                    lastPreferredInputUid = targetIn.uid
+                    preferredInputRetryCount = 0
+                }
+                if preferredInputRetryCount < 2 {
+                    preferredInputRetryCount += 1
+                    do {
+                        try session.setPreferredInput(targetIn)
+                        didSwitchRoute = true
+                    } catch {
+                        // Do NOT report switched on error (prevents infinite 240ms retry loop!)
+                    }
+                }
+            }
+        } else {
+            lastPreferredInputUid = ""
+            preferredInputRetryCount = 0
+            if session.preferredInput != nil {
+                _ = try? session.setPreferredInput(nil)
+            }
+        }
+
+        let inSummary = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.uid)" }.joined(separator: ",")
+        let outSummary = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.uid)" }.joined(separator: ",")
+        let sig = "\(inSummary)->\(outSummary)|sr=\(Int(session.sampleRate))"
+        return (didSwitchRoute, sig)
     }
 
     private func scheduleAudioRecovery(delay: TimeInterval = 0.14, markConfigDirty: Bool = false, reactivateSession: Bool = false) {
@@ -2443,6 +2721,9 @@ final class IOSDuplexAudioEngine: ObservableObject {
             if markConfigDirty {
                 self.engineConfigDirty = true
             }
+            if reactivateSession {
+                self.pendingReactivateSession = true
+            }
             let snap = self.currentLockedSession()
             guard snap.connected, let conn = snap.conn else { return }
 
@@ -2450,7 +2731,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
             let attempt = snap.attempt
             let work = DispatchWorkItem { [weak self] in
                 guard let self = self else { return }
-                self.reconcileAudioEngineOnQueue(conn: conn, attempt: attempt, forceRebuild: false, reactivateSession: reactivateSession)
+                self.routeRecoveryWorkItem = nil
+                let reactivate = self.pendingReactivateSession
+                self.pendingReactivateSession = false
+                self.reconcileAudioEngineOnQueue(conn: conn, attempt: attempt, forceRebuild: false, reactivateSession: reactivate)
             }
             self.routeRecoveryWorkItem = work
             self.audioQueue.asyncAfter(deadline: .now() + delay, execute: work)
@@ -2528,20 +2812,28 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     private func raceCandidates(hosts: [String], port: UInt16, secret: String, macUser: String, macPass: String) {
-        disconnect()
+        teardownActiveVoiceConnectionOnly()
         voiceAttemptId &+= 1
         let attempt = voiceAttemptId
         voiceFailedCount = 0
         connecting = true
         statusMessage = ""
         let authHex = IOSVoiceCodeParser.authHex(secret: secret)
+        netQueue.async { [weak self] in
+            self?.voiceRxBuf.removeAll(keepingCapacity: true)
+        }
 
-        // Hard 3.8s watchdog so NWConnection .waiting(NWError) never leaves "取消连接" stuck forever when VPN is off
+        // Hard 3.8s watchdog so NWConnection .waiting(NWError) never leaves candidates wedged; if video connected, re-dial voice cleanly!
         let timeoutSec = 3.8 + Double(max(0, hosts.count - 1)) * 0.15
         DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec) { [weak self] in
             guard let self = self, self.voiceAttemptId == attempt, self.connecting, !self.connected else { return }
-            if !SharedVoiceDesktopHub.shared.video.connected {
+            if SharedVoiceDesktopHub.shared.video.connected {
+                self.teardownActiveVoiceConnectionOnly()
+                self.connecting = false
+                self.scheduleVoiceReconnectIfNeeded(delay: 0.45)
+            } else {
                 SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
+                self.voiceSessionDesired = false
                 self.disconnect(message: "无法连接电脑：不同 Wi-Fi 下请确认手机已开启飞连 VPN")
             }
         }
@@ -2559,21 +2851,34 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
                 conn.stateUpdateHandler = { [weak self] state in
                     DispatchQueue.main.async {
-                        guard let self = self, self.voiceAttemptId == attempt, !self.connected else { return }
+                        guard let self = self, self.voiceAttemptId == attempt else { return }
                         switch state {
                         case .ready:
-                            self.performHandshake(conn: conn, attempt: attempt, host: host, authHex: authHex, macUser: macUser, macPass: macPass)
+                            if !self.connected {
+                                self.performHandshake(conn: conn, attempt: attempt, host: host, authHex: authHex, macUser: macUser, macPass: macPass)
+                            }
                         case .failed:
-                            self.voiceFailedCount += 1
-                            if self.voiceFailedCount >= hosts.count && !self.connected {
-                                self.disconnect(message: "连接失败：请确认已开飞连 VPN 且连接码一致")
+                            if self.connection === conn {
+                                self.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                            } else if !self.connected {
+                                self.voiceFailedCount += 1
+                                if self.voiceFailedCount >= hosts.count {
+                                    self.teardownActiveVoiceConnectionOnly()
+                                    self.connecting = false
+                                    if self.voiceSessionDesired && SharedVoiceDesktopHub.shared.video.connected {
+                                        self.scheduleVoiceReconnectIfNeeded(delay: 0.75)
+                                    } else {
+                                        self.voiceSessionDesired = false
+                                        self.disconnect(message: "连接失败：请确认已开飞连 VPN 且连接码一致")
+                                    }
+                                }
                             }
                         default:
                             break
                         }
                     }
                 }
-                conn.start(queue: DispatchQueue.global(qos: .userInteractive))
+                conn.start(queue: self.netQueue)
             }
         }
     }
@@ -2582,15 +2887,60 @@ final class IOSDuplexAudioEngine: ObservableObject {
         let cmd = Data("AUTH \(authHex)\n".utf8)
         conn.send(content: cmd, completion: .contentProcessed { [weak self] err in
             if err != nil {
-                DispatchQueue.main.async {
-                    guard let self = self, self.voiceAttemptId == attempt, !self.connected else { return }
-                    conn.cancel()
-                }
+                conn.cancel()
                 return
             }
-            conn.receive(minimumIncompleteLength: 7, maximumLength: 64) { data, _, _, rxErr in
-                DispatchQueue.main.async {
-                    guard let self = self, self.voiceAttemptId == attempt else {
+            self?.readVoiceHandshakeLine(
+                conn: conn,
+                attempt: attempt,
+                host: host,
+                macUser: macUser,
+                macPass: macPass,
+                lineBuf: Data()
+            )
+        })
+    }
+
+    /// Reads exact newline-delimited "OK PHV1...\n" while preserving any coalesced binary PHV1 frame (e.g. VNC_USER meta) right after '\n'!
+    private func readVoiceHandshakeLine(
+        conn: NWConnection,
+        attempt: UInt64,
+        host: String,
+        macUser: String,
+        macPass: String,
+        lineBuf: Data
+    ) {
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 2048) { [weak self] chunk, _, isComplete, rxErr in
+            guard let self = self else { return }
+            if rxErr != nil || ((chunk == nil || chunk!.isEmpty) && isComplete) {
+                conn.cancel()
+                return
+            }
+            var accum = lineBuf
+            if let c = chunk, !c.isEmpty {
+                accum.append(c)
+            }
+            if let nlIdx = accum.firstIndex(of: 0x0A) {
+                let lineData = accum.subdata(in: 0..<nlIdx)
+                let remainder = (nlIdx + 1 < accum.count) ? accum.subdata(in: (nlIdx + 1)..<accum.count) : Data()
+                let resp = (String(data: lineData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard resp.hasPrefix("OK PHV1") else {
+                    conn.cancel()
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self, self.voiceAttemptId == attempt, !self.connected else { return }
+                        if resp.contains("unauthorized") {
+                            self.voiceSessionDesired = false
+                            self.disconnect(message: "密钥校验未通过，请核对连接码")
+                        }
+                    }
+                    return
+                }
+
+                self.voiceRxBuf = remainder
+                self.recordInboundActivity()
+
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.voiceSessionDesired, self.voiceAttemptId == attempt else {
                         conn.cancel()
                         return
                     }
@@ -2598,52 +2948,70 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         if self.connection !== conn { conn.cancel() }
                         return
                     }
-                    let resp = data.flatMap { String(data: $0, encoding: .utf8) } ?? ""
-                    if rxErr == nil && resp.hasPrefix("OK PHV1") {
-                        // Cancel all other candidate connections immediately
-                        for other in self.candidateConnections where other !== conn {
-                            other.cancel()
-                        }
-                        self.candidateConnections.removeAll()
-                        self.connection = conn
-                        self.connecting = false
-                        self.connected = true
-                        self.activeHost = host
-                        self.aiVoiceState = self.muted ? "MUTED" : "SLEEP"
-                        self.statusMessage = ""
+                    for other in self.candidateConnections where other !== conn {
+                        other.cancel()
+                    }
+                    self.candidateConnections.removeAll()
+                    self.connection = conn
+                    self.connecting = false
+                    self.connected = true
+                    self.activeHost = host
+                    self.aiVoiceState = self.muted ? "MUTED" : "SLEEP"
+                    self.statusMessage = ""
 
-                        // Auto-unlock locked Mac across ANY Wi-Fi / 5G via local 127.0.0.1:5900 loopback!
-                        let cleanPass = macPass.trimmingCharacters(in: .whitespacesAndNewlines)
-                        if !cleanPass.isEmpty {
-                            self.sendCommand("UNLOCK_MAC:\(macUser)\t\(cleanPass)", haptic: false)
-                        }
-                        if self.muted {
-                            self.sendCommand("MUTE_AI_NOW", haptic: false)
-                        }
+                    // Auto-unlock locked Mac across ANY Wi-Fi / 5G via local 127.0.0.1:5900 loopback!
+                    let cleanPass = macPass.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !cleanPass.isEmpty {
+                        self.sendCommand("UNLOCK_MAC:\(macUser)\t\(cleanPass)", haptic: false)
+                    }
+                    if self.muted {
+                        self.sendCommand("MUTE_AI_NOW", haptic: false)
+                    }
 
-                        SharedVoiceDesktopHub.shared.onVoiceHandshakeSucceeded(
-                            host: host,
-                            voicePort: 48020,
-                            macUser: macUser,
-                            macPass: macPass
-                        )
-                        SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
+                    SharedVoiceDesktopHub.shared.onVoiceHandshakeSucceeded(
+                        host: host,
+                        voicePort: self.savedVoicePort,
+                        macUser: macUser,
+                        macPass: macPass
+                    )
+                    SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
 
-                        // Start network receive & ping IMMEDIATELY; setup Bluetooth AVAudioSession on background audioQueue so UI NEVER freezes!
-                        self.receiveNextFrameHeader(conn: conn)
-                        self.pingTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-                            guard let self = self, self.connected else { return }
-                            let ping = Data([0x50, 0x48, 0x56, 0x31, 0x04, 0x00, 0x00, 0x00])
-                            conn.send(content: ping, completion: .contentProcessed { _ in })
+                    self.pingTimer?.invalidate()
+                    self.pingTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+                        guard let self = self, self.connected, self.voiceAttemptId == attempt, let activeConn = self.connection, activeConn === conn else { return }
+                        if CFAbsoluteTimeGetCurrent() - self.currentLastInboundTime() > 8.5 {
+                            self.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                            return
                         }
-                        self.startAudioSessionInBackground(conn: conn, attempt: attempt)
-                    } else {
-                        conn.cancel()
-                        self.disconnect(message: "密钥校验未通过，请核对连接码")
+                        let ping = Data([0x50, 0x48, 0x56, 0x31, 0x04, 0x00, 0x00, 0x00])
+                        activeConn.send(content: ping, completion: .contentProcessed { [weak self] sendErr in
+                            if sendErr != nil {
+                                DispatchQueue.main.async {
+                                    self?.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                                }
+                            }
+                        })
+                    }
+                    self.startAudioSessionInBackground(conn: conn, attempt: attempt)
+                    self.netQueue.async { [weak self] in
+                        self?.drainAndReceiveVoiceStream(conn: conn, attempt: attempt)
                     }
                 }
+                return
             }
-        })
+            if accum.count > 256 || isComplete {
+                conn.cancel()
+                return
+            }
+            self.readVoiceHandshakeLine(
+                conn: conn,
+                attempt: attempt,
+                host: host,
+                macUser: macUser,
+                macPass: macPass,
+                lineBuf: accum
+            )
+        }
     }
 
     func dimPhoneScreenBrightness() {
@@ -2676,6 +3044,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             self.initialAudioSetupDone = false
+            self.preferredInputRetryCount = 0
+            self.invalidInputRetryCount = 0
             self.reconcileAudioEngineOnQueue(conn: conn, attempt: attempt, forceRebuild: true, reactivateSession: true)
         }
     }
@@ -2691,20 +3061,13 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
         do {
             let session = AVAudioSession.sharedInstance()
-            if forceRebuild || reactivateSession {
-                // Do NOT combine .allowBluetoothA2DP with .voiceChat: use HFP/BLE bidirectional headset mode so Bluetooth earbuds never conflict!
-                try session.setCategory(.playAndRecord, mode: .voiceChat, options: [.allowBluetooth, .defaultToSpeaker, .mixWithOthers])
-                try session.setActive(true)
-            }
-
-            let switchedRoute = applyPreferredBluetoothRoute(session)
+            let (switchedRoute, routeSig) = try configureAudioSessionAndRoute(session, forceReactivate: forceRebuild || reactivateSession)
             if switchedRoute {
-                // Allow Bluetooth A2DP -> HFP SCO link ~240ms to finish hardware sample-rate negotiation before touching inputNode!
-                scheduleAudioRecovery(delay: 0.24, markConfigDirty: true, reactivateSession: false)
+                // Allow Bluetooth A2DP -> HFP SCO or USB-C AR glasses route ~220ms to settle before attaching tap!
+                scheduleAudioRecovery(delay: 0.22, markConfigDirty: true, reactivateSession: false)
                 return
             }
 
-            // Re-verify session wasn't cancelled while AVAudioSession activated Bluetooth hardware
             let snapAfter = currentLockedSession()
             guard snapAfter.connected, snapAfter.attempt == attempt, snapAfter.conn === conn else { return }
 
@@ -2713,9 +3076,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
             let hwInFormat = inputNode.inputFormat(forBus: 0)
             let validInputFormat = tapFormat.sampleRate > 0 && tapFormat.channelCount > 0 && hwInFormat.sampleRate > 0
 
+            let routeChanged = (routeSig != installedRouteSignature)
             let formatChanged = (abs(tapFormat.sampleRate - installedTapSampleRate) > 0.5) ||
                                 (tapFormat.channelCount != installedTapChannels)
-            let needsRebuild = forceRebuild || engineConfigDirty || switchedRoute || !audioEngine.isRunning || formatChanged
+            let needsRebuild = forceRebuild || engineConfigDirty || routeChanged || !audioEngine.isRunning || formatChanged
 
             if !needsRebuild {
                 playerNode.volume = 1.0
@@ -2727,8 +3091,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 return
             }
 
-            guard validInputFormat else {
-                // Bluetooth HFP hardware codec is mid-transition; retry shortly once sample rate settles
+            if !validInputFormat && invalidInputRetryCount < 2 {
+                invalidInputRetryCount += 1
                 scheduleAudioRecovery(delay: 0.22, markConfigDirty: true, reactivateSession: true)
                 return
             }
@@ -2750,60 +3114,68 @@ final class IOSDuplexAudioEngine: ObservableObject {
             playerNode.volume = 1.0
             audioEngine.mainMixerNode.outputVolume = 1.0
 
-            var carry: [Int16] = []
-            carry.reserveCapacity(640)
-            var pos = 0.0
+            if validInputFormat {
+                invalidInputRetryCount = 0
+                var carry: [Int16] = []
+                carry.reserveCapacity(640)
+                var pos = 0.0
 
-            let fallbackSr = tapFormat.sampleRate > 0 ? tapFormat.sampleRate : 48000.0
-            // Pass nil format so AVFAudio automatically matches live hardware bus format and NEVER throws an ObjC NSException on first-launch route transitions!
-            inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-                guard let self = self else { return }
-                let cur = self.currentLockedSession()
-                guard cur.connected, !cur.muted, cur.attempt == attempt,
-                      buffer.format.channelCount > 0 else { return }
-                let n = Int(buffer.frameLength)
-                guard n > 0 else { return }
-                let liveSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : fallbackSr
-                let ratio = (liveSr > 0 ? liveSr : 48000.0) / 16000.0
-                let chCount = Int(buffer.format.channelCount)
-                let interleaved = buffer.format.isInterleaved
+                let fallbackSr = tapFormat.sampleRate > 0 ? tapFormat.sampleRate : 48000.0
+                // Pass nil format so AVFAudio automatically matches live hardware bus format across BT HFP / USB-C AR glasses / BuiltInMic!
+                inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+                    guard let self = self else { return }
+                    let cur = self.currentLockedSession()
+                    guard cur.connected, !cur.muted, cur.attempt == attempt,
+                          buffer.format.channelCount > 0 else { return }
+                    let n = Int(buffer.frameLength)
+                    guard n > 0 else { return }
+                    let liveSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : fallbackSr
+                    let ratio = (liveSr > 0 ? liveSr : 48000.0) / 16000.0
+                    let chCount = Int(buffer.format.channelCount)
+                    let interleaved = buffer.format.isInterleaved
 
-                if let fData = buffer.floatChannelData {
-                    let ch0 = fData[0]
-                    let step = interleaved ? max(1, chCount) : 1
-                    while Int(pos) < n {
-                        // Gentle 1.35x soft-clamped gain so Bluetooth HFP earbuds register crisp & loud in Skydive
-                        let raw = Double(ch0[Int(pos) * step]) * 1.35
-                        let s = max(-1.0, min(1.0, raw))
-                        carry.append(Int16(s * 32767.0))
-                        pos += ratio
-                        if carry.count == 320 {
-                            self.sendAudioUpFrame(conn: conn, samples: carry)
-                            carry.removeAll(keepingCapacity: true)
+                    if let fData = buffer.floatChannelData {
+                        let ch0 = fData[0]
+                        let step = interleaved ? max(1, chCount) : 1
+                        while Int(pos) < n {
+                            let raw = Double(ch0[Int(pos) * step]) * 1.35
+                            let s = max(-1.0, min(1.0, raw))
+                            carry.append(Int16(s * 32767.0))
+                            pos += ratio
+                            if carry.count == 320 {
+                                self.sendAudioUpFrame(conn: conn, attempt: attempt, samples: carry)
+                                carry.removeAll(keepingCapacity: true)
+                            }
                         }
-                    }
-                } else if let iData = buffer.int16ChannelData {
-                    let ch0 = iData[0]
-                    let step = interleaved ? max(1, chCount) : 1
-                    while Int(pos) < n {
-                        let raw = Double(ch0[Int(pos) * step]) * 1.35
-                        let s = max(-32767.0, min(32767.0, raw))
-                        carry.append(Int16(s))
-                        pos += ratio
-                        if carry.count == 320 {
-                            self.sendAudioUpFrame(conn: conn, samples: carry)
-                            carry.removeAll(keepingCapacity: true)
+                    } else if let iData = buffer.int16ChannelData {
+                        let ch0 = iData[0]
+                        let step = interleaved ? max(1, chCount) : 1
+                        while Int(pos) < n {
+                            let raw = Double(ch0[Int(pos) * step]) * 1.35
+                            let s = max(-32767.0, min(32767.0, raw))
+                            carry.append(Int16(s))
+                            pos += ratio
+                            if carry.count == 320 {
+                                self.sendAudioUpFrame(conn: conn, attempt: attempt, samples: carry)
+                                carry.removeAll(keepingCapacity: true)
+                            }
                         }
+                    } else {
+                        return
                     }
-                } else {
-                    return
+                    pos -= Double(n)
+                    if pos < 0.0 { pos = 0.0 }
                 }
-                pos -= Double(n)
-                if pos < 0.0 { pos = 0.0 }
+                installedTapSampleRate = tapFormat.sampleRate
+                installedTapChannels = tapFormat.channelCount
+            } else {
+                // Downlink-only listen fallback: keep Douyin / system audio playing even if mic hardware is still negotiating, and re-check mic later
+                installedTapSampleRate = 0
+                installedTapChannels = 0
+                scheduleAudioRecovery(delay: 1.5, markConfigDirty: true, reactivateSession: false)
             }
 
-            installedTapSampleRate = tapFormat.sampleRate
-            installedTapChannels = tapFormat.channelCount
+            installedRouteSignature = routeSig
             engineConfigDirty = false
             initialAudioSetupDone = true
 
@@ -2847,7 +3219,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
     }
 
-    private func sendAudioUpFrame(conn: NWConnection, samples: [Int16]) {
+    private func sendAudioUpFrame(conn: NWConnection, attempt: UInt64, samples: [Int16]) {
         let phudLen = 12 + samples.count * 2
         var pkt = Data(capacity: 8 + phudLen)
         pkt.append(contentsOf: [0x50, 0x48, 0x56, 0x31, 0x01, 0x00, UInt8((phudLen >> 8) & 0xFF), UInt8(phudLen & 0xFF)])
@@ -2861,40 +3233,84 @@ final class IOSDuplexAudioEngine: ObservableObject {
             pkt.append(UInt8(u & 0xFF))
             pkt.append(UInt8((u >> 8) & 0xFF))
         }
-        conn.send(content: pkt, completion: .contentProcessed { _ in })
+        conn.send(content: pkt, completion: .contentProcessed { [weak self] sendErr in
+            if sendErr != nil {
+                DispatchQueue.main.async {
+                    self?.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                }
+            }
+        })
     }
 
-    private func receiveNextFrameHeader(conn: NWConnection) {
-        conn.receive(minimumIncompleteLength: 8, maximumLength: 8) { [weak self] hdrData, _, isComplete, err in
-            guard let self = self else { return }
-            guard err == nil, let h = hdrData, h.count == 8,
-                  h[0] == 0x50, h[1] == 0x48, h[2] == 0x56, h[3] == 0x31 else {
-                if !isComplete { DispatchQueue.main.async { self.disconnect(message: "语音连接已断开") } }
+    private func drainAndReceiveVoiceStream(conn: NWConnection, attempt: UInt64) {
+        while voiceRxBuf.count >= 8 {
+            let base = voiceRxBuf.startIndex
+            guard voiceRxBuf[base] == 0x50,
+                  voiceRxBuf[base + 1] == 0x48,
+                  voiceRxBuf[base + 2] == 0x56,
+                  voiceRxBuf[base + 3] == 0x31 else {
+                voiceRxBuf.removeAll(keepingCapacity: false)
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                }
                 return
             }
-            let ftype = h[4]
-            let flen = (Int(h[6]) << 8) | Int(h[7])
+            let ftype = voiceRxBuf[base + 4]
+            let flen = (Int(voiceRxBuf[base + 6]) << 8) | Int(voiceRxBuf[base + 7])
+            let totalNeeded = 8 + flen
+            guard voiceRxBuf.count >= totalNeeded else {
+                break
+            }
+            recordInboundActivity()
             if flen == 0 {
-                self.receiveNextFrameHeader(conn: conn)
-                return
-            }
-            conn.receive(minimumIncompleteLength: flen, maximumLength: flen) { payload, _, _, pErr in
-                guard pErr == nil, let p = payload, p.count == flen else {
-                    DispatchQueue.main.async { self.disconnect(message: "语音流中断") }
-                    return
+                voiceRxBuf.removeFirst(8)
+            } else {
+                let payload = voiceRxBuf.subdata(in: (base + 8)..<(base + totalNeeded))
+                voiceRxBuf.removeFirst(totalNeeded)
+                if ftype == 0x02 && payload.count > 12 {
+                    enqueueDownlinkPcm(payload)
+                } else if ftype == 0x06, let meta = String(data: payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    DispatchQueue.main.async { [weak self] in
+                        self?.handleMetaMessage(meta)
+                    }
                 }
-                if ftype == 0x02 && p.count > 12 {
-                    self.enqueueDownlinkPcm(p)
-                } else if ftype == 0x06, let meta = String(data: p, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
-                    DispatchQueue.main.async { self.handleMetaMessage(meta) }
-                }
-                self.receiveNextFrameHeader(conn: conn)
             }
         }
+
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] chunk, _, isComplete, err in
+            guard let self = self else { return }
+            if err != nil {
+                DispatchQueue.main.async {
+                    self.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                }
+                return
+            }
+            if let c = chunk, !c.isEmpty {
+                self.voiceRxBuf.append(c)
+                self.drainAndReceiveVoiceStream(conn: conn, attempt: attempt)
+                return
+            }
+            // CRITICAL: EOF (isComplete == true with empty data) MUST trigger disconnect & reconnect!
+            if isComplete {
+                DispatchQueue.main.async {
+                    self.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                }
+                return
+            }
+            self.drainAndReceiveVoiceStream(conn: conn, attempt: attempt)
+        }
+    }
+
+    private func handleVoiceSocketLost(conn: NWConnection, attempt: UInt64) {
+        guard voiceAttemptId == attempt, connection === conn || connecting else { return }
+        disconnect(message: voiceSessionDesired ? "" : "语音连接已断开")
     }
 
     private func handleMetaMessage(_ meta: String) {
         if meta == "SUPERSEDED" {
+            voiceSessionDesired = false
+            voiceReconnectWorkItem?.cancel()
+            voiceReconnectWorkItem = nil
             SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
             disconnect(message: "已在另一台手机接管语音，本机已自动释放")
         } else if meta.hasPrefix("VNC_USER:") {
@@ -2906,6 +3322,9 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 let discovered = ipsRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
                 if !discovered.isEmpty {
                     IOSVoiceCodeParser.mergeSavedIps(secret: currentSecret, ips: discovered)
+                    for ip in discovered where !savedVoiceHosts.contains(ip) {
+                        savedVoiceHosts.append(ip)
+                    }
                     SharedVoiceDesktopHub.shared.updateDiscoveredMacIps(discovered)
                 }
             } else if !rawRest.isEmpty {
@@ -3013,8 +3432,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         disconnect(message: reason)
     }
 
-    func disconnect(message: String = "") {
-        voiceAttemptId &+= 1
+    private func teardownActiveVoiceConnectionOnly() {
         pingTimer?.invalidate()
         pingTimer = nil
         for cand in candidateConnections {
@@ -3023,39 +3441,54 @@ final class IOSDuplexAudioEngine: ObservableObject {
         candidateConnections.removeAll()
         connection?.cancel()
         connection = nil
+    }
+
+    private func scheduleVoiceReconnectIfNeeded(delay: TimeInterval = 0.85) {
+        guard voiceSessionDesired, !savedVoiceHosts.isEmpty else { return }
+        voiceReconnectWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.voiceSessionDesired,
+                  !self.connected,
+                  !self.connecting,
+                  !self.savedVoiceHosts.isEmpty else { return }
+            self.raceCandidates(
+                hosts: self.savedVoiceHosts,
+                port: self.savedVoicePort,
+                secret: self.currentSecret,
+                macUser: self.savedVoiceUser,
+                macPass: self.savedVoicePass
+            )
+        }
+        voiceReconnectWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func disconnect(message: String = "") {
+        voiceAttemptId &+= 1
+        teardownActiveVoiceConnectionOnly()
         connecting = false
         connected = false
         restorePhoneScreenBrightness()
         statusMessage = message
-        if voiceSessionDesired && SharedVoiceDesktopHub.shared.video.connected {
-            voiceReconnectWorkItem?.cancel()
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self,
-                      self.voiceSessionDesired,
-                      !self.connected,
-                      !self.connecting,
-                      SharedVoiceDesktopHub.shared.video.connected,
-                      !self.savedVoiceHosts.isEmpty else { return }
-                self.raceCandidates(
-                    hosts: self.savedVoiceHosts,
-                    port: self.savedVoicePort,
-                    secret: self.currentSecret,
-                    macUser: self.savedVoiceUser,
-                    macPass: self.savedVoicePass
-                )
-            }
-            voiceReconnectWorkItem = work
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+        if voiceSessionDesired {
+            scheduleVoiceReconnectIfNeeded(delay: 0.9)
+            return
         }
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             self.routeRecoveryWorkItem?.cancel()
             self.routeRecoveryWorkItem = nil
+            self.pendingReactivateSession = false
             self.pendingStartupBuffers.removeAll(keepingCapacity: false)
             self.engineGeneration &+= 1
             self.inFlightDownlinkBuffers = 0
             self.initialAudioSetupDone = false
             self.engineConfigDirty = true
+            self.installedRouteSignature = ""
+            self.appliedCategoryMode = nil
+            self.appliedCategoryOptsRaw = 0
+            self.preferredInputRetryCount = 0
             self.playerNode.stop()
             self.audioEngine.inputNode.removeTap(onBus: 0)
             if self.audioEngine.isRunning { self.audioEngine.stop() }

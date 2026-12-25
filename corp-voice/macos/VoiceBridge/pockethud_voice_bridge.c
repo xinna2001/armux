@@ -5,9 +5,11 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -15,6 +17,7 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -25,14 +28,49 @@
 #include <CoreFoundation/CoreFoundation.h>
 #endif
 
+#define PHUD_SCK_AUDIO_SOCK_PATH "/tmp/pockethud-sck-audio.sock"
+
 static volatile sig_atomic_t g_running = 1;
+static int g_sig_pipe[2] = { -1, -1 };
+static pid_t g_launch_ppid = -1;
 static atomic_int g_active_client_fd = -1;
+static atomic_int g_active_worker_count = 0;
 static atomic_ulong g_last_client_epoch = 0;
+static atomic_ullong g_total_up_pkts = 0;
+static atomic_ullong g_total_down_pkts = 0;
+
+static void wake_signal_pipe(void) {
+    if (g_sig_pipe[1] >= 0) {
+        const char ch = 'x';
+        ssize_t wr = write(g_sig_pipe[1], &ch, 1);
+        (void)wr;
+    }
+}
+
+static bool set_fd_nonblocking(int fd) {
+    if (fd < 0) return false;
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0) return false;
+    return fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+}
+
+static bool bridge_should_exit(void) {
+    if (!g_running) return true;
+#ifdef __APPLE__
+    if (g_launch_ppid > 1 && getppid() != g_launch_ppid) {
+        g_running = 0;
+        wake_signal_pipe();
+        return true;
+    }
+#endif
+    return false;
+}
 
 #ifdef __APPLE__
 static void on_sig(int sig) {
     (void)sig;
     g_running = 0;
+    wake_signal_pipe();
 }
 #endif
 
@@ -245,9 +283,12 @@ typedef struct {
     uint32_t in_dev_channels;
     bool manage_system_audio;
     atomic_bool duplex_ready;
+    atomic_bool uplink_ready;
+    atomic_bool downlink_ready;
     atomic_bool duplex_setup_inflight;
     atomic_bool duplex_force_rebuild;
     atomic_uint in_render_err_streak;
+    atomic_ullong last_sck_audio_ms;
     float render_scratch[PHUD_MAX_IO_FRAMES];
     float capture_mix_scratch[PHUD_MAX_IO_FRAMES];
 #ifdef __APPLE__
@@ -259,6 +300,12 @@ typedef struct {
     float *capture_ch_bufs[PHUD_MAX_CAPTURE_CHANNELS];
 #endif
 } duplex_ctx_t;
+
+static uint64_t monotonic_ms_now(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
 
 #ifdef __APPLE__
 
@@ -790,6 +837,15 @@ static OSStatus hal_downlink_input_cb(
         return noErr;
     }
 
+    /* Suppress BlackHole 16ch HAL downlink whenever ScreenCaptureKit system audio is actively streaming (<450ms) so we never double-send! */
+    uint64_t last_sck = (uint64_t)atomic_load_explicit(&ctx->last_sck_audio_ms, memory_order_acquire);
+    if (last_sck > 0u) {
+        uint64_t now_ms = monotonic_ms_now();
+        if (now_ms >= last_sck && (now_ms - last_sck) < 450ULL) {
+            return noErr;
+        }
+    }
+
     const float *ch0 = nbuf >= 1u ? (const float *)ctx->capture_abl->mBuffers[0].mData : NULL;
     const float *ch1 = nbuf >= 2u ? (const float *)ctx->capture_abl->mBuffers[1].mData : NULL;
     const float *ch2 = nbuf >= 3u ? (const float *)ctx->capture_abl->mBuffers[2].mData : NULL;
@@ -823,19 +879,24 @@ static OSStatus hal_downlink_input_cb(
 
 static pthread_mutex_t g_duplex_unit_mu = PTHREAD_MUTEX_INITIALIZER;
 
-static void teardown_coreaudio_duplex(duplex_ctx_t *ctx) {
-    atomic_store_explicit(&ctx->duplex_ready, false, memory_order_release);
-    if (ctx->in_unit) {
-        AudioOutputUnitStop(ctx->in_unit);
-        AudioUnitUninitialize(ctx->in_unit);
-        AudioComponentInstanceDispose(ctx->in_unit);
-        ctx->in_unit = NULL;
-    }
+static void teardown_uplink_unit_locked(duplex_ctx_t *ctx) {
+    atomic_store_explicit(&ctx->uplink_ready, false, memory_order_release);
     if (ctx->out_unit) {
         AudioOutputUnitStop(ctx->out_unit);
         AudioUnitUninitialize(ctx->out_unit);
         AudioComponentInstanceDispose(ctx->out_unit);
         ctx->out_unit = NULL;
+    }
+    ctx->bh2_dev = kAudioObjectUnknown;
+}
+
+static void teardown_downlink_unit_locked(duplex_ctx_t *ctx) {
+    atomic_store_explicit(&ctx->downlink_ready, false, memory_order_release);
+    if (ctx->in_unit) {
+        AudioOutputUnitStop(ctx->in_unit);
+        AudioUnitUninitialize(ctx->in_unit);
+        AudioComponentInstanceDispose(ctx->in_unit);
+        ctx->in_unit = NULL;
     }
     for (UInt32 b = 0; b < PHUD_MAX_CAPTURE_CHANNELS; b++) {
         if (ctx->capture_ch_bufs[b]) {
@@ -847,46 +908,32 @@ static void teardown_coreaudio_duplex(duplex_ctx_t *ctx) {
         free(ctx->capture_abl);
         ctx->capture_abl = NULL;
     }
-    ctx->bh2_dev = kAudioObjectUnknown;
     ctx->bh16_dev = kAudioObjectUnknown;
 }
 
-static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
-    teardown_coreaudio_duplex(ctx);
+static void teardown_coreaudio_duplex(duplex_ctx_t *ctx) {
+    atomic_store_explicit(&ctx->duplex_ready, false, memory_order_release);
+    teardown_downlink_unit_locked(ctx);
+    teardown_uplink_unit_locked(ctx);
+}
 
+static bool setup_uplink_unit_locked(duplex_ctx_t *ctx, AudioComponent comp) {
+    teardown_uplink_unit_locked(ctx);
     AudioDeviceID bh2_dev = find_audio_device_by_substring("BlackHole 2ch", true, false);
-    AudioDeviceID bh16_dev = find_audio_device_by_substring("BlackHole 16ch", false, true);
-    if (bh2_dev == kAudioObjectUnknown || bh16_dev == kAudioObjectUnknown) {
+    if (bh2_dev == kAudioObjectUnknown) {
         return false;
     }
-
     ensure_blackhole_unmuted_and_audible(bh2_dev);
-    ensure_blackhole_unmuted_and_audible(bh16_dev);
-
     ctx->bh2_dev = bh2_dev;
-    ctx->bh16_dev = bh16_dev;
     ctx->out_dev_sr = get_device_sample_rate(bh2_dev);
-    ctx->in_dev_sr = get_device_sample_rate(bh16_dev);
-    atomic_store_explicit(&ctx->in_render_err_streak, 0u, memory_order_relaxed);
-
-    AudioComponentDescription desc = {
-        .componentType = kAudioUnitType_Output,
-        .componentSubType = kAudioUnitSubType_HALOutput,
-        .componentManufacturer = kAudioUnitManufacturer_Apple,
-        .componentFlags = 0,
-        .componentFlagsMask = 0
-    };
-    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
-    if (!comp) return false;
 
     UInt32 max_frames = 4096u;
-
     if (AudioComponentInstanceNew(comp, &ctx->out_unit) != noErr || !ctx->out_unit) {
-        teardown_coreaudio_duplex(ctx);
+        teardown_uplink_unit_locked(ctx);
         return false;
     }
     if (AudioUnitSetProperty(ctx->out_unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &bh2_dev, sizeof(bh2_dev)) != noErr) {
-        teardown_coreaudio_duplex(ctx);
+        teardown_uplink_unit_locked(ctx);
         return false;
     }
     AudioStreamBasicDescription hw_out_asbd;
@@ -909,18 +956,33 @@ static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
     out_asbd.mBytesPerFrame = sizeof(float);
     out_asbd.mBytesPerPacket = sizeof(float);
     if (AudioUnitSetProperty(ctx->out_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0, &out_asbd, sizeof(out_asbd)) != noErr) {
-        teardown_coreaudio_duplex(ctx);
+        teardown_uplink_unit_locked(ctx);
         return false;
     }
     AURenderCallbackStruct out_cb = { .inputProc = hal_uplink_render_cb, .inputProcRefCon = ctx };
     AudioUnitSetProperty(ctx->out_unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &out_cb, sizeof(out_cb));
     if (AudioUnitInitialize(ctx->out_unit) != noErr || AudioOutputUnitStart(ctx->out_unit) != noErr) {
-        teardown_coreaudio_duplex(ctx);
+        teardown_uplink_unit_locked(ctx);
         return false;
     }
+    atomic_store_explicit(&ctx->uplink_ready, true, memory_order_release);
+    return true;
+}
 
+static bool setup_downlink_unit_locked(duplex_ctx_t *ctx, AudioComponent comp) {
+    teardown_downlink_unit_locked(ctx);
+    AudioDeviceID bh16_dev = find_audio_device_by_substring("BlackHole 16ch", false, true);
+    if (bh16_dev == kAudioObjectUnknown) {
+        return false;
+    }
+    ensure_blackhole_unmuted_and_audible(bh16_dev);
+    ctx->bh16_dev = bh16_dev;
+    ctx->in_dev_sr = get_device_sample_rate(bh16_dev);
+    atomic_store_explicit(&ctx->in_render_err_streak, 0u, memory_order_relaxed);
+
+    UInt32 max_frames = 4096u;
     if (AudioComponentInstanceNew(comp, &ctx->in_unit) != noErr || !ctx->in_unit) {
-        teardown_coreaudio_duplex(ctx);
+        teardown_downlink_unit_locked(ctx);
         return false;
     }
     UInt32 enable_io = 1;
@@ -928,7 +990,7 @@ static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
     AudioUnitSetProperty(ctx->in_unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Input, 1, &enable_io, sizeof(enable_io));
     AudioUnitSetProperty(ctx->in_unit, kAudioOutputUnitProperty_EnableIO, kAudioUnitScope_Output, 0, &disable_io, sizeof(disable_io));
     if (AudioUnitSetProperty(ctx->in_unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &bh16_dev, sizeof(bh16_dev)) != noErr) {
-        teardown_coreaudio_duplex(ctx);
+        teardown_downlink_unit_locked(ctx);
         return false;
     }
 
@@ -958,11 +1020,10 @@ static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
     client_in_asbd.mBytesPerFrame = sizeof(float);
     client_in_asbd.mBytesPerPacket = sizeof(float);
     if (AudioUnitSetProperty(ctx->in_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &client_in_asbd, sizeof(client_in_asbd)) != noErr) {
-        /* Fallback: request 2 non-interleaved Float32 channels explicitly mapped to BlackHole L/R (0, 1) */
         ctx->in_dev_channels = 2u;
         client_in_asbd.mChannelsPerFrame = 2u;
         if (AudioUnitSetProperty(ctx->in_unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 1, &client_in_asbd, sizeof(client_in_asbd)) != noErr) {
-            teardown_coreaudio_duplex(ctx);
+            teardown_downlink_unit_locked(ctx);
             return false;
         }
         SInt32 ch_map[2] = { 0, 1 };
@@ -974,14 +1035,14 @@ static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
     size_t abl_bytes = offsetof(AudioBufferList, mBuffers) + (size_t)ctx->in_dev_channels * sizeof(AudioBuffer);
     ctx->capture_abl = (AudioBufferList *)calloc(1, abl_bytes);
     if (!ctx->capture_abl) {
-        teardown_coreaudio_duplex(ctx);
+        teardown_downlink_unit_locked(ctx);
         return false;
     }
     ctx->capture_abl->mNumberBuffers = ctx->in_dev_channels;
     for (UInt32 b = 0; b < ctx->in_dev_channels; b++) {
         ctx->capture_ch_bufs[b] = (float *)calloc(PHUD_MAX_IO_FRAMES, sizeof(float));
         if (!ctx->capture_ch_bufs[b]) {
-            teardown_coreaudio_duplex(ctx);
+            teardown_downlink_unit_locked(ctx);
             return false;
         }
         ctx->capture_abl->mBuffers[b].mNumberChannels = 1u;
@@ -992,21 +1053,52 @@ static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
     AURenderCallbackStruct in_cb = { .inputProc = hal_downlink_input_cb, .inputProcRefCon = ctx };
     AudioUnitSetProperty(ctx->in_unit, kAudioOutputUnitProperty_SetInputCallback, kAudioUnitScope_Global, 0, &in_cb, sizeof(in_cb));
     if (AudioUnitInitialize(ctx->in_unit) != noErr || AudioOutputUnitStart(ctx->in_unit) != noErr) {
-        teardown_coreaudio_duplex(ctx);
+        teardown_downlink_unit_locked(ctx);
         return false;
     }
 
-    atomic_store_explicit(&ctx->duplex_ready, true, memory_order_release);
+    atomic_store_explicit(&ctx->downlink_ready, true, memory_order_release);
     return true;
+}
+
+/* Decoupled setup: BlackHole 2ch Output (uplink to Skydive, zero Mic TCC required!) stays alive even if BlackHole 16ch Input fails! */
+static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
+    AudioComponentDescription desc = {
+        .componentType = kAudioUnitType_Output,
+        .componentSubType = kAudioUnitSubType_HALOutput,
+        .componentManufacturer = kAudioUnitManufacturer_Apple,
+        .componentFlags = 0,
+        .componentFlagsMask = 0
+    };
+    AudioComponent comp = AudioComponentFindNext(NULL, &desc);
+    if (!comp) return false;
+
+    bool up_ok = atomic_load_explicit(&ctx->uplink_ready, memory_order_acquire);
+    if (!up_ok) {
+        up_ok = setup_uplink_unit_locked(ctx, comp);
+    }
+    bool down_ok = atomic_load_explicit(&ctx->downlink_ready, memory_order_acquire);
+    if (!down_ok) {
+        down_ok = setup_downlink_unit_locked(ctx, comp);
+    }
+    /* Consider ready as long as uplink (BlackHole 2ch) is running; SCK system audio covers downlink even without HAL 16ch! */
+    atomic_store_explicit(&ctx->duplex_ready, up_ok && (down_ok || atomic_load_explicit(&ctx->last_sck_audio_ms, memory_order_acquire) > 0u), memory_order_release);
+    return up_ok;
 }
 
 static void *coreaudio_async_setup_worker(void *arg) {
     duplex_ctx_t *ctx = (duplex_ctx_t *)arg;
-    while (g_running) {
+    while (!bridge_should_exit()) {
         bool want_rebuild = atomic_exchange_explicit(&ctx->duplex_force_rebuild, false, memory_order_acq_rel);
         pthread_mutex_lock(&g_duplex_unit_mu);
-        if (g_running && (want_rebuild || !atomic_load_explicit(&ctx->duplex_ready, memory_order_acquire))) {
-            (void)setup_coreaudio_duplex_once(ctx);
+        if (!bridge_should_exit() && atomic_load_explicit(&g_active_client_fd, memory_order_acquire) >= 0) {
+            if (want_rebuild) {
+                teardown_coreaudio_duplex(ctx);
+            }
+            if (!atomic_load_explicit(&ctx->uplink_ready, memory_order_acquire) ||
+                !atomic_load_explicit(&ctx->downlink_ready, memory_order_acquire)) {
+                (void)setup_coreaudio_duplex_once(ctx);
+            }
         }
         pthread_mutex_unlock(&g_duplex_unit_mu);
         if (!atomic_load_explicit(&ctx->duplex_force_rebuild, memory_order_acquire)) {
@@ -1134,6 +1226,10 @@ static void bridge_on_session_periodic_check(duplex_ctx_t *ctx, bool *out_missin
 
 static void bridge_on_session_ended_explicit(duplex_ctx_t *ctx) {
     if (!ctx || !ctx->manage_system_audio) return;
+    pthread_mutex_lock(&g_duplex_unit_mu);
+    teardown_coreaudio_duplex(ctx);
+    pthread_mutex_unlock(&g_duplex_unit_mu);
+
     pthread_mutex_lock(&g_audio_route_mu);
     g_pending_restore_since = 0;
     if (g_bridge_owns_isolation) {
@@ -1146,9 +1242,7 @@ static void bridge_on_session_ended_explicit(duplex_ctx_t *ctx) {
 static void bridge_on_session_dropped(duplex_ctx_t *ctx) {
     if (!ctx || !ctx->manage_system_audio) return;
     pthread_mutex_lock(&g_audio_route_mu);
-    if (g_bridge_owns_isolation) {
-        g_pending_restore_since = time(NULL);
-    }
+    g_pending_restore_since = time(NULL);
     pthread_mutex_unlock(&g_audio_route_mu);
 }
 
@@ -1156,18 +1250,28 @@ static void bridge_on_idle_tick(duplex_ctx_t *ctx) {
     if (!ctx || !ctx->manage_system_audio) return;
     if (atomic_load_explicit(&g_active_client_fd, memory_order_acquire) >= 0) return;
 
+    bool should_teardown_hal = false;
     pthread_mutex_lock(&g_audio_route_mu);
     if (atomic_load_explicit(&g_active_client_fd, memory_order_acquire) < 0 &&
-        g_bridge_owns_isolation &&
         g_pending_restore_since > 0) {
         time_t now = time(NULL);
         if ((now - g_pending_restore_since) >= 4) {
-            g_bridge_owns_isolation = false;
             g_pending_restore_since = 0;
-            restore_physical_audio_locked();
+            should_teardown_hal = true;
+            if (g_bridge_owns_isolation) {
+                g_bridge_owns_isolation = false;
+                restore_physical_audio_locked();
+            }
         }
     }
     pthread_mutex_unlock(&g_audio_route_mu);
+
+    if (should_teardown_hal && pthread_mutex_trylock(&g_duplex_unit_mu) == 0) {
+        if (atomic_load_explicit(&g_active_client_fd, memory_order_acquire) < 0) {
+            teardown_coreaudio_duplex(ctx);
+        }
+        pthread_mutex_unlock(&g_duplex_unit_mu);
+    }
 }
 
 #else
@@ -1315,12 +1419,6 @@ static voice_session_t *g_active_session = NULL;
 static unsigned long g_session_counter = 0;
 static unsigned long g_cmd_counter = 0;
 
-static uint64_t monotonic_ms_now(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
-}
-
 static void write_status_json_locked(
     const char *status_file,
     bool connected,
@@ -1332,13 +1430,18 @@ static void write_status_json_locked(
     snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", status_file);
     FILE *sf = fopen(tmp_path, "w");
     if (!sf) return;
+    unsigned long long up_cnt = atomic_load_explicit(&g_total_up_pkts, memory_order_relaxed);
+    unsigned long long down_cnt = atomic_load_explicit(&g_total_down_pkts, memory_order_relaxed);
     fprintf(
         sf,
-        "{\"connected\":%s,\"session_id\":%lu,\"cmd\":\"%s\",\"cmd_seq\":%lu,\"ts\":%lu}\n",
+        "{\"connected\":%s,\"session_id\":%lu,\"bridge_pid\":%ld,\"cmd\":\"%s\",\"cmd_seq\":%lu,\"up_pkts\":%llu,\"down_pkts\":%llu,\"ts\":%lu}\n",
         connected ? "true" : "false",
         session_id,
+        (long)getpid(),
         cmd ? cmd : "",
         cmd_seq,
+        up_cnt,
+        down_cnt,
         (unsigned long)time(NULL));
     fclose(sf);
     rename(tmp_path, status_file);
@@ -1575,6 +1678,7 @@ static void *downlink_sender_thread(void *arg) {
                 sess->alive = 0;
                 break;
             }
+            atomic_fetch_add_explicit(&g_total_down_pkts, 1ULL, memory_order_relaxed);
         } else {
             struct timespec ts = { .tv_sec = 0, .tv_nsec = 4000000L };
             nanosleep(&ts, NULL);
@@ -1586,6 +1690,10 @@ static void *downlink_sender_thread(void *arg) {
 static void run_voice_session(voice_session_t *sess) {
     int cfd = sess->fd;
     duplex_ctx_t *ctx = sess->ctx;
+
+    if (bridge_should_exit()) {
+        return;
+    }
 
     int one = 1;
     setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
@@ -1599,6 +1707,7 @@ static void run_voice_session(voice_session_t *sess) {
     char auth_line[160];
     size_t pos = 0;
     while (pos + 1 < sizeof(auth_line)) {
+        if (bridge_should_exit()) return;
         char ch = 0;
         ssize_t n = recv(cfd, &ch, 1, 0);
         if (n <= 0) return;
@@ -1607,14 +1716,27 @@ static void run_voice_session(voice_session_t *sess) {
     }
     auth_line[pos] = '\0';
 
+    if (bridge_should_exit()) {
+        return;
+    }
+
     if (strncmp(auth_line, "AUTH ", 5) != 0 || !constant_time_eq(auth_line + 5, sess->auth_hex)) {
         const char *deny = "ERR unauthorized\n";
         send_all_bytes(cfd, (const uint8_t *)deny, strlen(deny));
         return;
     }
 
+    /* Re-verify bridge has not been signaled to exit BEFORE sending OK PHV1 or touching CoreAudio routing! */
+    if (bridge_should_exit()) {
+        return;
+    }
+
     const char *ok_msg = "OK PHV1 16000 24000\n";
     if (!send_all_bytes(cfd, (const uint8_t *)ok_msg, strlen(ok_msg))) {
+        return;
+    }
+
+    if (bridge_should_exit()) {
         return;
     }
 
@@ -1675,6 +1797,7 @@ static void run_voice_session(voice_session_t *sess) {
         atomic_store_explicit(&g_last_client_epoch, (unsigned long)time(NULL), memory_order_release);
 
         if (ftype == PHV1_TYPE_AUDIO_UP) {
+            atomic_fetch_add_explicit(&g_total_up_pkts, 1ULL, memory_order_relaxed);
             if (atomic_load_explicit(&g_active_client_fd, memory_order_relaxed) == cfd) {
                 int cur_st = atomic_load_explicit(&sess->ai_state, memory_order_acquire);
                 if (cur_st == PHUD_AI_HARD_MUTED) {
@@ -1905,6 +2028,7 @@ static void *detached_session_entry(void *arg) {
     pthread_mutex_destroy(&sess->write_mu);
     close(sess->fd);
     free(sess);
+    atomic_fetch_sub_explicit(&g_active_worker_count, 1, memory_order_acq_rel);
     return NULL;
 }
 
@@ -1914,6 +2038,10 @@ static void spawn_session_worker(
     const char *auth_hex,
     const char *status_file,
     const char *meta_file) {
+    if (bridge_should_exit()) {
+        close(cfd);
+        return;
+    }
     voice_session_t *sess = (voice_session_t *)calloc(1, sizeof(voice_session_t));
     if (!sess) {
         close(cfd);
@@ -1932,11 +2060,13 @@ static void spawn_session_worker(
     if (status_file) snprintf(sess->status_file, sizeof(sess->status_file), "%s", status_file);
     if (meta_file) snprintf(sess->meta_file, sizeof(sess->meta_file), "%s", meta_file);
 
+    atomic_fetch_add_explicit(&g_active_worker_count, 1, memory_order_acq_rel);
     pthread_t tid;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&tid, &attr, detached_session_entry, sess) != 0) {
+        atomic_fetch_sub_explicit(&g_active_worker_count, 1, memory_order_acq_rel);
         pthread_attr_destroy(&attr);
         pthread_mutex_destroy(&sess->preroll_mu);
         pthread_mutex_destroy(&sess->write_mu);
@@ -1960,7 +2090,24 @@ static void *udp_discovery_thread(void *arg) {
     char expected[96];
     snprintf(expected, sizeof(expected), "PHUD_VDISC:%s", u->disc_tag);
 
-    while (g_running) {
+    while (!bridge_should_exit()) {
+        struct pollfd pfds[2];
+        int nfds = 1;
+        pfds[0].fd = u->udp_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        if (g_sig_pipe[0] >= 0) {
+            pfds[1].fd = g_sig_pipe[0];
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int pr = poll(pfds, (nfds_t)nfds, 200);
+        if (bridge_should_exit()) break;
+        if (pr <= 0 || !(pfds[0].revents & POLLIN)) {
+            continue;
+        }
+
         struct sockaddr_in peer;
         socklen_t plen = sizeof(peer);
         ssize_t n = recvfrom(u->udp_fd, buf, sizeof(buf) - 1, 0, (struct sockaddr *)&peer, &plen);
@@ -1979,6 +2126,64 @@ static void *udp_discovery_thread(void *arg) {
             char reply[128];
             int rlen = snprintf(reply, sizeof(reply), "PHUD_VHERE:%s:%u", u->disc_tag, (unsigned)u->tcp_port);
             sendto(u->udp_fd, reply, (size_t)rlen, 0, (struct sockaddr *)&peer, plen);
+        }
+    }
+    return NULL;
+}
+
+typedef struct {
+    int sck_fd;
+    duplex_ctx_t *ctx;
+} sck_audio_arg_t;
+
+/* Receives 24kHz mono Float32 system audio chunks from ARMuxSafe ScreenCaptureKit (zero Mic TCC required!) */
+static void *sck_audio_rx_thread(void *arg) {
+    sck_audio_arg_t *sa = (sck_audio_arg_t *)arg;
+    uint8_t pkt[6 + 4096 * sizeof(float)];
+    float samples[4096];
+
+    while (!bridge_should_exit()) {
+        struct pollfd pfds[2];
+        int nfds = 1;
+        pfds[0].fd = sa->sck_fd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        if (g_sig_pipe[0] >= 0) {
+            pfds[1].fd = g_sig_pipe[0];
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
+        int pr = poll(pfds, (nfds_t)nfds, 200);
+        if (bridge_should_exit()) break;
+        if (pr <= 0 || !(pfds[0].revents & POLLIN)) {
+            continue;
+        }
+
+        while (!bridge_should_exit()) {
+            ssize_t n = recv(sa->sck_fd, pkt, sizeof(pkt), 0);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                break;
+            }
+            if (n < 6 || pkt[0] != 'P' || pkt[1] != 'S' || pkt[2] != 'C' || pkt[3] != 'K') {
+                continue;
+            }
+            uint16_t count = (uint16_t)(((uint16_t)pkt[4] << 8) | (uint16_t)pkt[5]);
+            if (count == 0u || count > 4096u || (size_t)n < (6u + (size_t)count * sizeof(float))) {
+                continue;
+            }
+            if (atomic_load_explicit(&g_active_client_fd, memory_order_relaxed) < 0) {
+                continue;
+            }
+            memcpy(samples, pkt + 6, (size_t)count * sizeof(float));
+            atomic_store_explicit(&sa->ctx->last_sck_audio_ms, (unsigned long long)monotonic_ms_now(), memory_order_release);
+            phud_downlink_push_float_resampled(
+                &sa->ctx->downlink_ring,
+                samples,
+                (size_t)count,
+                (double)PHUD_DOWNLINK_SAMPLE_RATE,
+                (double)PHUD_DOWNLINK_SAMPLE_RATE);
         }
     }
     return NULL;
@@ -2036,6 +2241,7 @@ static bool selftest_handshake_client(struct sockaddr_in daddr, const char *auth
 }
 
 static int run_self_test(void) {
+    signal(SIGPIPE, SIG_IGN);
     if (!phud_is_intranet_ipv4(0x0A257382u) ||
         !phud_is_intranet_ipv4(0x64400001u) ||
         !phud_is_intranet_ipv4(0xC0A80101u) ||
@@ -2051,9 +2257,12 @@ static int run_self_test(void) {
     phud_resampler_state_init(&ctx->uplink_resampler);
     phud_downlink_ring_init(&ctx->downlink_ring);
     atomic_init(&ctx->duplex_ready, false);
+    atomic_init(&ctx->uplink_ready, false);
+    atomic_init(&ctx->downlink_ready, false);
     atomic_init(&ctx->duplex_setup_inflight, false);
     atomic_init(&ctx->duplex_force_rebuild, false);
     atomic_init(&ctx->in_render_err_streak, 0u);
+    atomic_init(&ctx->last_sck_audio_ms, 0ULL);
     ctx->out_dev_sr = 48000.0;
     ctx->in_dev_sr = 48000.0;
 
@@ -2207,26 +2416,75 @@ static int run_self_test(void) {
         send_all_bytes(cfd_b, up_wire, PHV1_FRAME_HEADER_BYTES + plen);
     }
 
+    /* Verify PING -> PONG liveness roundtrip on Phone B */
+    uint8_t ping_frame[PHV1_FRAME_HEADER_BYTES];
+    phv1_write_header(ping_frame, PHV1_TYPE_PING, 0u, 0u);
+    if (!send_all_bytes(cfd_b, ping_frame, sizeof(ping_frame))) {
+        fprintf(stderr, "[FAIL] Phone B failed to send PING\n");
+        close(cfd_b); close(lfd); unlink(meta_tmp); free(ctx);
+        return 1;
+    }
+
     uint8_t dtype = 0;
     uint16_t dlen = 0;
-    if (!recv_all_bytes(cfd_b, hdr, sizeof(hdr)) ||
-        !phv1_parse_header(hdr, &dtype, NULL, &dlen) ||
-        dtype != PHV1_TYPE_AUDIO_DOWN ||
-        dlen != (PHUD_HEADER_BYTES + 960u) ||
-        !recv_all_bytes(cfd_b, payload, dlen)) {
-        fprintf(stderr, "[FAIL] Phone B did not receive 24kHz downlink audio\n");
+    bool got_audio = false;
+    bool got_pong = false;
+    for (int f = 0; f < 2; f++) {
+        if (!recv_all_bytes(cfd_b, hdr, sizeof(hdr)) ||
+            !phv1_parse_header(hdr, &dtype, NULL, &dlen)) {
+            fprintf(stderr, "[FAIL] Phone B failed receiving frame %d\n", f);
+            close(cfd_b); close(lfd); unlink(meta_tmp); free(ctx);
+            return 1;
+        }
+        if (dtype == PHV1_TYPE_PONG && dlen == 0u) {
+            got_pong = true;
+        } else if (dtype == PHV1_TYPE_AUDIO_DOWN && dlen == (PHUD_HEADER_BYTES + 960u)) {
+            if (!recv_all_bytes(cfd_b, payload, dlen)) {
+                close(cfd_b); close(lfd); unlink(meta_tmp); free(ctx);
+                return 1;
+            }
+            got_audio = true;
+        } else {
+            fprintf(stderr, "[FAIL] Unexpected Phone B frame type=%u len=%u\n", dtype, dlen);
+            close(cfd_b); close(lfd); unlink(meta_tmp); free(ctx);
+            return 1;
+        }
+    }
+    if (!got_audio || !got_pong) {
+        fprintf(stderr, "[FAIL] Missing AUDIO_DOWN (%d) or PONG (%d)\n", (int)got_audio, (int)got_pong);
         close(cfd_b); close(lfd); unlink(meta_tmp); free(ctx);
         return 1;
     }
 
     close(cfd_b);
     pthread_join(stid, NULL);
+
+    /* Regression test: once g_running == 0, spawn_session_worker MUST reject incoming connections without OK PHV1! */
+    g_running = 0;
+    int sps[2] = { -1, -1 };
+    if (socketpair(AF_UNIX, SOCK_STREAM, 0, sps) == 0) {
+        spawn_session_worker(ctx, sps[1], test_auth, NULL, NULL);
+        const char *late_auth = "AUTH 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n";
+        (void)send(sps[0], late_auth, strlen(late_auth), 0);
+        char late_resp[32] = {0};
+        ssize_t rn = recv(sps[0], late_resp, sizeof(late_resp) - 1, 0);
+        close(sps[0]);
+        if (rn > 0 && strncmp(late_resp, "OK PHV1", 7) == 0) {
+            fprintf(stderr, "[FAIL] Terminating bridge must NOT reply OK PHV1!\n");
+            close(lfd); unlink(meta_tmp); free(ctx);
+            return 1;
+        }
+    }
+    g_running = 1;
+
     close(lfd);
     unlink(meta_tmp);
 
     /* Wait briefly for detached worker cleanup */
-    struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 40000000L };
-    nanosleep(&wait_ts, NULL);
+    for (int w = 0; w < 30 && atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0; w++) {
+        struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 10000000L };
+        nanosleep(&wait_ts, NULL);
+    }
 
     float rendered_48k[960];
     phud_resampler_render(&ctx->uplink_resampler, &ctx->uplink_ring, 48000.0, rendered_48k, 960u);
@@ -2239,7 +2497,7 @@ static int run_self_test(void) {
         return 1;
     }
 
-    printf("[OK] pockethud-voice-bridge v1.4.0 (16kHz Up + 24kHz Down + Dual-Phone Preemption + VNC Meta Push) self-test passed on port %u.\n", (unsigned)port);
+    printf("[OK] pockethud-voice-bridge v1.7.0 (16kHz Up + 24kHz Down + SCK IPC + Poll Clean Exit + Ping/Pong) self-test passed on port %u.\n", (unsigned)port);
     return 0;
 }
 
@@ -2284,6 +2542,12 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    if (pipe(g_sig_pipe) == 0) {
+        (void)set_fd_nonblocking(g_sig_pipe[0]);
+        (void)set_fd_nonblocking(g_sig_pipe[1]);
+    }
+    g_launch_ppid = getppid();
+
     signal(SIGINT, on_sig);
     signal(SIGTERM, on_sig);
     signal(SIGPIPE, SIG_IGN);
@@ -2294,12 +2558,15 @@ int main(int argc, char **argv) {
     phud_resampler_state_init(&ctx->uplink_resampler);
     phud_downlink_ring_init(&ctx->downlink_ring);
     atomic_init(&ctx->duplex_ready, false);
+    atomic_init(&ctx->uplink_ready, false);
+    atomic_init(&ctx->downlink_ready, false);
     atomic_init(&ctx->duplex_setup_inflight, false);
     atomic_init(&ctx->duplex_force_rebuild, false);
     atomic_init(&ctx->in_render_err_streak, 0u);
+    atomic_init(&ctx->last_sck_audio_ms, 0ULL);
     ctx->manage_system_audio = true;
 
-    /* Bind TCP & UDP :48020 FIRST before touching CoreAudio so TCC Microphone prompts NEVER block socket listen! */
+    /* Bind non-blocking TCP & UDP :48020 + SCK Unix audio socket FIRST before touching CoreAudio! */
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
         free(ctx);
@@ -2307,8 +2574,7 @@ int main(int argc, char **argv) {
     }
     int yes = 1;
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-    struct timeval tv_accept = { .tv_sec = 1, .tv_usec = 0 };
-    setsockopt(lfd, SOL_SOCKET, SO_RCVTIMEO, &tv_accept, sizeof(tv_accept));
+    (void)set_fd_nonblocking(lfd);
 
     struct sockaddr_in baddr;
     memset(&baddr, 0, sizeof(baddr));
@@ -2329,7 +2595,7 @@ int main(int argc, char **argv) {
     memset(&uarg, 0, sizeof(uarg));
     if (ufd >= 0) {
         setsockopt(ufd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
-        setsockopt(ufd, SOL_SOCKET, SO_RCVTIMEO, &tv_accept, sizeof(tv_accept));
+        (void)set_fd_nonblocking(ufd);
         if (bind(ufd, (struct sockaddr *)&baddr, sizeof(baddr)) == 0) {
             uarg.udp_fd = ufd;
             uarg.tcp_port = port;
@@ -2341,34 +2607,95 @@ int main(int argc, char **argv) {
         }
     }
 
-    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.6.4 listening on TCP/UDP :%u\n", (unsigned)port);
+    int sck_fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    pthread_t sck_tid;
+    bool sck_started = false;
+    sck_audio_arg_t sck_arg;
+    memset(&sck_arg, 0, sizeof(sck_arg));
+    if (sck_fd >= 0) {
+        unlink(PHUD_SCK_AUDIO_SOCK_PATH);
+        (void)set_fd_nonblocking(sck_fd);
+        int rcv_buf = 262144;
+        setsockopt(sck_fd, SOL_SOCKET, SO_RCVBUF, &rcv_buf, sizeof(rcv_buf));
+        struct sockaddr_un un_addr;
+        memset(&un_addr, 0, sizeof(un_addr));
+        un_addr.sun_family = AF_UNIX;
+        snprintf(un_addr.sun_path, sizeof(un_addr.sun_path), "%s", PHUD_SCK_AUDIO_SOCK_PATH);
+        if (bind(sck_fd, (struct sockaddr *)&un_addr, sizeof(un_addr)) == 0) {
+            sck_arg.sck_fd = sck_fd;
+            sck_arg.ctx = ctx;
+            sck_started = (pthread_create(&sck_tid, NULL, sck_audio_rx_thread, &sck_arg) == 0);
+        } else {
+            close(sck_fd);
+            sck_fd = -1;
+        }
+    }
+
+    fprintf(stdout, "[ARMux] Full-duplex corporate intranet audio bridge v1.7.0 listening on TCP/UDP :%u (pid=%ld)\n", (unsigned)port, (long)getpid());
     fflush(stdout);
 
-    /* Kick off CoreAudio BlackHole 2ch/16ch duplex AUHAL setup asynchronously in background */
-    trigger_async_duplex_setup(ctx, false);
+    /* Do NOT start CoreAudio AUHAL I/O while idle so Mac holds zero idle audio assertions until a phone connects! */
+    while (!bridge_should_exit()) {
+        struct pollfd pfds[2];
+        int nfds = 1;
+        pfds[0].fd = lfd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        if (g_sig_pipe[0] >= 0) {
+            pfds[1].fd = g_sig_pipe[0];
+            pfds[1].events = POLLIN;
+            pfds[1].revents = 0;
+            nfds = 2;
+        }
 
-    pid_t launch_ppid = getppid();
-
-    while (g_running) {
-        if (launch_ppid > 1 && getppid() != launch_ppid) {
-            /* Parent GUI app exited or was force-killed -> exit and auto-restore physical audio! */
-            g_running = 0;
+        int pr = poll(pfds, (nfds_t)nfds, 200);
+        if (bridge_should_exit()) {
             break;
         }
-        struct sockaddr_in cli;
-        socklen_t clen = sizeof(cli);
-        int cfd = accept(lfd, (struct sockaddr *)&cli, &clen);
-        if (cfd < 0) {
+        if (pr > 0 && nfds == 2 && (pfds[1].revents & POLLIN)) {
+            char drain[32];
+            while (read(g_sig_pipe[0], drain, sizeof(drain)) > 0) {}
+        }
+        if (bridge_should_exit()) {
+            break;
+        }
+        if (pr <= 0 || !(pfds[0].revents & POLLIN)) {
             bridge_on_idle_tick(ctx);
             continue;
         }
-        uint32_t hip = ntohl(cli.sin_addr.s_addr);
-        if (!phud_is_intranet_ipv4(hip)) {
-            close(cfd);
-            continue;
+
+        while (!bridge_should_exit()) {
+            struct sockaddr_in cli;
+            socklen_t clen = sizeof(cli);
+            int cfd = accept(lfd, (struct sockaddr *)&cli, &clen);
+            if (cfd < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (bridge_should_exit()) {
+                close(cfd);
+                break;
+            }
+            /* Restore blocking mode on accepted client socket so SO_RCVTIMEO / SO_SNDTIMEO work deterministically */
+            int cflags = fcntl(cfd, F_GETFL, 0);
+            if (cflags >= 0 && (cflags & O_NONBLOCK)) {
+                (void)fcntl(cfd, F_SETFL, cflags & ~O_NONBLOCK);
+            }
+            uint32_t hip = ntohl(cli.sin_addr.s_addr);
+            if (!phud_is_intranet_ipv4(hip)) {
+                close(cfd);
+                continue;
+            }
+            spawn_session_worker(ctx, cfd, auth_hex, status_file, meta_file);
         }
-        spawn_session_worker(ctx, cfd, auth_hex, status_file, meta_file);
+        bridge_on_idle_tick(ctx);
     }
+
+    g_running = 0;
+    wake_signal_pipe();
+
+    /* Close listen socket IMMEDIATELY so TCP :48020 is released before draining workers or CoreAudio! */
+    close(lfd);
 
     pthread_mutex_lock(&g_active_mu);
     if (g_active_session != NULL) {
@@ -2376,17 +2703,34 @@ int main(int argc, char **argv) {
         shutdown(g_active_session->fd, SHUT_RDWR);
     }
     pthread_mutex_unlock(&g_active_mu);
-    usleep(80000);
 
-    close(lfd);
-    if (ufd >= 0) close(ufd);
-    if (udp_started) pthread_join(utid, NULL);
-    restore_physical_audio();
-    if (pthread_mutex_trylock(&g_duplex_unit_mu) == 0) {
-        teardown_coreaudio_duplex(ctx);
-        pthread_mutex_unlock(&g_duplex_unit_mu);
-        free(ctx);
+    for (int w = 0; w < 30 && atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0; w++) {
+        struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 10000000L };
+        nanosleep(&wait_ts, NULL);
     }
+
+    if (udp_started) pthread_join(utid, NULL);
+    if (ufd >= 0) close(ufd);
+    if (sck_started) pthread_join(sck_tid, NULL);
+    if (sck_fd >= 0) {
+        close(sck_fd);
+        unlink(PHUD_SCK_AUDIO_SOCK_PATH);
+    }
+    if (g_sig_pipe[0] >= 0) close(g_sig_pipe[0]);
+    if (g_sig_pipe[1] >= 0) close(g_sig_pipe[1]);
+
+    pthread_mutex_lock(&g_audio_route_mu);
+    if (g_bridge_owns_isolation) {
+        g_bridge_owns_isolation = false;
+        g_pending_restore_since = 0;
+        restore_physical_audio_locked();
+    }
+    pthread_mutex_unlock(&g_audio_route_mu);
+
+    pthread_mutex_lock(&g_duplex_unit_mu);
+    teardown_coreaudio_duplex(ctx);
+    pthread_mutex_unlock(&g_duplex_unit_mu);
+    free(ctx);
     return 0;
 #else
     (void)port;

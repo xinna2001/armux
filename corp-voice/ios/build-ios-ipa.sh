@@ -5,8 +5,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMMON_DIR="${SCRIPT_DIR}/../common"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.6.3}"
-OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.6.3-ios-arm64.ipa>}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.7.0}"
+OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.7.0-ios-arm64.ipa>}"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 WORK="$(mktemp -d)"

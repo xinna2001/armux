@@ -1038,7 +1038,7 @@ public class VoiceDuplexService extends Service {
                 : new Notification.Builder(this);
 
         b.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("ARMux 全双工语音与远程触控 v1.6.3")
+                .setContentTitle("ARMux 全双工语音与远程触控 v1.7.0")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)
