@@ -128,6 +128,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("SkydiveVoiceController", swift_src)
         self.assertIn("com.openai.sky.dive", swift_src)
         self.assertIn("stop skydive and hide composer", swift_src)
+        self.assertIn("setSessionDisplayAwake", swift_src)
+        self.assertNotIn('["-d", "-i", "-s"]', swift_src)
         self.assertIn("kVTCompressionPropertyKey_Quality", swift_src)
 
         with (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/Info.plist").open("rb") as mpf:

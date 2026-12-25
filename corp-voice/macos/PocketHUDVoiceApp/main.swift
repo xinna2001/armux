@@ -340,11 +340,13 @@ final class MacSessionLockController {
     }
 }
 
-// MARK: - Network Keep-Awake Supervisor (/usr/bin/caffeinate -i -s)
-// Keeps Seal VPN + TCP :5900 VNC + TCP :48020 Voice online 24/7 even when Mac is securely locked via Ctrl+Cmd+Q!
+// MARK: - Network Keep-Awake Supervisor
+// Idle: ONLY `-i -s` (keeps Wi-Fi / 飞连 / TCP :48020-:48021 awake while letting macOS idle display-sleep & auto-lock normally!)
+// Active session: adds `-d` ONLY while phone is actively streaming, and releases `-d` immediately upon disconnect!
 
 final class CaffeinateSupervisor {
     private var proc: Process?
+    private var displayProc: Process?
 
     var isRunning: Bool {
         return proc?.isRunning == true
@@ -363,14 +365,34 @@ final class CaffeinateSupervisor {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/caffeinate") else { return }
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
-        p.arguments = ["-d", "-i", "-s"]
+        p.arguments = ["-i", "-s"]
         p.standardOutput = FileHandle.nullDevice
         p.standardError = FileHandle.nullDevice
         try? p.run()
         proc = p
     }
 
+    func setSessionDisplayAwake(_ active: Bool) {
+        if active {
+            if let dp = displayProc, dp.isRunning { return }
+            guard FileManager.default.isExecutableFile(atPath: "/usr/bin/caffeinate") else { return }
+            let dp = Process()
+            dp.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+            dp.arguments = ["-d"]
+            dp.standardOutput = FileHandle.nullDevice
+            dp.standardError = FileHandle.nullDevice
+            try? dp.run()
+            displayProc = dp
+        } else {
+            if let dp = displayProc, dp.isRunning {
+                dp.terminate()
+            }
+            displayProc = nil
+        }
+    }
+
     func stop() {
+        setSessionDisplayAwake(false)
         if let p = proc, p.isRunning {
             p.terminate()
         }
@@ -2099,7 +2121,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 return clean
             }
         }
-        return "1.6.4-beta5"
+        return "1.6.4-beta6"
     }
 
     private let store = VoiceConfigStore()
@@ -2300,6 +2322,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             pendingAutoRelockAt = nil
             pendingBrightnessRestoreAt = nil
             if snap.sessionId > 0 { lastHandledSessionId = snap.sessionId }
+            caffeinate.setSessionDisplayAwake(true)
             _ = supervisor.runAudioFlag("--configure-audio")
             if config.isAutoMacBlackoutEnabled {
                 backlight.dimToZero()
@@ -2312,6 +2335,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             } else {
                 wasConnected = false
                 manualRevealOverride = false
+                caffeinate.setSessionDisplayAwake(false)
                 skydiveController.sleepVoice()
                 // Debounce unexpected brief network/socket jitter by 3.0s so Mac screen & audio never flicker on transient reconnect!
                 pendingBrightnessRestoreAt = Date().addingTimeInterval(3.0)
@@ -2358,6 +2382,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         manualRevealOverride = false
         pendingBrightnessRestoreAt = nil
         pendingAutoRelockAt = nil
+        caffeinate.setSessionDisplayAwake(false)
 
         guard !alreadyHandledRecently else { return }
 
