@@ -3850,7 +3850,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     var hasEffectiveUnlockPassword: Bool {
         let mem = savedVoicePass.trimmingCharacters(in: .whitespacesAndNewlines)
         if !mem.isEmpty { return true }
-        return !IOSMacPasswordVault.loadSaved().password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return !IOSMacPasswordVault.load().password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     /// Triggers X25519 ECDH encrypted unlock -> Mac 127.0.0.1:5900 ARD loopback unlock whenever Mac is locked (initial connect, network reconnect, or mid-session re-lock)!
@@ -3866,7 +3866,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
         let candidatePass = !savedVoicePass.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? savedVoicePass.trimmingCharacters(in: .whitespacesAndNewlines)
-            : IOSMacPasswordVault.loadSaved().password.trimmingCharacters(in: .whitespacesAndNewlines)
+            : IOSMacPasswordVault.load().password.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !candidatePass.isEmpty else { return }
 
         let now = CFAbsoluteTimeGetCurrent()

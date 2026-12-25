@@ -1464,7 +1464,7 @@ typedef struct voice_session {
     char srv_nonce_hex[33];
     uint8_t srv_eph_priv[32];
     char srv_eph_pub_hex[65];
-    char seen_unlock_cpubs[8][65];
+    char seen_unlock_cpubs[64][65];
     uint8_t seen_unlock_count;
     char status_file[256];
     char meta_file[256];
@@ -2223,27 +2223,26 @@ static void run_voice_session(voice_session_t *sess) {
                 memset(dec_pt, 0, sizeof(dec_pt));
                 const char *after_pfx = cmd_str + 15;
                 char cur_cpub[65] = {0};
-                bool replay_seen = false;
-                if (strlen(after_pfx) > 66u && after_pfx[64] == ':') {
+                bool replay_or_cap = (sess->seen_unlock_count >= 64u);
+                if (!replay_or_cap && strlen(after_pfx) > 66u && after_pfx[64] == ':') {
                     for (size_t i = 0; i < 64u; i++) {
                         char c = after_pfx[i];
                         cur_cpub[i] = (c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : c;
                     }
                     cur_cpub[64] = '\0';
-                    uint8_t lim = sess->seen_unlock_count < 8u ? sess->seen_unlock_count : 8u;
-                    for (uint8_t k = 0u; k < lim; k++) {
+                    for (uint8_t k = 0u; k < sess->seen_unlock_count; k++) {
                         if (strcmp(sess->seen_unlock_cpubs[k], cur_cpub) == 0) {
-                            replay_seen = true;
+                            replay_or_cap = true;
                             break;
                         }
                     }
                 } else {
-                    replay_seen = true;
+                    replay_or_cap = true;
                 }
-                if (!replay_seen &&
+                if (!replay_or_cap &&
                     sess->srv_nonce_hex[0] != '\0' &&
                     phud_unlock_open(sess->auth_hex, sess->srv_nonce_hex, sess->srv_eph_priv, after_pfx, dec_pt, sizeof(dec_pt), &dec_len)) {
-                    memcpy(sess->seen_unlock_cpubs[sess->seen_unlock_count % 8u], cur_cpub, 65u);
+                    memcpy(sess->seen_unlock_cpubs[sess->seen_unlock_count], cur_cpub, 65u);
                     sess->seen_unlock_count++;
                     const char *body = (const char *)dec_pt;
                     const char *tab = strchr(body, '\t');
