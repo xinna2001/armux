@@ -1904,7 +1904,7 @@ static void bridge_on_session_dropped(duplex_ctx_t *ctx) {
 #define PHUD_PREROLL_IDLE  13600u /* 0.85s rolling pre-roll @ 16kHz */
 #define PHUD_IDLE_SLEEP_MS 10000ULL
 #define PHUD_WAKE_DELAY_MS 340ULL
-#define PHUD_CTRL_FIFO_CAP 64u
+#define PHUD_CTRL_FIFO_CAP 512u
 
 typedef struct {
     bool is_shortcut;
@@ -1915,13 +1915,18 @@ typedef struct voice_session {
     duplex_ctx_t *ctx;
     int fd;
     unsigned long session_id;
+    char peer_ip[64];
     pthread_mutex_t write_mu;
     pthread_mutex_t preroll_mu;
     pthread_mutex_t ctrl_mu;
     pthread_cond_t ctrl_cv;
+    pthread_cond_t ctrl_space_cv;
     phud_ctrl_item_t ctrl_q[PHUD_CTRL_FIFO_CAP];
     size_t ctrl_head;
     size_t ctrl_len;
+    bool has_deferred_mouse;
+    int deferred_mouse_dx;
+    int deferred_mouse_dy;
     bool ctrl_closed;
     atomic_int alive;
     bool warned_missing_bh;
@@ -2019,6 +2024,74 @@ static void preroll_flush_to_uplink(voice_session_t *sess, uint32_t sample_rate)
     }
 }
 
+static bool ctrl_wait_for_slot_locked(voice_session_t *sess) {
+    while (sess->ctrl_len >= PHUD_CTRL_FIFO_CAP &&
+           !sess->ctrl_closed &&
+           atomic_load_explicit(&sess->alive, memory_order_acquire) != 0 &&
+           atomic_load_explicit(&g_running, memory_order_acquire) != 0) {
+        struct timespec ts;
+        if (clock_gettime(CLOCK_REALTIME, &ts) == 0) {
+            ts.tv_nsec += 50000000L;
+            if (ts.tv_nsec >= 1000000000L) {
+                ts.tv_sec += 1;
+                ts.tv_nsec -= 1000000000L;
+            }
+            (void)pthread_cond_timedwait(&sess->ctrl_space_cv, &sess->ctrl_mu, &ts);
+        } else {
+            pthread_cond_wait(&sess->ctrl_space_cv, &sess->ctrl_mu);
+        }
+    }
+    return !sess->ctrl_closed &&
+           atomic_load_explicit(&sess->alive, memory_order_acquire) != 0 &&
+           atomic_load_explicit(&g_running, memory_order_acquire) != 0 &&
+           sess->ctrl_len < PHUD_CTRL_FIFO_CAP;
+}
+
+static void ctrl_flush_deferred_mouse_if_space_locked(voice_session_t *sess) {
+    if (!sess->has_deferred_mouse || sess->ctrl_len >= PHUD_CTRL_FIFO_CAP) {
+        return;
+    }
+    int dx = sess->deferred_mouse_dx;
+    int dy = sess->deferred_mouse_dy;
+    sess->has_deferred_mouse = false;
+    sess->deferred_mouse_dx = 0;
+    sess->deferred_mouse_dy = 0;
+    if (dx == 0 && dy == 0) {
+        return;
+    }
+    if (sess->ctrl_len > 0u) {
+        size_t tail_idx = (sess->ctrl_head + sess->ctrl_len - 1u) % PHUD_CTRL_FIFO_CAP;
+        if (!sess->ctrl_q[tail_idx].is_shortcut &&
+            sess->ctrl_q[tail_idx].cmd &&
+            strncmp(sess->ctrl_q[tail_idx].cmd, "MOUSE_REL:", 10) == 0) {
+            int dx1 = 0, dy1 = 0;
+            if (sscanf(sess->ctrl_q[tail_idx].cmd + 10, "%d,%d", &dx1, &dy1) == 2) {
+                char merged[64];
+                int mn = snprintf(merged, sizeof(merged), "MOUSE_REL:%d,%d", dx1 + dx, dy1 + dy);
+                if (mn > 0 && (size_t)mn < sizeof(merged)) {
+                    char *dup_m = (char *)malloc((size_t)mn + 1u);
+                    if (dup_m) {
+                        memcpy(dup_m, merged, (size_t)mn + 1u);
+                        free(sess->ctrl_q[tail_idx].cmd);
+                        sess->ctrl_q[tail_idx].cmd = dup_m;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    char mstr[64];
+    int n = snprintf(mstr, sizeof(mstr), "MOUSE_REL:%d,%d", dx, dy);
+    if (n <= 0 || (size_t)n >= sizeof(mstr)) return;
+    char *copy = (char *)malloc((size_t)n + 1u);
+    if (!copy) return;
+    memcpy(copy, mstr, (size_t)n + 1u);
+    size_t put_idx = (sess->ctrl_head + sess->ctrl_len) % PHUD_CTRL_FIFO_CAP;
+    sess->ctrl_q[put_idx].is_shortcut = false;
+    sess->ctrl_q[put_idx].cmd = copy;
+    sess->ctrl_len++;
+}
+
 static void enqueue_session_ctrl_cmd(voice_session_t *sess, bool is_shortcut, const char *cmd_str) {
     if (!sess || !cmd_str || !cmd_str[0]) return;
     pthread_mutex_lock(&sess->ctrl_mu);
@@ -2026,29 +2099,66 @@ static void enqueue_session_ctrl_cmd(voice_session_t *sess, bool is_shortcut, co
         pthread_mutex_unlock(&sess->ctrl_mu);
         return;
     }
-    /* Coalesce consecutive MOUSE_REL:dx,dy updates at the tail of FIFO to prevent motion lag */
-    if (!is_shortcut && strncmp(cmd_str, "MOUSE_REL:", 10) == 0 && sess->ctrl_len > 0u) {
-        size_t tail_idx = (sess->ctrl_head + sess->ctrl_len - 1u) % PHUD_CTRL_FIFO_CAP;
-        if (!sess->ctrl_q[tail_idx].is_shortcut &&
-            sess->ctrl_q[tail_idx].cmd &&
-            strncmp(sess->ctrl_q[tail_idx].cmd, "MOUSE_REL:", 10) == 0) {
-            int dx1 = 0, dy1 = 0, dx2 = 0, dy2 = 0;
-            if (sscanf(sess->ctrl_q[tail_idx].cmd + 10, "%d,%d", &dx1, &dy1) == 2 &&
-                sscanf(cmd_str + 10, "%d,%d", &dx2, &dy2) == 2) {
-                char merged[64];
-                int mn = snprintf(merged, sizeof(merged), "MOUSE_REL:%d,%d", dx1 + dx2, dy1 + dy2);
-                if (mn > 0 && (size_t)mn < sizeof(merged)) {
-                    char *dup_m = (char *)malloc((size_t)mn + 1u);
-                    if (dup_m) {
-                        memcpy(dup_m, merged, (size_t)mn + 1u);
-                        free(sess->ctrl_q[tail_idx].cmd);
-                        sess->ctrl_q[tail_idx].cmd = dup_m;
-                        pthread_mutex_unlock(&sess->ctrl_mu);
-                        return;
+
+    /* 1. Pure relative pointer displacement: coalesce into tail MOUSE_REL or deferred accumulator; NEVER evict keys/clicks! */
+    if (!is_shortcut && strncmp(cmd_str, "MOUSE_REL:", 10) == 0) {
+        int dx2 = 0, dy2 = 0;
+        if (sscanf(cmd_str + 10, "%d,%d", &dx2, &dy2) == 2) {
+            if (sess->has_deferred_mouse) {
+                sess->deferred_mouse_dx += dx2;
+                sess->deferred_mouse_dy += dy2;
+                ctrl_flush_deferred_mouse_if_space_locked(sess);
+                pthread_cond_signal(&sess->ctrl_cv);
+                pthread_mutex_unlock(&sess->ctrl_mu);
+                return;
+            }
+            if (sess->ctrl_len > 0u) {
+                size_t tail_idx = (sess->ctrl_head + sess->ctrl_len - 1u) % PHUD_CTRL_FIFO_CAP;
+                if (!sess->ctrl_q[tail_idx].is_shortcut &&
+                    sess->ctrl_q[tail_idx].cmd &&
+                    strncmp(sess->ctrl_q[tail_idx].cmd, "MOUSE_REL:", 10) == 0) {
+                    int dx1 = 0, dy1 = 0;
+                    if (sscanf(sess->ctrl_q[tail_idx].cmd + 10, "%d,%d", &dx1, &dy1) == 2) {
+                        char merged[64];
+                        int mn = snprintf(merged, sizeof(merged), "MOUSE_REL:%d,%d", dx1 + dx2, dy1 + dy2);
+                        if (mn > 0 && (size_t)mn < sizeof(merged)) {
+                            char *dup_m = (char *)malloc((size_t)mn + 1u);
+                            if (dup_m) {
+                                memcpy(dup_m, merged, (size_t)mn + 1u);
+                                free(sess->ctrl_q[tail_idx].cmd);
+                                sess->ctrl_q[tail_idx].cmd = dup_m;
+                                pthread_mutex_unlock(&sess->ctrl_mu);
+                                return;
+                            }
+                        }
                     }
                 }
             }
+            if (sess->ctrl_len >= PHUD_CTRL_FIFO_CAP) {
+                sess->has_deferred_mouse = true;
+                sess->deferred_mouse_dx += dx2;
+                sess->deferred_mouse_dy += dy2;
+                pthread_cond_signal(&sess->ctrl_cv);
+                pthread_mutex_unlock(&sess->ctrl_mu);
+                return;
+            }
         }
+    }
+
+    /* 2. Preserve pointer-before-click ordering if deferred mouse motion exists before a discrete event */
+    if (sess->has_deferred_mouse) {
+        if (!ctrl_wait_for_slot_locked(sess)) {
+            pthread_mutex_unlock(&sess->ctrl_mu);
+            return;
+        }
+        ctrl_flush_deferred_mouse_if_space_locked(sess);
+        pthread_cond_signal(&sess->ctrl_cv);
+    }
+
+    /* 3. Non-evicting lossless backpressure for ALL discrete control / key / click / shortcut events */
+    if (!ctrl_wait_for_slot_locked(sess)) {
+        pthread_mutex_unlock(&sess->ctrl_mu);
+        return;
     }
 
     size_t clen = strlen(cmd_str);
@@ -2059,13 +2169,6 @@ static void enqueue_session_ctrl_cmd(voice_session_t *sess, bool is_shortcut, co
     }
     memcpy(copy, cmd_str, clen + 1u);
 
-    if (sess->ctrl_len >= PHUD_CTRL_FIFO_CAP) {
-        /* Bounded FIFO: drop oldest queued item so :48020 audio recv NEVER blocks or OOMs */
-        free(sess->ctrl_q[sess->ctrl_head].cmd);
-        sess->ctrl_q[sess->ctrl_head].cmd = NULL;
-        sess->ctrl_head = (sess->ctrl_head + 1u) % PHUD_CTRL_FIFO_CAP;
-        sess->ctrl_len--;
-    }
     size_t put_idx = (sess->ctrl_head + sess->ctrl_len) % PHUD_CTRL_FIFO_CAP;
     sess->ctrl_q[put_idx].is_shortcut = is_shortcut;
     sess->ctrl_q[put_idx].cmd = copy;
@@ -2078,21 +2181,27 @@ static void *control_cmd_worker_thread(void *arg) {
     voice_session_t *sess = (voice_session_t *)arg;
     for (;;) {
         pthread_mutex_lock(&sess->ctrl_mu);
+        ctrl_flush_deferred_mouse_if_space_locked(sess);
         while (sess->ctrl_len == 0u &&
                !sess->ctrl_closed &&
                atomic_load_explicit(&sess->alive, memory_order_acquire) != 0 &&
                atomic_load_explicit(&g_running, memory_order_acquire) != 0) {
             pthread_cond_wait(&sess->ctrl_cv, &sess->ctrl_mu);
+            ctrl_flush_deferred_mouse_if_space_locked(sess);
         }
         if (sess->ctrl_closed ||
             atomic_load_explicit(&sess->alive, memory_order_acquire) == 0 ||
             atomic_load_explicit(&g_running, memory_order_acquire) == 0) {
+            sess->has_deferred_mouse = false;
+            sess->deferred_mouse_dx = 0;
+            sess->deferred_mouse_dy = 0;
             while (sess->ctrl_len > 0u) {
                 free(sess->ctrl_q[sess->ctrl_head].cmd);
                 sess->ctrl_q[sess->ctrl_head].cmd = NULL;
                 sess->ctrl_head = (sess->ctrl_head + 1u) % PHUD_CTRL_FIFO_CAP;
                 sess->ctrl_len--;
             }
+            pthread_cond_broadcast(&sess->ctrl_space_cv);
             pthread_mutex_unlock(&sess->ctrl_mu);
             break;
         }
@@ -2100,6 +2209,8 @@ static void *control_cmd_worker_thread(void *arg) {
         sess->ctrl_q[sess->ctrl_head].cmd = NULL;
         sess->ctrl_head = (sess->ctrl_head + 1u) % PHUD_CTRL_FIFO_CAP;
         sess->ctrl_len--;
+        ctrl_flush_deferred_mouse_if_space_locked(sess);
+        pthread_cond_signal(&sess->ctrl_space_cv);
         pthread_mutex_unlock(&sess->ctrl_mu);
 
         if (item.cmd) {
@@ -2161,6 +2272,7 @@ static bool query_mac_cursor_moved(double *inout_x, double *inout_y, bool *inout
 typedef struct {
     unsigned long long seq;
     unsigned long session_id;
+    char peer_ip[64];
     char cmd[64];
 } phud_cmd_event_t;
 
@@ -2168,11 +2280,28 @@ static phud_cmd_event_t g_cmd_events[PHUD_CMD_EVENT_RING_CAP];
 static size_t g_cmd_event_head = 0u;
 static size_t g_cmd_event_count = 0u;
 
+static bool read_auto_lock_enabled_from_app_status(void) {
+    if (!g_run_dir[0]) return true;
+    char app_status_path[320];
+    int n = snprintf(app_status_path, sizeof(app_status_path), "%s/app-status.json", g_run_dir);
+    if (n <= 0 || (size_t)n >= sizeof(app_status_path)) return true;
+    char buf[2048];
+    if (!read_owned_regular_file(app_status_path, buf, sizeof(buf), NULL)) {
+        return true;
+    }
+    if (strstr(buf, "\"auto_lock_enabled\":false") != NULL ||
+        strstr(buf, "\"auto_lock_enabled\": false") != NULL) {
+        return false;
+    }
+    return true;
+}
+
 /* Caller MUST hold g_active_mu. Appends event to 8-slot ring and writes 0600 status JSON atomically. */
 static void write_status_json_locked(
     const char *status_file,
     bool connected,
     unsigned long session_id,
+    const char *peer_ip,
     const char *cmd,
     unsigned long long cmd_seq) {
     if (cmd && cmd[0] != '\0' && cmd_seq > 0ULL) {
@@ -2186,26 +2315,30 @@ static void write_status_json_locked(
         }
         g_cmd_events[put_idx].seq = cmd_seq;
         g_cmd_events[put_idx].session_id = session_id;
+        snprintf(g_cmd_events[put_idx].peer_ip, sizeof(g_cmd_events[put_idx].peer_ip), "%s", peer_ip ? peer_ip : "");
         snprintf(g_cmd_events[put_idx].cmd, sizeof(g_cmd_events[put_idx].cmd), "%s", cmd);
     }
 
     if (!status_file || !status_file[0]) return;
 
-    char events_json[1400];
+    char events_json[1800];
     size_t epos = 0u;
     events_json[epos++] = '[';
     for (size_t i = 0u; i < g_cmd_event_count; i++) {
         size_t idx = (g_cmd_event_head + i) % PHUD_CMD_EVENT_RING_CAP;
         char esc_ev[140];
+        char esc_ev_ip[140];
         json_escape_string(g_cmd_events[idx].cmd, esc_ev, sizeof(esc_ev));
+        json_escape_string(g_cmd_events[idx].peer_ip, esc_ev_ip, sizeof(esc_ev_ip));
         int en = snprintf(
             events_json + epos,
             sizeof(events_json) - epos,
-            "%s{\"seq\":%llu,\"cmd\":\"%s\",\"session_id\":%lu}",
+            "%s{\"seq\":%llu,\"cmd\":\"%s\",\"session_id\":%lu,\"peer_ip\":\"%s\"}",
             i == 0u ? "" : ",",
             g_cmd_events[idx].seq,
             esc_ev,
-            g_cmd_events[idx].session_id);
+            g_cmd_events[idx].session_id,
+            esc_ev_ip);
         if (en <= 0 || (size_t)en >= (sizeof(events_json) - epos - 2u)) break;
         epos += (size_t)en;
     }
@@ -2213,18 +2346,22 @@ static void write_status_json_locked(
     events_json[epos] = '\0';
 
     char esc_cmd[160];
+    char esc_ip[140];
     json_escape_string(cmd ? cmd : "", esc_cmd, sizeof(esc_cmd));
+    json_escape_string(peer_ip ? peer_ip : "", esc_ip, sizeof(esc_ip));
     unsigned long long up_cnt = atomic_load_explicit(&g_total_up_pkts, memory_order_relaxed);
     unsigned long long down_cnt = atomic_load_explicit(&g_total_down_pkts, memory_order_relaxed);
 
-    char out_json[2048];
+    char out_json[2560];
     int jn = snprintf(
         out_json,
         sizeof(out_json),
-        "{\"connected\":%s,\"session_id\":%lu,\"bridge_pid\":%ld,\"cmd\":\"%s\",\"cmd_seq\":%llu,\"cmdSeq\":%llu,\"events\":%s,\"up_pkts\":%llu,\"down_pkts\":%llu,\"ts\":%lu}\n",
+        "{\"connected\":%s,\"session_id\":%lu,\"peer_ip\":\"%s\",\"bridge_pid\":%ld,\"owner_uid\":%lu,\"cmd\":\"%s\",\"cmd_seq\":%llu,\"cmdSeq\":%llu,\"events\":%s,\"up_pkts\":%llu,\"down_pkts\":%llu,\"ts\":%lu}\n",
         connected ? "true" : "false",
         session_id,
+        esc_ip,
         (long)getpid(),
+        (unsigned long)getuid(),
         esc_cmd,
         cmd_seq,
         cmd_seq,
@@ -2415,7 +2552,7 @@ static void *local_unlock_worker_thread(void *arg) {
                     pthread_mutex_lock(&g_active_mu);
                     if (g_active_session != NULL && g_active_session->session_id == ua->session_id &&
                         atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0) {
-                        write_status_json_locked(ua->status_file, true, ua->session_id, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
+                        write_status_json_locked(ua->status_file, true, ua->session_id, g_active_session->peer_ip, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
                     }
                     pthread_mutex_unlock(&g_active_mu);
                 } else {
@@ -2450,7 +2587,7 @@ static void *local_unlock_worker_thread(void *arg) {
         pthread_mutex_lock(&g_active_mu);
         if (g_active_session != NULL && g_active_session->session_id == ua->session_id &&
             atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0) {
-            write_status_json_locked(ua->status_file, true, ua->session_id, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
+            write_status_json_locked(ua->status_file, true, ua->session_id, g_active_session->peer_ip, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
         }
         pthread_mutex_unlock(&g_active_mu);
     }
@@ -2484,7 +2621,9 @@ static void *downlink_sender_thread(void *arg) {
                 int cur_locked = is_mac_screen_locked_c() ? 1 : 0;
                 if (cur_locked != last_reported_lock_state) {
                     const char *lock_meta = cur_locked ? "MAC_LOCK_STATE:LOCKED" : "MAC_LOCK_STATE:UNLOCKED";
+                    const char *explicit_lock_meta = cur_locked ? "LOCK_STATE:LOCKED" : "LOCK_STATE:UNLOCKED";
                     if (send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)lock_meta, (uint16_t)strlen(lock_meta))) {
+                        (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)explicit_lock_meta, (uint16_t)strlen(explicit_lock_meta));
                         last_reported_lock_state = cur_locked;
                     }
                 }
@@ -2516,7 +2655,7 @@ static void *downlink_sender_thread(void *arg) {
 
                             pthread_mutex_lock(&g_active_mu);
                             if (g_active_session == sess && atomic_load_explicit(&sess->alive, memory_order_acquire) != 0) {
-                                write_status_json_locked(sess->status_file, true, sess->session_id, "AI_AUTO_SLEEP", ++g_cmd_counter);
+                                write_status_json_locked(sess->status_file, true, sess->session_id, sess->peer_ip, "AI_AUTO_SLEEP", ++g_cmd_counter);
                             }
                             pthread_mutex_unlock(&g_active_mu);
 
@@ -2582,6 +2721,7 @@ static void *downlink_sender_thread(void *arg) {
                 atomic_store_explicit(&sess->alive, 0, memory_order_release);
                 pthread_mutex_lock(&sess->ctrl_mu);
                 pthread_cond_broadcast(&sess->ctrl_cv);
+                pthread_cond_broadcast(&sess->ctrl_space_cv);
                 pthread_mutex_unlock(&sess->ctrl_mu);
                 break;
             }
@@ -2795,6 +2935,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
         atomic_store_explicit(&prev->alive, 0, memory_order_release);
         pthread_mutex_lock(&prev->ctrl_mu);
         pthread_cond_broadcast(&prev->ctrl_cv);
+        pthread_cond_broadcast(&prev->ctrl_space_cv);
         pthread_mutex_unlock(&prev->ctrl_mu);
         shutdown(prev->fd, SHUT_RDWR);
     }
@@ -2804,9 +2945,9 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
     atomic_store_explicit(&g_active_client_fd, cfd, memory_order_release);
     atomic_store_explicit(&g_last_client_epoch, (unsigned long)time(NULL), memory_order_release);
     pthread_mutex_lock(&ctx->uplink_push_mu);
-    atomic_store_explicit(&ctx->uplink_ring.preroll_active, 0u, memory_order_release);
+    phud_float_ring_mark_handover_cut(&ctx->uplink_ring);
     pthread_mutex_unlock(&ctx->uplink_push_mu);
-    write_status_json_locked(sess->status_file, true, sess->session_id, "CONNECTED", ++g_cmd_counter);
+    write_status_json_locked(sess->status_file, true, sess->session_id, sess->peer_ip, "CONNECTED", ++g_cmd_counter);
     pthread_mutex_unlock(&g_active_mu);
 
     bool missing_bh = false;
@@ -2900,7 +3041,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
 
                                 pthread_mutex_lock(&g_active_mu);
                                 if (g_active_session == sess && atomic_load_explicit(&sess->alive, memory_order_acquire) != 0) {
-                                    write_status_json_locked(sess->status_file, true, sess->session_id, "AI_AUTO_WAKE", ++g_cmd_counter);
+                                    write_status_json_locked(sess->status_file, true, sess->session_id, sess->peer_ip, "AI_AUTO_WAKE", ++g_cmd_counter);
                                 }
                                 pthread_mutex_unlock(&g_active_mu);
 
@@ -2935,7 +3076,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                     preroll_flush_to_uplink(sess, PHUD_UPLINK_SAMPLE_RATE);
                     pthread_mutex_lock(&g_active_mu);
                     if (g_active_session == sess) {
-                        write_status_json_locked(sess->status_file, true, sess->session_id, "AI_MANUAL_WAKE", ++g_cmd_counter);
+                        write_status_json_locked(sess->status_file, true, sess->session_id, sess->peer_ip, "AI_MANUAL_WAKE", ++g_cmd_counter);
                     }
                     pthread_mutex_unlock(&g_active_mu);
                     const char *act_meta = "AI_STATE:ACTIVE";
@@ -2947,7 +3088,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                 if (sess->status_file[0] != '\0') {
                     pthread_mutex_lock(&g_active_mu);
                     if (g_active_session == sess) {
-                        write_status_json_locked(sess->status_file, true, sess->session_id, "AI_STOP_SKYDIVE", ++g_cmd_counter);
+                        write_status_json_locked(sess->status_file, true, sess->session_id, sess->peer_ip, "AI_STOP_SKYDIVE", ++g_cmd_counter);
                     }
                     pthread_mutex_unlock(&g_active_mu);
                 } else {
@@ -2961,7 +3102,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                 atomic_store_explicit(&sess->ai_state, PHUD_AI_HARD_MUTED, memory_order_release);
                 pthread_mutex_lock(&g_active_mu);
                 if (g_active_session == sess) {
-                    write_status_json_locked(sess->status_file, true, sess->session_id, "AI_AUTO_SLEEP", ++g_cmd_counter);
+                    write_status_json_locked(sess->status_file, true, sess->session_id, sess->peer_ip, "AI_AUTO_SLEEP", ++g_cmd_counter);
                 }
                 pthread_mutex_unlock(&g_active_mu);
                 const char *mute_meta = "AI_STATE:MUTED";
@@ -3045,6 +3186,15 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
             } else if (strcmp(cmd_str, "TOGGLE_MAC_BLACKOUT") == 0 ||
                        strcmp(cmd_str, "LOCK_MAC_NOW") == 0 ||
                        strcmp(cmd_str, "END_SESSION") == 0) {
+                if (strcmp(cmd_str, "LOCK_MAC_NOW") == 0) {
+                    const char *lock_st = is_mac_screen_locked_c() ? "LOCK_STATE:LOCKED" : "LOCK_STATE:PENDING";
+                    (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)lock_st, (uint16_t)strlen(lock_st));
+                } else if (strcmp(cmd_str, "END_SESSION") == 0) {
+                    const char *end_lock_st = is_mac_screen_locked_c()
+                        ? "LOCK_STATE:LOCKED"
+                        : (read_auto_lock_enabled_from_app_status() ? "LOCK_STATE:PENDING" : "LOCK_STATE:DISABLED");
+                    (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)end_lock_st, (uint16_t)strlen(end_lock_st));
+                }
                 if (strcmp(cmd_str, "END_SESSION") == 0) {
                     sess->explicit_end_requested = true;
                     pthread_mutex_lock(&g_active_mu);
@@ -3055,6 +3205,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                             sess->status_file,
                             false,
                             sess->session_id,
+                            sess->peer_ip,
                             "END_SESSION",
                             ++g_cmd_counter);
                         sess->end_status_written = true;
@@ -3069,6 +3220,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                         sess->status_file,
                         true,
                         sess->session_id,
+                        sess->peer_ip,
                         cmd_str,
                         ++g_cmd_counter);
                 }
@@ -3085,6 +3237,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
     pthread_mutex_lock(&sess->ctrl_mu);
     sess->ctrl_closed = true;
     pthread_cond_broadcast(&sess->ctrl_cv);
+    pthread_cond_broadcast(&sess->ctrl_space_cv);
     pthread_mutex_unlock(&sess->ctrl_mu);
 
     phud_secure_zero(sess->srv_eph_priv, sizeof(sess->srv_eph_priv));
@@ -3106,6 +3259,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
             sess->status_file,
             false,
             sess->session_id,
+            sess->peer_ip,
             explicit_end ? "END_SESSION" : "DISCONNECTED",
             ++g_cmd_counter);
         became_idle = true;
@@ -3133,6 +3287,7 @@ static void *detached_session_entry(void *arg) {
         sess->ctrl_len--;
     }
     pthread_mutex_unlock(&sess->ctrl_mu);
+    pthread_cond_destroy(&sess->ctrl_space_cv);
     pthread_cond_destroy(&sess->ctrl_cv);
     pthread_mutex_destroy(&sess->ctrl_mu);
     pthread_mutex_destroy(&sess->preroll_mu);
@@ -3141,6 +3296,24 @@ static void *detached_session_entry(void *arg) {
     free(sess);
     atomic_fetch_sub_explicit(&g_active_worker_count, 1, memory_order_acq_rel);
     return NULL;
+}
+
+static void resolve_socket_peer_ipv4(int fd, char *out_ip, size_t cap) {
+    if (!out_ip || cap == 0u) return;
+    out_ip[0] = '\0';
+    struct sockaddr_storage ss;
+    socklen_t slen = sizeof(ss);
+    if (getpeername(fd, (struct sockaddr *)&ss, &slen) != 0) {
+        snprintf(out_ip, cap, "127.0.0.1");
+        return;
+    }
+    if (ss.ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)&ss;
+        if (inet_ntop(AF_INET, &sin->sin_addr, out_ip, (socklen_t)cap) != NULL) {
+            return;
+        }
+    }
+    snprintf(out_ip, cap, "127.0.0.1");
 }
 
 static void spawn_session_worker(
@@ -3175,10 +3348,12 @@ static void spawn_session_worker(
     }
     sess->ctx = ctx;
     sess->fd = cfd;
+    resolve_socket_peer_ipv4(cfd, sess->peer_ip, sizeof(sess->peer_ip));
     pthread_mutex_init(&sess->write_mu, NULL);
     pthread_mutex_init(&sess->preroll_mu, NULL);
     pthread_mutex_init(&sess->ctrl_mu, NULL);
     pthread_cond_init(&sess->ctrl_cv, NULL);
+    pthread_cond_init(&sess->ctrl_space_cv, NULL);
     sess->power_save_enabled = false;
     sess->noise_rms = 0.004f;
     atomic_init(&sess->alive, 0);
@@ -3197,6 +3372,7 @@ static void spawn_session_worker(
         atomic_fetch_sub_explicit(&g_active_worker_count, 1, memory_order_acq_rel);
         atomic_fetch_sub_explicit(&g_preauth_inflight, 1, memory_order_acq_rel);
         pthread_attr_destroy(&attr);
+        pthread_cond_destroy(&sess->ctrl_space_cv);
         pthread_cond_destroy(&sess->ctrl_cv);
         pthread_mutex_destroy(&sess->ctrl_mu);
         pthread_mutex_destroy(&sess->preroll_mu);
@@ -3531,7 +3707,76 @@ static int run_self_test(void) {
     ctx->out_dev_sr = 48000.0;
     ctx->in_dev_sr = 48000.0;
 
-    /* Verify multi-rate (44.1kHz and 96kHz -> 24kHz) downlink resampling fidelity & consumer-side latency bounding */
+    /* Verify uplink SPSC handover sample cut (0 residual Phone A samples, 100% Phone B samples) & lossless control queue */
+    {
+        phud_float_ring_t sw_ring;
+        phud_resampler_state_t sw_rs;
+        phud_float_ring_init(&sw_ring, 16000u);
+        phud_resampler_state_init(&sw_rs);
+        float old_s[640], new_s[640], out_sw[960];
+        for (int i = 0; i < 640; i++) {
+            old_s[i] = 0.25f;
+            new_s[i] = -0.25f;
+        }
+        phud_float_ring_ingest_floats_unclamped(&sw_ring, old_s, 640u, 16000u);
+        phud_float_ring_mark_handover_cut(&sw_ring);
+        phud_float_ring_ingest_floats_unclamped(&sw_ring, new_s, 640u, 16000u);
+        phud_resampler_render(&sw_rs, &sw_ring, 48000.0, out_sw, 960u);
+        int old_pos = 0, new_neg = 0;
+        for (int i = 0; i < 960; i++) {
+            if (out_sw[i] > 0.0f) old_pos++;
+            if (out_sw[i] < 0.0f) new_neg++;
+        }
+        if (old_pos != 0 || new_neg != 960) {
+            fprintf(stderr, "[FAIL] Handover sample cut leaked residual audio: old_pos=%d new_neg=%d\n", old_pos, new_neg);
+            pthread_mutex_destroy(&ctx->uplink_push_mu);
+            pthread_mutex_destroy(&ctx->downlink_pop_mu);
+            pthread_mutex_destroy(&ctx->downlink_push_mu);
+            free(ctx);
+            return 1;
+        }
+
+        /* Verify non-evicting control queue: fill to PHUD_CTRL_FIFO_CAP with discrete keys, push extra MOUSE_REL,
+         * verify zero discrete keys were evicted and deferred mouse motion is preserved cleanly! */
+        voice_session_t *qs = (voice_session_t *)calloc(1, sizeof(voice_session_t));
+        if (!qs) return 1;
+        pthread_mutex_init(&qs->ctrl_mu, NULL);
+        pthread_cond_init(&qs->ctrl_cv, NULL);
+        pthread_cond_init(&qs->ctrl_space_cv, NULL);
+        atomic_init(&qs->alive, 1);
+        for (size_t qi = 0; qi < PHUD_CTRL_FIFO_CAP; qi++) {
+            char kcmd[32];
+            snprintf(kcmd, sizeof(kcmd), "KEY_TEXT:%zu", qi);
+            enqueue_session_ctrl_cmd(qs, false, kcmd);
+        }
+        /* Queue is now full of 512 non-evictable KEY_TEXT commands; send MOUSE_REL bursts -> must NOT evict KEY_TEXT:0! */
+        enqueue_session_ctrl_cmd(qs, false, "MOUSE_REL:5,-3");
+        enqueue_session_ctrl_cmd(qs, false, "MOUSE_REL:7,10");
+        bool ctrl_ok = (qs->ctrl_len == PHUD_CTRL_FIFO_CAP &&
+                        qs->ctrl_q[qs->ctrl_head].cmd != NULL &&
+                        strcmp(qs->ctrl_q[qs->ctrl_head].cmd, "KEY_TEXT:0") == 0 &&
+                        qs->has_deferred_mouse &&
+                        qs->deferred_mouse_dx == 12 &&
+                        qs->deferred_mouse_dy == 7);
+        while (qs->ctrl_len > 0u) {
+            free(qs->ctrl_q[qs->ctrl_head].cmd);
+            qs->ctrl_q[qs->ctrl_head].cmd = NULL;
+            qs->ctrl_head = (qs->ctrl_head + 1u) % PHUD_CTRL_FIFO_CAP;
+            qs->ctrl_len--;
+        }
+        pthread_cond_destroy(&qs->ctrl_space_cv);
+        pthread_cond_destroy(&qs->ctrl_cv);
+        pthread_mutex_destroy(&qs->ctrl_mu);
+        free(qs);
+        if (!ctrl_ok) {
+            fprintf(stderr, "[FAIL] Non-evicting control queue check failed\n");
+            pthread_mutex_destroy(&ctx->uplink_push_mu);
+            pthread_mutex_destroy(&ctx->downlink_pop_mu);
+            pthread_mutex_destroy(&ctx->downlink_push_mu);
+            free(ctx);
+            return 1;
+        }
+    }
     {
         const double test_rates[2] = { 44100.0, 96000.0 };
         for (size_t r = 0; r < 2u; r++) {
@@ -3661,6 +3906,25 @@ static int run_self_test(void) {
         return 1;
     }
 
+    /* Phone A pushes 60ms of POSITIVE (+14000) PCM16 audio BEFORE Phone B preempts Phone A */
+    {
+        int16_t pos_16k[320];
+        for (int i = 0; i < 320; i++) pos_16k[i] = 14000;
+        uint8_t pos_wire[PHV1_FRAME_HEADER_BYTES + PHUD_HEADER_BYTES + 640u];
+        for (uint32_t s = 0; s < 3; s++) {
+            size_t plen = phud_encode_pcm_packet(
+                pos_wire + PHV1_FRAME_HEADER_BYTES,
+                sizeof(pos_wire) - PHV1_FRAME_HEADER_BYTES,
+                s, 16000u, 1u, pos_16k, 320u);
+            phv1_write_header(pos_wire, PHV1_TYPE_AUDIO_UP, 0u, (uint16_t)plen);
+            (void)send_all_bytes(cfd_a, pos_wire, PHV1_FRAME_HEADER_BYTES + plen);
+        }
+        for (int w = 0; w < 60 && phud_float_ring_available(&ctx->uplink_ring) < 640u; w++) {
+            struct timespec ts_a = { .tv_sec = 0, .tv_nsec = 2000000L };
+            nanosleep(&ts_a, NULL);
+        }
+    }
+
     /* Phone B connects WITHOUT disconnecting Phone A -> must preempt Phone A cleanly with SUPERSEDED! */
     int cfd_b = -1;
     if (!selftest_handshake_client(baddr, test_auth, &cfd_b)) {
@@ -3716,7 +3980,7 @@ static int run_self_test(void) {
 
     int16_t mic_16k[320];
     for (int i = 0; i < 320; i++) {
-        mic_16k[i] = (int16_t)(sin((double)i * 0.12) * 14000.0);
+        mic_16k[i] = -14000;
     }
     uint8_t up_wire[PHV1_FRAME_HEADER_BYTES + PHUD_HEADER_BYTES + 640u];
     for (uint32_t s = 0; s < 3; s++) {
@@ -3827,14 +4091,21 @@ static int run_self_test(void) {
     float rendered_48k[960];
     phud_resampler_render(&ctx->uplink_resampler, &ctx->uplink_ring, 48000.0, rendered_48k, 960u);
     double energy = 0.0;
-    for (int i = 0; i < 960; i++) energy += (double)rendered_48k[i] * (double)rendered_48k[i];
+    int e2e_old_pos = 0;
+    int e2e_new_neg = 0;
+    for (int i = 0; i < 960; i++) {
+        energy += (double)rendered_48k[i] * (double)rendered_48k[i];
+        if (rendered_48k[i] > 0.0f) e2e_old_pos++;
+        if (rendered_48k[i] < 0.0f) e2e_new_neg++;
+    }
     pthread_mutex_destroy(&ctx->uplink_push_mu);
     pthread_mutex_destroy(&ctx->downlink_pop_mu);
     pthread_mutex_destroy(&ctx->downlink_push_mu);
     free(ctx);
 
-    if (energy < 1.0) {
-        fprintf(stderr, "[FAIL] Rendered uplink 48kHz energy too low: %f\n", energy);
+    if (energy < 1.0 || e2e_old_pos != 0 || e2e_new_neg != 960) {
+        fprintf(stderr, "[FAIL] Rendered uplink 48kHz handover verification failed: energy=%f old_pos=%d new_neg=%d\n",
+                energy, e2e_old_pos, e2e_new_neg);
         return 1;
     }
 
@@ -4099,6 +4370,7 @@ int main(int argc, char **argv) {
         atomic_store_explicit(&g_active_session->alive, 0, memory_order_release);
         pthread_mutex_lock(&g_active_session->ctrl_mu);
         pthread_cond_broadcast(&g_active_session->ctrl_cv);
+        pthread_cond_broadcast(&g_active_session->ctrl_space_cv);
         pthread_mutex_unlock(&g_active_session->ctrl_mu);
         shutdown(g_active_session->fd, SHUT_RDWR);
     }

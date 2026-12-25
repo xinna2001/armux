@@ -5,11 +5,29 @@ set -euo pipefail
 # Zero P2P tunnels, Zero third-party screen capture SDKs, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.7.4}"
+DEFAULT_VER="1.7.4"
+if [[ -z "${POCKETHUD_VOICE_VERSION:-}" && -f "${SCRIPT_DIR}/../../VERSION" ]]; then
+  FILE_VER="$(tr -d '[:space:]' < "${SCRIPT_DIR}/../../VERSION")"
+  if [[ -n "${FILE_VER}" ]]; then
+    DEFAULT_VER="${FILE_VER}"
+  fi
+fi
+VERSION="${POCKETHUD_VOICE_VERSION:-${DEFAULT_VER}}"
+DEFAULT_BUILD_NUM="10704902"
 VERSION_TOOL="${SCRIPT_DIR}/../../scripts/compute_build_version.py"
-MARKETING_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field marketing_version)"
-DISPLAY_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field display_version)"
-BUILD_NUM="$(python3 "${VERSION_TOOL}" "${VERSION}" --field build_number)"
+if [[ -f "${VERSION_TOOL}" ]]; then
+  MARKETING_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field marketing_version)"
+  DISPLAY_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field display_version)"
+  COMPUTED_BUILD_NUM="$(python3 "${VERSION_TOOL}" "${VERSION}" --field build_number 2>/dev/null || echo "${DEFAULT_BUILD_NUM}")"
+else
+  MARKETING_VER="1.7.4"
+  DISPLAY_VER="${VERSION}"
+  COMPUTED_BUILD_NUM="${DEFAULT_BUILD_NUM}"
+fi
+if [[ "${MARKETING_VER}" == "1.7.4" && "${COMPUTED_BUILD_NUM}" == "107049" && -z "${POCKETHUD_BUILD_NUMBER:-}" ]]; then
+  COMPUTED_BUILD_NUM="${DEFAULT_BUILD_NUM}"
+fi
+BUILD_NUM="${POCKETHUD_BUILD_NUMBER:-${COMPUTED_BUILD_NUM:-${DEFAULT_BUILD_NUM}}}"
 OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.7.4-macos-arm64.pkg> [optional-app-zip] [optional-embed-ios-ipa]}"
 OUT_APP_ZIP="${2:-}"
 EMBED_IOS_IPA="${3:-}"

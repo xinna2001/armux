@@ -71,10 +71,15 @@ public class VoiceDuplexService extends Service {
     public static final String ACTION_TOGGLE_TOUCH_LOCK = "com.pockethud.voice.TOGGLE_TOUCH_LOCK";
     public static final String EXTRA_ENGAGE_POCKET_LOCK = "com.pockethud.voice.EXTRA_ENGAGE_POCKET_LOCK";
 
+    public static final String DISCONNECTED_LOCK_REQUESTED_STATUS = "已断开 · 已请求 Mac 锁屏";
+    public static final String DISCONNECTED_LOCK_CONFIRMED_STATUS = "已断开 · Mac 已确认锁屏";
+
     public static final int MAX_KEY_TEXT_WIRE_BYTES = 1024;
     private static final String KEY_TEXT_PREFIX = "KEY_TEXT:";
     private static final String MOUSE_REL_PREFIX = "MOUSE_REL:";
     private static final int MAX_CMD_QUEUE = 256;
+    private static final int MAX_QUEUED_MOVES = 32;
+    private static final int MAX_LOSSLESS_NON_MOTION = 4096;
 
     private static final byte PHV1_TYPE_AUDIO_UP = 0x01;
     private static final byte PHV1_TYPE_AUDIO_DOWN = 0x02;
@@ -82,6 +87,7 @@ public class VoiceDuplexService extends Service {
     private static final byte PHV1_TYPE_PING = 0x04;
     private static final byte PHV1_TYPE_PONG = 0x05;
     private static final byte PHV1_TYPE_META = 0x06;
+    private static final byte PHV1_TYPE_IDLE_HEARTBEAT = 0x17;
 
     private static final int UP_SAMPLE_RATE = 16000;
     private static final int UP_SAMPLES_20MS = 320;
@@ -98,21 +104,62 @@ public class VoiceDuplexService extends Service {
     private static volatile long feishuEventSeq = 0L;
     private static volatile VoiceDuplexService activeInstance = null;
 
+    /**
+     * Immutable snapshot of target connection & credential metadata captured once at session start.
+     * Prevents late socket connects from reading newer SharedPreferences belonging to a superseded/different target.
+     */
+    public static final class SessionTargetSnapshot {
+        public final long sessionGen;
+        public final String shortCode;
+        public final String secret;
+        public final String authTokenHex;
+        public final String discoveryTag;
+        public final List<String> hosts;
+        public final int port;
+        public final int videoPort;
+        public final String macUser;
+        public final String macPassword;
+
+        public SessionTargetSnapshot(long sessionGen, VoiceCodeConfig cfg) {
+            this.sessionGen = sessionGen;
+            this.shortCode = cfg != null ? cfg.getDisplayShortCode() : "";
+            this.secret = (cfg != null && cfg.secret != null) ? cfg.secret : "";
+            this.authTokenHex = cfg != null ? cfg.getAuthTokenHex() : "";
+            this.discoveryTag = cfg != null ? cfg.getDiscoveryTag() : "PHUD";
+            this.hosts = (cfg != null && cfg.candidateHosts != null)
+                    ? Collections.unmodifiableList(new ArrayList<>(cfg.candidateHosts))
+                    : Collections.<String>emptyList();
+            this.port = (cfg != null && VoiceCodeConfig.isValidVoicePort(cfg.port))
+                    ? cfg.port
+                    : VoiceCodeConfig.DEFAULT_PORT;
+            this.videoPort = this.port + 1;
+            this.macUser = (cfg != null && cfg.macUsername != null && !cfg.macUsername.trim().isEmpty())
+                    ? cfg.macUsername.trim()
+                    : "bytedance";
+            this.macPassword = (cfg != null && cfg.macPassword != null) ? cfg.macPassword : "";
+        }
+    }
+
     private static final class SessionToken {
         final long gen;
+        final SessionTargetSnapshot target;
         final AtomicBoolean cancelled = new AtomicBoolean(false);
         final AtomicBoolean superseded = new AtomicBoolean(false);
         final Object connWriteLock = new Object();
         volatile boolean micAllowedForFgs = true;
+        volatile boolean disconnectingForLock = false;
+        volatile boolean macLockConfirmed = false;
         volatile Socket pendingConnectSocket = null;
         volatile Socket activeConnSocket = null;
         volatile OutputStream activeConnOut = null;
         volatile String serverNonceHex = "";
         volatile String serverEphPubHex = "";
+        volatile String negotiatedMacUser = "";
         volatile Runnable pendingVncLaunchRunnable = null;
 
-        SessionToken(long gen, boolean micAllowedForFgs) {
+        SessionToken(long gen, SessionTargetSnapshot target, boolean micAllowedForFgs) {
             this.gen = gen;
+            this.target = target;
             this.micAllowedForFgs = micAllowedForFgs;
         }
 
@@ -159,6 +206,7 @@ public class VoiceDuplexService extends Service {
         }
     }
 
+    private final Object sessionStateLock = new Object();
     private final AtomicLong serviceGen = new AtomicLong(0L);
     private volatile int latestStartId = 0;
     private volatile boolean isInForeground = false;
@@ -169,6 +217,7 @@ public class VoiceDuplexService extends Service {
     private final Object cmdQueueLock = new Object();
     private final ArrayDeque<QueuedControlCmd> cmdQueue = new ArrayDeque<>();
     private boolean cmdDrainScheduled = false;
+    private boolean cmdDrainExecuting = false;
     private final ExecutorService cmdExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override
         public Thread newThread(Runnable r) {
@@ -187,17 +236,30 @@ public class VoiceDuplexService extends Service {
                     item = cmdQueue.pollFirst();
                     if (item == null) {
                         cmdDrainScheduled = false;
+                        cmdDrainExecuting = false;
+                        cmdQueueLock.notifyAll();
                         return;
                     }
+                    cmdDrainExecuting = true;
+                    cmdQueueLock.notifyAll();
                 }
-                if (item.token == null || item.targetOut == null) continue;
-                if (!item.isCritical && (item.token != currentSession || item.token.cancelled.get())) {
-                    continue;
+                try {
+                    if (item.token == null || item.targetOut == null) continue;
+                    if (!item.isCritical && (item.token != currentSession || item.token.cancelled.get())) {
+                        continue;
+                    }
+                    if (item.isPointerMove && item.moveDx == 0 && item.moveDy == 0) {
+                        continue;
+                    }
+                    writeControlCommandToStream(item.targetOut, item.writeLock, item.materializeCommand());
+                } finally {
+                    synchronized (cmdQueueLock) {
+                        if (cmdQueue.isEmpty()) {
+                            cmdDrainExecuting = false;
+                            cmdQueueLock.notifyAll();
+                        }
+                    }
                 }
-                if (item.isPointerMove && item.moveDx == 0 && item.moveDy == 0) {
-                    continue;
-                }
-                writeControlCommandToStream(item.targetOut, item.writeLock, item.materializeCommand());
             }
         }
     };
@@ -254,7 +316,10 @@ public class VoiceDuplexService extends Service {
             if (displayId == trackedHmdDisplayId && trackedHmdDisplayId >= 0 && serviceRunning) {
                 if (findPhysicalPresentationDisplayId() < 0) {
                     trackedHmdDisplayId = -1;
-                    statusText = "检测到头显已拔出，已自动断开并把电脑重新锁屏";
+                    SessionToken cur = currentSession;
+                    statusText = (cur != null && cur.macLockConfirmed)
+                            ? "检测到头显已拔出 · 已断开（Mac 已确认锁屏）"
+                            : "检测到头显已拔出 · 已断开并请求 Mac 锁屏";
                     gracefulUserStop();
                 }
             }
@@ -379,9 +444,71 @@ public class VoiceDuplexService extends Service {
         return inst.enqueueControlCommand(cmdName, false);
     }
 
+    private static boolean isAndroidMainUiThread() {
+        Looper main = Looper.getMainLooper();
+        return main != null && Looper.myLooper() == main;
+    }
+
+    private int countQueuedPointerMovesLocked(SessionToken tok, OutputStream out) {
+        int n = 0;
+        for (QueuedControlCmd q : cmdQueue) {
+            if (q.isPointerMove && q.token == tok && q.targetOut == out) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    /**
+     * Reclaims one pure pointer-move slot for the given session/stream by folding its delta into the next
+     * queued pointer-move if present (preserving total relative displacement), or dropping the oldest pure move.
+     * NEVER touches or evicts any non-motion command!
+     */
+    private boolean compactOneQueuedMoveLocked(SessionToken tok, OutputStream out) {
+        QueuedControlCmd firstMove = null;
+        for (Iterator<QueuedControlCmd> it = cmdQueue.iterator(); it.hasNext(); ) {
+            QueuedControlCmd q = it.next();
+            if (q.isPointerMove && q.token == tok && q.targetOut == out) {
+                firstMove = q;
+                it.remove();
+                break;
+            }
+        }
+        if (firstMove == null) {
+            for (Iterator<QueuedControlCmd> it = cmdQueue.iterator(); it.hasNext(); ) {
+                QueuedControlCmd q = it.next();
+                if (q.isPointerMove) {
+                    it.remove();
+                    return true;
+                }
+            }
+            return false;
+        }
+        for (QueuedControlCmd q : cmdQueue) {
+            if (q.isPointerMove && q.token == tok && q.targetOut == out) {
+                q.moveDx += firstMove.moveDx;
+                q.moveDy += firstMove.moveDy;
+                break;
+            }
+        }
+        return true;
+    }
+
+    private void ensureCmdDrainScheduledLocked() {
+        if (!cmdDrainScheduled) {
+            cmdDrainScheduled = true;
+            cmdExecutor.execute(drainCmdRunnable);
+        }
+    }
+
     private boolean enqueueControlCommand(String cmdName, boolean critical) {
         SessionToken tok = this.currentSession;
         if (tok == null || (!critical && !sessionConnected)) return false;
+        return enqueueControlCommandForToken(tok, cmdName, critical);
+    }
+
+    private boolean enqueueControlCommandForToken(SessionToken tok, String cmdName, boolean critical) {
+        if (tok == null || cmdName == null || cmdName.isEmpty()) return false;
         OutputStream out = tok.activeConnOut;
         if (out == null) return false;
 
@@ -400,50 +527,79 @@ public class VoiceDuplexService extends Service {
             }
         }
 
+        final boolean onUiThread = isAndroidMainUiThread();
         synchronized (cmdQueueLock) {
+            if (!critical && (tok != this.currentSession || tok.cancelled.get())) {
+                return false;
+            }
+
             if (isMove) {
                 QueuedControlCmd tail = cmdQueue.peekLast();
                 if (tail != null && tail.isPointerMove && tail.token == tok && tail.targetOut == out) {
                     tail.moveDx += dx;
                     tail.moveDy += dy;
-                    if (!cmdDrainScheduled) {
-                        cmdDrainScheduled = true;
-                        cmdExecutor.execute(drainCmdRunnable);
-                    }
+                    ensureCmdDrainScheduledLocked();
                     return true;
                 }
+                if (countQueuedPointerMovesLocked(tok, out) >= MAX_QUEUED_MOVES) {
+                    compactOneQueuedMoveLocked(tok, out);
+                }
+                if (cmdQueue.size() >= MAX_CMD_QUEUE) {
+                    if (!compactOneQueuedMoveLocked(tok, out)) {
+                        // Queue is 100% non-motion commands: coalesce into last queued move if any, else drop ONLY this pure move
+                        for (Iterator<QueuedControlCmd> it = cmdQueue.descendingIterator(); it.hasNext(); ) {
+                            QueuedControlCmd prev = it.next();
+                            if (prev.isPointerMove && prev.token == tok && prev.targetOut == out) {
+                                prev.moveDx += dx;
+                                prev.moveDy += dy;
+                                ensureCmdDrainScheduledLocked();
+                                return true;
+                            }
+                        }
+                        ensureCmdDrainScheduledLocked();
+                        return false;
+                    }
+                }
+                cmdQueue.addLast(new QueuedControlCmd(tok, out, tok.connWriteLock, true, false, dx, dy, cmdName));
+                ensureCmdDrainScheduledLocked();
+                return true;
             }
-            if (cmdQueue.size() >= MAX_CMD_QUEUE) {
-                boolean evictedMove = false;
-                for (Iterator<QueuedControlCmd> it = cmdQueue.iterator(); it.hasNext(); ) {
-                    QueuedControlCmd q = it.next();
-                    if (q.isPointerMove) {
-                        it.remove();
-                        evictedMove = true;
+
+            // Non-motion command (key down/up, text, return, click, shortcut, disconnect): NEVER evict or silently drop!
+            while (cmdQueue.size() >= MAX_CMD_QUEUE) {
+                if (compactOneQueuedMoveLocked(tok, out)) {
+                    continue;
+                }
+                ensureCmdDrainScheduledLocked();
+                if (onUiThread || critical) {
+                    if (cmdQueue.size() < MAX_LOSSLESS_NON_MOTION || critical) {
                         break;
                     }
-                }
-                if (!evictedMove && isMove) {
                     return false;
                 }
-                if (!evictedMove && !critical) {
-                    for (Iterator<QueuedControlCmd> it = cmdQueue.iterator(); it.hasNext(); ) {
-                        QueuedControlCmd q = it.next();
-                        if (!q.isCritical) {
-                            it.remove();
-                            break;
-                        }
+                if (!critical && (tok != this.currentSession || tok.cancelled.get())) {
+                    return false;
+                }
+                try {
+                    cmdQueueLock.wait(20L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                if (cmdQueue.size() >= MAX_LOSSLESS_NON_MOTION) {
+                    if (!critical && (tok != this.currentSession || tok.cancelled.get())) {
+                        return false;
                     }
-                }
-                if (cmdQueue.size() >= MAX_CMD_QUEUE && !critical) {
-                    return false;
+                } else {
+                    break;
                 }
             }
-            cmdQueue.addLast(new QueuedControlCmd(tok, out, tok.connWriteLock, isMove, critical, dx, dy, cmdName));
-            if (!cmdDrainScheduled) {
-                cmdDrainScheduled = true;
-                cmdExecutor.execute(drainCmdRunnable);
+
+            if (!critical && (tok != this.currentSession || tok.cancelled.get())) {
+                return false;
             }
+            cmdQueue.addLast(new QueuedControlCmd(tok, out, tok.connWriteLock, false, critical, 0, 0, cmdName));
+            ensureCmdDrainScheduledLocked();
             return true;
         }
     }
@@ -534,8 +690,16 @@ public class VoiceDuplexService extends Service {
         String action = intent != null ? intent.getAction() : null;
 
         if (ACTION_STOP.equals(action)) {
-            statusText = "已断开（电脑已自动重新锁屏，双端恢复原亮度）";
-            if (!serviceRunning && currentSession == null) {
+            boolean alreadyConfirmedLock;
+            boolean idleNow;
+            synchronized (sessionStateLock) {
+                alreadyConfirmedLock = currentSession != null && currentSession.macLockConfirmed;
+                statusText = alreadyConfirmedLock
+                        ? DISCONNECTED_LOCK_CONFIRMED_STATUS
+                        : DISCONNECTED_LOCK_REQUESTED_STATUS;
+                idleNow = !serviceRunning && currentSession == null;
+            }
+            if (idleNow) {
                 ensureSafeEarlyStop(startId);
                 return START_NOT_STICKY;
             }
@@ -590,22 +754,31 @@ public class VoiceDuplexService extends Service {
     }
 
     private void gracefulUserStop() {
-        final long stopGen = serviceGen.incrementAndGet();
+        final long stopGen;
         final int targetStartId = latestStartId;
-        final SessionToken stoppingTok = this.currentSession;
-        final boolean wasConnected = sessionConnected;
-        final OutputStream finalOut = stoppingTok != null ? stoppingTok.activeConnOut : null;
-        final Object finalLock = stoppingTok != null ? stoppingTok.connWriteLock : new Object();
+        final SessionToken stoppingTok;
+        final boolean wasConnected;
+        final OutputStream finalOut;
+        final Object finalLock;
 
-        serviceRunning = false;
-        sessionConnected = false;
-        touchGuardActive = false;
-        if (stoppingTok != null) {
-            Runnable pendingVnc = stoppingTok.pendingVncLaunchRunnable;
-            if (pendingVnc != null) {
-                mainHandler.removeCallbacks(pendingVnc);
-                stoppingTok.pendingVncLaunchRunnable = null;
+        synchronized (sessionStateLock) {
+            stopGen = serviceGen.incrementAndGet();
+            stoppingTok = this.currentSession;
+            wasConnected = sessionConnected;
+            finalOut = stoppingTok != null ? stoppingTok.activeConnOut : null;
+            finalLock = stoppingTok != null ? stoppingTok.connWriteLock : new Object();
+
+            if (stoppingTok != null) {
+                stoppingTok.disconnectingForLock = true;
+                Runnable pendingVnc = stoppingTok.pendingVncLaunchRunnable;
+                if (pendingVnc != null) {
+                    mainHandler.removeCallbacks(pendingVnc);
+                    stoppingTok.pendingVncLaunchRunnable = null;
+                }
             }
+            serviceRunning = false;
+            sessionConnected = false;
+            touchGuardActive = false;
         }
         VncDesktopController.get().stop();
 
@@ -614,9 +787,15 @@ public class VoiceDuplexService extends Service {
             public void run() {
                 if (wasConnected && finalOut != null) {
                     writeControlCommandToStream(finalOut, finalLock, "END_SESSION");
-                    try { Thread.sleep(60L); } catch (InterruptedException ignored) {}
+                    try { Thread.sleep(90L); } catch (InterruptedException ignored) {}
                 }
                 if (stoppingTok != null) {
+                    synchronized (sessionStateLock) {
+                        if (serviceGen.get() == stopGen && stoppingTok.macLockConfirmed
+                                && DISCONNECTED_LOCK_REQUESTED_STATUS.equals(statusText)) {
+                            statusText = DISCONNECTED_LOCK_CONFIRMED_STATUS;
+                        }
+                    }
                     cancelSessionToken(stoppingTok);
                 }
                 if (serviceGen.get() != stopGen) {
@@ -689,6 +868,9 @@ public class VoiceDuplexService extends Service {
     private void cancelSessionToken(SessionToken tok) {
         if (tok == null) return;
         tok.cancelled.set(true);
+        synchronized (cmdQueueLock) {
+            cmdQueueLock.notifyAll();
+        }
         Runnable pendingVnc = tok.pendingVncLaunchRunnable;
         if (pendingVnc != null) {
             mainHandler.removeCallbacks(pendingVnc);
@@ -707,77 +889,144 @@ public class VoiceDuplexService extends Service {
         }
     }
 
-    private synchronized void startDuplexEngine(final VoiceCodeConfig cfg, final boolean micAllowedForFgs) {
-        SessionToken prev = this.currentSession;
+    private boolean isSessionActiveLocked(long expectedGen, SessionToken tok, String expectedShortCode) {
+        if (tok == null || currentSession != tok) return false;
+        if (serviceGen.get() != expectedGen || tok.gen != expectedGen) return false;
+        if (!serviceRunning || tok.cancelled.get() || tok.superseded.get()) return false;
+        if (expectedShortCode != null && !expectedShortCode.equals(tok.target.shortCode)) return false;
+        return true;
+    }
+
+    private boolean tryCommitConnectedSocket(
+            SessionToken tok,
+            String expectedShortCode,
+            Socket connectedSock,
+            OutputStream connectedOut,
+            String wonHost,
+            String negotiatedUser
+    ) {
+        if (tok == null || connectedSock == null || connectedOut == null) {
+            if (connectedSock != null) {
+                try { connectedSock.close(); } catch (Throwable ignored) {}
+            }
+            return false;
+        }
+        synchronized (sessionStateLock) {
+            if (!isSessionActiveLocked(tok.gen, tok, expectedShortCode)) {
+                tok.activeConnOut = null;
+                tok.activeConnSocket = null;
+                try { connectedSock.close(); } catch (Throwable ignored) {}
+                return false;
+            }
+            tok.activeConnSocket = connectedSock;
+            tok.activeConnOut = connectedOut;
+            activeHost = wonHost != null ? wonHost : "";
+            if (negotiatedUser != null && !negotiatedUser.isEmpty()) {
+                activeMacUser = negotiatedUser;
+            } else {
+                activeMacUser = tok.target.macUser;
+            }
+            sessionConnected = true;
+            return true;
+        }
+    }
+
+    private void startDuplexEngine(final VoiceCodeConfig cfg, final boolean micAllowedForFgs) {
+        final SessionToken prev;
+        final Thread prevThread;
+        final SessionToken tok;
+        final SessionTargetSnapshot targetSnapshot;
+
+        synchronized (sessionStateLock) {
+            prev = this.currentSession;
+            prevThread = this.sessionThread;
+            this.sessionThread = null;
+
+            final long gen = serviceGen.incrementAndGet();
+            targetSnapshot = new SessionTargetSnapshot(gen, cfg);
+            tok = new SessionToken(gen, targetSnapshot, micAllowedForFgs);
+            this.currentSession = tok;
+
+            serviceRunning = true;
+            sessionConnected = false;
+            micMuted = false;
+            activeHost = "";
+            activeMacUser = targetSnapshot.macUser;
+            activeFeishuStateText = "";
+            statusText = "正在连接飞连内网语音桥...";
+        }
+
         if (prev != null) {
             cancelSessionToken(prev);
         }
-        Thread prevThread = this.sessionThread;
-        this.sessionThread = null;
         if (prevThread != null && prevThread != Thread.currentThread()) {
             prevThread.interrupt();
         }
         synchronized (cmdQueueLock) {
             cmdQueue.clear();
+            cmdQueueLock.notifyAll();
         }
-
-        final long gen = serviceGen.incrementAndGet();
-        final SessionToken tok = new SessionToken(gen, micAllowedForFgs);
-        this.currentSession = tok;
-
-        serviceRunning = true;
-        sessionConnected = false;
-        micMuted = false;
-        activeHost = "";
-        activeMacUser = "bytedance";
-        activeFeishuStateText = "";
-        statusText = "正在连接飞连内网语音桥...";
 
         Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
-                runSupervisorLoop(tok, cfg);
+                runSupervisorLoop(tok, targetSnapshot);
             }
-        }, "PocketHUD-VoiceSupervisor-" + gen);
-        sessionThread = worker;
+        }, "PocketHUD-VoiceSupervisor-" + tok.gen);
+        synchronized (sessionStateLock) {
+            if (this.currentSession == tok) {
+                sessionThread = worker;
+            }
+        }
         worker.start();
     }
 
-    private synchronized void stopDuplexEngineForGen(long expectedGen) {
-        if (serviceGen.get() != expectedGen) return;
-        SessionToken tok = this.currentSession;
-        this.currentSession = null;
+    private void stopDuplexEngineForGen(long expectedGen) {
+        SessionToken tok;
+        Thread st;
+        synchronized (sessionStateLock) {
+            if (serviceGen.get() != expectedGen) return;
+            tok = this.currentSession;
+            this.currentSession = null;
+            serviceRunning = false;
+            sessionConnected = false;
+            activeHost = "";
+            activeFeishuStateText = "";
+            st = this.sessionThread;
+            this.sessionThread = null;
+        }
         if (tok != null) {
             cancelSessionToken(tok);
         }
-        serviceRunning = false;
-        sessionConnected = false;
-        activeHost = "";
-        activeFeishuStateText = "";
-        Thread st = this.sessionThread;
-        this.sessionThread = null;
         if (st != null && st != Thread.currentThread()) {
             st.interrupt();
             try { st.join(500); } catch (InterruptedException ignored) {}
         }
-        restoreNormalAudioRouting();
+        if (serviceGen.get() == expectedGen) {
+            restoreNormalAudioRouting();
+        }
     }
 
-    private synchronized void stopDuplexEngineImmediate() {
-        SessionToken tok = this.currentSession;
-        this.currentSession = null;
+    private void stopDuplexEngineImmediate() {
+        SessionToken tok;
+        Thread st;
+        synchronized (sessionStateLock) {
+            tok = this.currentSession;
+            this.currentSession = null;
+            serviceRunning = false;
+            sessionConnected = false;
+            activeHost = "";
+            activeFeishuStateText = "";
+            st = this.sessionThread;
+            this.sessionThread = null;
+        }
         if (tok != null) {
             cancelSessionToken(tok);
         }
         synchronized (cmdQueueLock) {
             cmdQueue.clear();
+            cmdQueueLock.notifyAll();
         }
-        serviceRunning = false;
-        sessionConnected = false;
-        activeHost = "";
-        activeFeishuStateText = "";
-        Thread st = this.sessionThread;
-        this.sessionThread = null;
         if (st != null && st != Thread.currentThread()) {
             st.interrupt();
             try { st.join(500); } catch (InterruptedException ignored) {}
@@ -799,24 +1048,38 @@ public class VoiceDuplexService extends Service {
         });
     }
 
-    private void runSupervisorLoop(final SessionToken tok, final VoiceCodeConfig cfg) {
+    private void runSupervisorLoop(final SessionToken tok, final SessionTargetSnapshot target) {
         int attempt = 0;
         boolean autoLaunchedVncOnce = false;
         final int boundStartId = latestStartId;
 
-        while (tok.isActive() && serviceGen.get() == tok.gen) {
+        while (tok.isActive()) {
+            synchronized (sessionStateLock) {
+                if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                    break;
+                }
+            }
             attempt++;
-            Set<String> candidates = new LinkedHashSet<>(cfg.candidateHosts);
-            List<String> discovered = discoverSameLanHosts(cfg.getDiscoveryTag(), cfg.port);
+            Set<String> candidates = new LinkedHashSet<>(target.hosts);
+            List<String> discovered = discoverSameLanHosts(target.discoveryTag, target.port);
             candidates.addAll(discovered);
 
             if (candidates.isEmpty()) {
-                if (serviceGen.get() == tok.gen) {
-                    statusText = "未找到内网地址：请确认手机已打开飞连 (Seal)";
+                synchronized (sessionStateLock) {
+                    if (isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                        statusText = "未找到内网地址：请确认手机已打开飞连 (Seal)";
+                    } else {
+                        break;
+                    }
                 }
                 if (!tok.micAllowedForFgs && attempt >= 2) {
-                    // Do not retain idle MEDIA_PLAYBACK FGS when mic is unavailable and no active session exists
-                    serviceRunning = false;
+                    synchronized (sessionStateLock) {
+                        if (isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                            serviceRunning = false;
+                        } else {
+                            return;
+                        }
+                    }
                     stopServiceIfStillCurrentGen(tok.gen, boundStartId);
                     return;
                 }
@@ -829,9 +1092,13 @@ public class VoiceDuplexService extends Service {
             String wonHost = null;
 
             for (String host : candidates) {
-                if (!tok.isActive() || serviceGen.get() != tok.gen) return;
-                statusText = "正在连接 " + host + ":" + cfg.port + " ...";
-                Socket s = tryConnectAndAuthenticate(tok, host, cfg.port, cfg.getAuthTokenHex());
+                synchronized (sessionStateLock) {
+                    if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                        return;
+                    }
+                    statusText = "正在连接 " + host + ":" + target.port + " ...";
+                }
+                Socket s = tryConnectAndAuthenticate(tok, host, target.port, target.authTokenHex);
                 if (s != null) {
                     connectedSock = s;
                     connectedOut = tok.activeConnOut;
@@ -846,27 +1113,37 @@ public class VoiceDuplexService extends Service {
             }
 
             if (connectedSock == null || connectedOut == null) {
-                if (serviceGen.get() != tok.gen || !tok.isActive()) return;
-                sessionConnected = false;
-                if (!tok.micAllowedForFgs && attempt >= 2) {
-                    // Only retain MEDIA_PLAYBACK while an active playback session runs!
-                    statusText = "后台麦克风受系统限制且未连上音频流，已自动释放前台服务";
-                    serviceRunning = false;
-                    stopServiceIfStillCurrentGen(tok.gen, boundStartId);
-                    return;
+                synchronized (sessionStateLock) {
+                    if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                        return;
+                    }
+                    sessionConnected = false;
+                    if (!tok.micAllowedForFgs && attempt >= 2) {
+                        statusText = "后台麦克风受系统限制且未连上音频流，已自动释放前台服务";
+                        serviceRunning = false;
+                        stopServiceIfStillCurrentGen(tok.gen, boundStartId);
+                        return;
+                    }
+                    statusText = attempt >= 2
+                            ? "暂未连上电脑：请确认手机已开启飞连 VPN 且电脑已打开 ARMux"
+                            : "正在寻址办公电脑语音桥 (" + attempt + ")...";
                 }
-                statusText = attempt >= 2
-                        ? "暂未连上电脑：请确认手机已开启飞连 VPN 且电脑已打开 ARMux"
-                        : "正在寻址办公电脑语音桥 (" + attempt + ")...";
                 updateNotification(statusText);
                 try { Thread.sleep(1200); } catch (InterruptedException e) { break; }
                 continue;
             }
 
+            // Final atomic session & target ownership check before publishing activeHost or starting audio/VNC!
+            if (!tryCommitConnectedSocket(
+                    tok,
+                    target.shortCode,
+                    connectedSock,
+                    connectedOut,
+                    wonHost,
+                    tok.negotiatedMacUser)) {
+                return;
+            }
             attempt = 0;
-            tok.activeConnSocket = connectedSock;
-            activeHost = wonHost;
-            sessionConnected = true;
 
             // Re-check runtime mic permission & FGS state dynamically
             if (tok.micAllowedForFgs && !hasRecordAudioPermission()) {
@@ -874,9 +1151,15 @@ public class VoiceDuplexService extends Service {
                 promoteToForegroundSafely("下行音频与触控在线（麦克风未授权）", false);
             }
 
-            statusText = tok.micAllowedForFgs
-                    ? ("双工语音在线 (" + wonHost + ") · 双端已自动调暗")
-                    : ("下行音频与触控在线 (" + wonHost + ") · 麦克风受限已停采");
+            synchronized (sessionStateLock) {
+                if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                    try { connectedSock.close(); } catch (Throwable ignored) {}
+                    return;
+                }
+                statusText = tok.micAllowedForFgs
+                        ? ("双工语音在线 (" + wonHost + ") · 双端已自动调暗")
+                        : ("下行音频与触控在线 (" + wonHost + ") · 麦克风受限已停采");
+            }
             updateNotification(tok.micAllowedForFgs
                     ? "双工语音在线 · 可点通知栏防误触或断开"
                     : "下行音频与触控在线（后台麦克风已停采）");
@@ -886,15 +1169,12 @@ public class VoiceDuplexService extends Service {
             final String srvNonce = tok.serverNonceHex;
             final String srvPub = tok.serverEphPubHex;
             final OutputStream connOut = connectedOut;
-            final VoiceCodeConfig liveCfg = VoiceCodeConfig.load(VoiceDuplexService.this);
-            final String effectivePass = !liveCfg.macPassword.isEmpty() ? liveCfg.macPassword : cfg.macPassword;
-            final String effectiveUser = !liveCfg.macUsername.isEmpty()
-                    ? liveCfg.macUsername
-                    : (cfg.macUsername.isEmpty() ? activeMacUser : cfg.macUsername);
+            final String effectivePass = target.macPassword;
+            final String effectiveUser = !tok.negotiatedMacUser.isEmpty() ? tok.negotiatedMacUser : target.macUser;
 
             if (!effectivePass.isEmpty() && !srvNonce.isEmpty() && !srvPub.isEmpty()) {
                 String sealedUnlock = VoiceCodeConfig.sealUnlockEnvelope(
-                        cfg.getAuthTokenHex(), srvNonce, srvPub, effectiveUser, effectivePass);
+                        target.authTokenHex, srvNonce, srvPub, effectiveUser, effectivePass);
                 if (!sealedUnlock.isEmpty()) {
                     writeControlCommandToStream(connOut, tok.connWriteLock, sealedUnlock);
                 }
@@ -907,7 +1187,11 @@ public class VoiceDuplexService extends Service {
             Runnable vncLaunchRunnable = new Runnable() {
                 @Override
                 public void run() {
-                    if (!tok.isActive() || serviceGen.get() != tok.gen || !sessionConnected) return;
+                    synchronized (sessionStateLock) {
+                        if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode) || !sessionConnected) {
+                            return;
+                        }
+                    }
                     VncDesktopController.get().promoteVerifiedVoiceHost(vncHost);
                     if (shouldAutoLaunchVnc
                             && !VncDesktopController.get().isConnected()
@@ -915,7 +1199,7 @@ public class VoiceDuplexService extends Service {
                         if (!effectivePass.isEmpty()) {
                             List<String> hosts = new ArrayList<>();
                             hosts.add(vncHost);
-                            hosts.addAll(liveCfg.candidateHosts);
+                            hosts.addAll(target.hosts);
                             VncDesktopController.get().startWithCandidates(
                                     VoiceDuplexService.this, hosts, effectiveUser, effectivePass);
                         }
@@ -926,15 +1210,17 @@ public class VoiceDuplexService extends Service {
             mainHandler.postDelayed(vncLaunchRunnable, effectivePass.isEmpty() ? 0L : 1450L);
 
             refreshSmartAudioRouting();
-            runActiveDuplexStreaming(tok, connectedSock, connOut, cfg.getAuthTokenHex(), effectiveUser, effectivePass);
+            runActiveDuplexStreaming(tok, target, connectedSock, connOut, effectiveUser, effectivePass);
             autoLaunchedVncOnce = true;
 
             mainHandler.removeCallbacks(vncLaunchRunnable);
             if (tok.pendingVncLaunchRunnable == vncLaunchRunnable) {
                 tok.pendingVncLaunchRunnable = null;
             }
-            if (serviceGen.get() == tok.gen) {
-                sessionConnected = false;
+            synchronized (sessionStateLock) {
+                if (this.currentSession == tok && serviceGen.get() == tok.gen) {
+                    sessionConnected = false;
+                }
             }
             tok.activeConnOut = null;
             tok.activeConnSocket = null;
@@ -946,34 +1232,52 @@ public class VoiceDuplexService extends Service {
             }
 
             if (!tok.micAllowedForFgs) {
-                // Playback ended and mic is unavailable -> release MEDIA_PLAYBACK foreground service cleanly
-                if (serviceGen.get() == tok.gen) {
-                    serviceRunning = false;
+                boolean shouldStopSelf = false;
+                synchronized (sessionStateLock) {
+                    if (this.currentSession == tok && serviceGen.get() == tok.gen) {
+                        serviceRunning = false;
+                        shouldStopSelf = true;
+                    }
+                }
+                if (shouldStopSelf) {
                     restoreNormalAudioRouting();
                     stopServiceIfStillCurrentGen(tok.gen, boundStartId);
                 }
                 return;
             }
 
-            if (tok.isActive() && serviceGen.get() == tok.gen) {
-                statusText = "网络切换，正在秒级自动重连...";
+            boolean stillOwner;
+            synchronized (sessionStateLock) {
+                stillOwner = isSessionActiveLocked(target.sessionGen, tok, target.shortCode);
+                if (stillOwner) {
+                    statusText = "网络切换，正在秒级自动重连...";
+                }
+            }
+            if (stillOwner && tok.isActive()) {
                 updateNotification(statusText);
                 try { Thread.sleep(600); } catch (InterruptedException e) { break; }
+            } else {
+                break;
             }
         }
 
-        if (serviceGen.get() == tok.gen) {
-            restoreNormalAudioRouting();
+        synchronized (sessionStateLock) {
+            if (serviceGen.get() != tok.gen) {
+                return;
+            }
         }
+        restoreNormalAudioRouting();
     }
 
     private void handleSupersededTermination(SessionToken tok, int boundStartId) {
-        if (serviceGen.get() != tok.gen) return;
-        statusText = "已在另一台手机接管会话，本机已自动释放";
-        tok.cancelled.set(true);
-        serviceRunning = false;
-        sessionConnected = false;
-        activeHost = "";
+        synchronized (sessionStateLock) {
+            if (serviceGen.get() != tok.gen || this.currentSession != tok) return;
+            statusText = "已在另一台手机接管会话，本机已自动释放";
+            tok.cancelled.set(true);
+            serviceRunning = false;
+            sessionConnected = false;
+            activeHost = "";
+        }
         VncDesktopController.get().stop();
         restoreNormalAudioRouting();
         stopServiceIfStillCurrentGen(tok.gen, boundStartId);
@@ -1038,6 +1342,7 @@ public class VoiceDuplexService extends Service {
                         String parsedNonce = srvNonce;
                         String parsedPub = srvPub;
                         String parsedSmac = "";
+                        String parsedUser = "";
                         for (String tokStr : okLine.split("\\s+")) {
                             if (tokStr.startsWith("NONCE=") && tokStr.length() >= 38) {
                                 parsedNonce = tokStr.substring(6, 38);
@@ -1046,15 +1351,19 @@ public class VoiceDuplexService extends Service {
                             } else if (tokStr.startsWith("SMAC=") && tokStr.length() >= 69) {
                                 parsedSmac = tokStr.substring(5, 69);
                             } else if (tokStr.startsWith("USER=") && tokStr.length() > 5) {
-                                activeMacUser = tokStr.substring(5);
+                                parsedUser = tokStr.substring(5);
                             }
                         }
                         if (!VoiceCodeConfig.verifyServerPubMac(authHex, parsedNonce, parsedPub, parsedSmac)) {
                             return null;
                         }
+                        if (!tok.isActive()) {
+                            return null;
+                        }
                         s.setSoTimeout(12000);
                         tok.serverNonceHex = parsedNonce;
                         tok.serverEphPubHex = parsedPub;
+                        tok.negotiatedMacUser = parsedUser;
                         tok.activeConnOut = os;
                         succeeded = true;
                         return s;
@@ -1075,19 +1384,26 @@ public class VoiceDuplexService extends Service {
 
     private void runActiveDuplexStreaming(
             final SessionToken tok,
+            final SessionTargetSnapshot target,
             final Socket sock,
             final OutputStream connOut,
-            final String authHex,
             final String macUser,
             final String macPass
     ) {
+        synchronized (sessionStateLock) {
+            if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                try { sock.close(); } catch (Throwable ignored) {}
+                return;
+            }
+        }
+
         final AtomicBoolean linkAlive = new AtomicBoolean(true);
         final Object writeLock = tok.connWriteLock;
 
         Thread uplinkThread = new Thread(new Runnable() {
             @Override
             public void run() {
-                runMicUplinkLoop(tok, linkAlive, connOut, writeLock);
+                runMicUplinkLoop(tok, target, linkAlive, connOut, writeLock);
             }
         }, "PHUD-VoiceUplink-" + tok.gen);
 
@@ -1116,7 +1432,7 @@ public class VoiceDuplexService extends Service {
         keepaliveThread.start();
 
         try {
-            runSpeakerDownlinkLoop(tok, sock, connOut, writeLock, linkAlive, authHex, macUser, macPass);
+            runSpeakerDownlinkLoop(tok, target, sock, connOut, writeLock, linkAlive, macUser, macPass);
         } finally {
             linkAlive.set(false);
             try { sock.close(); } catch (Throwable ignored) {}
@@ -1130,6 +1446,7 @@ public class VoiceDuplexService extends Service {
     @SuppressLint("MissingPermission")
     private void runMicUplinkLoop(
             final SessionToken tok,
+            final SessionTargetSnapshot target,
             final AtomicBoolean linkAlive,
             final OutputStream connOut,
             final Object writeLock
@@ -1137,6 +1454,11 @@ public class VoiceDuplexService extends Service {
         if (!tok.micAllowedForFgs || !hasRecordAudioPermission()) {
             Log.i(TAG, "Mic uplink skipped cleanly (permission or WIU FGS unavailable)");
             return;
+        }
+        synchronized (sessionStateLock) {
+            if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                return;
+            }
         }
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         int minBuf = AudioRecord.getMinBufferSize(
@@ -1153,6 +1475,11 @@ public class VoiceDuplexService extends Service {
         long backoffMs = 250L;
 
         while (tok.isActive() && linkAlive.get() && tok.micAllowedForFgs && hasRecordAudioPermission()) {
+            synchronized (sessionStateLock) {
+                if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                    return;
+                }
+            }
             AudioRecord recorder = null;
             AcousticEchoCanceler aec = null;
             NoiseSuppressor ns = null;
@@ -1205,12 +1532,14 @@ public class VoiceDuplexService extends Service {
 
                 int consecutiveZeroReads = 0;
                 while (tok.isActive() && linkAlive.get() && tok.micAllowedForFgs) {
+                    if (currentSession != tok || serviceGen.get() != target.sessionGen) {
+                        return;
+                    }
                     int readTotal = 0;
                     boolean brokenRecorder = false;
                     while (readTotal < UP_SAMPLES_20MS && tok.isActive() && linkAlive.get()) {
                         int n = recorder.read(pcm, readTotal, UP_SAMPLES_20MS - readTotal);
                         if (n < 0) {
-                            // Never spin 100% CPU on ERROR_DEAD_OBJECT / ERROR_INVALID_OPERATION: break & recreate with backoff!
                             Log.w(TAG, "AudioRecord.read returned " + n + "; recreating with backoff");
                             brokenRecorder = true;
                             break;
@@ -1287,8 +1616,6 @@ public class VoiceDuplexService extends Service {
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .build();
 
-        // When wearing USB-C DP AR glasses without an external BT/wired comm headset, prefer USAGE_MEDIA
-        // in MODE_NORMAL so Android routes audio cleanly to the AR glasses temple speakers instead of phone earpiece!
         int[] usages = preferVoiceCommUsage
                 ? new int[]{AudioAttributes.USAGE_VOICE_COMMUNICATION, AudioAttributes.USAGE_MEDIA}
                 : new int[]{AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_VOICE_COMMUNICATION};
@@ -1311,16 +1638,36 @@ public class VoiceDuplexService extends Service {
         return null;
     }
 
+    private void applyMacLockStateUpdate(SessionToken tok, String lockStateValue) {
+        if (tok == null || lockStateValue == null) return;
+        String st = lockStateValue.trim();
+        if ("LOCKED".equalsIgnoreCase(st)) {
+            tok.macLockConfirmed = true;
+            synchronized (sessionStateLock) {
+                if (tok.disconnectingForLock && DISCONNECTED_LOCK_REQUESTED_STATUS.equals(statusText)) {
+                    statusText = DISCONNECTED_LOCK_CONFIRMED_STATUS;
+                }
+            }
+        } else if ("UNLOCKED".equalsIgnoreCase(st)) {
+            tok.macLockConfirmed = false;
+        }
+    }
+
     private void runSpeakerDownlinkLoop(
             SessionToken tok,
+            SessionTargetSnapshot target,
             Socket sock,
             OutputStream connOut,
             Object writeLock,
             AtomicBoolean linkAlive,
-            String authHex,
             String macUser,
             String macPass
     ) {
+        synchronized (sessionStateLock) {
+            if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                return;
+            }
+        }
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         long lastAutoUnlockMs = 0L;
         int minTrackBuf = AudioTrack.getMinBufferSize(
@@ -1349,7 +1696,26 @@ public class VoiceDuplexService extends Service {
                     readFully(is, payload, flen);
                 }
 
+                if (ftype == PHV1_TYPE_IDLE_HEARTBEAT) {
+                    VncDesktopController.get().handleControlPacket(
+                            VncDesktopController.PHDV_CTRL_IDLE_HEARTBEAT, payload, 0, flen);
+                    continue;
+                } else if (ftype == PHV1_TYPE_PING) {
+                    byte[] pong = new byte[8];
+                    writePhv1Header(pong, PHV1_TYPE_PONG, (byte) 0, 0);
+                    synchronized (writeLock) {
+                        connOut.write(pong);
+                        connOut.flush();
+                    }
+                    continue;
+                } else if (ftype == PHV1_TYPE_PONG) {
+                    continue;
+                }
+
                 if (ftype == PHV1_TYPE_AUDIO_DOWN && flen > 12) {
+                    if (currentSession != tok || serviceGen.get() != target.sessionGen) {
+                        break;
+                    }
                     boolean curHeadset = externalCommHeadsetActive;
                     if (curHeadset != lastRouteHeadset) {
                         lastRouteHeadset = curHeadset;
@@ -1370,6 +1736,9 @@ public class VoiceDuplexService extends Service {
                         tok.superseded.set(true);
                         linkAlive.set(false);
                         break;
+                    } else if ("IDLE_HEARTBEAT".equals(meta)) {
+                        VncDesktopController.get().handleControlPacket(
+                                VncDesktopController.PHDV_CTRL_IDLE_HEARTBEAT, payload, 0, flen);
                     } else if (meta.startsWith("VNC_USER:")) {
                         String u = meta.substring("VNC_USER:".length()).trim();
                         int pipeIdx = u.indexOf('|');
@@ -1377,18 +1746,29 @@ public class VoiceDuplexService extends Service {
                             u = u.substring(0, pipeIdx).trim();
                         }
                         if (!u.isEmpty()) {
-                            activeMacUser = u;
+                            synchronized (sessionStateLock) {
+                                if (isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                                    activeMacUser = u;
+                                }
+                            }
                         }
-                    } else if (meta.startsWith("MAC_LOCK_STATE:")) {
-                        String st = meta.substring("MAC_LOCK_STATE:".length()).trim();
-                        if ("LOCKED".equals(st) && !macPass.isEmpty()
+                    } else if (meta.startsWith("MAC_LOCK_STATE:") || meta.startsWith("LOCK_STATE:")) {
+                        String prefix = meta.startsWith("MAC_LOCK_STATE:") ? "MAC_LOCK_STATE:" : "LOCK_STATE:";
+                        String st = meta.substring(prefix.length()).trim();
+                        applyMacLockStateUpdate(tok, st);
+                        boolean allowAutoUnlock;
+                        synchronized (sessionStateLock) {
+                            allowAutoUnlock = !tok.disconnectingForLock
+                                    && isSessionActiveLocked(target.sessionGen, tok, target.shortCode);
+                        }
+                        if ("LOCKED".equalsIgnoreCase(st) && allowAutoUnlock && !macPass.isEmpty()
                                 && !tok.serverNonceHex.isEmpty() && !tok.serverEphPubHex.isEmpty()) {
                             long nowMs = System.currentTimeMillis();
                             if (nowMs - lastAutoUnlockMs >= 3200L) {
                                 lastAutoUnlockMs = nowMs;
-                                String u = !macUser.isEmpty() ? macUser : activeMacUser;
+                                String u = !macUser.isEmpty() ? macUser : target.macUser;
                                 String sealedUnlock = VoiceCodeConfig.sealUnlockEnvelope(
-                                        authHex, tok.serverNonceHex, tok.serverEphPubHex, u, macPass);
+                                        target.authTokenHex, tok.serverNonceHex, tok.serverEphPubHex, u, macPass);
                                 if (!sealedUnlock.isEmpty()) {
                                     writeControlCommandToStream(connOut, writeLock, sealedUnlock);
                                 }
@@ -1398,8 +1778,12 @@ public class VoiceDuplexService extends Service {
                         String rest = meta.substring("FEISHU_STATE:".length()).trim();
                         int sep = rest.indexOf(':');
                         String rawText = sep >= 0 ? rest.substring(sep + 1).trim() : rest;
-                        activeFeishuStateText = stripLeadingWarningEmoji(rawText);
-                        feishuEventSeq++;
+                        synchronized (sessionStateLock) {
+                            if (isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                                activeFeishuStateText = stripLeadingWarningEmoji(rawText);
+                                feishuEventSeq++;
+                            }
+                        }
                     }
                 }
             }
@@ -1432,6 +1816,98 @@ public class VoiceDuplexService extends Service {
         SessionToken tok = this.currentSession;
         if (tok == null) return;
         writeControlCommandToStream(tok.activeConnOut, tok.connWriteLock, cmd);
+    }
+
+    /* Package/Test deterministic verification entrypoints exercising the exact production locks & queues */
+
+    public Object beginSessionSnapshotForTest(VoiceCodeConfig cfg, boolean micAllowed) {
+        final SessionToken prev;
+        final SessionToken tok;
+        synchronized (sessionStateLock) {
+            prev = this.currentSession;
+            long gen = serviceGen.incrementAndGet();
+            SessionTargetSnapshot snap = new SessionTargetSnapshot(gen, cfg);
+            tok = new SessionToken(gen, snap, micAllowed);
+            this.currentSession = tok;
+            activeInstance = this;
+            serviceRunning = true;
+            sessionConnected = false;
+            activeHost = "";
+            activeMacUser = snap.macUser;
+            statusText = "正在连接飞连内网语音桥...";
+        }
+        if (prev != null) {
+            cancelSessionToken(prev);
+        }
+        synchronized (cmdQueueLock) {
+            cmdQueue.clear();
+            cmdQueueLock.notifyAll();
+        }
+        return tok;
+    }
+
+    public SessionTargetSnapshot getSessionTargetSnapshotForTest(Object tokenHandle) {
+        return (tokenHandle instanceof SessionToken) ? ((SessionToken) tokenHandle).target : null;
+    }
+
+    public boolean tryCommitConnectedSocketForTest(
+            Object tokenHandle,
+            String expectedShortCode,
+            Socket connectedSock,
+            OutputStream connectedOut,
+            String wonHost,
+            String negotiatedUser
+    ) {
+        if (!(tokenHandle instanceof SessionToken)) return false;
+        return tryCommitConnectedSocket(
+                (SessionToken) tokenHandle,
+                expectedShortCode,
+                connectedSock,
+                connectedOut,
+                wonHost,
+                negotiatedUser);
+    }
+
+    public void stopSessionForTest() {
+        SessionToken tok;
+        synchronized (sessionStateLock) {
+            serviceGen.incrementAndGet();
+            tok = this.currentSession;
+            this.currentSession = null;
+            if (tok != null) {
+                tok.disconnectingForLock = true;
+            }
+            statusText = (tok != null && tok.macLockConfirmed)
+                    ? DISCONNECTED_LOCK_CONFIRMED_STATUS
+                    : DISCONNECTED_LOCK_REQUESTED_STATUS;
+            serviceRunning = false;
+            sessionConnected = false;
+            activeHost = "";
+        }
+        if (tok != null) {
+            cancelSessionToken(tok);
+        }
+    }
+
+    public void handleLockStateMetaForTest(Object tokenHandle, String lockStateValue) {
+        if (tokenHandle instanceof SessionToken) {
+            applyMacLockStateUpdate((SessionToken) tokenHandle, lockStateValue);
+        }
+    }
+
+    public boolean enqueueControlCommandForTest(Object tokenHandle, String cmdName, boolean critical) {
+        if (!(tokenHandle instanceof SessionToken)) return false;
+        return enqueueControlCommandForToken((SessionToken) tokenHandle, cmdName, critical);
+    }
+
+    public void waitForCommandDrainForTest(long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + Math.max(1L, timeoutMs);
+        synchronized (cmdQueueLock) {
+            while ((!cmdQueue.isEmpty() || cmdDrainScheduled || cmdDrainExecuting)
+                    && System.currentTimeMillis() < deadline) {
+                cmdQueueLock.wait(15L);
+            }
+        }
     }
 
     private static boolean isExternalCommunicationHeadsetType(int type, boolean btAllowed) {

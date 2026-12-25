@@ -162,11 +162,14 @@ static inline bool phud_decode_pcm_header(
 /* Strict SPSC float ring:
  * - write_idx is EXCLUSIVELY written by producer (serialized by uplink_push_mu across TCP session threads).
  * - read_idx is EXCLUSIVELY written by consumer (CoreAudio RT render callback / quiescent reset).
- * Producers NEVER write read_idx, eliminating backward-jump CAS races with RT audio consumer! */
+ * - cut_write_pos + cut_epoch allow producer to mark a session-handover sample cut boundary
+ *   WITHOUT ever writing read_idx; consumer advances read_idx to cut_write_pos and clears resampler history! */
 typedef struct {
     float samples[PHUD_RING_CAPACITY];
     atomic_uint write_idx;
     atomic_uint read_idx;
+    atomic_uint cut_write_pos;
+    atomic_uint cut_epoch;
     atomic_uint src_rate;
     atomic_uint preroll_active;
     atomic_ulong packets_ok;
@@ -176,9 +179,43 @@ static inline void phud_float_ring_init(phud_float_ring_t *ring, uint32_t defaul
     memset(ring->samples, 0, sizeof(ring->samples));
     atomic_init(&ring->write_idx, 0u);
     atomic_init(&ring->read_idx, 0u);
+    atomic_init(&ring->cut_write_pos, 0u);
+    atomic_init(&ring->cut_epoch, 0u);
     atomic_init(&ring->src_rate, default_rate);
     atomic_init(&ring->preroll_active, 0u);
     atomic_init(&ring->packets_ok, 0ul);
+}
+
+/* Producer-side handover cut marker (caller holds uplink_push_mu BEFORE new session ingests samples).
+ * Records current write_idx and bumps cut_epoch without touching consumer-owned read_idx. */
+static inline void phud_float_ring_mark_handover_cut(phud_float_ring_t *ring) {
+    if (!ring) return;
+    uint32_t w = atomic_load_explicit(&ring->write_idx, memory_order_relaxed);
+    atomic_store_explicit(&ring->preroll_active, 0u, memory_order_release);
+    atomic_store_explicit(&ring->cut_write_pos, w, memory_order_relaxed);
+    atomic_fetch_add_explicit(&ring->cut_epoch, 1u, memory_order_release);
+}
+
+/* Consumer-side handover cut check: advances consumer-owned read_idx to at least cut_write_pos
+ * (clamped to current write_idx) and reports true when a new cut epoch was observed. */
+static inline bool phud_float_ring_consume_handover_cut(
+    phud_float_ring_t *ring,
+    uint32_t *inout_seen_cut_epoch) {
+    if (!ring || !inout_seen_cut_epoch) return false;
+    uint32_t cur_epoch = atomic_load_explicit(&ring->cut_epoch, memory_order_acquire);
+    if (cur_epoch == *inout_seen_cut_epoch) {
+        return false;
+    }
+    uint32_t r = atomic_load_explicit(&ring->read_idx, memory_order_relaxed);
+    uint32_t cut_w = atomic_load_explicit(&ring->cut_write_pos, memory_order_relaxed);
+    uint32_t w_now = atomic_load_explicit(&ring->write_idx, memory_order_acquire);
+    uint32_t avail_now = w_now - r;
+    uint32_t after_cut = w_now - cut_w;
+    if (after_cut <= avail_now) {
+        atomic_store_explicit(&ring->read_idx, cut_w, memory_order_release);
+    }
+    *inout_seen_cut_epoch = cur_epoch;
+    return true;
 }
 
 static inline uint32_t phud_float_ring_available(const phud_float_ring_t *ring) {
@@ -276,6 +313,7 @@ typedef struct {
     float prev_sample;
     float cur_sample;
     bool have_cur;
+    uint32_t seen_cut_epoch;
 } phud_resampler_state_t;
 
 static inline void phud_resampler_state_init(phud_resampler_state_t *rs) {
@@ -284,6 +322,7 @@ static inline void phud_resampler_state_init(phud_resampler_state_t *rs) {
     rs->prev_sample = 0.0f;
     rs->cur_sample = 0.0f;
     rs->have_cur = false;
+    rs->seen_cut_epoch = 0u;
 }
 
 static inline void phud_resampler_render(
@@ -292,6 +331,16 @@ static inline void phud_resampler_render(
     double dst_sample_rate,
     float *out_mono,
     size_t frames) {
+    /* Observe producer session-handover cut BEFORE reading samples: advance read_idx past Phone A's residual audio
+     * and zero resampler interpolation/decay history so Phone B starts with 0 stale samples! */
+    if (phud_float_ring_consume_handover_cut(ring, &rs->seen_cut_epoch)) {
+        rs->primed = false;
+        rs->frac_pos = 0.0;
+        rs->prev_sample = 0.0f;
+        rs->cur_sample = 0.0f;
+        rs->have_cur = false;
+    }
+
     uint32_t src_sr = atomic_load_explicit(&ring->src_rate, memory_order_acquire);
     if (src_sr < 8000u) src_sr = PHUD_UPLINK_SAMPLE_RATE;
     uint32_t prefill = (src_sr * PHUD_JITTER_PREFILL_MS) / 1000u;

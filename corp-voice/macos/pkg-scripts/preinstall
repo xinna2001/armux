@@ -1,6 +1,17 @@
 #!/bin/bash
 set -e
 
+APP_BUNDLE="/Applications/ARMux-Safe.app"
+APP_EXEC="${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
+BRIDGE_EXEC="${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
+LEGACY_BUNDLE="/Applications/PocketHUD-Voice.app"
+LEGACY_EXEC="${LEGACY_BUNDLE}/Contents/MacOS/PocketHUDVoice"
+
+if [[ -L "$APP_BUNDLE" || -L "$LEGACY_BUNDLE" ]]; then
+  echo "[ARMux Installer] Refusing install: target application bundle is a symlink." >&2
+  exit 1
+fi
+
 CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
 CONSOLE_UID=""
 CONSOLE_HOME=""
@@ -44,38 +55,175 @@ if [[ -d "$BH_SIG_DIR" && ! -L "$BH_SIG_DIR" && -O "$BH_SIG_DIR" ]]; then
   fi
 fi
 
-# Restore physical audio & screen brightness AS CONSOLE USER (never as root) BEFORE stopping running processes
-if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
-  if [[ -x "/Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge" ]]; then
-    if [[ -n "$USER_RUN_DIR" ]]; then
-      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
-        "/Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge" --run-dir "$USER_RUN_DIR" --restore-audio >/dev/null 2>&1 || true
-    else
-      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
-        "/Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge" --restore-audio >/dev/null 2>&1 || true
+# Strictly enumerate PIDs matching BOTH target console UID AND exact bundle executable path (never blind pkill by name!)
+list_verified_pids_for_exec() {
+  local target_uid="$1"
+  local target_exec="$2"
+  [[ -n "$target_uid" && -n "$target_exec" ]] || return 0
+  /bin/ps -axo pid=,uid=,args= 2>/dev/null | /usr/bin/awk -v want_uid="$target_uid" -v want_bin="$target_exec" '
+    {
+      pid = $1; uid = $2;
+      if (uid != want_uid || pid <= 1) next;
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", $0);
+      if ($0 ~ /--(status-json|restore-audio|restore-backlight|configure-audio|self-test)/) next;
+      if ($0 == want_bin || index($0, want_bin " ") == 1) {
+        print pid;
+      }
+    }
+  '
+}
+
+signal_verified_pids() {
+  local sig="$1"
+  local target_uid="$2"
+  shift 2
+  local bin_path pid
+  for bin_path in "$@"; do
+    while IFS= read -r pid; do
+      if [[ -n "$pid" ]]; then
+        /bin/kill "-${sig}" "$pid" >/dev/null 2>&1 || true
+      fi
+    done < <(list_verified_pids_for_exec "$target_uid" "$bin_path")
+  done
+}
+
+has_any_verified_pids() {
+  local target_uid="$1"
+  shift
+  local bin_path found
+  for bin_path in "$@"; do
+    found="$(list_verified_pids_for_exec "$target_uid" "$bin_path" | head -n 1)"
+    if [[ -n "$found" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Read console user's private 0600 IPC status snapshot (verified UID + non-symlink regular file + bundle_path)
+query_ipc_lock_snapshot() {
+  if [[ -z "$CONSOLE_USER" || "$CONSOLE_USER" == "root" || -z "$CONSOLE_UID" ]]; then
+    echo "idle=1 need_lock=0 locked=1 auto_lock=0"
+    return 0
+  fi
+
+  local live_json=""
+  if [[ -x "$APP_EXEC" && ! -L "$APP_EXEC" ]]; then
+    live_json="$(/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" "$APP_EXEC" --status-json 2>/dev/null || echo "")"
+  fi
+
+  local status_file=""
+  if [[ -n "$USER_RUN_DIR" && -d "$USER_RUN_DIR" && ! -L "$USER_RUN_DIR" ]]; then
+    local dir_uid
+    dir_uid="$(stat -f "%u" "$USER_RUN_DIR" 2>/dev/null || echo "")"
+    if [[ "$dir_uid" == "$CONSOLE_UID" && -f "${USER_RUN_DIR}/app-status.json" && ! -L "${USER_RUN_DIR}/app-status.json" ]]; then
+      local file_uid
+      file_uid="$(stat -f "%u" "${USER_RUN_DIR}/app-status.json" 2>/dev/null || echo "")"
+      if [[ "$file_uid" == "$CONSOLE_UID" ]]; then
+        status_file="${USER_RUN_DIR}/app-status.json"
+      fi
     fi
   fi
-  if [[ -x "/Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe" ]]; then
-    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
-      "/Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe" --restore-backlight >/dev/null 2>&1 || true
+
+  /usr/bin/python3 - "$CONSOLE_UID" "$APP_BUNDLE" "$live_json" "$status_file" <<'PY' 2>/dev/null || echo "idle=1 need_lock=0 locked=0 auto_lock=1"
+import json, os, sys
+
+want_uid = int(sys.argv[1])
+want_bundle = os.path.realpath(sys.argv[2])
+live_raw = sys.argv[3].strip()
+status_path = sys.argv[4].strip()
+
+data = {}
+if live_raw:
+    try:
+        data = json.loads(live_raw)
+    except Exception:
+        data = {}
+if not data and status_path and os.path.isfile(status_path) and not os.path.islink(status_path):
+    st = os.lstat(status_path)
+    if st.st_uid == want_uid:
+        try:
+            with open(status_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+
+rec_uid = int(data.get("owner_uid", want_uid))
+bundle = os.path.realpath(str(data.get("bundle_path", want_bundle))) if data.get("bundle_path") else want_bundle
+if rec_uid != want_uid or bundle != want_bundle:
+    print("idle=1 need_lock=0 locked=0 auto_lock=1")
+    sys.exit(0)
+
+has_active = bool(data.get("has_active_client", False))
+awaiting_lock = bool(data.get("awaiting_lock_confirmation", False))
+auto_lock = bool(data.get("auto_lock_enabled", True))
+locked = bool(data.get("screen_locked", False))
+idle = 0 if (has_active or awaiting_lock) else 1
+need_lock = 1 if (auto_lock and (has_active or awaiting_lock) and not locked) else 0
+print(f"idle={idle} need_lock={need_lock} locked={1 if locked else 0} auto_lock={1 if auto_lock else 0}")
+PY
+}
+
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
+  SNAP_VARS="$(query_ipc_lock_snapshot)"
+  WAS_IDLE=1
+  NEED_LOCK_CONFIRM=0
+  IS_LOCKED=0
+  AUTO_LOCK_ON=1
+  case "$SNAP_VARS" in *idle=0*) WAS_IDLE=0 ;; esac
+  case "$SNAP_VARS" in *need_lock=1*) NEED_LOCK_CONFIRM=1 ;; esac
+  case "$SNAP_VARS" in *locked=1*) IS_LOCKED=1 ;; esac
+  case "$SNAP_VARS" in *auto_lock=0*) AUTO_LOCK_ON=0 ;; esac
+
+  # Request controlled SIGTERM shutdown on verified console-user ARMux processes FIRST.
+  # When NEED_LOCK_CONFIRM=1, ARMuxSafe keeps LocalPrivacyShield opaque black while requesting SACLockScreenImmediate
+  # and exits ONLY after macOS confirms screen_locked == true!
+  signal_verified_pids TERM "$CONSOLE_UID" "$APP_EXEC" "$LEGACY_EXEC" "$BRIDGE_EXEC"
+
+  MAX_POLLS=10
+  if [[ "$NEED_LOCK_CONFIRM" -eq 1 ]]; then
+    MAX_POLLS=48
+  fi
+  for ((i = 0; i < MAX_POLLS; i++)); do
+    if ! has_any_verified_pids "$CONSOLE_UID" "$APP_EXEC" "$LEGACY_EXEC" "$BRIDGE_EXEC"; then
+      break
+    fi
+    sleep 0.25
+  done
+
+  if [[ "$NEED_LOCK_CONFIRM" -eq 1 ]]; then
+    POST_VARS="$(query_ipc_lock_snapshot)"
+    case "$POST_VARS" in *locked=1*) IS_LOCKED=1 ;; esac
+    case "$POST_VARS" in *auto_lock=0*) AUTO_LOCK_ON=0 ;; esac
+    if [[ "$AUTO_LOCK_ON" -eq 1 && "$IS_LOCKED" -ne 1 ]] && has_any_verified_pids "$CONSOLE_UID" "$APP_EXEC"; then
+      echo "[ARMux Installer] macOS screen lock is not yet confirmed; aborting upgrade before stopping LocalPrivacyShield." >&2
+      exit 1
+    fi
+  fi
+
+  # Safe to finalize remaining verified helper processes now that session is idle or screen_locked == true
+  signal_verified_pids KILL "$CONSOLE_UID" "$APP_EXEC" "$LEGACY_EXEC" "$BRIDGE_EXEC"
+
+  # Restore physical audio AS CONSOLE USER (never as root)
+  if [[ -x "$BRIDGE_EXEC" && ! -L "$BRIDGE_EXEC" ]]; then
+    if [[ -n "$USER_RUN_DIR" ]]; then
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
+        "$BRIDGE_EXEC" --run-dir "$USER_RUN_DIR" --restore-audio >/dev/null 2>&1 || true
+    else
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
+        "$BRIDGE_EXEC" --restore-audio >/dev/null 2>&1 || true
+    fi
+  fi
+
+  # NEVER blindly restore unshielded brightness unless session was already idle, auto-lock is disabled, or lock is confirmed!
+  if [[ -x "$APP_EXEC" && ! -L "$APP_EXEC" ]]; then
+    if [[ "$WAS_IDLE" -eq 1 || "$AUTO_LOCK_ON" -eq 0 || "$IS_LOCKED" -eq 1 ]]; then
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
+        "$APP_EXEC" --restore-backlight >/dev/null 2>&1 || true
+    fi
   fi
 fi
 
-# Graceful SIGTERM first (triggers signal guard cleanup), escalating to SIGKILL only after 1.2s timeout
-/usr/bin/pkill -TERM -x "ARMuxSafe" >/dev/null 2>&1 || true
-/usr/bin/pkill -TERM -x "PocketHUDVoice" >/dev/null 2>&1 || true
-/usr/bin/pkill -TERM -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
-
-for _ in 1 2 3 4 5 6; do
-  if ! /usr/bin/pgrep -x "ARMuxSafe" >/dev/null 2>&1 && ! /usr/bin/pgrep -x "pockethud-voice-bridge" >/dev/null 2>&1; then
-    break
-  fi
-  sleep 0.2
-done
-
-/usr/bin/pkill -KILL -x "ARMuxSafe" >/dev/null 2>&1 || true
-/usr/bin/pkill -KILL -x "PocketHUDVoice" >/dev/null 2>&1 || true
-/usr/bin/pkill -KILL -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
-rm -rf "/Applications/PocketHUD-Voice.app" >/dev/null 2>&1 || true
+rm -rf "$LEGACY_BUNDLE" >/dev/null 2>&1 || true
 
 exit 0

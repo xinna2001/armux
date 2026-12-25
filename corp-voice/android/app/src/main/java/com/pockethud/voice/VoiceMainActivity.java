@@ -52,6 +52,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 public class VoiceMainActivity extends Activity implements VncDesktopController.UiListener {
     private static final int REQ_PERMS = 2901;
+    public static final String DEFERRED_FGS_CONNECT_HINT = "权限已授予，请点击连接按钮启动服务";
 
     /**
      * Precision 24x24 optical-grid vector icon view using 1.75dp anti-aliased ROUND stroke/join.
@@ -356,8 +357,11 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
     private String pendingDeepLinkRaw = null;
     private String pendingDeepLinkDisplayCode = null;
+    private boolean showingDeepLinkPromptBanner = false;
     private VoiceCodeConfig autoFilledPasswordTarget = null;
     private boolean suppressInputWatchers = false;
+    private boolean isActivityInForeground = false;
+    private long pendingPermConnectEpoch = 0L;
     private final AtomicLong uiConfigEpoch = new AtomicLong(1L);
 
     private Object backCallbackObj = null;
@@ -408,12 +412,14 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     @Override
     protected void onStart() {
         super.onStart();
+        isActivityInForeground = true;
         VncDesktopController.get().attachUi(this, this);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        isActivityInForeground = true;
         VncDesktopController.get().attachUi(this, this);
         uiHandler.post(pollUiRunnable);
     }
@@ -426,6 +432,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
     @Override
     protected void onStop() {
+        isActivityInForeground = false;
         // Keep HmdPresentation lit on AR glasses when locking the phone screen for pocket mode!
         VncDesktopController.get().onActivityStopped(this, this);
         super.onStop();
@@ -433,6 +440,8 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
     @Override
     protected void onDestroy() {
+        isActivityInForeground = false;
+        pendingPermConnectEpoch = 0L;
         cancelPendingUnlockLongPress();
         cancelPendingPocketTapAction();
         unregisterPredictiveBackGuardIfNeeded();
@@ -671,8 +680,10 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
     private void clearAllTransientAndSavedRecords() {
         uiConfigEpoch.incrementAndGet();
+        pendingPermConnectEpoch = 0L;
         pendingDeepLinkRaw = null;
         pendingDeepLinkDisplayCode = null;
+        showingDeepLinkPromptBanner = false;
         pendingReleaseInfo = null;
         autoFilledPasswordTarget = null;
         customMacUser = "bytedance";
@@ -830,14 +841,19 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
         VoiceCodeConfig saved = VoiceCodeConfig.load(this);
         customMacUser = saved.macUsername;
-        if (saved.valid && !saved.macPassword.isEmpty()) {
-            autoFilledPasswordTarget = saved;
+        if (saved.valid) {
+            pendingDeepLinkRaw = saved.toCanonicalTargetSpec();
+            pendingDeepLinkDisplayCode = saved.getDisplayShortCode();
+            if (!saved.macPassword.isEmpty()) {
+                autoFilledPasswordTarget = saved;
+            }
         }
 
         codeInput = styledInput("输入电脑 14 位连接码", false);
         if (!saved.rawInput.isEmpty()) {
-            codeInput.setText(saved.rawInput);
-            codeInput.setSelection(saved.rawInput.length());
+            String dispSaved = saved.valid ? saved.getDisplayShortCode() : saved.rawInput;
+            codeInput.setText(dispSaved);
+            codeInput.setSelection(dispSaved.length());
         }
         LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -875,13 +891,34 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             public void afterTextChanged(Editable s) {
                 if (suppressInputWatchers) return;
                 String cur = s != null ? s.toString().trim() : "";
-                if (pendingDeepLinkDisplayCode != null && !cur.equalsIgnoreCase(pendingDeepLinkDisplayCode)) {
+                showingDeepLinkPromptBanner = false;
+                if (VoiceCodeConfig.hasExplicitRouteMetadata(cur)) {
+                    VoiceCodeConfig pasted = VoiceCodeConfig.parseWithContext(null, cur, false);
+                    if (pasted.valid) {
+                        String disp = pasted.getDisplayShortCode();
+                        pendingDeepLinkRaw = pasted.toCanonicalTargetSpec();
+                        pendingDeepLinkDisplayCode = disp;
+                        if (!disp.equals(cur)) {
+                            suppressInputWatchers = true;
+                            try {
+                                codeInput.setText(disp);
+                                codeInput.setSelection(disp.length());
+                            } finally {
+                                suppressInputWatchers = false;
+                            }
+                        }
+                    } else {
+                        pendingDeepLinkRaw = null;
+                        pendingDeepLinkDisplayCode = null;
+                    }
+                } else if (pendingDeepLinkDisplayCode != null && !cur.equalsIgnoreCase(pendingDeepLinkDisplayCode)) {
                     pendingDeepLinkRaw = null;
                     pendingDeepLinkDisplayCode = null;
                 }
-                // Never carry a previously saved password over to a newly typed different target host/secret!
+                // Never carry a previously saved password over to a newly typed different target host/secret/port!
                 if (autoFilledPasswordTarget != null) {
-                    VoiceCodeConfig typed = VoiceCodeConfig.parseWithContext(null, cur, false);
+                    String effectiveRaw = resolveEffectiveRawCodeInput();
+                    VoiceCodeConfig typed = VoiceCodeConfig.parseWithContext(VoiceMainActivity.this, effectiveRaw, false);
                     if (!VoiceCodeConfig.isSameTarget(autoFilledPasswordTarget, typed)) {
                         autoFilledPasswordTarget = null;
                         VoiceCodeConfig.clearTransientSessionState();
@@ -1644,6 +1681,8 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     }
 
     private void disconnectEverything() {
+        uiConfigEpoch.incrementAndGet();
+        pendingPermConnectEpoch = 0L;
         manualPhoneBlackout = false;
         keyboardDialogShowing = false;
         engagePocketLockOverlay(false);
@@ -1696,6 +1735,8 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
         Uri data = intent.getData();
         if (data != null && "phudvoice".equalsIgnoreCase(data.getScheme())) {
+            uiConfigEpoch.incrementAndGet();
+            pendingPermConnectEpoch = 0L;
             String raw = data.toString();
             // Clear intent URI immediately so rotation/relaunch never re-injects stale external links
             intent.setData(null);
@@ -1706,7 +1747,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             boolean sameSavedTarget = VoiceCodeConfig.isSameTarget(saved, incoming);
 
             String displayCode = incoming.valid
-                    ? VoiceCodeConfig.formatCleanDisplayCodeWithoutPersist(raw)
+                    ? incoming.getDisplayShortCode()
                     : raw.trim();
 
             suppressInputWatchers = true;
@@ -1725,8 +1766,9 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
 
             if (incoming.valid) {
-                pendingDeepLinkRaw = raw;
+                pendingDeepLinkRaw = incoming.toCanonicalTargetSpec();
                 pendingDeepLinkDisplayCode = displayCode;
+                showingDeepLinkPromptBanner = true;
                 statusView.setOnClickListener(null);
                 statusView.setVisibility(View.VISIBLE);
                 statusView.setTextColor(sameSavedTarget ? 0xFF5EEAD4 : 0xFFFBBF24);
@@ -1736,6 +1778,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             } else {
                 pendingDeepLinkRaw = null;
                 pendingDeepLinkDisplayCode = null;
+                showingDeepLinkPromptBanner = true;
                 statusView.setOnClickListener(null);
                 statusView.setVisibility(View.VISIBLE);
                 statusView.setTextColor(0xFFF87171);
@@ -1749,6 +1792,33 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         ensurePermissionsAndStart(false);
     }
 
+    private void showDeferredConnectAfterPermissionHint() {
+        if (statusView != null) {
+            showingDeepLinkPromptBanner = true;
+            statusView.setOnClickListener(null);
+            statusView.setVisibility(View.VISIBLE);
+            statusView.setTextColor(0xFFFBBF24);
+            statusView.setText(DEFERRED_FGS_CONNECT_HINT);
+        }
+    }
+
+    private boolean tryStartVoiceServiceSafely(Intent startIntent) {
+        if (isFinishing() || isDestroyed() || !isActivityInForeground) {
+            return false;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(startIntent);
+            } else {
+                startService(startIntent);
+            }
+            return true;
+        } catch (RuntimeException fgsBlockedEx) {
+            // Covers Android 12–15 ForegroundServiceStartNotAllowedException / IllegalStateException / SecurityException
+            return false;
+        }
+    }
+
     private void ensurePermissionsAndStart(boolean fromPermCallback) {
         if (isAnySessionActive()) {
             disconnectEverything();
@@ -1760,9 +1830,10 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         boolean remember = rememberPassCheck != null && rememberPassCheck.isChecked();
         VoiceCodeConfig parsed = VoiceCodeConfig.parseWithContext(this, sourceRaw, false);
         if (!parsed.valid || parsed.candidateHosts.isEmpty()) {
+            showingDeepLinkPromptBanner = true;
             statusView.setVisibility(View.VISIBLE);
             statusView.setTextColor(0xFFF87171);
-            statusView.setText("请输入电脑端显示的 14 位连接码或 IP-密钥");
+            statusView.setText("请输入电脑端显示的 14 位连接码或有效端口链接");
             return;
         }
 
@@ -1786,12 +1857,13 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 }
             }
             if (!missing.isEmpty()) {
+                pendingPermConnectEpoch = uiConfigEpoch.get();
                 requestPermissions(missing.toArray(new String[0]), REQ_PERMS);
                 return;
             }
         }
 
-        String cleanDisp = VoiceCodeConfig.formatCleanDisplayCodeWithoutPersist(sourceRaw);
+        String cleanDisp = parsed.getDisplayShortCode();
         if (!cleanDisp.isEmpty() && !cleanDisp.equals(codeInput.getText().toString())) {
             suppressInputWatchers = true;
             try {
@@ -1802,9 +1874,11 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
         }
 
-        VoiceCodeConfig.saveAll(this, sourceRaw, customMacUser, pass, remember);
-        pendingDeepLinkRaw = null;
-        pendingDeepLinkDisplayCode = null;
+        String canonicalSpec = parsed.toCanonicalTargetSpec();
+        VoiceCodeConfig.saveAll(this, canonicalSpec, customMacUser, pass, remember);
+        pendingDeepLinkRaw = canonicalSpec;
+        pendingDeepLinkDisplayCode = cleanDisp;
+        showingDeepLinkPromptBanner = false;
         if (remember && !pass.isEmpty()) {
             autoFilledPasswordTarget = VoiceCodeConfig.load(this);
         }
@@ -1816,6 +1890,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             if (!pass.isEmpty()) {
                 VncDesktopController.get().startWithCandidates(this, parsed.candidateHosts, customMacUser, pass);
             }
+            showingDeepLinkPromptBanner = true;
             statusView.setVisibility(View.VISIBLE);
             statusView.setTextColor(0xFFFBBF24);
             statusView.setText("未开启麦克风权限（语音暂不可用，点此前往系统设置授权）");
@@ -1835,10 +1910,9 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         statusView.setOnClickListener(null);
 
         Intent start = new Intent(this, VoiceDuplexService.class).setAction(VoiceDuplexService.ACTION_START);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(start);
-        } else {
-            startService(start);
+        if (!tryStartVoiceServiceSafely(start)) {
+            showDeferredConnectAfterPermissionHint();
+            return;
         }
         refreshUiState();
     }
@@ -1848,8 +1922,50 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_PERMS) {
             requestedOptionalPermsOnce = true;
+            long expectedEpoch = pendingPermConnectEpoch;
+            pendingPermConnectEpoch = 0L;
+            if (expectedEpoch == 0L || expectedEpoch != uiConfigEpoch.get()) {
+                return;
+            }
+            if (isFinishing() || isDestroyed() || !isActivityInForeground) {
+                showDeferredConnectAfterPermissionHint();
+                return;
+            }
             ensurePermissionsAndStart(true);
         }
+    }
+
+    public void setCodeAndPasswordForTest(String rawCode, String macPass, boolean remember) {
+        if (codeInput != null) {
+            codeInput.setText(rawCode != null ? rawCode : "");
+            if (VoiceCodeConfig.hasExplicitRouteMetadata(rawCode)) {
+                VoiceCodeConfig p = VoiceCodeConfig.parseWithContext(null, rawCode, false);
+                if (p.valid) {
+                    pendingDeepLinkRaw = p.toCanonicalTargetSpec();
+                    pendingDeepLinkDisplayCode = p.getDisplayShortCode();
+                    suppressInputWatchers = true;
+                    try {
+                        codeInput.setText(pendingDeepLinkDisplayCode);
+                    } finally {
+                        suppressInputWatchers = false;
+                    }
+                }
+            }
+        }
+        if (macPassInput != null) {
+            macPassInput.setText(macPass != null ? macPass : "");
+        }
+        if (rememberPassCheck != null) {
+            rememberPassCheck.setChecked(remember);
+        }
+    }
+
+    public void clickConnectForTest() {
+        onStartOrCancelClicked();
+    }
+
+    public String getDisplayedStatusTextForTest() {
+        return statusView != null ? statusView.getText().toString() : "";
     }
 
     private void refreshUiState() {
@@ -1945,7 +2061,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
             primaryConnectBtn.setText("一键连接");
 
-            if (pendingDeepLinkRaw == null) {
+            if (!showingDeepLinkPromptBanner) {
                 String vErr = vnc.getLastError();
                 String sMsg = !vErr.isEmpty() ? vErr : VoiceDuplexService.getStatusText();
                 if (sMsg != null && !sMsg.isEmpty() && !"未连接".equals(sMsg)) {

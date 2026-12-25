@@ -537,6 +537,7 @@ static void be_mod_pow(uint8_t *out, const uint8_t *base, const uint8_t *exp, co
  * ========================================================================= */
 struct phud_rfb_client {
     int fd;
+    atomic_int active_fd;
     int closed;
     atomic_int closed_flag;
     pthread_mutex_t write_mu;
@@ -770,6 +771,7 @@ phud_rfb_client_t *phud_rfb_create(void) {
     phud_rfb_client_t *cli = (phud_rfb_client_t *)calloc(1, sizeof(phud_rfb_client_t));
     if (!cli) return NULL;
     cli->fd = -1;
+    atomic_init(&cli->active_fd, -1);
     cli->closed = 1;
     atomic_init(&cli->closed_flag, 1);
     pthread_mutex_init(&cli->write_mu, NULL);
@@ -777,11 +779,24 @@ phud_rfb_client_t *phud_rfb_create(void) {
     return cli;
 }
 
-/* Thread-safe cancellation: wakes blocking recv/send via shutdown(SHUT_RDWR) and blocks further writes
+/* Lock-free non-blocking cancellation signal: sets atomic closed_flag and issues shutdown(SHUT_RDWR)
+ * on active_fd BEFORE acquiring write_mu, waking both blocked recv() and blocked send() immediately
+ * without waiting on write_mu or closing the descriptor! */
+void phud_rfb_request_cancel(phud_rfb_client_t *cli);
+void phud_rfb_request_cancel(phud_rfb_client_t *cli) {
+    if (!cli) return;
+    atomic_store_explicit(&cli->closed_flag, 1, memory_order_release);
+    int fast_fd = atomic_load_explicit(&cli->active_fd, memory_order_acquire);
+    if (fast_fd >= 0) {
+        (void)shutdown(fast_fd, SHUT_RDWR);
+    }
+}
+
+/* Thread-safe cancellation: wakes blocking recv/send via lock-free phud_rfb_request_cancel first, then seals write_mu
  * WITHOUT closing fd (prevents fd reuse races) or calling inflateEnd while phud_rfb_step may still be inflating! */
 void phud_rfb_close(phud_rfb_client_t *cli) {
     if (!cli) return;
-    atomic_store_explicit(&cli->closed_flag, 1, memory_order_release);
+    phud_rfb_request_cancel(cli);
     pthread_mutex_lock(&cli->write_mu);
     cli->closed = 1;
     if (cli->fd >= 0) {
@@ -790,10 +805,11 @@ void phud_rfb_close(phud_rfb_client_t *cli) {
     pthread_mutex_unlock(&cli->write_mu);
 }
 
-/* Quiescent resource release: called ONLY from phud_rfb_destroy or phud_rfb_connect_ex reset when no stream thread is active. */
+/* Quiescent resource release: called ONLY from phud_rfb_destroy or phud_rfb_connect_ex reset when no stream/close lease is active. */
 static void rfb_release_session_resources_unshared(phud_rfb_client_t *cli) {
     if (!cli) return;
     atomic_store_explicit(&cli->closed_flag, 1, memory_order_release);
+    atomic_store_explicit(&cli->active_fd, -1, memory_order_release);
     pthread_mutex_lock(&cli->write_mu);
     cli->closed = 1;
     int fd = cli->fd;
@@ -1023,6 +1039,7 @@ int phud_rfb_connect_ex(
     pthread_mutex_lock(&cli->write_mu);
     cli->fd = fd;
     cli->closed = 0;
+    atomic_store_explicit(&cli->active_fd, fd, memory_order_release);
     atomic_store_explicit(&cli->closed_flag, 0, memory_order_release);
     pthread_mutex_unlock(&cli->write_mu);
 
@@ -1224,14 +1241,14 @@ static inline void fb_put_pixel32(phud_rfb_client_t *cli, int x, int y, uint32_t
     write_bgra32_le(cli->fb_bgra + idx, bgra32);
 }
 
-static int decode_zrle_rect(phud_rfb_client_t *cli, int rx, int ry, int rw, int rh) {
+static int decode_zrle_rect(phud_rfb_client_t *cli, int fd, int rx, int ry, int rw, int rh) {
     uint8_t len_b[4];
-    if (sock_recv_all(cli->fd, len_b, 4) != 0) return -1;
+    if (sock_recv_all(fd, len_b, 4) != 0) return -1;
     uint32_t comp_len = rd_u32(len_b);
     if (comp_len > 32U * 1024U * 1024U) return -1;
     uint8_t *comp = (uint8_t *)malloc(comp_len > 0 ? comp_len : 1);
     if (!comp) return -1;
-    if (comp_len > 0 && sock_recv_all(cli->fd, comp, comp_len) != 0) {
+    if (comp_len > 0 && sock_recv_all(fd, comp, comp_len) != 0) {
         free(comp);
         return -1;
     }
@@ -1404,14 +1421,16 @@ int phud_rfb_has_pending_data(phud_rfb_client_t *cli) {
 }
 
 int phud_rfb_step(phud_rfb_client_t *cli) {
-    if (!cli || atomic_load_explicit(&cli->closed_flag, memory_order_acquire) != 0 || cli->fd < 0) return -1;
+    if (!cli || atomic_load_explicit(&cli->closed_flag, memory_order_acquire) != 0) return -1;
+    int fd = atomic_load_explicit(&cli->active_fd, memory_order_acquire);
+    if (fd < 0) return -1;
     uint8_t msg_type = 0;
-    if (sock_recv_all(cli->fd, &msg_type, 1) != 0) return -1;
+    if (sock_recv_all(fd, &msg_type, 1) != 0) return -1;
 
     if (msg_type == 0) {
         /* FramebufferUpdate */
         uint8_t hdr[3];
-        if (sock_recv_all(cli->fd, hdr, 3) != 0) return -1;
+        if (sock_recv_all(fd, hdr, 3) != 0) return -1;
         uint16_t nrects = rd_u16(hdr + 1);
 
         /* Pipeline the next incremental FramebufferUpdateRequest IMMEDIATELY before inflating/decoding rects!
@@ -1423,7 +1442,7 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
         int had_pointer_pos = 0;
         for (uint16_t r = 0; r < nrects; r++) {
             uint8_t rhdr[12];
-            if (sock_recv_all(cli->fd, rhdr, 12) != 0) return -1;
+            if (sock_recv_all(fd, rhdr, 12) != 0) return -1;
             int rx = (int)rd_u16(rhdr);
             int ry = (int)rd_u16(rhdr + 2);
             int rw = (int)rd_u16(rhdr + 4);
@@ -1471,7 +1490,7 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
                 uint8_t *row = (uint8_t *)calloc((size_t)rw, px_bytes);
                 if (!row) return -1;
                 for (int y = 0; y < rh; y++) {
-                    if (sock_recv_all(cli->fd, row, row_bytes) != 0) { free(row); return -1; }
+                    if (sock_recv_all(fd, row, row_bytes) != 0) { free(row); return -1; }
                     pthread_mutex_lock(&cli->fb_mu);
                     if (cli->fb_bgra && ry + y >= 0 && ry + y < cli->height && rx >= 0 && rx < cli->width) {
                         int copy_w = (rx + rw <= cli->width) ? rw : (cli->width - rx);
@@ -1494,7 +1513,7 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
             } else if (enc == 1) {
                 /* CopyRect: strictly clip source & destination to [0, fb_w) x [0, fb_h) and use calloc */
                 uint8_t src_b[4];
-                if (sock_recv_all(cli->fd, src_b, 4) != 0) return -1;
+                if (sock_recv_all(fd, src_b, 4) != 0) return -1;
                 int sx = (int)rd_u16(src_b);
                 int sy = (int)rd_u16(src_b + 2);
                 pthread_mutex_lock(&cli->fb_mu);
@@ -1532,12 +1551,12 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
             } else if (enc == 6) {
                 /* Zlib */
                 uint8_t len_b[4];
-                if (sock_recv_all(cli->fd, len_b, 4) != 0) return -1;
+                if (sock_recv_all(fd, len_b, 4) != 0) return -1;
                 uint32_t comp_len = rd_u32(len_b);
                 if (comp_len > 32U * 1024U * 1024U) return -1;
                 uint8_t *comp = (uint8_t *)malloc(comp_len > 0 ? comp_len : 1);
                 if (!comp) return -1;
-                if (comp_len > 0 && sock_recv_all(cli->fd, comp, comp_len) != 0) { free(comp); return -1; }
+                if (comp_len > 0 && sock_recv_all(fd, comp, comp_len) != 0) { free(comp); return -1; }
                 int irc = inflate_chunk_into(&cli->zlib_raw, comp, comp_len, cli);
                 free(comp);
                 size_t px_bytes = (cli->wire_bpp == 16) ? 2U : 4U;
@@ -1566,7 +1585,7 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
                 pthread_mutex_unlock(&cli->fb_mu);
             } else if (enc == 16) {
                 /* ZRLE */
-                if (decode_zrle_rect(cli, rx, ry, rw, rh) != 0) return -1;
+                if (decode_zrle_rect(cli, fd, rx, ry, rw, rh) != 0) return -1;
             } else {
                 return -1;
             }
@@ -1606,12 +1625,12 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
     } else if (msg_type == 1) {
         /* SetColourMapEntries */
         uint8_t hdr[5];
-        if (sock_recv_all(cli->fd, hdr, 5) != 0) return -1;
+        if (sock_recv_all(fd, hdr, 5) != 0) return -1;
         uint16_t ncol = rd_u16(hdr + 3);
         size_t skip = (size_t)ncol * 6U;
         uint8_t *tmp = (uint8_t *)malloc(skip > 0 ? skip : 1);
         if (!tmp) return -1;
-        int ok = (skip == 0 || sock_recv_all(cli->fd, tmp, skip) == 0) ? 0 : -1;
+        int ok = (skip == 0 || sock_recv_all(fd, tmp, skip) == 0) ? 0 : -1;
         free(tmp);
         return ok;
     } else if (msg_type == 2) {
@@ -1620,13 +1639,13 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
     } else if (msg_type == 3) {
         /* ServerCutText */
         uint8_t hdr[7];
-        if (sock_recv_all(cli->fd, hdr, 7) != 0) return -1;
+        if (sock_recv_all(fd, hdr, 7) != 0) return -1;
         uint32_t clen = rd_u32(hdr + 3);
         if (clen > 4U * 1024U * 1024U) return -1;
         if (clen > 0) {
             uint8_t *tmp = (uint8_t *)malloc(clen);
             if (!tmp) return -1;
-            int ok = (sock_recv_all(cli->fd, tmp, clen) == 0) ? 0 : -1;
+            int ok = (sock_recv_all(fd, tmp, clen) == 0) ? 0 : -1;
             free(tmp);
             if (ok != 0) return -1;
         }
@@ -1935,9 +1954,10 @@ int phud_rfb_crypto_selftest(void) {
     memcpy(bad_pub, p2048, 256); /* p */
     if (phud_validate_ard_dh_params(2, p2048, bad_pub, 256) == 0) return -11;
 
-    /* 5. Verify thread-safe phud_rfb_close -> phud_rfb_destroy idempotency */
+    /* 5. Verify thread-safe phud_rfb_request_cancel -> phud_rfb_close -> phud_rfb_destroy idempotency */
     phud_rfb_client_t *cli = phud_rfb_create();
     if (!cli) return -12;
+    phud_rfb_request_cancel(cli);
     phud_rfb_close(cli);
     phud_rfb_close(cli);
     phud_rfb_destroy(cli);

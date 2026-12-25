@@ -1,0 +1,1051 @@
+#!/usr/bin/env python3
+"""Compile and execute isolated Swift & C11 behavioral regression checks for ARMux Safe v1.7.4+.
+
+Covers all 6 reviewer counterexamples directly against the real repository source functions:
+  1. mkcases + handoff: A->B->A same-subnet capture reuse & rebuild IDR acceptance (`sendSlotEncodeEpoch`),
+     congestion width downshift teardown reset (`3024`), old-client write-failure isolation, and OTA HTTP 200/206/404.
+  2. pair: URL canonical target roundtrip (`?ips=...&port=49998`, `65534 -> 65535`), transactional Keychain-first
+     rollback on write failure, and `KeychainSecretEnvelopeV3` owner-binding isolation.
+  3. repro: VNC `beginClose()` in-flight close lease (`destroy` strictly after `phud_rfb_close` returns),
+     macOS `performGracefulShutdownAndCleanup()` keeping `LocalPrivacyShield` opaque while screen lock is unconfirmed,
+     8/8 floating keyboard zoom/corner/340ms hit-test, and monotonic 2-canvas FPS deduplication (`4`, never `8`).
+  4. canvas: 121x active `recoverVideoPresentationIfNeeded` (`0` preview re-injections, `0` IDR requests),
+     rejection of late stale-format IDR `(5, 1)` when canvas is at `(5, 2)` across both legacy & iOS 17+ paths,
+     and audio hotplug/interruption playback gate.
+  5. audio: C11 SPSC `phud_float_ring_mark_handover_cut` + resampler reset (`old-positive=0 new-negative=960`).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def extract_swift_block(src: str, header_pattern: str) -> str:
+    """Extract a complete brace-balanced Swift declaration starting at `header_pattern`."""
+    match = re.search(header_pattern, src, flags=re.MULTILINE)
+    if not match:
+        raise ValueError(f"Could not find Swift declaration matching: {header_pattern}")
+
+    start = match.start()
+    idx = match.start()
+    n = len(src)
+    depth = 0
+    saw_open = False
+
+    while idx < n:
+        ch = src[idx]
+        nxt = src[idx + 1] if idx + 1 < n else ""
+
+        # Line comment
+        if ch == "/" and nxt == "/":
+            nl = src.find("\n", idx + 2)
+            if nl < 0:
+                break
+            idx = nl + 1
+            continue
+
+        # Nested block comment
+        if ch == "/" and nxt == "*":
+            cdepth = 1
+            idx += 2
+            while idx < n and cdepth > 0:
+                if src[idx : idx + 2] == "/*":
+                    cdepth += 1
+                    idx += 2
+                elif src[idx : idx + 2] == "*/":
+                    cdepth -= 1
+                    idx += 2
+                else:
+                    idx += 1
+            continue
+
+        # Multiline string literal
+        if src[idx : idx + 3] == '"""':
+            idx += 3
+            while idx < n:
+                if src[idx] == "\\":
+                    idx += 2
+                    continue
+                if src[idx : idx + 3] == '"""':
+                    idx += 3
+                    break
+                idx += 1
+            continue
+
+        # Single-line string literal
+        if ch == '"':
+            idx += 1
+            while idx < n:
+                if src[idx] == "\\":
+                    idx += 2
+                    continue
+                if src[idx] == '"':
+                    idx += 1
+                    break
+                idx += 1
+            continue
+
+        if ch == "{":
+            depth += 1
+            saw_open = True
+        elif ch == "}":
+            depth -= 1
+            if saw_open and depth == 0:
+                return src[start : idx + 1]
+        idx += 1
+
+    raise ValueError(f"Unbalanced braces while extracting: {header_pattern}")
+
+
+def replace_swift_block(src: str, header_pattern: str, replacement: str) -> str:
+    block = extract_swift_block(src, header_pattern)
+    if block not in src:
+        raise ValueError(f"Extracted block not found verbatim for: {header_pattern}")
+    return src.replace(block, replacement, 1)
+
+
+def build_handoff_and_mkcases_swift(mac_src: str, ipa_path: Path | None, expected_ver: str) -> str:
+    tail_marker = '\nif CommandLine.arguments.contains("--self-test")'
+    cut = mac_src.find(tail_marker)
+    if cut < 0:
+        raise ValueError("Could not locate --self-test entrypoint guard in main.swift")
+    prefix = mac_src[:cut]
+    if "NSApplication.shared" in prefix and "app.run()" in prefix:
+        raise ValueError("Unexpected app.run() inside extracted main.swift prefix")
+
+    old_send = "let ok = targetCli.sendAll(pkt)"
+    if old_send not in prefix:
+        raise ValueError("Could not find targetCli.sendAll(pkt) hook target in main.swift")
+    hooked_send = (
+        "let ok: Bool\n"
+        "            if let f = armuxTestWriteHook { armuxTestWriteHook = nil; f(); ok = false } "
+        "else { ok = targetCli.sendAll(pkt) }"
+    )
+    prefix = prefix.replace(old_send, hooked_send, 1)
+
+    old_candidates = (
+        '        let candidates: [URL] = [\n'
+        '            Bundle.main.bundleURL.appendingPathComponent("Contents/Resources/ARMux-Safe-ios-latest.ipa"),\n'
+        '            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pockethud-voice/ARMux-Safe-ios-latest.ipa")\n'
+        '        ]'
+    )
+    if old_candidates not in prefix:
+        raise ValueError("Could not find OTA IPA candidates list in main.swift")
+    prefix = prefix.replace(old_candidates, "        let candidates: [URL] = armuxTestIpaCandidates", 1)
+
+    ipa_literal = str(ipa_path.resolve()) if ipa_path else ""
+    return (
+        prefix
+        + f"""
+
+var armuxTestWriteHook: (() -> Void)? = nil
+let armuxTestIpaPath = {ipa_literal!r}
+let armuxTestExpectedVer = {expected_ver!r}
+let armuxTestIpaCandidates: [URL] = armuxTestIpaPath.isEmpty ? [] : [URL(fileURLWithPath: armuxTestIpaPath)]
+
+extension IntranetH264DesktopServer {{
+    func runMkcasesAndHandoffChecks() throws {{
+        guard runHandoverAndClaritySelfTest() else {{
+            fatalError("runHandoverAndClaritySelfTest() returned false")
+        }}
+
+        do {{
+            var fds = [Int32](repeating: -1, count: 2)
+            precondition(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+            defer {{
+                Darwin.close(fds[0])
+                Darwin.close(fds[1])
+            }}
+            let a = VideoClientConn(fd: fds[0], peerIp: "10.79.241.59")
+            let b = VideoClientConn(fd: fds[1], peerIp: "10.79.241.88")
+
+            func attach(_ client: VideoClientConn) {{
+                stateLock.lock()
+                activeClient = client
+                currentOrJustActiveSessionOrigin = client.identity
+                currentClientEpoch &+= 1
+                currentEncodeEpoch &+= 1
+                let encEpoch = currentEncodeEpoch
+                sendSlotLock.lock()
+                resetSendSlotLocked(for: client, encodeEpoch: encEpoch)
+                sendSlotLock.unlock()
+                stateLock.unlock()
+            }}
+
+            func simulateStreamSetup() {{
+                stateLock.lock()
+                guard let curActive = activeClient, curActive.isAlive else {{
+                    stateLock.unlock()
+                    return
+                }}
+                currentEncodeEpoch &+= 1
+                let nextEpoch = currentEncodeEpoch
+                sendSlotLock.lock()
+                if sendSlotTargetClient === curActive {{
+                    sendSlotEncodeEpoch = nextEpoch
+                    awaitingFirstKeyframe = true
+                    forceNextKeyframe = true
+                    pendingVideoFrames.removeAll(keepingCapacity: true)
+                    pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
+                    pendingVideoBytes = 0
+                    droppedReferenceFrame = false
+                }}
+                sendSlotLock.unlock()
+                stateLock.unlock()
+            }}
+
+            func assertIdrAccepted(_ label: String) {{
+                sendSlotLock.lock()
+                isDrainingSendQueue = true
+                sendSlotLock.unlock()
+                stateLock.lock()
+                let enc = currentEncodeEpoch
+                let cliEp = currentClientEpoch
+                stateLock.unlock()
+                enqueueEncodedVideoBundle(Data([1, 2, 3, 4]), isKeyframe: true, frameEpoch: enc)
+                sendSlotLock.lock()
+                let slot = sendSlotEncodeEpoch
+                let count = pendingVideoFrames.count
+                let waiting = awaitingFirstKeyframe
+                pendingVideoFrames.removeAll(keepingCapacity: true)
+                pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
+                pendingVideoBytes = 0
+                sendSlotLock.unlock()
+                print(label, "client", cliEp, "encoder", enc, "slot", slot, "keyframes", count, "stillWaiting", waiting)
+                precondition(enc == slot && count == 1 && !waiting, "IDR rejected at step: \\(label)")
+            }}
+
+            attach(a)
+            simulateStreamSetup()
+            assertIdrAccepted("A starts")
+            attach(b)
+            assertIdrAccepted("B reuses capture")
+            assertIdrAccepted("B retries")
+            simulateStreamSetup()
+            assertIdrAccepted("B reconfigures")
+            attach(a)
+            assertIdrAccepted("A retakes over")
+            simulateStreamSetup()
+            assertIdrAccepted("A after rebuild")
+
+            didDownshiftWidthForCongestion = true
+            teardownCaptureOnCaptureQueue()
+            let capWidth = didDownshiftWidthForCongestion ? 1920 : 3024
+            print("cap after teardown", capWidth)
+            precondition(capWidth == 3024, "Expected cap after teardown == 3024")
+
+            stateLock.lock()
+            activeClient = nil
+            sendSlotLock.lock()
+            isDrainingSendQueue = false
+            resetSendSlotLocked(for: nil, encodeEpoch: currentEncodeEpoch)
+            sendSlotLock.unlock()
+            stateLock.unlock()
+        }}
+
+        do {{
+            var af = [Int32](repeating: -1, count: 2)
+            var bf = [Int32](repeating: -1, count: 2)
+            precondition(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &af) == 0)
+            precondition(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &bf) == 0)
+            defer {{
+                Darwin.close(af[1])
+                Darwin.close(bf[1])
+            }}
+            let a = VideoClientConn(fd: af[0])
+            let b = VideoClientConn(fd: bf[0])
+            stateLock.lock()
+            activeClient = a
+            currentEncodeEpoch = 1
+            sendSlotLock.lock()
+            resetSendSlotLocked(for: a, encodeEpoch: 1)
+            isDrainingSendQueue = true
+            sendSlotLock.unlock()
+            stateLock.unlock()
+
+            enqueueEncodedVideoBundle(Data([1]), isKeyframe: true, frameEpoch: 1)
+            armuxTestWriteHook = {{ [unowned self] in
+                self.stateLock.lock()
+                self.activeClient = b
+                self.currentEncodeEpoch = 2
+                self.sendSlotLock.lock()
+                self.resetSendSlotLocked(for: b, encodeEpoch: 2)
+                self.sendSlotLock.unlock()
+                self.stateLock.unlock()
+                self.enqueueControlPacket(Data([2]))
+                self.enqueueEncodedVideoBundle(Data([3]), isKeyframe: true, frameEpoch: 2)
+            }}
+            drainSendQueue()
+            var bytes = [UInt8](repeating: 0, count: 2)
+            let n = Darwin.recv(bf[1], &bytes, 2, Int32(MSG_DONTWAIT))
+            print("matching epochs B output", n, bytes)
+            precondition(n == 2 && bytes == [2, 3], "Expected B to receive [2, 3] after A write failure")
+        }}
+
+        if !armuxTestIpaPath.isEmpty {{
+            let ipaURL = URL(fileURLWithPath: armuxTestIpaPath)
+            let data = try Data(contentsOf: ipaURL)
+            let curName = "ARMux-Safe-\\(armuxTestExpectedVer)-ios-arm64.ipa"
+            let cases: [(String, Bool, String)] = [
+                ("latest.json", false, "200 OK"),
+                (curName, false, "200 OK"),
+                (curName, true, "206 Partial Content"),
+                ("ARMux-Safe-1.7.3-ios-arm64.ipa", false, "404 Not Found")
+            ]
+            for (path, isRange, expectedStatus) in cases {{
+                var fds = [Int32](repeating: -1, count: 2)
+                precondition(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+                let srvFd = fds[0]
+                let cliFd = fds[1]
+                let firstLine = "GET /ota/" + path + " HTTP/1.1"
+                DispatchQueue.global().async {{
+                    self.handleOtaHttpRequest(fd: srvFd, firstLine: firstLine, authHex: String(repeating: "1", count: 64))
+                }}
+                let fh = FileHandle(fileDescriptor: cliFd, closeOnDealloc: true)
+                let reqTail = isRange ? "Host: test\\r\\nRange: bytes=0-16383\\r\\n\\r\\n" : "Host: test\\r\\n\\r\\n"
+                fh.write(Data(reqTail.utf8))
+                let resp = fh.readDataToEndOfFile()
+                try fh.close()
+                guard let sep = resp.range(of: Data("\\r\\n\\r\\n".utf8)) else {{
+                    fatalError("Malformed HTTP response for \\(path)")
+                }}
+                let statusLine = String(decoding: resp[..<sep.lowerBound], as: UTF8.self).components(separatedBy: "\\r\\n").first ?? ""
+                let body = Data(resp[sep.upperBound...])
+                let tag = (body == data) ? "match" : (body == data.prefix(16384) ? "range-match" : "")
+                print(path, statusLine, body.count, tag)
+                precondition(statusLine.contains(expectedStatus), "Unexpected status for \\(path): \\(statusLine)")
+                if path == curName && !isRange {{
+                    precondition(tag == "match", "Full IPA OTA body mismatch")
+                }} else if path == curName && isRange {{
+                    precondition(tag == "range-match", "Range IPA OTA body mismatch")
+                }} else if path.contains("1.7.3") {{
+                    precondition(body.isEmpty, "Expected empty body on 404")
+                }}
+            }}
+        }}
+    }}
+}}
+
+try IntranetH264DesktopServer().runMkcasesAndHandoffChecks()
+"""
+    )
+
+
+def build_pair_swift(ios_src: str) -> str:
+    parser_block = extract_swift_block(ios_src, r"^enum IOSVoiceCodeParser \{")
+    vault_block = extract_swift_block(ios_src, r"^enum IOSMacPasswordVault \{")
+
+    parser_block = parser_block.replace("UserDefaults.standard", "MemoryDefaults.standard")
+    vault_block = vault_block.replace("UserDefaults.standard", "MemoryDefaults.standard")
+
+    mock_keychain_methods = """
+    static var store: [String: Data] = [:]
+    static var writesEnabled: Bool = true
+    static var simulateTemporarilyLocked: Bool = false
+
+    private static func readKeychainData(service: String, account: String) -> KeychainReadResult {
+        if simulateTemporarilyLocked {
+            return .temporarilyLocked(-25308)
+        }
+        if let data = store[service + "|" + account] {
+            return .found(data)
+        }
+        return .notFound
+    }
+
+    @discardableResult
+    private static func upsertKeychainData(service: String, account: String, data: Data) -> Bool {
+        if !writesEnabled || simulateTemporarilyLocked {
+            return false
+        }
+        store[service + "|" + account] = data
+        return true
+    }
+
+    private static func deleteKeychainItem(service: String, account: String) {
+        if !writesEnabled { return }
+        store.removeValue(forKey: service + "|" + account)
+    }
+"""
+    vault_block = replace_swift_block(vault_block, r"^    private static func readKeychainData\(", mock_keychain_methods.strip())
+    vault_block = replace_swift_block(
+        vault_block,
+        r"^    @discardableResult\s*\n    private static func upsertKeychainData\(|^    private static func upsertKeychainData\(",
+        "",
+    )
+    vault_block = replace_swift_block(vault_block, r"^    private static func deleteKeychainItem\(", "")
+
+    return f"""import Foundation
+import Darwin
+import CryptoKit
+
+typealias OSStatus = Int32
+
+final class MemoryDefaults {{
+    static let standard = MemoryDefaults()
+    var dict: [String: Any] = [:]
+    func integer(forKey k: String) -> Int {{ dict[k] as? Int ?? 0 }}
+    func stringArray(forKey k: String) -> [String]? {{ dict[k] as? [String] }}
+    func string(forKey k: String) -> String? {{ dict[k] as? String }}
+    func data(forKey k: String) -> Data? {{ dict[k] as? Data }}
+    func object(forKey k: String) -> Any? {{ dict[k] }}
+    func bool(forKey k: String) -> Bool {{ dict[k] as? Bool ?? false }}
+    func set(_ v: Any?, forKey k: String) {{
+        if let v = v {{ dict[k] = v }} else {{ dict.removeValue(forKey: k) }}
+    }}
+    func removeObject(forKey k: String) {{ dict.removeValue(forKey: k) }}
+    func dictionaryRepresentation() -> [String: Any] {{ dict }}
+}}
+
+{parser_block}
+
+{vault_block}
+
+let a = IOSVoiceCodeParser.encodeIpv4("192.168.6.21")! + "-AAAAAA"
+let b = IOSVoiceCodeParser.encodeIpv4("192.168.6.22")! + "-BBBBBB"
+let url = "phudvoice://" + b + "?ips=192.168.6.23&port=49998"
+let target = IOSVoiceCodeParser.parseTarget(url, includeCachedIps: false)!
+let after = IOSVoiceCodeParser.parse(target.canonicalPairingSpec, includeCachedIps: false)!
+print("target before and after canonical roundtrip", target.port, target.hosts.count, after.port, after.hosts.count)
+precondition(target.displayShortCode == b, "Display short code should be clean 14-char code")
+precondition(target.port == 49998 && target.hosts.count == 2 && after.port == 49998 && after.hosts.count == 2, "Canonical spec lost custom port or multi-IPs")
+
+let p65534Valid = IOSVoiceCodeParser.isValidVoicePort(65534)
+let p65535VideoValid = IOSVoiceCodeParser.isValidVideoOrOtaPort(65535)
+print("port 65534->65535 valid", p65534Valid, p65535VideoValid)
+precondition(p65534Valid && p65535VideoValid, "Port 65534 -> 65535 must be valid")
+
+let savedA = IOSMacPasswordVault.savePairing(
+    shortCode: a,
+    secret: "AAAAAA",
+    ips: ["192.168.6.21"],
+    port: 48020,
+    macUser: "A",
+    password: "mock-value-for-A",
+    remember: true
+)
+precondition(savedA, "Initial savePairing for A must succeed")
+
+IOSMacPasswordVault.writesEnabled = false
+let savedBWhenFail = IOSMacPasswordVault.savePairing(
+    shortCode: b,
+    secret: "BBBBBB",
+    ips: ["192.168.6.22"],
+    port: 48020,
+    macUser: "B",
+    password: "",
+    remember: true
+)
+IOSMacPasswordVault.writesEnabled = true
+let restored = IOSMacPasswordVault.loadProfile()
+print("after failed B write: saveOk=\\(savedBWhenFail) shortCodeMatchesA=\\(restored.shortCode == a) passMatchesA=\\(restored.macPassword == "mock-value-for-A")")
+precondition(!savedBWhenFail && restored.shortCode == a && restored.macPassword == "mock-value-for-A", "Failed B write must not clobber confirmed profile A")
+
+// Also verify forced route/Keychain owner mismatch NEVER leaks A's password onto B:
+struct TamperedRoute: Codable {{
+    var rememberEnabled: Bool
+    var shortCode: String
+    var secret: String
+    var candidateIps: [String]
+    var port: UInt16
+    var macUser: String
+}}
+let tampered = try JSONEncoder().encode(TamperedRoute(
+    rememberEnabled: true,
+    shortCode: b,
+    secret: "BBBBBB",
+    candidateIps: ["192.168.6.22"],
+    port: 48020,
+    macUser: "B"
+))
+MemoryDefaults.standard.set(tampered, forKey: "saved_route_record_v3")
+let mismatchLoaded = IOSMacPasswordVault.loadProfile()
+print("tampered B route with A keychain: loadedB=\\(mismatchLoaded.shortCode == b) passwordEmpty=\\(mismatchLoaded.macPassword.isEmpty)")
+precondition(mismatchLoaded.shortCode == b && mismatchLoaded.macPassword.isEmpty, "Target B must NEVER read Target A's stored password")
+"""
+
+
+def build_repro_swift(ios_src: str, mac_src: str) -> str:
+    vnc_handle = extract_swift_block(ios_src, r"^    private final class VncSessionHandle \{").replace(
+        "private final class VncSessionHandle", "final class VncSessionHandle", 1
+    )
+    poll_lock_fn = extract_swift_block(mac_src, r"^    private func pollUntilLockedThenIlluminate\(")
+    graceful_quit_fn = extract_swift_block(mac_src, r"^    private func performGracefulShutdownAndCleanup\(")
+
+    corner_key = extract_swift_block(ios_src, r"^struct CornerVirtualKey:")
+    kb_spec = extract_swift_block(ios_src, r"^enum DesktopCornerKeyboardSpec \{")
+    overlay_vis = extract_swift_block(ios_src, r"^    var isOverlayDesktopVisible: Bool \{")
+    kb_focus = extract_swift_block(ios_src, r"^    var isKeyboardHoldingCursorFocus: Bool \{")
+    kb_layout = extract_swift_block(ios_src, r"^    var activeKeyboardLayoutMode: DesktopCornerKeyboardSpec\.LayoutMode \{")
+
+    kb_methods = [
+        extract_swift_block(ios_src, r"^    private func computeOverlayNorm\("),
+        extract_swift_block(ios_src, r"^    private func syncAuthoritativeKeyboardOverlayCoordinate\("),
+        extract_swift_block(ios_src, r"^    func onServerNormalizedCursor\("),
+        extract_swift_block(ios_src, r"^    func markUserCursorTouchActive\("),
+        extract_swift_block(ios_src, r"^    func onFingerGestureEnded\("),
+        extract_swift_block(ios_src, r"^    private func scheduleCursorTouchReleaseDebounce\("),
+        extract_swift_block(ios_src, r"^    func routePointerDelta\("),
+        extract_swift_block(ios_src, r"^    @discardableResult\s*\n    func handleHudOverlayClickIfHit\(|^    func handleHudOverlayClickIfHit\("),
+        extract_swift_block(ios_src, r"^    func routeMouseClick\("),
+    ]
+    fps_fn = extract_swift_block(ios_src, r"^    private func recordRenderedVideoFramePts\(")
+
+    joined_kb = "\n\n".join(kb_methods)
+
+    return f"""import Foundation
+import CoreGraphics
+import CoreMedia
+
+let entered = DispatchSemaphore(value: 0)
+let freed = DispatchSemaphore(value: 0)
+let finish = DispatchSemaphore(value: 0)
+let completed = DispatchSemaphore(value: 0)
+
+func phud_rfb_close(_ ptr: OpaquePointer) {{
+    entered.signal()
+    finish.wait()
+    completed.signal()
+}}
+func phud_rfb_destroy(_ ptr: OpaquePointer) {{
+    freed.signal()
+}}
+
+{vnc_handle}
+
+let session = VncSessionHandle(cli: OpaquePointer(bitPattern: 1)!, attemptId: 1, logicalEpoch: 1)
+DispatchQueue.global().async {{ session.beginClose() }}
+entered.wait()
+session.beginClose()
+session.releaseLease()
+let earlyDestroy = (freed.wait(timeout: .now() + 0.35) == .success)
+print("VNC destroy requested before close returns:", earlyDestroy)
+precondition(!earlyDestroy, "VNC handle must NOT be destroyed while phud_rfb_close is still executing")
+finish.signal()
+completed.wait()
+let destroyedAfterClose = (freed.wait(timeout: .now() + 1.0) == .success)
+print("VNC destroy after close returns:", destroyedAfterClose)
+precondition(destroyedAfterClose, "VNC handle must be destroyed once phud_rfb_close and all leases finish")
+
+final class MacSessionLockController {{
+    static var locked = false
+    static func isScreenLocked() -> Bool {{ locked }}
+    var retries = 0
+    func lockScreenImmediateOnly() {{ retries += 1 }}
+    func wakeDisplayForLockScreenConfirmation() {{}}
+}}
+struct Config {{ var isAutoLockOnDisconnectEnabled = true }}
+final class Fake {{
+    var hasActiveClient = false
+    var isDimmedByApp = true
+    var visible = true
+    var isInteractiveRetryMode = false
+    func restoreOriginal() {{ isDimmedByApp = false }}
+    func setEnforced(_ x: Bool) {{}}
+    func show(interactiveLockRetry: Bool) {{
+        visible = true
+        isInteractiveRetryMode = interactiveLockRetry
+    }}
+    func hide() {{ visible = false }}
+    func stop() {{}}
+    func shutdownPermanently() {{}}
+    func runAudioFlag(_ flag: String) -> String {{ "" }}
+}}
+struct NSWorkspace {{
+    static let shared = NSWorkspace()
+    let notificationCenter = NotificationCenter.default
+}}
+final class LockTest {{
+    let lockController = MacSessionLockController()
+    let videoServer = Fake()
+    let privacyShield = Fake()
+    let backlight = Fake()
+    let brightnessBlocker = Fake()
+    let caffeinate = Fake()
+    let supervisor = Fake()
+    var awaitingLockForceRequired = false
+    var awaitingLockConfirmation = true
+    var wasConnected = false
+    var lockSequenceId: UInt64 = 1
+    var config = Config()
+    var lastLockRetryUptime: TimeInterval = 0
+    var didPerformShutdownCleanup = false
+    var fastPollTimer: Timer?
+    var pendingAutoRelockUptime: TimeInterval?
+
+    func simulate() {{
+        MacSessionLockController.locked = false
+        pollUntilLockedThenIlluminate(seq: 1, attempt: 22)
+        print("lock pending at attempt 22 shield", privacyShield.visible, "dimmed", backlight.isDimmedByApp)
+        precondition(privacyShield.visible && !backlight.isDimmedByApp, "Attempt 22 must keep shield visible while restoring backlight behind shield")
+
+        performGracefulShutdownAndCleanup()
+        print("quit with unconfirmed lock shield", privacyShield.visible, "dimmed", backlight.isDimmedByApp)
+        precondition(privacyShield.visible && !didPerformShutdownCleanup, "Graceful shutdown must NOT lift shield before lock is confirmed")
+
+        MacSessionLockController.locked = true
+        performGracefulShutdownAndCleanup()
+        print("quit after lock confirmed shield", privacyShield.visible, "dimmed", backlight.isDimmedByApp)
+        precondition(!privacyShield.visible && didPerformShutdownCleanup, "Graceful shutdown must lift shield once lock is confirmed")
+        lockSequenceId &+= 1
+    }}
+
+{poll_lock_fn}
+
+{graceful_quit_fn}
+}}
+LockTest().simulate()
+
+{corner_key}
+
+{kb_spec}
+
+struct UIScreen {{
+    static let main = UIScreen()
+    let bounds = CGRect(x: 0, y: 0, width: 400, height: 800)
+}}
+struct UIImpactFeedbackGenerator {{
+    enum Style {{ case medium, light }}
+    init(style: Style) {{}}
+    func impactOccurred() {{}}
+}}
+final class Channel {{
+    var connected = false
+    var hasFirstFrame = false
+    var clicks = 0
+    var moves = 0
+    var touch = false
+    func sendPointerOp(op: Int, arg: Int, normX: CGFloat, normY: CGFloat) {{
+        if op == 1 {{ clicks += 1 }}
+        if op == 0 {{ moves += 1 }}
+    }}
+    func sendTouchActive(_ x: Bool) {{ touch = x }}
+    func syncCursorFromNormalized(_ p: CGPoint) {{}}
+    func click(buttonMask: Int, at: CGPoint) {{ clicks += 1 }}
+    func moveNormalized(nx: CGFloat, ny: CGFloat) {{ moves += 1 }}
+    func sendCommand(_ msg: String, haptic: Bool) {{}}
+    func updateCursorState(normCursor: CGPoint, logicalSize: CGSize, userTouching: Bool) {{}}
+}}
+final class Hub {{
+    let video = Channel()
+    let vnc = Channel()
+    let voice = Channel()
+    var externalGlassesConnected = true
+    var desktopKeyboardVisible = true
+    var keyboardShifted = false
+    var keyboardHasFocus = false
+    var keyboardRightAligned = true
+    var userTouchingCursor = false
+    var phoneManualBlackout = false
+    var phonePocketLocked = false
+    var hudCursorNorm = CGPoint.zero
+    var normCursor = CGPoint.zero
+    var phoneCanvasBounds = CGSize.zero
+    var phoneScreen: UIScreen?
+    var desktopZoomScale: CGFloat = 1.0
+    let activeLogicalSize = CGSize(width: 1920, height: 1080)
+    let canvases = (allObjects: [Channel](), id: 0)
+    var touchReleaseWorkItem: DispatchWorkItem?
+    var keys: [String] = []
+    func executeCornerVirtualKey(_ key: CornerVirtualKey) {{ keys.append(key.id) }}
+    func toggleDesktopKeyboard() {{ desktopKeyboardVisible.toggle() }}
+    func currentLogicalSessionEpoch() -> UInt64 {{ 1 }}
+    func isEpochActive(_ epoch: UInt64) -> Bool {{ epoch == 1 }}
+    func phoneDisplayedContentRect(fallbackBounds: CGSize) -> CGRect {{ CGRect(origin: .zero, size: fallbackBounds) }}
+
+{overlay_vis}
+{kb_focus}
+{kb_layout}
+{joined_kb}
+}}
+
+for z: CGFloat in [1.0, 2.5] {{
+    for corner in [true, false] {{
+        for wait in [0.04, 0.34] {{
+            let hub = Hub()
+            hub.keyboardRightAligned = corner
+            hub.desktopZoomScale = z
+            hub.video.hasFirstFrame = true
+            hub.video.connected = true
+            let key = DesktopCornerKeyboardSpec.buildKeys(rightAligned: corner, shifted: false).first(where: {{ $0.id == "a" }})!
+            func invert(_ p: CGFloat) -> CGFloat {{ p >= 0.5 ? 1.0 + (p - 1.0) / z : p / z }}
+            hub.normCursor = CGPoint(x: invert(key.normRect.midX) - 0.001, y: invert(key.normRect.midY))
+            hub.routePointerDelta(rawDx: 1, rawDy: 0, surfaceWidth: 390)
+            hub.onFingerGestureEnded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: wait))
+            if !hub.video.touch {{
+                hub.onServerNormalizedCursor(normX: 0.42, normY: 0.5, epoch: 1)
+            }}
+            hub.routeMouseClick(rightButton: false)
+            let hitHudA = key.normRect.contains(hub.hudCursorNorm)
+            print("keyboard", z, corner, wait, "HUD A", hitHudA, "keys", hub.keys, "desktop clicks", hub.video.clicks)
+            precondition(hitHudA && hub.keys == ["a"] && hub.video.clicks == 0, "Floating keyboard click leaked to desktop")
+        }}
+    }}
+}}
+
+final class FpsMeter {{
+    let fpsLock = NSLock()
+    var maxCountedRenderedPts: CMTime = .invalid
+    var fpsStreamEpoch: UInt64 = 0
+    var renderedFramesInWindow: Int = 0
+    var canvasEnqueuedFrameTotal: UInt64 = 0
+    var fpsWindowStartTime: CFAbsoluteTime = 0
+    var lastRenderedFrameAt: CFAbsoluteTime = 0
+
+{fps_fn}
+
+    func simulate() {{
+        for frame in [0, 1, 2, 3, 0, 1, 2, 3] {{
+            recordRenderedVideoFramePts(CMTime(value: Int64(frame), timescale: 60), streamEpoch: 5)
+        }}
+        print("two canvases, 4 unique PTS, counted:", renderedFramesInWindow)
+        precondition(renderedFramesInWindow == 4 && canvasEnqueuedFrameTotal == 8, "Expected 4 unique frames across 2 canvases")
+    }}
+}}
+FpsMeter().simulate()
+"""
+
+
+def build_canvas_swift(ios_src: str) -> str:
+    cfg_fn = extract_swift_block(
+        ios_src, r"^    @discardableResult\s*\n    func configureStreamFormat\(|^    func configureStreamFormat\("
+    )
+    recover_fn = extract_swift_block(ios_src, r"^    func recoverVideoPresentationIfNeeded\(")
+    enqueue_fn = extract_swift_block(ios_src, r"^    private func enqueueSampleToDecoder\(")
+    audio_fn = extract_swift_block(ios_src, r"^    private func scheduleDownlinkBufferOnQueue\(")
+
+    recover_fn = recover_fn.replace("CMSampleBuffer?", "MockSample?")
+    enqueue_fn = (
+        enqueue_fn.replace("if #available(iOS 17.0, *),", "if")
+        .replace("AVSampleBufferVideoRenderer", "MockVideoRenderer")
+        .replace("CMSampleBufferGetPresentationTimeStamp(sbuf)", "sbuf.pts")
+        .replace("CMSampleBuffer", "MockSample")
+    )
+
+    return f"""import Foundation
+import CoreGraphics
+import CoreMedia
+
+enum CATransaction {{
+    static func begin() {{}}
+    static func commit() {{}}
+    static func setDisableActions(_ b: Bool) {{}}
+}}
+
+struct MockSample {{
+    let id: Int
+    let pts: CMTime
+}}
+
+final class MockVideoRenderer {{
+    enum Status {{ case unknown, rendering, failed }}
+    var status: Status = .rendering
+    var requiresFlushToResumeDecoding = false
+    var isReadyForMoreMediaData = true
+    var enqueued: [Int] = []
+    func flush() {{}}
+    func flush(removingDisplayedImage: Bool, completionHandler: (() -> Void)?) {{ completionHandler?() }}
+    func enqueue(_ sbuf: MockSample) {{ enqueued.append(sbuf.id) }}
+}}
+
+final class FakeVideoLayer {{
+    enum Status {{ case unknown, rendering, failed }}
+    var frame = CGRect(x: 0, y: 0, width: 100, height: 80)
+    var status: Status = .rendering
+    var isReadyForMoreMediaData = true
+    var enqueued: [Int] = []
+    func flush() {{}}
+    func flushAndRemoveImage() {{}}
+    func enqueue(_ sbuf: MockSample) {{ enqueued.append(sbuf.id) }}
+}}
+
+final class CanvasHarness {{
+    let videoLayer = FakeVideoLayer()
+    let imageLayer = FakeVideoLayer()
+    let renderStateLock = NSLock()
+    let videoRenderQueue = DispatchQueue(label: "test.canvas.render")
+    var boxedSampleRenderer: AnyObject? = nil
+    var logicalSize = CGSize(width: 100, height: 80)
+    var normCursor = CGPoint.zero
+    var userTouchingCursor = false
+    var hasVideoFrame = true
+    var showImage = true
+    var phoneBackgroundPaused = false
+    var isActivelyPlayingLive = true
+    var needsLiveKeyframe = false
+    var offMainRenderAllowed = true
+    var primedForOffMain = true
+    var mainBootstrapPending = false
+    var streamEpoch: UInt64 = 5
+    var formatVersion: UInt64 = 2
+    var renderEpoch: UInt64 = 1
+    var previewedStreamEpoch: UInt64 = 0
+    var previewedFormatVersion: UInt64 = 0
+    var onNeedVideoKeyframe: (() -> Void)?
+    var onDecoderFailedNeedKeyframe: (() -> Void)?
+    var onVideoFrameEnqueuedForDisplay: ((CMTime, UInt64) -> Void)?
+
+    func applyGeometryNoTransaction() {{}}
+    func applyCursorPositionNoTransaction() {{}}
+    func updateLayerVisibilityNoTransaction() {{}}
+    func flushVideoLayerAndRenderer(removeImage: Bool) {{}}
+
+{cfg_fn}
+
+{recover_fn}
+
+{enqueue_fn}
+
+    func deliverSample(_ sbuf: MockSample, isKeyframe: Bool, streamEpoch sEpoch: UInt64, formatVersion sFmt: UInt64) {{
+        enqueueSampleToDecoder(
+            sbuf,
+            isKeyframe: isKeyframe,
+            isStaticPreview: false,
+            sampleStreamEpoch: sEpoch,
+            sampleFormatVersion: sFmt
+        )
+    }}
+}}
+
+// 1) Legacy layer path + 121x active re-register + stale format 1 IDR rejection
+do {{
+    let view = CanvasHarness()
+    var req = 0
+    view.onNeedVideoKeyframe = {{ req += 1 }}
+    let samplePreview = MockSample(id: 7, pts: CMTime(value: 0, timescale: 60))
+    for _ in 0..<121 {{
+        view.recoverVideoPresentationIfNeeded(
+            streamEpoch: 5,
+            formatVersion: 2,
+            logicalSize: view.logicalSize,
+            normCursor: .zero,
+            userTouching: false,
+            cachedKeyframe: samplePreview,
+            cachedEpoch: 5,
+            cachedFormatVer: 2,
+            forceFlush: false
+        )
+    }}
+    print("active re-register 121 preview", view.videoLayer.enqueued.count, "idr requests", req)
+    precondition(view.videoLayer.enqueued.isEmpty && req == 0, "Active live canvas must not re-inject cached IDR")
+
+    // Late stale IDR from format 1 arriving on stream 5 while canvas is already at (5, 2)
+    view.recoverVideoPresentationIfNeeded(
+        streamEpoch: 5,
+        formatVersion: 1,
+        logicalSize: view.logicalSize,
+        normCursor: .zero,
+        userTouching: false,
+        cachedKeyframe: samplePreview,
+        cachedEpoch: 5,
+        cachedFormatVer: 1,
+        forceFlush: false
+    )
+    view.deliverSample(MockSample(id: 99, pts: CMTime(value: 1, timescale: 60)), isKeyframe: true, streamEpoch: 5, formatVersion: 1)
+    RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+    print("legacy path stale format 1 IDR enqueued", view.videoLayer.enqueued.count, "canvas now", view.streamEpoch, view.formatVersion)
+    precondition(view.videoLayer.enqueued.isEmpty && view.streamEpoch == 5 && view.formatVersion == 2, "Stale format 1 IDR must NEVER downgrade canvas formatVersion")
+}}
+
+// 2) Modern off-main renderer path: queued format-1 task invalidated when configureStreamFormat advances to format 2
+do {{
+    let view = CanvasHarness()
+    let renderer = MockVideoRenderer()
+    view.boxedSampleRenderer = renderer
+    view.streamEpoch = 5
+    view.formatVersion = 1
+    view.isActivelyPlayingLive = false
+    view.needsLiveKeyframe = true
+
+    let gate = DispatchSemaphore(value: 0)
+    view.videoRenderQueue.async {{
+        gate.wait()
+    }}
+    // Enqueue late format 1 IDR while renderQueue is busy, then immediately advance authoritative format to (5, 2)
+    view.deliverSample(MockSample(id: 101, pts: CMTime(value: 1, timescale: 60)), isKeyframe: true, streamEpoch: 5, formatVersion: 1)
+    let advanced = view.configureStreamFormat(streamEpoch: 5, formatVersion: 2)
+    precondition(advanced, "configureStreamFormat(5, 2) must advance from (5, 1)")
+    gate.signal()
+    view.videoRenderQueue.sync {{}}
+    print("off-main queued format 1 invalidated enqueued", renderer.enqueued.count, "canvas now", view.streamEpoch, view.formatVersion)
+    precondition(renderer.enqueued.isEmpty && view.streamEpoch == 5 && view.formatVersion == 2, "Queued old-format render closure must be invalidated on format advance")
+}}
+
+struct AVAudioPCMBuffer {{}}
+struct ObjCExceptionCatcher {{
+    static func catchException(_ closure: () -> Void) -> String? {{
+        closure()
+        return nil
+    }}
+}}
+final class Player {{
+    var isPlaying = false
+    func play() {{ isPlaying = true }}
+    func scheduleBuffer(_ pcmBuf: AVAudioPCMBuffer, completion: () -> Void) {{}}
+}}
+final class TestAudio {{
+    var playerNode = Player()
+    var audioEngine = (isRunning: true, id: 0)
+    var inFlightDownlinkBuffers = 0
+    var engineGeneration: UInt64 = 1
+    var isAudioInterrupted = false
+    var audioPlaybackReady = false
+    var engineConfigDirty = true
+    var speakerMutedForSilentSafety = false
+    let audioQueue = DispatchQueue.main
+    func handleAudioEngineExceptionOnQueue() {{}}
+
+{audio_fn}
+
+    func runCheck() {{
+        scheduleDownlinkBufferOnQueue(AVAudioPCMBuffer())
+        print("route dirty while engine running, play", playerNode.isPlaying)
+        precondition(!playerNode.isPlaying)
+        audioPlaybackReady = true
+        engineConfigDirty = false
+        isAudioInterrupted = true
+        scheduleDownlinkBufferOnQueue(AVAudioPCMBuffer())
+        print("interruption, play", playerNode.isPlaying)
+        precondition(!playerNode.isPlaying)
+        isAudioInterrupted = false
+        scheduleDownlinkBufferOnQueue(AVAudioPCMBuffer())
+        print("route confirmed, play", playerNode.isPlaying)
+        precondition(playerNode.isPlaying)
+    }}
+}}
+TestAudio().runCheck()
+"""
+
+
+AUDIO_C_SOURCE = r"""#include "phud_voice_proto.h"
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    phud_float_ring_t ring;
+    phud_resampler_state_t rs;
+    phud_float_ring_init(&ring, 16000u);
+    phud_resampler_state_init(&rs);
+    float old_samples[640], newer_samples[640], out_buf[960];
+    for (int i = 0; i < 640; i++) {
+        old_samples[i] = 0.25f;
+        newer_samples[i] = -0.25f;
+    }
+    phud_float_ring_ingest_floats_unclamped(&ring, old_samples, 640, 16000u);
+    phud_float_ring_mark_handover_cut(&ring);
+    phud_float_ring_ingest_floats_unclamped(&ring, newer_samples, 640, 16000u);
+    phud_resampler_render(&rs, &ring, 48000.0, out_buf, 960);
+    int pos = 0, neg = 0;
+    for (int i = 0; i < 960; i++) {
+        pos += (out_buf[i] > 0.0f);
+        neg += (out_buf[i] < 0.0f);
+    }
+    printf("first 20ms after simulated switch, old-positive=%d new-negative=%d\n", pos, neg);
+    if (pos != 0 || neg != 960) {
+        fprintf(stderr, "ERROR: expected old-positive=0 new-negative=960, got pos=%d neg=%d\n", pos, neg);
+        return 1;
+    }
+    return 0;
+}
+"""
+
+
+def compile_swift(src_file: Path, out_bin: Path) -> None:
+    arch = platform.machine() or "x86_64"
+    if arch == "amd64":
+        arch = "x86_64"
+    targets = [f"{arch}-apple-macos14.0", f"{arch}-apple-macos13.0"]
+    last_err = ""
+    for target in targets:
+        res = subprocess.run(
+            ["swiftc", "-target", target, "-lz", str(src_file), "-o", str(out_bin)],
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        if res.returncode == 0:
+            return
+        last_err = f"target={target}:\n{res.stdout}\n{res.stderr}"
+    raise RuntimeError(f"Failed to compile {src_file.name}:\n{last_err}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo", type=Path, help="Path to pocket-mac-hud repository root")
+    parser.add_argument("--ipa", type=Path, default=None, help="Optional built iOS IPA for OTA HTTP verification")
+    parser.add_argument("--version", default="1.7.4", help="Expected marketing version string")
+    parser.add_argument("--emit-only", type=Path, default=None, help="Emit generated sources to directory without running swiftc")
+    parser.add_argument("--out", type=Path, default=None, help="Optional output log path")
+    args = parser.parse_args()
+
+    root = args.repo.resolve()
+    mac_src = (root / "corp-voice/macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
+    ios_src = (root / "corp-voice/ios/PocketHUDVoiceiOS/AppMain.swift").read_text(encoding="utf-8")
+    bridge_inc = root / "corp-voice/macos/VoiceBridge"
+
+    swift_cases = {
+        "handoff_and_mkcases": build_handoff_and_mkcases_swift(mac_src, args.ipa, args.version),
+        "pair": build_pair_swift(ios_src),
+        "repro": build_repro_swift(ios_src, mac_src),
+        "canvas": build_canvas_swift(ios_src),
+    }
+
+    if args.emit_only is not None:
+        args.emit_only.mkdir(parents=True, exist_ok=True)
+        for name, code in swift_cases.items():
+            (args.emit_only / f"{name}.swift").write_text(code, encoding="utf-8")
+        (args.emit_only / "audio_switch.c").write_text(AUDIO_C_SOURCE, encoding="utf-8")
+        return 0
+
+    logs: list[str] = []
+
+    def record(line: str) -> None:
+        print(line, flush=True)
+        logs.append(line)
+
+    with tempfile.TemporaryDirectory(prefix="armux-apple-checks-") as tmp:
+        work = Path(tmp)
+
+        # Always run C11 audio handover cut check (supported on both Linux and macOS)
+        record("=== audio_switch (C11)")
+        audio_c = work / "audio_switch.c"
+        audio_bin = work / "audio_switch"
+        audio_c.write_text(AUDIO_C_SOURCE, encoding="utf-8")
+        cc = os.environ.get("CC", "cc")
+        subprocess.run(
+            [cc, "-O2", "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", str(bridge_inc), str(audio_c), "-o", str(audio_bin)],
+            check=True,
+        )
+        out = subprocess.check_output([str(audio_bin)], text=True).strip()
+        record(out)
+
+        if sys.platform == "darwin" and shutil.which("swiftc"):
+            for name, code in swift_cases.items():
+                record(f"=== {name} (Swift)")
+                sf = work / f"{name}.swift"
+                bf = work / name
+                sf.write_text(code, encoding="utf-8")
+                compile_swift(sf, bf)
+                out = subprocess.check_output([str(bf)], cwd=work, text=True, timeout=45).strip()
+                record(out)
+        elif sys.platform == "darwin":
+            raise RuntimeError("swiftc not found on macOS runner")
+
+    if args.out is not None:
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        args.out.write_text("\n".join(logs) + "\n", encoding="utf-8")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

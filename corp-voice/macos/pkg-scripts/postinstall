@@ -1,6 +1,12 @@
 #!/bin/bash
 set -e
 
+APP_BUNDLE="/Applications/ARMux-Safe.app"
+APP_EXEC="${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
+BRIDGE_EXEC="${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
+LEGACY_BUNDLE="/Applications/PocketHUD-Voice.app"
+LEGACY_EXEC="${LEGACY_BUNDLE}/Contents/MacOS/PocketHUDVoice"
+
 CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
 CONSOLE_UID=""
 CONSOLE_HOME=""
@@ -23,19 +29,76 @@ if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -d "/Users/$CONSOLE_USE
   fi
 fi
 
-/usr/bin/pkill -TERM -x "ARMuxSafe" >/dev/null 2>&1 || true
-/usr/bin/pkill -TERM -x "PocketHUDVoice" >/dev/null 2>&1 || true
-/usr/bin/pkill -TERM -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
-for _ in 1 2 3 4 5; do
-  if ! /usr/bin/pgrep -x "ARMuxSafe" >/dev/null 2>&1 && ! /usr/bin/pgrep -x "pockethud-voice-bridge" >/dev/null 2>&1; then
-    break
+list_verified_pids_for_exec() {
+  local target_uid="$1"
+  local target_exec="$2"
+  [[ -n "$target_uid" && -n "$target_exec" ]] || return 0
+  /bin/ps -axo pid=,uid=,args= 2>/dev/null | /usr/bin/awk -v want_uid="$target_uid" -v want_bin="$target_exec" '
+    {
+      pid = $1; uid = $2;
+      if (uid != want_uid || pid <= 1) next;
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", $0);
+      if ($0 ~ /--(status-json|restore-audio|restore-backlight|configure-audio|self-test)/) next;
+      if ($0 == want_bin || index($0, want_bin " ") == 1) {
+        print pid;
+      }
+    }
+  '
+}
+
+signal_verified_pids() {
+  local sig="$1"
+  local target_uid="$2"
+  shift 2
+  local bin_path pid
+  for bin_path in "$@"; do
+    while IFS= read -r pid; do
+      if [[ -n "$pid" ]]; then
+        /bin/kill "-${sig}" "$pid" >/dev/null 2>&1 || true
+      fi
+    done < <(list_verified_pids_for_exec "$target_uid" "$bin_path")
+  done
+}
+
+has_any_verified_pids() {
+  local target_uid="$1"
+  shift
+  local bin_path found
+  for bin_path in "$@"; do
+    found="$(list_verified_pids_for_exec "$target_uid" "$bin_path" | head -n 1)"
+    if [[ -n "$found" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Stop only verified console-user bundle processes (never blind pkill by process name)
+if [[ -n "$CONSOLE_UID" ]]; then
+  signal_verified_pids TERM "$CONSOLE_UID" "$APP_EXEC" "$LEGACY_EXEC" "$BRIDGE_EXEC"
+  for _ in 1 2 3 4 5 6; do
+    if ! has_any_verified_pids "$CONSOLE_UID" "$APP_EXEC" "$LEGACY_EXEC" "$BRIDGE_EXEC"; then
+      break
+    fi
+    sleep 0.2
+  done
+  # Only escalate to SIGKILL on bridge / legacy processes; do not force-kill ARMuxSafe if still holding an unconfirmed lock shield
+  signal_verified_pids KILL "$CONSOLE_UID" "$LEGACY_EXEC" "$BRIDGE_EXEC"
+  if [[ -x "$APP_EXEC" && ! -L "$APP_EXEC" ]]; then
+    LIVE_JSON="$(/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" "$APP_EXEC" --status-json 2>/dev/null || echo "")"
+    case "$LIVE_JSON" in
+      *'"awaiting_lock_confirmation":true'*'"screen_locked":false'*)
+        ;;
+      *)
+        signal_verified_pids KILL "$CONSOLE_UID" "$APP_EXEC"
+        ;;
+    esac
   fi
-  sleep 0.15
-done
-/usr/bin/pkill -KILL -x "ARMuxSafe" >/dev/null 2>&1 || true
-/usr/bin/pkill -KILL -x "PocketHUDVoice" >/dev/null 2>&1 || true
-/usr/bin/pkill -KILL -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
-rm -rf "/Applications/PocketHUD-Voice.app" >/dev/null 2>&1 || true
+fi
+
+if [[ ! -L "$LEGACY_BUNDLE" ]]; then
+  rm -rf "$LEGACY_BUNDLE" >/dev/null 2>&1 || true
+fi
 
 # Ensure console user's private 0700 runtime directory exists with strict ownership if pre-created
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" && -n "$USER_RUN_DIR" ]]; then
@@ -45,17 +108,17 @@ fi
 
 # Remove quarantine flags from ARMux-Safe.app & Apple-notarized BlackHole drivers
 for target in \
-  "/Applications/ARMux-Safe.app" \
+  "$APP_BUNDLE" \
   "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver" \
   "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver"; do
-  if [[ -e "$target" ]]; then
+  if [[ -e "$target" && ! -L "$target" ]]; then
     /usr/bin/xattr -dr com.apple.quarantine "$target" >/dev/null 2>&1 || true
   fi
 done
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-if [[ -x "$LSREGISTER" ]]; then
-  "$LSREGISTER" -f "/Applications/ARMux-Safe.app" >/dev/null 2>&1 || true
+if [[ -x "$LSREGISTER" && ! -L "$APP_BUNDLE" ]]; then
+  "$LSREGISTER" -f "$APP_BUNDLE" >/dev/null 2>&1 || true
 fi
 
 # Only reload CoreAudio HAL when BlackHole 2ch/16ch drivers were newly installed or changed
@@ -77,8 +140,10 @@ if [[ "$NEED_AUDIO_RELOAD" -eq 1 ]]; then
 fi
 
 # Auto-launch ARMux-Safe.app in the active user session (root dropped via launchctl asuser + sudo -u)
-if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
-  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" /usr/bin/open -a "/Applications/ARMux-Safe.app" >/dev/null 2>&1 || true
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" && ! -L "$APP_BUNDLE" ]]; then
+  if ! has_any_verified_pids "$CONSOLE_UID" "$APP_EXEC"; then
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" /usr/bin/open -a "$APP_BUNDLE" >/dev/null 2>&1 || true
+  fi
 fi
 
 exit 0

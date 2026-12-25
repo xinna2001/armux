@@ -110,7 +110,10 @@ public class Build {
 package android.os;
 public class Looper {
     private static final Looper MAIN = new Looper();
+    private static final ThreadLocal<Looper> TLS = new ThreadLocal<>();
     public static Looper getMainLooper() { return MAIN; }
+    public static Looper myLooper() { return TLS.get(); }
+    public static void setMyLooperForTest(Looper l) { TLS.set(l); }
 }
 """,
         "android/os/Handler.java": """
@@ -293,6 +296,7 @@ public class Intent {
 package android.content.pm;
 public class PackageManager {
     public static final int PERMISSION_GRANTED = 0;
+    public static final int PERMISSION_DENIED = -1;
     public boolean canRequestPackageInstalls() { return true; }
 }
 """,
@@ -308,6 +312,10 @@ package android.content;
 import android.content.pm.PackageManager;
 import android.content.res.Resources;
 import java.io.File;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 public class Context {
     public static final int MODE_PRIVATE = 0;
     public static final String DISPLAY_SERVICE = "display";
@@ -316,12 +324,70 @@ public class Context {
     public static final String WIFI_SERVICE = "wifi";
     public static final String NOTIFICATION_SERVICE = "notification";
     private final Resources res = new Resources();
+    private final ConcurrentHashMap<String, SharedPreferences> prefsByName = new ConcurrentHashMap<>();
+
+    private static final class InMemorySharedPrefs implements SharedPreferences {
+        private final ConcurrentHashMap<String, Object> data = new ConcurrentHashMap<>();
+        @Override public boolean contains(String key) { return key != null && data.containsKey(key); }
+        @Override public String getString(String key, String defValue) {
+            Object v = key != null ? data.get(key) : null;
+            return v instanceof String ? (String) v : defValue;
+        }
+        @Override public int getInt(String key, int defValue) {
+            Object v = key != null ? data.get(key) : null;
+            return v instanceof Integer ? (Integer) v : defValue;
+        }
+        @Override public boolean getBoolean(String key, boolean defValue) {
+            Object v = key != null ? data.get(key) : null;
+            return v instanceof Boolean ? (Boolean) v : defValue;
+        }
+        @Override public Map<String, ?> getAll() {
+            return Collections.unmodifiableMap(new HashMap<>(data));
+        }
+        @Override public Editor edit() {
+            return new Editor() {
+                private final Map<String, Object> staged = new HashMap<>();
+                private final java.util.Set<String> removals = new java.util.HashSet<>();
+                @Override public Editor putString(String k, String v) {
+                    if (k != null) { removals.remove(k); staged.put(k, v); }
+                    return this;
+                }
+                @Override public Editor putInt(String k, int v) {
+                    if (k != null) { removals.remove(k); staged.put(k, v); }
+                    return this;
+                }
+                @Override public Editor putBoolean(String k, boolean v) {
+                    if (k != null) { removals.remove(k); staged.put(k, v); }
+                    return this;
+                }
+                @Override public Editor remove(String k) {
+                    if (k != null) { staged.remove(k); removals.add(k); }
+                    return this;
+                }
+                @Override public void apply() {
+                    for (String r : removals) data.remove(r);
+                    for (Map.Entry<String, Object> e : staged.entrySet()) {
+                        if (e.getValue() == null) data.remove(e.getKey());
+                        else data.put(e.getKey(), e.getValue());
+                    }
+                }
+            };
+        }
+    }
+
     public Context getApplicationContext() { return this; }
     public Resources getResources() { return res; }
     public File getCacheDir() { return new File(System.getProperty("java.io.tmpdir")); }
     public PackageManager getPackageManager() { return new PackageManager(); }
     public String getPackageName() { return "com.pockethud.voice"; }
-    public SharedPreferences getSharedPreferences(String name, int mode) { return null; }
+    public SharedPreferences getSharedPreferences(String name, int mode) {
+        String key = name != null ? name : "default";
+        SharedPreferences existing = prefsByName.get(key);
+        if (existing != null) return existing;
+        InMemorySharedPrefs created = new InMemorySharedPrefs();
+        SharedPreferences prev = prefsByName.putIfAbsent(key, created);
+        return prev != null ? prev : created;
+    }
     public Object getSystemService(String name) { return null; }
     public int checkSelfPermission(String permission) { return PackageManager.PERMISSION_GRANTED; }
     public void startActivity(Intent intent) {}
@@ -652,13 +718,14 @@ public class View {
     public interface OnTouchListener { boolean onTouch(View v, MotionEvent event); }
     public interface OnApplyWindowInsetsListener { WindowInsets onApplyWindowInsets(View v, WindowInsets insets); }
     private final Context ctx;
+    private int visibility = VISIBLE;
     public View(Context context) { this.ctx = context != null ? context : new Context(); }
     public Context getContext() { return ctx; }
     public Resources getResources() { return ctx.getResources(); }
     public int getWidth() { return 1080; }
     public int getHeight() { return 2400; }
-    public int getVisibility() { return VISIBLE; }
-    public void setVisibility(int visibility) {}
+    public int getVisibility() { return visibility; }
+    public void setVisibility(int visibility) { this.visibility = visibility; }
     public void setEnabled(boolean enabled) {}
     public void setBackgroundColor(int color) {}
     public void setBackground(Drawable background) {}
@@ -803,13 +870,28 @@ import android.graphics.Typeface;
 import android.text.*;
 import android.view.KeyEvent;
 import android.view.View;
+import java.util.ArrayList;
+import java.util.List;
 public class TextView extends View {
     public interface OnEditorActionListener {
         boolean onEditorAction(TextView v, int actionId, KeyEvent event);
     }
     private String text = "";
+    private final List<TextWatcher> watchers = new ArrayList<>();
     public TextView(Context context) { super(context); }
-    public void setText(CharSequence t) { this.text = t != null ? t.toString() : ""; }
+    public void setText(CharSequence t) {
+        final String s = t != null ? t.toString() : "";
+        this.text = s;
+        Editable ed = new Editable() {
+            @Override public int length() { return s.length(); }
+            @Override public char charAt(int index) { return s.charAt(index); }
+            @Override public CharSequence subSequence(int start, int end) { return s.subSequence(start, end); }
+            @Override public String toString() { return s; }
+        };
+        for (TextWatcher w : new ArrayList<>(watchers)) {
+            w.afterTextChanged(ed);
+        }
+    }
     public CharSequence getText() { return text; }
     public void setTextSize(float size) {}
     public void setTextColor(int color) {}
@@ -823,7 +905,9 @@ public class TextView extends View {
     public void setImeOptions(int imeOptions) {}
     public void setEllipsize(TextUtils.TruncateAt where) {}
     public void setOnEditorActionListener(OnEditorActionListener l) {}
-    public void addTextChangedListener(TextWatcher watcher) {}
+    public void addTextChangedListener(TextWatcher watcher) {
+        if (watcher != null) watchers.add(watcher);
+    }
 }
 """,
         "android/widget/EditText.java": """
@@ -1201,7 +1285,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
         self.assertEqual(exp_ver, "1.7.4")
-        self.assertEqual(exp_build, "107049")
+        self.assertEqual(exp_build, "10704902")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1425,48 +1509,112 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("-framework VideoToolbox", ios_sh_src)
         self.assertIn("-framework QuartzCore", ios_sh_src)
 
-        # Verify CI candidate/publish split & pinned Android release cert
+        # Verify CI candidate/rehearse/publish split & pinned Android release cert
         self.assertIn(f"default: '{exp_ver}'", wf_src)
         self.assertIn(PINNED_ANDROID_CERT_SHA256, wf_src)
         self.assertIn("candidate-manifest:", wf_src)
+        self.assertIn("rehearse-promotion:", wf_src)
         self.assertIn("candidate_run_id", wf_src)
         self.assertIn("armux-safe-release-manifest", wf_src)
+        self.assertIn("armux-safe-android-apk", wf_src)
         self.assertNotIn("--clobber", wf_src)
         self.assertIn("ARMux-Safe-${VER}-macos-app.zip", wf_src)
         self.assertIn("ARMux-Safe-*-macos-app.zip", wf_src)
         self.assertIn('corp-voice/macos/build-voice-pkg.sh "$OUT_PKG" "$OUT_ZIP" "$OUT_IPA"', wf_src)
 
     def test_compute_build_version_strict_monotonicity(self) -> None:
-        ordered_versions = [
-            "1.7.3",
-            "1.7.4-beta1",
-            "1.7.4-rc1",
-            "1.7.4",
-            "1.7.10",
-            "1.8.0-beta1",
-            "1.8.0",
-        ]
-        prev_build = -1
-        for ver in ordered_versions:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("compute_build_version", COMPUTE_VERSION_SCRIPT)
+        assert spec is not None and spec.loader is not None
+        cbv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cbv)
+
+        # Verify default VERSION file, positional arg, and --version flag all produce Candidate #2 (10704902)
+        for cli_args in ([], ["1.7.4"], ["--version", "1.7.4"]):
             meta = json.loads(
                 subprocess.check_output(
-                    [sys.executable, str(COMPUTE_VERSION_SCRIPT), ver],
+                    [sys.executable, str(COMPUTE_VERSION_SCRIPT), *cli_args],
                     text=True,
                 )
             )
+            self.assertEqual(meta["version"], "1.7.4")
+            self.assertEqual(meta["display_version"], "1.7.4")
+            self.assertEqual(meta["marketing_version"], "1.7.4")
+            self.assertEqual(meta["voice_tag"], "voice-v1.7.4")
+            self.assertFalse(meta["is_prerelease"])
+            self.assertEqual(meta["build_number"], 10704902)
+
+        # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
+        historical_builds = [*range(162, 174), 107049]
+        prev_build = -1
+        for hb in historical_builds:
+            self.assertGreater(hb, prev_build)
+            prev_build = hb
+
+        progression_specs: list[tuple[str, int | None, int]] = [
+            ("1.7.4-alpha1", None, 10704001),
+            ("1.7.4-alpha99", None, 10704099),
+            ("1.7.4-beta1", None, 10704100),
+            ("1.7.4-beta4", None, 10704103),
+            ("1.7.4-beta5", None, 10704104),
+            ("1.7.4-beta399", None, 10704498),
+            ("1.7.4-rc1", None, 10704500),
+            ("1.7.4-rc4", None, 10704503),
+            ("1.7.4-rc5", None, 10704504),
+            ("1.7.4-rc399", None, 10704898),
+            ("1.7.4", 0, 10704900),
+            ("1.7.4", 1, 10704901),
+            ("1.7.4", None, 10704902),
+            ("1.7.4", 99, 10704999),
+            ("1.7.5-alpha1", None, 10705001),
+            ("1.7.5-beta1", None, 10705100),
+            ("1.7.10", None, 10710900),
+            ("1.8.0-beta1", None, 10800100),
+            ("1.8.0", None, 10800900),
+        ]
+        for ver, rev, expected_bnum in progression_specs:
+            cmd = [sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", ver]
+            if rev is not None:
+                cmd += ["--revision", str(rev)]
+            meta = json.loads(subprocess.check_output(cmd, text=True))
             bnum = int(meta["build_number"])
+            self.assertEqual(bnum, expected_bnum, f"Unexpected build_number for {ver} (rev={rev})")
             self.assertGreater(
                 bnum,
                 prev_build,
-                f"Non-monotonic build_number for {ver}: {bnum} <= {prev_build}",
+                f"Non-monotonic build_number for {ver} (rev={rev}): {bnum} <= {prev_build}",
             )
             self.assertEqual(meta["display_version"], ver)
             self.assertEqual(meta["voice_tag"], f"voice-v{ver}")
             self.assertEqual(bool(meta["is_prerelease"]), "-" in ver)
-            if ver == "1.7.4":
-                self.assertEqual(bnum, 107049)
-                self.assertEqual(meta["marketing_version"], "1.7.4")
             prev_build = bnum
+
+        # Out-of-range stage numbers & components MUST raise ValueError (never clamp!)
+        invalid_cases: list[tuple[str, int | None]] = [
+            ("1.7.4-alpha0", None),
+            ("1.7.4-alpha100", None),
+            ("1.7.4-beta0", None),
+            ("1.7.4-beta400", None),
+            ("1.7.4-rc0", None),
+            ("1.7.4-rc400", None),
+            ("1.7.4-beta", None),
+            ("1.7.4-rc", None),
+            ("1.100.0", None),
+            ("1.7.100", None),
+            ("211.0.0", None),
+            ("1.7.4", -1),
+            ("1.7.4", 100),
+            ("1.7.4-beta1", 2),
+        ]
+        for bad_ver, bad_rev in invalid_cases:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_ver!r} rev={bad_rev!r}"):
+                cbv.parse_version(bad_ver, revision=bad_rev)
+            cli_cmd = [sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", bad_ver]
+            if bad_rev is not None:
+                cli_cmd += ["--revision", str(bad_rev)]
+            bad_proc = subprocess.run(cli_cmd, capture_output=True, text=True)
+            self.assertNotEqual(bad_proc.returncode, 0, f"CLI should fail for {bad_ver!r} rev={bad_rev!r}")
 
     def test_java_android_compile_and_cross_language_behavioral_suite(self) -> None:
         is_ci = os.environ.get("CI", "").lower() == "true"
@@ -1681,6 +1829,287 @@ public final class AndroidV174BehavioralDriver {
 
         byte[] goodAuthPkt = RfbArdCore.buildArdAuthPacket(2, keyLen, pBytes, validPub, "bytedance", "Secret#1");
         assertTrue(goodAuthPkt.length == 128 + keyLen, "Valid ARD DH packet length mismatch");
+
+        // 4. Boundary 5: VoiceCodeConfig full URL custom port (1024..65534 -> 65535), multi-IP & cold-start persistence
+        String tokPrimary = VoiceCodeConfig.encodeIpv4("10.37.115.130");
+        String fullCustomLink = "phudvoice://" + tokPrimary + "-BBBBBB?ips=192.168.6.23&port=49998";
+        VoiceCodeConfig parsedCustom = VoiceCodeConfig.parse(fullCustomLink);
+        assertTrue(parsedCustom.valid, "Custom port full link must be valid");
+        assertTrue(parsedCustom.port == 49998, "Custom voice port 49998 must be preserved, got " + parsedCustom.port);
+        assertTrue(parsedCustom.getDerivedVideoPort() == 49999, "Derived video port must be 49999");
+        assertTrue(parsedCustom.candidateHosts.size() == 2
+                && "10.37.115.130".equals(parsedCustom.candidateHosts.get(0))
+                && "192.168.6.23".equals(parsedCustom.candidateHosts.get(1)),
+                "Multi-IP list must preserve primary + ips query host: " + parsedCustom.candidateHosts);
+        assertTrue((tokPrimary + "-BBBBBB").equals(parsedCustom.getDisplayShortCode()),
+                "Display short code must remain clean 14-char token");
+
+        VoiceCodeConfig portEdgeMax = VoiceCodeConfig.parse("phudvoice://" + tokPrimary + "-BBBBBB?ips=192.168.6.23&port=65534");
+        assertTrue(portEdgeMax.valid && portEdgeMax.port == 65534 && portEdgeMax.getDerivedVideoPort() == 65535,
+                "Voice port 65534 -> video port 65535 must be accepted");
+        VoiceCodeConfig portEdgeMin = VoiceCodeConfig.parse("phudvoice://" + tokPrimary + "-BBBBBB?port=1024");
+        assertTrue(portEdgeMin.valid && portEdgeMin.port == 1024 && portEdgeMin.getDerivedVideoPort() == 1025,
+                "Voice port 1024 -> video port 1025 must be accepted");
+        assertTrue(!VoiceCodeConfig.parse("phudvoice://" + tokPrimary + "-BBBBBB?port=65535").valid,
+                "Voice port 65535 (video 65536) must be rejected");
+        assertTrue(!VoiceCodeConfig.parse("phudvoice://" + tokPrimary + "-BBBBBB?port=1023").valid,
+                "Privileged port 1023 must be rejected");
+
+        android.content.Context mockPrefsCtx = new android.content.Context();
+        VoiceCodeConfig.saveAll(mockPrefsCtx, fullCustomLink, "alice", "SecretPass1", true);
+        VoiceCodeConfig.clearTransientSessionState();
+        VoiceCodeConfig coldLoaded = VoiceCodeConfig.load(mockPrefsCtx);
+        assertTrue(coldLoaded.valid, "Cold-start loaded config must be valid");
+        assertTrue(coldLoaded.port == 49998, "Cold start must preserve saved custom port 49998, got " + coldLoaded.port);
+        assertTrue(coldLoaded.candidateHosts.size() == 2
+                && coldLoaded.candidateHosts.contains("10.37.115.130")
+                && coldLoaded.candidateHosts.contains("192.168.6.23"),
+                "Cold start must preserve all saved candidate IPs: " + coldLoaded.candidateHosts);
+
+        // 5. Boundary 7 & Blocker 4: Stale session race (Stop A -> Start B -> late A connect rejected) & honest lock status
+        VoiceDuplexService raceSvc = new VoiceDuplexService();
+        VoiceCodeConfig targetCfgA = VoiceCodeConfig.parse("phudvoice://" + tokPrimary + "-AAAAAA?port=48020")
+                .withMacCredentials("alice", "passA", false);
+        String tokSecondary = VoiceCodeConfig.encodeIpv4("192.168.6.23");
+        VoiceCodeConfig targetCfgB = VoiceCodeConfig.parse("phudvoice://" + tokSecondary + "-BBBBBB?port=49998")
+                .withMacCredentials("bob", "passB", false);
+
+        Object sessA = raceSvc.beginSessionSnapshotForTest(targetCfgA, true);
+        VoiceDuplexService.SessionTargetSnapshot snapA = raceSvc.getSessionTargetSnapshotForTest(sessA);
+        assertTrue(snapA != null && "alice".equals(snapA.macUser) && "passA".equals(snapA.macPassword),
+                "Session A snapshot must capture immutable credentials");
+
+        java.net.ServerSocket loopSrv = new java.net.ServerSocket(0, 4, java.net.InetAddress.getByName("127.0.0.1"));
+        try {
+            int lport = loopSrv.getLocalPort();
+            java.net.Socket lateSockA = new java.net.Socket("127.0.0.1", lport);
+            java.net.Socket srvPeerA = loopSrv.accept();
+            java.net.Socket activeSockB = new java.net.Socket("127.0.0.1", lport);
+            java.net.Socket srvPeerB = loopSrv.accept();
+            try {
+                // Stop A before A's connect commits -> verify honest unconfirmed lock status!
+                raceSvc.stopSessionForTest();
+                assertTrue(VoiceDuplexService.DISCONNECTED_LOCK_REQUESTED_STATUS.equals(VoiceDuplexService.getStatusText()),
+                        "Before LOCK_STATE:LOCKED confirmation, status must be request-only, got: " + VoiceDuplexService.getStatusText());
+
+                // Start B and commit B's socket
+                Object sessB = raceSvc.beginSessionSnapshotForTest(targetCfgB, true);
+                VoiceDuplexService.SessionTargetSnapshot snapB = raceSvc.getSessionTargetSnapshotForTest(sessB);
+                boolean committedB = raceSvc.tryCommitConnectedSocketForTest(
+                        sessB, snapB.shortCode, activeSockB, activeSockB.getOutputStream(), "192.168.6.23", "bob");
+                assertTrue(committedB, "Active session B must commit cleanly");
+                assertTrue("192.168.6.23".equals(VoiceDuplexService.getActiveHost()), "Active host must belong to B");
+                assertTrue("bob".equals(VoiceDuplexService.getActiveMacUser()), "Active user must belong to B");
+
+                // Late Session A connect returns and tries to commit -> MUST be rejected and lateSockA closed!
+                boolean committedLateA = raceSvc.tryCommitConnectedSocketForTest(
+                        sessA, snapA.shortCode, lateSockA, lateSockA.getOutputStream(), "10.37.115.130", "alice");
+                assertTrue(!committedLateA, "Late session A commit MUST be rejected");
+                assertTrue(lateSockA.isClosed(), "Rejected late socket A MUST be closed immediately");
+                assertTrue(!activeSockB.isClosed(), "Active socket B MUST remain open");
+                assertTrue("192.168.6.23".equals(VoiceDuplexService.getActiveHost()),
+                        "Late A must not overwrite B's activeHost");
+                assertTrue("bob".equals(VoiceDuplexService.getActiveMacUser()),
+                        "Late A must not overwrite B's activeMacUser");
+                assertTrue(VoiceDuplexService.isSessionConnected(), "Session B must remain connected");
+
+                // Verify LOCK_STATE:LOCKED confirmation updates teardown status honestly
+                raceSvc.handleLockStateMetaForTest(sessB, "LOCKED");
+                raceSvc.stopSessionForTest();
+                assertTrue(VoiceDuplexService.DISCONNECTED_LOCK_CONFIRMED_STATUS.equals(VoiceDuplexService.getStatusText()),
+                        "After LOCK_STATE:LOCKED, status should reflect confirmed lock: " + VoiceDuplexService.getStatusText());
+            } finally {
+                lateSockA.close();
+                srvPeerA.close();
+                activeSockB.close();
+                srvPeerB.close();
+            }
+        } finally {
+            loopSrv.close();
+        }
+
+        // Verify VncDesktopController 0x17 IDLE_HEARTBEAT handling never errors or disconnects
+        VncDesktopController vnc = VncDesktopController.get();
+        vnc.resetTransientState();
+        assertTrue(vnc.getIdleHeartbeatCount() == 0L, "Initial heartbeat count must be 0");
+        assertTrue(vnc.handleControlPacket(0x17, new byte[]{1, 2, 3, 4}, 0, 4),
+                "0x17 IDLE_HEARTBEAT must be recognized and absorbed");
+        assertTrue(vnc.getIdleHeartbeatCount() == 1L && vnc.getLastError().isEmpty(),
+                "0x17 IDLE_HEARTBEAT must increment counter without setting error");
+
+        // 6. Boundary 8a: VoiceDuplexService queue under saturation (500 pointer moves + interleaved keys/text/return/disconnect)
+        VoiceDuplexService queueSvc = new VoiceDuplexService();
+        Object qTok = queueSvc.beginSessionSnapshotForTest(targetCfgB, true);
+        VoiceDuplexService.SessionTargetSnapshot qSnap = queueSvc.getSessionTargetSnapshotForTest(qTok);
+        final java.io.ByteArrayOutputStream capturedWire = new java.io.ByteArrayOutputStream();
+        java.io.OutputStream slowOut = new java.io.OutputStream() {
+            @Override public void write(int b) {
+                synchronized (capturedWire) { capturedWire.write(b); }
+            }
+            @Override public void write(byte[] b, int off, int len) {
+                try { Thread.sleep(1L); } catch (InterruptedException ignored) {}
+                synchronized (capturedWire) { capturedWire.write(b, off, len); }
+            }
+        };
+        java.net.Socket dummyOpenSock = new java.net.Socket();
+        assertTrue(queueSvc.tryCommitConnectedSocketForTest(qTok, qSnap.shortCode, dummyOpenSock, slowOut, "192.168.6.23", "bob"),
+                "Commit slow stream for queue saturation test");
+
+        java.util.List<String> expectedNonMotionCmds = new java.util.ArrayList<>();
+        for (int i = 0; i < 500; i++) {
+            queueSvc.enqueueControlCommandForTest(qTok, "MOUSE_REL:3,-2", false);
+            if (i % 5 == 0) {
+                String kd = "KEY_VK:DOWN:" + i;
+                String tx = "KEY_TEXT:seg-" + i;
+                String rt = "KEY_SPECIAL:RETURN";
+                String ku = "KEY_VK:UP:" + i;
+                expectedNonMotionCmds.add(kd);
+                expectedNonMotionCmds.add(tx);
+                expectedNonMotionCmds.add(rt);
+                expectedNonMotionCmds.add(ku);
+                assertTrue(queueSvc.enqueueControlCommandForTest(qTok, kd, false), "Lossless enqueue " + kd);
+                assertTrue(queueSvc.enqueueControlCommandForTest(qTok, tx, false), "Lossless enqueue " + tx);
+                assertTrue(queueSvc.enqueueControlCommandForTest(qTok, rt, false), "Lossless enqueue " + rt);
+                assertTrue(queueSvc.enqueueControlCommandForTest(qTok, ku, false), "Lossless enqueue " + ku);
+            }
+        }
+        expectedNonMotionCmds.add("END_SESSION");
+        assertTrue(queueSvc.enqueueControlCommandForTest(qTok, "END_SESSION", true), "Lossless critical END_SESSION");
+        queueSvc.waitForCommandDrainForTest(15000L);
+
+        byte[] rawFrames = capturedWire.toByteArray();
+        java.util.List<String> receivedNonMotionCmds = new java.util.ArrayList<>();
+        int fOff = 0;
+        while (fOff + 8 <= rawFrames.length) {
+            assertTrue(rawFrames[fOff] == 'P' && rawFrames[fOff + 1] == 'H'
+                    && rawFrames[fOff + 2] == 'V' && rawFrames[fOff + 3] == '1', "Invalid PHV1 header");
+            int fLen = ((rawFrames[fOff + 6] & 0xFF) << 8) | (rawFrames[fOff + 7] & 0xFF);
+            String payloadCmd = new String(rawFrames, fOff + 8, fLen, StandardCharsets.UTF_8);
+            if (!payloadCmd.startsWith("MOUSE_REL:")) {
+                receivedNonMotionCmds.add(payloadCmd);
+            }
+            fOff += 8 + fLen;
+        }
+        assertTrue(expectedNonMotionCmds.equals(receivedNonMotionCmds),
+                "VoiceDuplexService lost or reordered non-motion commands! Expected "
+                        + expectedNonMotionCmds.size() + ", got " + receivedNonMotionCmds.size());
+        queueSvc.stopSessionForTest();
+
+        // 7. Boundary 8b: VncDesktopController queue under saturation (500 pointer moves + interleaved key/text/click)
+        final java.util.List<String> vncNonMotionReceived = java.util.Collections.synchronizedList(new java.util.ArrayList<String>());
+        vnc.attachConnectedSinkForTest(new VncDesktopController.InputSinkForTest() {
+            @Override public void onPointer(int buttonMask, int x, int y) {
+                try { Thread.sleep(1L); } catch (InterruptedException ignored) {}
+                if (buttonMask != 0) {
+                    vncNonMotionReceived.add("CLICK_DOWN:" + buttonMask);
+                }
+            }
+            @Override public void onText(String text) {
+                try { Thread.sleep(1L); } catch (InterruptedException ignored) {}
+                vncNonMotionReceived.add("TEXT:" + text);
+            }
+            @Override public void onKey(boolean down, int keysym) {
+                try { Thread.sleep(1L); } catch (InterruptedException ignored) {}
+                vncNonMotionReceived.add((down ? "KD:" : "KU:") + keysym);
+            }
+        }, 0L, 0L);
+
+        java.util.List<String> vncExpectedNonMotion = new java.util.ArrayList<>();
+        for (int i = 0; i < 500; i++) {
+            vnc.moveCursorRelative(2.0f, -1.5f, 1.0f);
+            if (i % 5 == 0) {
+                int ks = 0x61 + (i % 26);
+                vnc.sendKeyEvent(true, ks);
+                vnc.sendTextToMac("t" + i);
+                vnc.sendSpecialKeysym(0xFF0D);
+                vnc.sendKeyEvent(false, ks);
+                vnc.clickAtCurrentCursor(1);
+                vncExpectedNonMotion.add("KD:" + ks);
+                vncExpectedNonMotion.add("TEXT:t" + i);
+                vncExpectedNonMotion.add("KD:" + 0xFF0D);
+                vncExpectedNonMotion.add("KU:" + 0xFF0D);
+                vncExpectedNonMotion.add("KU:" + ks);
+                vncExpectedNonMotion.add("CLICK_DOWN:1");
+            }
+        }
+        vnc.waitForInputDrainForTest(15000L);
+        assertTrue(vncExpectedNonMotion.equals(vncNonMotionReceived),
+                "VncDesktopController lost or reordered non-motion events! Expected "
+                        + vncExpectedNonMotion.size() + ", got " + vncNonMotionReceived.size());
+        vnc.stop();
+
+        // 8. Boundary 8c: VoiceMainActivity permission callback while backgrounded & FGS start exception recovery
+        class TestableVoiceMainActivity extends VoiceMainActivity {
+            int micPerm = android.content.pm.PackageManager.PERMISSION_DENIED;
+            boolean throwFgsException = false;
+            int fgsStartCount = 0;
+            int lastReqCode = -1;
+
+            void bootForTest() {
+                super.onCreate(null);
+                super.onStart();
+                super.onResume();
+            }
+
+            void moveToBackgroundForTest() {
+                super.onPause();
+                super.onStop();
+            }
+
+            void moveToForegroundForTest() {
+                super.onStart();
+                super.onResume();
+            }
+
+            @Override public int checkSelfPermission(String permission) {
+                if (android.Manifest.permission.RECORD_AUDIO.equals(permission)) {
+                    return micPerm;
+                }
+                return android.content.pm.PackageManager.PERMISSION_GRANTED;
+            }
+
+            @Override public void requestPermissions(String[] permissions, int requestCode) {
+                this.lastReqCode = requestCode;
+            }
+
+            @Override public android.content.Intent startForegroundService(android.content.Intent service) {
+                if (throwFgsException) {
+                    throw new IllegalStateException("ForegroundServiceStartNotAllowedException: app in background");
+                }
+                fgsStartCount++;
+                return service;
+            }
+        }
+
+        // Case A: User backgrounds app while permission prompt is open -> grant arrives -> no FGS crash, clear hint shown!
+        TestableVoiceMainActivity actBg = new TestableVoiceMainActivity();
+        actBg.bootForTest();
+        actBg.setCodeAndPasswordForTest(fullCustomLink, "Pass123", true);
+        actBg.clickConnectForTest();
+        assertTrue(actBg.lastReqCode == 2901 && actBg.fgsStartCount == 0, "Should request runtime permission first");
+        actBg.moveToBackgroundForTest();
+        actBg.micPerm = android.content.pm.PackageManager.PERMISSION_GRANTED;
+        actBg.onRequestPermissionsResult(
+                2901,
+                new String[]{android.Manifest.permission.RECORD_AUDIO},
+                new int[]{android.content.pm.PackageManager.PERMISSION_GRANTED});
+        assertTrue(actBg.fgsStartCount == 0, "Must NOT call startForegroundService while backgrounded");
+        assertTrue(VoiceMainActivity.DEFERRED_FGS_CONNECT_HINT.equals(actBg.getDisplayedStatusTextForTest()),
+                "Must surface recoverable deferred FGS hint when backgrounded, got: " + actBg.getDisplayedStatusTextForTest());
+
+        // Case B: OS still throws ForegroundServiceStartNotAllowedException/IllegalStateException -> caught cleanly!
+        TestableVoiceMainActivity actEx = new TestableVoiceMainActivity();
+        actEx.micPerm = android.content.pm.PackageManager.PERMISSION_GRANTED;
+        actEx.throwFgsException = true;
+        actEx.bootForTest();
+        actEx.setCodeAndPasswordForTest(fullCustomLink, "Pass123", true);
+        actEx.clickConnectForTest();
+        assertTrue(VoiceMainActivity.DEFERRED_FGS_CONNECT_HINT.equals(actEx.getDisplayedStatusTextForTest()),
+                "Must catch FGS RuntimeException and show recoverable hint");
+        // Also verify full link saved via VoiceMainActivity preserved custom port 49998 & both IPs!
+        VoiceCodeConfig savedFromUi = VoiceCodeConfig.load(actEx);
+        assertTrue(savedFromUi.port == 49998 && savedFromUi.candidateHosts.size() == 2,
+                "VoiceMainActivity connect save must preserve custom port 49998 & multi-IPs");
 
         System.out.println("ENVELOPE=" + sealed);
     }
@@ -1899,6 +2328,344 @@ public final class AndroidV174BehavioralDriver {
             self.assertTrue(script.exists(), f"Missing {script}")
             res = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"Syntax error in {script}: {res.stderr}")
+
+    def test_github_workflow_rehearse_and_promotion_multi_artifact_simulation(self) -> None:
+        import yaml
+
+        wf_path = REPO_ROOT / ".github/workflows/build-voice-release.yml"
+        wf = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        self.assertIsInstance(wf, dict)
+
+        triggers = wf.get("on") or wf.get(True)
+        self.assertIsInstance(triggers, dict)
+        self.assertNotIn("push", triggers, "Direct tag-push bypass must be removed from workflow triggers")
+        self.assertIn("pull_request", triggers)
+        self.assertIn("workflow_dispatch", triggers)
+
+        mode_opts = triggers["workflow_dispatch"]["inputs"]["mode"]["options"]
+        self.assertEqual(mode_opts, ["candidate", "rehearse", "publish"])
+
+        jobs = wf["jobs"]
+        self.assertIn("rehearse-promotion", jobs)
+        self.assertIn("publish-voice-release", jobs)
+        self.assertEqual(jobs["rehearse-promotion"]["permissions"], {"contents": "read", "actions": "read"})
+        self.assertEqual(jobs["publish-voice-release"]["permissions"], {"contents": "write", "actions": "read"})
+
+        rehearse_gate_step = next(
+            s for s in jobs["rehearse-promotion"]["steps"] if "Shared Promotion Gate" in s.get("name", "")
+        )
+        publish_gate_step = next(
+            s for s in jobs["publish-voice-release"]["steps"] if "Shared Promotion Gate" in s.get("name", "")
+        )
+        self.assertEqual(
+            rehearse_gate_step["run"],
+            publish_gate_step["run"],
+            "rehearse-promotion and publish-voice-release MUST execute the 100% byte-identical verification & staging gate!",
+        )
+
+        ver_meta = json.loads(
+            subprocess.check_output([sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", "1.7.4"], text=True)
+        )
+        ver = ver_meta["display_version"]
+        mkt_ver = ver_meta["marketing_version"]
+        build_num = int(ver_meta["build_number"])
+        voice_tag = ver_meta["voice_tag"]
+        cand_run_id = "51841850999"
+        cand_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            artifact_store = tmp_root / "mock-gh-artifacts"
+            (artifact_store / "armux-safe-release-manifest").mkdir(parents=True)
+            (artifact_store / "armux-safe-android-apk").mkdir(parents=True)
+            (artifact_store / "armux-safe-apple").mkdir(parents=True)
+
+            pkg_bytes = b"xar!\x00\x1cARMux-Safe-1.7.4-macos-arm64.pkg-payload" * 40
+            ipa_bytes = b"PK\x03\x04ARMux-Safe-1.7.4-ios-arm64.ipa-payload" * 40
+            apk_bytes = b"PK\x03\x04ARMux-Safe-1.7.4-android-arm64.apk-payload" * 40
+            zip_bytes = b"PK\x03\x04ARMux-Safe-1.7.4-macos-app.zip-payload" * 40
+
+            pkg_name = f"ARMux-Safe-{ver}-macos-arm64.pkg"
+            ipa_name = f"ARMux-Safe-{ver}-ios-arm64.ipa"
+            apk_name = f"ARMux-Safe-{ver}-android-arm64.apk"
+            zip_name = f"ARMux-Safe-{ver}-macos-app.zip"
+
+            (artifact_store / "armux-safe-apple" / pkg_name).write_bytes(pkg_bytes)
+            (artifact_store / "armux-safe-apple" / ipa_name).write_bytes(ipa_bytes)
+            (artifact_store / "armux-safe-apple" / zip_name).write_bytes(zip_bytes)
+            (artifact_store / "armux-safe-android-apk" / apk_name).write_bytes(apk_bytes)
+
+            def meta_rec(name: str, data: bytes) -> dict:
+                return {"name": name, "size_bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+            pkg_m = meta_rec(pkg_name, pkg_bytes)
+            ipa_m = meta_rec(ipa_name, ipa_bytes)
+            apk_m = meta_rec(apk_name, apk_bytes)
+            zip_m = meta_rec(zip_name, zip_bytes)
+
+            manifest_obj = {
+                "version": ver,
+                "marketing_version": mkt_ver,
+                "build_number": build_num,
+                "is_prerelease": False,
+                "voice_tag": voice_tag,
+                "git_sha": cand_sha,
+                "candidate_run_id": cand_run_id,
+                "event_name": "workflow_dispatch",
+                "apk_cert_sha256": PINNED_ANDROID_CERT_SHA256,
+                "android_upgrade_note": "Pinned release cert test",
+                "assets": {
+                    "macos_pkg": pkg_m,
+                    "ios_ipa": ipa_m,
+                    "android_apk": apk_m,
+                    "macos_app_zip": zip_m,
+                },
+            }
+            (artifact_store / "armux-safe-release-manifest" / "release-manifest.json").write_text(
+                json.dumps(manifest_obj, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            sums_txt = "\n".join(
+                [
+                    f"# ARMux Safe v{ver}",
+                    f"{pkg_m['sha256']}  {pkg_name}",
+                    f"{ipa_m['sha256']}  {ipa_name}",
+                    f"{apk_m['sha256']}  {apk_name}",
+                    f"{zip_m['sha256']}  {zip_name}",
+                ]
+            ) + "\n"
+            (artifact_store / "armux-safe-release-manifest" / "SHA256SUMS.txt").write_text(sums_txt, encoding="utf-8")
+
+            bin_dir = tmp_root / "mock-bin"
+            bin_dir.mkdir()
+            mock_gh = bin_dir / "gh"
+            mock_gh.write_text(
+                """#!/usr/bin/env python3
+import json, os, shutil, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+store = Path(os.environ["MOCK_ARTIFACT_STORE"])
+
+if args[:2] == ["release", "view"]:
+    sys.exit(0 if os.environ.get("MOCK_RELEASE_EXISTS") == "1" else 1)
+
+if args[0] == "api":
+    endpoint = args[1]
+    if "/actions/runs/" in endpoint:
+        print(json.dumps({
+            "id": int(os.environ["CANDIDATE_RUN_ID"]),
+            "status": "completed",
+            "conclusion": "success",
+            "path": ".github/workflows/build-voice-release.yml",
+            "event": os.environ.get("MOCK_RUN_EVENT", "workflow_dispatch"),
+            "head_sha": os.environ["MOCK_RUN_HEAD_SHA"],
+        }))
+        sys.exit(0)
+    if "/git/ref/tags/" in endpoint:
+        tag_sha = os.environ.get("MOCK_EXISTING_TAG_SHA", "")
+        if not tag_sha:
+            sys.exit(1)
+        print(json.dumps({"object": {"type": "commit", "sha": tag_sha}}))
+        sys.exit(0)
+    sys.exit(1)
+
+if args[:2] == ["run", "download"]:
+    names = []
+    dest = Path(".")
+    i = 2
+    while i < len(args):
+        if args[i] == "-n":
+            names.append(args[i + 1])
+            i += 2
+        elif args[i] == "-D":
+            dest = Path(args[i + 1])
+            i += 2
+        elif args[i] == "--repo":
+            i += 2
+        else:
+            i += 1
+    dest.mkdir(parents=True, exist_ok=True)
+    # Reproduce gh CLI 2.x behavior: multiple -n flags create <dest>/<artifact_name>/ subdirs!
+    multi = len(names) > 1 or os.environ.get("MOCK_FORCE_NESTED_SUBDIR") == "1"
+    for n in names:
+        src_dir = store / n
+        if not src_dir.is_dir():
+            sys.exit(1)
+        out_dir = (dest / n) if multi else dest
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for item in src_dir.iterdir():
+            shutil.copy2(item, out_dir / item.name)
+    sys.exit(0)
+
+sys.exit(1)
+""",
+                encoding="utf-8",
+            )
+            mock_gh.chmod(0o755)
+
+            mock_apksigner = bin_dir / "apksigner"
+            mock_apksigner.write_text(
+                f"""#!/bin/bash
+set -euo pipefail
+echo "Verifies"
+echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
+""",
+                encoding="utf-8",
+            )
+            mock_apksigner.chmod(0o755)
+
+            gate_script = tmp_root / "run_gate.sh"
+            gate_script.write_text(rehearse_gate_step["run"], encoding="utf-8")
+
+            base_env = {
+                **os.environ,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+                "CANDIDATE_RUN_ID": cand_run_id,
+                "GITHUB_RUN_ID": "51841859999",
+                "GITHUB_REPOSITORY": "xinna2001/armux",
+                "REQUESTED_VERSION": "1.7.4",
+                "EXPECTED_ANDROID_CERT_SHA256": PINNED_ANDROID_CERT_SHA256,
+                "ARMUX_REPO_ROOT_OVERRIDE": str(REPO_ROOT),
+                "MOCK_ARTIFACT_STORE": str(artifact_store),
+                "MOCK_RUN_HEAD_SHA": cand_sha,
+                "APKSIGNER_BIN": str(mock_apksigner),
+                "ALLOW_SDK_INSTALL": "0",
+                "PROMOTION_NOTES_OUT": str(tmp_root / "voice-notes.md"),
+            }
+
+            # 1) Test BOTH multi-artifact subdirectory layout (gh run download -n a -n b -n c) AND per-artifact layout!
+            for combined_mode in ("1", "0"):
+                work_dir = tmp_root / f"work-{combined_mode}"
+                work_dir.mkdir()
+                env_ok = {**base_env, "GH_DOWNLOAD_COMBINED_MODE": combined_mode}
+                res = subprocess.run(["bash", str(gate_script)], cwd=work_dir, env=env_ok, capture_output=True, text=True)
+                self.assertEqual(res.returncode, 0, f"Gate failed in mode {combined_mode}:\n{res.stderr}\n{res.stdout}")
+
+                plan = json.loads((work_dir / "voice-release/promotion-upload-plan.json").read_text(encoding="utf-8"))
+                self.assertEqual(plan["build_number"], 10704902)
+                self.assertEqual(plan["target_git_sha"], cand_sha)
+                uploaded_names = [a["name"] for a in plan["upload_assets"]]
+                self.assertEqual(
+                    uploaded_names,
+                    [
+                        pkg_name,
+                        ipa_name,
+                        apk_name,
+                        zip_name,
+                        "install-safe-mac.sh",
+                        "release-manifest.json",
+                        "SHA256SUMS.txt",
+                    ],
+                )
+
+            # 2) Missing apksigner MUST hard-fail (never skip cert check!)
+            work_no_signer = tmp_root / "work-no-signer"
+            work_no_signer.mkdir()
+            env_no_signer = {
+                **base_env,
+                "APKSIGNER_BIN": str(tmp_root / "nonexistent-apksigner"),
+                "ANDROID_SDK_ROOT": str(tmp_root / "empty-sdk"),
+            }
+            res_no_signer = subprocess.run(
+                ["bash", str(gate_script)], cwd=work_no_signer, env=env_no_signer, capture_output=True, text=True
+            )
+            self.assertNotEqual(res_no_signer.returncode, 0, "Missing apksigner must block promotion")
+
+            # 3) Existing tag pointing to a different commit SHA MUST hard-fail!
+            work_bad_tag = tmp_root / "work-bad-tag"
+            work_bad_tag.mkdir()
+            env_bad_tag = {**base_env, "MOCK_EXISTING_TAG_SHA": "f" * 40}
+            res_bad_tag = subprocess.run(
+                ["bash", str(gate_script)], cwd=work_bad_tag, env=env_bad_tag, capture_output=True, text=True
+            )
+            self.assertNotEqual(res_bad_tag.returncode, 0, "Mismatched existing tag SHA must block promotion")
+
+            # 4) Tampered macos-app.zip MUST hard-fail!
+            (artifact_store / "armux-safe-apple" / zip_name).write_bytes(zip_bytes + b"tampered")
+            work_bad_zip = tmp_root / "work-bad-zip"
+            work_bad_zip.mkdir()
+            res_bad_zip = subprocess.run(
+                ["bash", str(gate_script)], cwd=work_bad_zip, env=base_env, capture_output=True, text=True
+            )
+            self.assertNotEqual(res_bad_zip.returncode, 0, "Tampered macos-app.zip must block promotion")
+            (artifact_store / "armux-safe-apple" / zip_name).write_bytes(zip_bytes)
+
+            # 5) Test generated hardened install-safe-mac.sh preflight guards (SHA-256, bundle ID, IPC active/lock state)
+            mac_sh = tmp_root / "work-0/voice-release/install-safe-mac.sh"
+            good_pkg_file = tmp_root / "good.pkg"
+            good_pkg_file.write_bytes(pkg_bytes)
+            bad_pkg_file = tmp_root / "bad.pkg"
+            bad_pkg_file.write_bytes(pkg_bytes + b"corrupt")
+
+            fake_app = tmp_root / "FakeARMux-Safe.app"
+            (fake_app / "Contents/MacOS").mkdir(parents=True)
+            with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                plistlib.dump({"CFBundleIdentifier": "com.pockethud.voice"}, pf)
+
+            ipc_dir = tmp_root / "ipc-run"
+            ipc_dir.mkdir()
+            ipc_dir.chmod(0o700)
+
+            sh_base_env = {
+                **os.environ,
+                "HOME": str(tmp_root),
+                "ARMUX_INSTALL_PKG_URL_OVERRIDE": good_pkg_file.as_uri(),
+                "ARMUX_SAFE_APP_PATH_OVERRIDE": str(fake_app),
+                "ARMUX_IPC_RUN_DIR_OVERRIDE": str(ipc_dir),
+                "ARMUX_SKIP_PKGUTIL_CHECK": "1",
+                "ARMUX_INSTALL_DRY_RUN": "1",
+            }
+
+            # 5a) Corrupt PKG SHA-256 -> exits 1 immediately
+            res_corrupt = subprocess.run(
+                ["bash", str(mac_sh)],
+                env={**sh_base_env, "ARMUX_INSTALL_PKG_URL_OVERRIDE": bad_pkg_file.as_uri()},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(res_corrupt.returncode, 0)
+
+            # 5b) IPC status awaiting_lock_confirmation=true -> refuses to stop or upgrade!
+            (ipc_dir / "status.json").write_text(
+                json.dumps({"has_active_client": False, "awaiting_lock_confirmation": True}),
+                encoding="utf-8",
+            )
+            res_lock_wait = subprocess.run(["bash", str(mac_sh)], env=sh_base_env, capture_output=True, text=True)
+            self.assertNotEqual(res_lock_wait.returncode, 0)
+
+            # 5c) IPC status idle & lock confirmed -> preflight succeeds cleanly!
+            (ipc_dir / "status.json").write_text(
+                json.dumps({"has_active_client": False, "awaiting_lock_confirmation": False}),
+                encoding="utf-8",
+            )
+            res_idle_ok = subprocess.run(["bash", str(mac_sh)], env=sh_base_env, capture_output=True, text=True)
+            self.assertEqual(res_idle_ok.returncode, 0, res_idle_ok.stderr)
+            self.assertIn("DRY_RUN_PREFLIGHT_OK", res_idle_ok.stdout)
+
+    def test_apple_behavioral_checks_generator_and_c11_audio_cut(self) -> None:
+        script = REPO_ROOT / "scripts" / "run_apple_behavioral_checks.py"
+        self.assertTrue(script.is_file(), f"Missing {script}")
+        with tempfile.TemporaryDirectory(prefix="armux-apple-emit-") as td:
+            emit_dir = Path(td) / "emitted"
+            subprocess.run(
+                [sys.executable, str(script), str(REPO_ROOT), "--emit-only", str(emit_dir)],
+                check=True,
+            )
+            for expected in ("handoff_and_mkcases.swift", "pair.swift", "repro.swift", "canvas.swift", "audio_switch.c"):
+                p = emit_dir / expected
+                self.assertTrue(p.is_file() and p.stat().st_size > 200, f"Missing or empty emitted check: {p}")
+                txt = p.read_text(encoding="utf-8")
+                self.assertNotIn("app.run()", txt)
+
+            out_log = Path(td) / "checks.log"
+            subprocess.run(
+                [sys.executable, str(script), str(REPO_ROOT), "--out", str(out_log)],
+                check=True,
+            )
+            log_txt = out_log.read_text(encoding="utf-8")
+            self.assertIn("first 20ms after simulated switch, old-positive=0 new-negative=960", log_txt)
+
 
 
 if __name__ == "__main__":

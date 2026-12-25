@@ -54,6 +54,7 @@ public final class AppUpdateManager {
 
     private static final AtomicBoolean DOWNLOAD_IN_FLIGHT = new AtomicBoolean(false);
     private static final AtomicLong CHECK_EPOCH = new AtomicLong(1L);
+    private static final Object ROUTE_CACHE_LOCK = new Object();
 
     private static volatile String cachedChosenSourceUrl = "";
     private static volatile String cachedChosenVersion = "";
@@ -136,10 +137,12 @@ public final class AppUpdateManager {
     private AppUpdateManager() {}
 
     public static void invalidatePendingState() {
-        CHECK_EPOCH.incrementAndGet();
-        cachedChosenSourceUrl = "";
-        cachedChosenVersion = "";
-        cachedRouteAtMs = 0L;
+        synchronized (ROUTE_CACHE_LOCK) {
+            CHECK_EPOCH.incrementAndGet();
+            cachedChosenSourceUrl = "";
+            cachedChosenVersion = "";
+            cachedRouteAtMs = 0L;
+        }
     }
 
     public static boolean isDownloadInFlight() {
@@ -471,9 +474,12 @@ public final class AppUpdateManager {
         }
     }
 
-    private static ReleaseInfo selectDownloadRoute(Context appCtx, ReleaseInfo base, boolean safeEdition) {
+    private static ReleaseInfo selectDownloadRoute(Context appCtx, ReleaseInfo base, boolean safeEdition, long expectedEpoch) {
         if (base == null || !base.hasUpdate || base.apkDownloadUrl.isEmpty()) {
             return base;
+        }
+        if (CHECK_EPOCH.get() != expectedEpoch) {
+            return null;
         }
         String mirrorBase = getConfiguredDomesticMirrorBaseUrl(appCtx);
         if (mirrorBase.isEmpty()) {
@@ -493,19 +499,24 @@ public final class AppUpdateManager {
         }
 
         long now = System.currentTimeMillis();
-        if (base.latestVersion.equals(cachedChosenVersion)
-                && (now - cachedRouteAtMs) < ROUTE_CACHE_TTL_MS
-                && !cachedChosenSourceUrl.isEmpty()) {
-            boolean mirrorCached = mirrorApkUrl.equals(cachedChosenSourceUrl);
-            List<String> fb = Collections.singletonList(mirrorCached ? base.apkDownloadUrl : mirrorApkUrl);
-            return new ReleaseInfo(
-                    base.hasUpdate,
-                    base.latestVersion,
-                    cachedChosenSourceUrl,
-                    base.htmlReleaseUrl,
-                    base.expectedSha256,
-                    fb,
-                    mirrorCached ? "已选国内镜像源（自动回退官方源）" : "已选 GitHub 官方源（自动回退国内镜像）");
+        synchronized (ROUTE_CACHE_LOCK) {
+            if (CHECK_EPOCH.get() != expectedEpoch) {
+                return null;
+            }
+            if (base.latestVersion.equals(cachedChosenVersion)
+                    && (now - cachedRouteAtMs) < ROUTE_CACHE_TTL_MS
+                    && !cachedChosenSourceUrl.isEmpty()) {
+                boolean mirrorCached = mirrorApkUrl.equals(cachedChosenSourceUrl);
+                List<String> fb = Collections.singletonList(mirrorCached ? base.apkDownloadUrl : mirrorApkUrl);
+                return new ReleaseInfo(
+                        base.hasUpdate,
+                        base.latestVersion,
+                        cachedChosenSourceUrl,
+                        base.htmlReleaseUrl,
+                        base.expectedSha256,
+                        fb,
+                        mirrorCached ? "已选国内镜像源（自动回退官方源）" : "已选 GitHub 官方源（自动回退国内镜像）");
+            }
         }
 
         ProbeMetrics ghProbe = probeBinarySource(base.apkDownloadUrl);
@@ -526,9 +537,14 @@ public final class AppUpdateManager {
 
         String primary = chooseMirror ? mirrorApkUrl : base.apkDownloadUrl;
         String secondary = chooseMirror ? base.apkDownloadUrl : mirrorApkUrl;
-        cachedChosenVersion = base.latestVersion;
-        cachedChosenSourceUrl = primary;
-        cachedRouteAtMs = now;
+        synchronized (ROUTE_CACHE_LOCK) {
+            if (CHECK_EPOCH.get() != expectedEpoch) {
+                return null;
+            }
+            cachedChosenVersion = base.latestVersion;
+            cachedChosenSourceUrl = primary;
+            cachedRouteAtMs = System.currentTimeMillis();
+        }
 
         String summary = chooseMirror
                 ? "测速优选：国内镜像源（官方源保底）"
@@ -670,7 +686,7 @@ public final class AppUpdateManager {
         final Context appCtx = context != null ? context.getApplicationContext() : null;
         final long reqEpoch = CHECK_EPOCH.get();
         final Handler main = new Handler(Looper.getMainLooper());
-        new Thread(new Runnable() {
+        Thread checkThread = new Thread(new Runnable() {
             @Override
             public void run() {
                 Throwable lastErr = null;
@@ -691,7 +707,10 @@ public final class AppUpdateManager {
                 }
 
                 if (cloudInfo != null) {
-                    final ReleaseInfo finalRes = selectDownloadRoute(appCtx, cloudInfo, safeEdition);
+                    final ReleaseInfo finalRes = selectDownloadRoute(appCtx, cloudInfo, safeEdition, reqEpoch);
+                    if (finalRes == null || CHECK_EPOCH.get() != reqEpoch) {
+                        return;
+                    }
                     main.post(new Runnable() {
                         @Override
                         public void run() {
@@ -712,7 +731,9 @@ public final class AppUpdateManager {
                     });
                 }
             }
-        }, "ARMux-UpdateCheck").start();
+        }, "ARMux-UpdateCheck");
+        checkThread.setDaemon(true);
+        checkThread.start();
     }
 
     private static void streamApkWithDigest(
@@ -842,6 +863,7 @@ public final class AppUpdateManager {
             return;
         }
 
+        final long downloadEpoch = CHECK_EPOCH.get();
         final Handler main = new Handler(Looper.getMainLooper());
         new Thread(new Runnable() {
             @Override
@@ -916,6 +938,11 @@ public final class AppUpdateManager {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
+                            if (CHECK_EPOCH.get() != downloadEpoch || activity.isFinishing() || activity.isDestroyed()) {
+                                if (out.exists()) out.delete();
+                                if (cb != null) cb.onFinished(false, "更新状态已变更，已取消自动拉起安装");
+                                return;
+                            }
                             try {
                                 Uri uri = Uri.parse("content://" + providerAuthority + "/" + ApkUpdateProvider.FILE_NAME);
                                 Intent install = new Intent(Intent.ACTION_VIEW);

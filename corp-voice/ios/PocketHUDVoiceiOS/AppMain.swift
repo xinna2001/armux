@@ -93,6 +93,104 @@ enum IOSVoiceCodeParser {
         return sanitizeHostIp("\(a).\(b).\(c).\(d)")
     }
 
+    struct IOSVoiceTarget: Equatable {
+        let hosts: [String]
+        let port: UInt16
+        let secret: String
+        let displayShortCode: String
+        let canonicalPairingSpec: String
+    }
+
+    static func isValidVoicePort(_ port: Int) -> Bool {
+        return (1024...65534).contains(port)
+    }
+
+    static func isValidVoicePort(_ port: UInt16) -> Bool {
+        return (1024...65534).contains(Int(port))
+    }
+
+    static func isValidVideoOrOtaPort(_ port: Int) -> Bool {
+        return (1025...65535).contains(port)
+    }
+
+    static func isValidVideoOrOtaPort(_ port: UInt16) -> Bool {
+        return (1025...65535).contains(Int(port))
+    }
+
+    static func canonicalPairingSpec(
+        hosts: [String],
+        port: UInt16,
+        secret: String,
+        fallbackDisplayCode: String = ""
+    ) -> String {
+        let cleanHosts = sanitizeHostList(hosts, maxCount: 6)
+        let cleanSec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let validPort = isValidVoicePort(port) ? port : 48020
+        guard let primaryIp = cleanHosts.first, !cleanSec.isEmpty else {
+            return fallbackDisplayCode.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let baseCode: String
+        if let tok = encodeIpv4(primaryIp) {
+            baseCode = "\(tok)-\(cleanSec)"
+        } else {
+            baseCode = "\(primaryIp)-\(cleanSec)"
+        }
+        if cleanHosts.count == 1 && validPort == 48020 {
+            return baseCode
+        }
+        var queryParts: [String] = []
+        if cleanHosts.count > 1 {
+            let extra = cleanHosts.dropFirst().joined(separator: ",")
+            queryParts.append("ips=\(extra)")
+        }
+        if validPort != 48020 {
+            queryParts.append("port=\(validPort)")
+        }
+        return queryParts.isEmpty ? baseCode : "phudvoice://\(baseCode)?\(queryParts.joined(separator: "&"))"
+    }
+
+    static func displayShortCode(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("phudvoice://") {
+            guard let parsed = parse(trimmed, includeCachedIps: false),
+                  let comps = URLComponents(string: trimmed) else {
+                return trimmed
+            }
+            let code = (comps.host ?? "").uppercased()
+            if !code.isEmpty {
+                return code
+            }
+            if let ip0 = parsed.hosts.first, let tok = encodeIpv4(ip0) {
+                return "\(tok)-\(parsed.secret)"
+            }
+            return trimmed
+        }
+        if parse(trimmed, includeCachedIps: false) != nil {
+            return trimmed.replacingOccurrences(of: " ", with: "").uppercased()
+        }
+        return trimmed
+    }
+
+    static func parseTarget(_ raw: String, includeCachedIps: Bool = true) -> IOSVoiceTarget? {
+        guard let parsed = parse(raw, includeCachedIps: includeCachedIps), !parsed.hosts.isEmpty else {
+            return nil
+        }
+        let disp = displayShortCode(raw)
+        let spec = canonicalPairingSpec(
+            hosts: parsed.hosts,
+            port: parsed.port,
+            secret: parsed.secret,
+            fallbackDisplayCode: disp
+        )
+        return IOSVoiceTarget(
+            hosts: parsed.hosts,
+            port: parsed.port,
+            secret: parsed.secret,
+            displayShortCode: disp,
+            canonicalPairingSpec: spec
+        )
+    }
+
     static func parse(_ raw: String, includeCachedIps: Bool = true) -> (hosts: [String], port: UInt16, secret: String)? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
@@ -114,7 +212,7 @@ enum IOSVoiceCodeParser {
                 }
                 let p: UInt16
                 if let pStr = comps.queryItems?.first(where: { $0.name == "port" })?.value {
-                    guard let parsedPort = UInt16(pStr), parsedPort > 0, parsedPort < 65535 else { return nil }
+                    guard let parsedPort = UInt16(pStr), isValidVoicePort(parsedPort) else { return nil }
                     p = parsedPort
                 } else {
                     p = 48020
@@ -144,7 +242,7 @@ enum IOSVoiceCodeParser {
                 let hp = left.split(separator: ":")
                 if hp.count == 2,
                    let validIp = sanitizeHostIp(String(hp[0])),
-                   let explicitPort = UInt16(hp[1]), explicitPort > 0, explicitPort < 65535 {
+                   let explicitPort = UInt16(hp[1]), isValidVoicePort(explicitPort) {
                     return (sanitizeHostList([validIp] + extraCached, maxCount: 6), explicitPort, right)
                 }
                 return nil
@@ -157,36 +255,20 @@ enum IOSVoiceCodeParser {
     }
 
     static func cleanShortCode(_ raw: String) -> String {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.lowercased().hasPrefix("phudvoice://") {
-            guard let parsed = parse(trimmed, includeCachedIps: false),
-                  let comps = URLComponents(string: trimmed) else {
-                return trimmed
-            }
-            let code = (comps.host ?? "").uppercased()
-            if !code.isEmpty {
-                return code
-            }
-            if let ip0 = parsed.hosts.first, let tok = encodeIpv4(ip0) {
-                return "\(tok)-\(parsed.secret)"
-            }
-            return trimmed
-        }
-        if parse(trimmed, includeCachedIps: false) != nil {
-            return trimmed.replacingOccurrences(of: " ", with: "").uppercased()
-        }
-        return trimmed
+        return displayShortCode(raw)
     }
 
     static func savedPort(forSecret secret: String) -> UInt16 {
-        let key = "saved_mac_port_\(secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased())"
+        let sec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !sec.isEmpty else { return 48020 }
+        let key = "saved_mac_port_\(sec)"
         let v = UserDefaults.standard.integer(forKey: key)
-        return (v > 0 && v < 65535) ? UInt16(v) : 48020
+        return isValidVoicePort(v) ? UInt16(v) : 48020
     }
 
     static func savePort(secret: String, port: UInt16) {
         let sec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard !sec.isEmpty, port > 0, port < 65535 else { return }
+        guard !sec.isEmpty, isValidVoicePort(port) else { return }
         UserDefaults.standard.set(Int(port), forKey: "saved_mac_port_\(sec)")
     }
 
@@ -500,6 +582,64 @@ enum IOSMacPasswordVault {
         SecItemDelete(baseQuery as CFDictionary)
     }
 
+    private struct KeychainSecretEnvelopeV3: Codable {
+        var version: Int
+        var shortCode: String
+        var secret: String
+        var port: UInt16
+        var macUser: String
+        var macPassword: String
+    }
+
+    private static func normalizeOwnerShortCode(_ raw: String) -> String {
+        return IOSVoiceCodeParser.displayShortCode(raw)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: " ", with: "")
+            .uppercased()
+    }
+
+    private static func normalizeOwnerSecret(_ raw: String) -> String {
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+    }
+
+    private static func normalizeOwnerUser(_ raw: String) -> String {
+        return raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func makeOwnerBindingKey(shortCode: String, secret: String, port: UInt16, macUser: String) -> String {
+        let sc = normalizeOwnerShortCode(shortCode)
+        let sec = normalizeOwnerSecret(secret)
+        let usr = normalizeOwnerUser(macUser)
+        let vp = IOSVoiceCodeParser.isValidVoicePort(port) ? port : 48020
+        guard !sc.isEmpty, !sec.isEmpty else { return "" }
+        return "\(sc)|\(sec)|\(vp)|\(usr)"
+    }
+
+    private static func envelopeMatchesRoute(_ env: KeychainSecretEnvelopeV3, route: NonSecretRouteRecord) -> Bool {
+        let routeCode = normalizeOwnerShortCode(route.shortCode)
+        let routeSec = normalizeOwnerSecret(route.secret)
+        let routePort = IOSVoiceCodeParser.isValidVoicePort(route.port) ? route.port : 48020
+        let routeUser = normalizeOwnerUser(route.macUser)
+        guard !routeCode.isEmpty, !routeSec.isEmpty else { return false }
+        return normalizeOwnerShortCode(env.shortCode) == routeCode &&
+               normalizeOwnerSecret(env.secret) == routeSec &&
+               (IOSVoiceCodeParser.isValidVoicePort(env.port) ? env.port : 48020) == routePort &&
+               normalizeOwnerUser(env.macUser) == routeUser
+    }
+
+    private static func v2ProfileMatchesRoute(_ prof: SavedMacProfile, route: NonSecretRouteRecord) -> Bool {
+        guard prof.rememberEnabled else { return false }
+        let routeCode = normalizeOwnerShortCode(route.shortCode)
+        let routeSec = normalizeOwnerSecret(route.secret)
+        let routePort = IOSVoiceCodeParser.isValidVoicePort(route.port) ? route.port : 48020
+        let routeUser = normalizeOwnerUser(route.macUser)
+        guard !routeCode.isEmpty, !routeSec.isEmpty else { return false }
+        return normalizeOwnerShortCode(prof.shortCode) == routeCode &&
+               normalizeOwnerSecret(prof.secret) == routeSec &&
+               (IOSVoiceCodeParser.isValidVoicePort(prof.port) ? prof.port : 48020) == routePort &&
+               normalizeOwnerUser(prof.macUser) == routeUser
+    }
+
     private static func saveNonSecretRoute(_ rec: NonSecretRouteRecord) {
         let ud = UserDefaults.standard
         if let enc = try? JSONEncoder().encode(rec) {
@@ -517,7 +657,7 @@ enum IOSMacPasswordVault {
                 if !rec.candidateIps.isEmpty {
                     IOSVoiceCodeParser.mergeSavedIps(secret: rec.secret, ips: rec.candidateIps)
                 }
-                if rec.port > 0 && rec.port < 65535 {
+                if IOSVoiceCodeParser.isValidVoicePort(rec.port) {
                     IOSVoiceCodeParser.savePort(secret: rec.secret, port: rec.port)
                 }
             }
@@ -539,19 +679,19 @@ enum IOSMacPasswordVault {
                     macPassword: ""
                 )
             }
-            let cleanSec = rec.secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let cleanSec = normalizeOwnerSecret(rec.secret)
             let cleanIps = IOSVoiceCodeParser.sanitizeHostList(
                 rec.candidateIps + (cleanSec.isEmpty ? [] : IOSVoiceCodeParser.savedIps(forSecret: cleanSec)),
                 maxCount: 6
             )
-            let validPort = (rec.port > 0 && rec.port < 65535) ? rec.port : 48020
+            let validPort = IOSVoiceCodeParser.isValidVoicePort(rec.port) ? rec.port : 48020
             return SavedMacProfile(
                 rememberEnabled: true,
-                shortCode: rec.shortCode,
+                shortCode: normalizeOwnerShortCode(rec.shortCode),
                 secret: cleanSec,
                 candidateIps: cleanIps,
                 port: validPort,
-                macUser: rec.macUser,
+                macUser: normalizeOwnerUser(rec.macUser),
                 macPassword: ""
             )
         }
@@ -567,29 +707,33 @@ enum IOSMacPasswordVault {
 
         // 1. Load or migrate non-secret route metadata
         var routeRec: NonSecretRouteRecord? = nil
+        var migratedFromV1Defaults = false
         if let raw = ud.data(forKey: routeRecordKey),
            let decoded = try? JSONDecoder().decode(NonSecretRouteRecord.self, from: raw) {
             routeRec = decoded
         }
 
-        var v2LegacyPass = ""
+        var v2MatchedCandidate: SavedMacProfile? = nil
         if routeRec == nil {
             switch readKeychainData(service: profileV2Service, account: profileV2Account) {
             case .found(let v2Data):
                 if let v2Prof = try? JSONDecoder().decode(SavedMacProfile.self, from: v2Data) {
-                    let cleanSec = v2Prof.secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    let cleanSec = normalizeOwnerSecret(v2Prof.secret)
+                    let normCode = normalizeOwnerShortCode(v2Prof.shortCode)
+                    let validPort = IOSVoiceCodeParser.isValidVoicePort(v2Prof.port) ? v2Prof.port : 48020
+                    let normUser = normalizeOwnerUser(v2Prof.macUser)
                     let rec = NonSecretRouteRecord(
-                        rememberEnabled: v2Prof.rememberEnabled,
-                        shortCode: v2Prof.rememberEnabled ? v2Prof.shortCode : "",
+                        rememberEnabled: v2Prof.rememberEnabled && !normCode.isEmpty && !cleanSec.isEmpty,
+                        shortCode: v2Prof.rememberEnabled ? normCode : "",
                         secret: v2Prof.rememberEnabled ? cleanSec : "",
                         candidateIps: v2Prof.rememberEnabled ? IOSVoiceCodeParser.sanitizeHostList(v2Prof.candidateIps, maxCount: 6) : [],
-                        port: (v2Prof.port > 0 && v2Prof.port < 65535) ? v2Prof.port : 48020,
-                        macUser: v2Prof.rememberEnabled ? v2Prof.macUser : ""
+                        port: validPort,
+                        macUser: v2Prof.rememberEnabled ? normUser : ""
                     )
                     routeRec = rec
                     saveNonSecretRoute(rec)
-                    if v2Prof.rememberEnabled {
-                        v2LegacyPass = v2Prof.macPassword
+                    if rec.rememberEnabled {
+                        v2MatchedCandidate = v2Prof
                     }
                 }
             case .notFound, .temporarilyLocked:
@@ -599,31 +743,36 @@ enum IOSMacPasswordVault {
 
         if routeRec == nil {
             let explicitRememberObj = ud.object(forKey: rememberKey) as? Bool
-            let udCode = IOSVoiceCodeParser.cleanShortCode(ud.string(forKey: "saved_voice_code") ?? "")
-            let parsedUd = IOSVoiceCodeParser.parse(udCode)
-            let sec = parsedUd?.secret.uppercased() ?? ""
+            let rawUdCode = ud.string(forKey: "saved_voice_code") ?? ""
+            let udCode = normalizeOwnerShortCode(rawUdCode)
+            let parsedUd = IOSVoiceCodeParser.parse(rawUdCode)
+            let sec = normalizeOwnerSecret(parsedUd?.secret ?? "")
             let ips = IOSVoiceCodeParser.sanitizeHostList(
                 parsedUd?.hosts ?? (sec.isEmpty ? [] : IOSVoiceCodeParser.savedIps(forSecret: sec)),
                 maxCount: 6
             )
-            let port = parsedUd?.port ?? 48020
-            let udUser = ud.string(forKey: "saved_mac_user") ?? ""
-            let remember = explicitRememberObj.map { $0 || !udCode.isEmpty } ?? true
+            let port = parsedUd.map { IOSVoiceCodeParser.isValidVoicePort($0.port) ? $0.port : 48020 } ?? 48020
+            let udUser = normalizeOwnerUser(ud.string(forKey: "saved_mac_user") ?? "")
+            let remember = explicitRememberObj.map { $0 || (!udCode.isEmpty && !sec.isEmpty) } ?? (!udCode.isEmpty && !sec.isEmpty)
             let rec = NonSecretRouteRecord(
-                rememberEnabled: remember,
-                shortCode: remember ? (parsedUd != nil ? udCode : "") : "",
+                rememberEnabled: remember && !udCode.isEmpty && !sec.isEmpty,
+                shortCode: (remember && parsedUd != nil) ? udCode : "",
                 secret: remember ? sec : "",
                 candidateIps: remember ? ips : [],
                 port: port,
                 macUser: remember ? udUser : ""
             )
             routeRec = rec
+            migratedFromV1Defaults = rec.rememberEnabled
             if !rec.shortCode.isEmpty || explicitRememberObj != nil {
                 saveNonSecretRoute(rec)
             }
         }
 
-        guard let activeRoute = routeRec, activeRoute.rememberEnabled else {
+        guard let activeRoute = routeRec,
+              activeRoute.rememberEnabled,
+              !normalizeOwnerShortCode(activeRoute.shortCode).isEmpty,
+              !normalizeOwnerSecret(activeRoute.secret).isEmpty else {
             return SavedMacProfile(
                 rememberEnabled: false,
                 shortCode: "",
@@ -635,81 +784,123 @@ enum IOSMacPasswordVault {
             )
         }
 
-        let cleanSec = activeRoute.secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let normCode = normalizeOwnerShortCode(activeRoute.shortCode)
+        let cleanSec = normalizeOwnerSecret(activeRoute.secret)
+        let cleanUser = normalizeOwnerUser(activeRoute.macUser)
+        let validPort = IOSVoiceCodeParser.isValidVoicePort(activeRoute.port) ? activeRoute.port : 48020
         let cleanIps = IOSVoiceCodeParser.sanitizeHostList(
-            activeRoute.candidateIps + (cleanSec.isEmpty ? [] : IOSVoiceCodeParser.savedIps(forSecret: cleanSec)),
+            activeRoute.candidateIps + IOSVoiceCodeParser.savedIps(forSecret: cleanSec),
             maxCount: 6
         )
-        let validPort = (activeRoute.port > 0 && activeRoute.port < 65535) ? activeRoute.port : 48020
+        let activeOwnerKey = makeOwnerBindingKey(shortCode: normCode, secret: cleanSec, port: validPort, macUser: cleanUser)
 
-        // 2. Read secret password with tri-state semantics so `.temporarilyLocked` NEVER wipes saved password!
+        // 2. Read secret password with strict owner-binding (`shortCode` + `secret` + `port` + `macUser`) and tri-state lock handling!
         var resolvedPass = ""
         switch readKeychainData(service: secretV3Service, account: secretV3Account) {
         case .found(let d):
-            resolvedPass = String(data: d, encoding: .utf8) ?? ""
-            vaultLock.lock()
-            cachedUnlockedPassword = resolvedPass
-            cachedUnlockedSecret = cleanSec
-            vaultLock.unlock()
+            if let env = try? JSONDecoder().decode(KeychainSecretEnvelopeV3.self, from: d) {
+                if envelopeMatchesRoute(env, route: activeRoute) {
+                    resolvedPass = env.macPassword
+                    vaultLock.lock()
+                    cachedUnlockedPassword = resolvedPass
+                    cachedUnlockedSecret = activeOwnerKey
+                    vaultLock.unlock()
+                } else {
+                    resolvedPass = ""
+                }
+            } else if let legacyRawPass = String(data: d, encoding: .utf8),
+                      case .found(let v2Data) = readKeychainData(service: profileV2Service, account: profileV2Account),
+                      let v2Prof = try? JSONDecoder().decode(SavedMacProfile.self, from: v2Data),
+                      v2ProfileMatchesRoute(v2Prof, route: activeRoute) {
+                // Upgrade legacy un-enveloped V3 item ONLY when V2 profile proves exact target ownership!
+                resolvedPass = legacyRawPass
+                let upgradedEnv = KeychainSecretEnvelopeV3(
+                    version: 3,
+                    shortCode: normCode,
+                    secret: cleanSec,
+                    port: validPort,
+                    macUser: cleanUser,
+                    macPassword: resolvedPass
+                )
+                if let enc = try? JSONEncoder().encode(upgradedEnv) {
+                    _ = upsertKeychainData(service: secretV3Service, account: secretV3Account, data: enc)
+                }
+                vaultLock.lock()
+                cachedUnlockedPassword = resolvedPass
+                cachedUnlockedSecret = activeOwnerKey
+                vaultLock.unlock()
+            } else {
+                resolvedPass = ""
+            }
         case .temporarilyLocked:
             vaultLock.lock()
-            if cachedUnlockedSecret == cleanSec || cachedUnlockedSecret.isEmpty {
+            if !activeOwnerKey.isEmpty && cachedUnlockedSecret == activeOwnerKey {
                 resolvedPass = cachedUnlockedPassword ?? ""
             }
             vaultLock.unlock()
         case .notFound:
-            // Migrate from v2 or v1 keychain if present, without touching if v2 itself is temporarily locked!
-            if !v2LegacyPass.isEmpty {
-                resolvedPass = v2LegacyPass
+            if let v2Prof = v2MatchedCandidate, v2ProfileMatchesRoute(v2Prof, route: activeRoute) {
+                resolvedPass = v2Prof.macPassword
             } else {
                 switch readKeychainData(service: profileV2Service, account: profileV2Account) {
                 case .found(let v2Data):
-                    if let v2Prof = try? JSONDecoder().decode(SavedMacProfile.self, from: v2Data), v2Prof.rememberEnabled {
+                    if let v2Prof = try? JSONDecoder().decode(SavedMacProfile.self, from: v2Data),
+                       v2ProfileMatchesRoute(v2Prof, route: activeRoute) {
                         resolvedPass = v2Prof.macPassword
                     }
                 case .temporarilyLocked:
                     vaultLock.lock()
-                    if cachedUnlockedSecret == cleanSec || cachedUnlockedSecret.isEmpty {
+                    if !activeOwnerKey.isEmpty && cachedUnlockedSecret == activeOwnerKey {
                         resolvedPass = cachedUnlockedPassword ?? ""
                     }
                     vaultLock.unlock()
                     return SavedMacProfile(
                         rememberEnabled: true,
-                        shortCode: activeRoute.shortCode,
+                        shortCode: normCode,
                         secret: cleanSec,
                         candidateIps: cleanIps,
                         port: validPort,
-                        macUser: activeRoute.macUser,
+                        macUser: cleanUser,
                         macPassword: resolvedPass
                     )
                 case .notFound:
-                    if case .found(let legData) = readKeychainData(service: legacyService, account: legacyAccount),
+                    if migratedFromV1Defaults,
+                       case .found(let legData) = readKeychainData(service: legacyService, account: legacyAccount),
                        let legStr = String(data: legData, encoding: .utf8) {
                         resolvedPass = legStr
                     }
                 }
             }
-            if resolvedPass.isEmpty && !legacyPlain.isEmpty {
+            if resolvedPass.isEmpty && migratedFromV1Defaults && !legacyPlain.isEmpty {
                 resolvedPass = legacyPlain
             }
-            if !resolvedPass.isEmpty,
-               let passData = resolvedPass.data(using: .utf8),
-               upsertKeychainData(service: secretV3Service, account: secretV3Account, data: passData) {
-                deleteKeychainItem(service: legacyService, account: legacyAccount)
-                vaultLock.lock()
-                cachedUnlockedPassword = resolvedPass
-                cachedUnlockedSecret = cleanSec
-                vaultLock.unlock()
+            if !resolvedPass.isEmpty {
+                let env = KeychainSecretEnvelopeV3(
+                    version: 3,
+                    shortCode: normCode,
+                    secret: cleanSec,
+                    port: validPort,
+                    macUser: cleanUser,
+                    macPassword: resolvedPass
+                )
+                if let envData = try? JSONEncoder().encode(env),
+                   upsertKeychainData(service: secretV3Service, account: secretV3Account, data: envData) {
+                    deleteKeychainItem(service: legacyService, account: legacyAccount)
+                    vaultLock.lock()
+                    cachedUnlockedPassword = resolvedPass
+                    cachedUnlockedSecret = activeOwnerKey
+                    vaultLock.unlock()
+                }
             }
         }
 
         return SavedMacProfile(
             rememberEnabled: true,
-            shortCode: activeRoute.shortCode,
+            shortCode: normCode,
             secret: cleanSec,
             candidateIps: cleanIps,
             port: validPort,
-            macUser: activeRoute.macUser,
+            macUser: cleanUser,
             macPassword: resolvedPass
         )
     }
@@ -719,6 +910,10 @@ enum IOSMacPasswordVault {
         return (p.rememberEnabled ? p.macPassword : "", p.rememberEnabled)
     }
 
+    /// Transactional Keychain-first persistence:
+    /// - Writes owner-bound `KeychainSecretEnvelopeV3` FIRST; if Keychain write fails, preserves the previously
+    ///   confirmed `UserDefaults` route intact and returns `false` so Target B can NEVER inherit Target A's password!
+    @discardableResult
     static func savePairing(
         shortCode: String,
         secret: String,
@@ -727,70 +922,97 @@ enum IOSMacPasswordVault {
         macUser: String,
         password: String,
         remember: Bool
-    ) {
+    ) -> Bool {
         let ud = UserDefaults.standard
         ud.removeObject(forKey: legacyPlainKey)
 
         if !remember {
             clear()
-            return
+            return true
         }
 
-        let cleanSec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let normCode = normalizeOwnerShortCode(shortCode)
+        let cleanSec = normalizeOwnerSecret(secret)
+        guard !normCode.isEmpty, !cleanSec.isEmpty else { return false }
+
+        let validPort = IOSVoiceCodeParser.isValidVoicePort(port) ? port : 48020
+        let cleanUser = normalizeOwnerUser(macUser)
         let prevRoute = loadRouteMetadataOnly()
-        let sameSecret = !cleanSec.isEmpty && prevRoute.secret.uppercased() == cleanSec
-        let existingIps = (!cleanSec.isEmpty && sameSecret) ? IOSVoiceCodeParser.savedIps(forSecret: cleanSec) : []
+        let prevOwnerKey = prevRoute.rememberEnabled
+            ? makeOwnerBindingKey(shortCode: prevRoute.shortCode, secret: prevRoute.secret, port: prevRoute.port, macUser: prevRoute.macUser)
+            : ""
+        let nextOwnerKey = makeOwnerBindingKey(shortCode: normCode, secret: cleanSec, port: validPort, macUser: cleanUser)
+        let sameOwner = !prevOwnerKey.isEmpty && (prevOwnerKey == nextOwnerKey)
+
+        let existingIps = sameOwner ? IOSVoiceCodeParser.savedIps(forSecret: cleanSec) : []
         let mergedIps = IOSVoiceCodeParser.sanitizeHostList(ips + existingIps, maxCount: 6)
-        let validPort = (port > 0 && port < 65535) ? port : 48020
-        let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !mergedIps.isEmpty else { return false }
 
         let rec = NonSecretRouteRecord(
             rememberEnabled: true,
-            shortCode: shortCode,
+            shortCode: normCode,
             secret: cleanSec,
             candidateIps: mergedIps,
             port: validPort,
             macUser: cleanUser
         )
-        saveNonSecretRoute(rec)
 
-        // Never overwrite an existing locked Keychain password with an empty string during a locked-state reconnect!
-        if password.isEmpty && sameSecret {
+        // Preserve existing confirmed record without overwriting locked Keychain ONLY when reconnecting to the EXACT same owner!
+        if password.isEmpty && sameOwner {
             if case .temporarilyLocked = readKeychainData(service: secretV3Service, account: secretV3Account) {
-                return
+                saveNonSecretRoute(rec)
+                return true
             }
         }
 
-        if let passData = password.data(using: .utf8),
-           upsertKeychainData(service: secretV3Service, account: secretV3Account, data: passData) {
-            vaultLock.lock()
-            cachedUnlockedPassword = password
-            cachedUnlockedSecret = cleanSec
-            vaultLock.unlock()
-            deleteKeychainItem(service: legacyService, account: legacyAccount)
-            // Keep pairing_v2 synced when unlocked so reinstalls also preserve full profile
-            let syncedProf = SavedMacProfile(
-                rememberEnabled: true,
-                shortCode: shortCode,
-                secret: cleanSec,
-                candidateIps: mergedIps,
-                port: validPort,
-                macUser: cleanUser,
-                macPassword: password
-            )
-            if let enc = try? JSONEncoder().encode(syncedProf) {
-                _ = upsertKeychainData(service: profileV2Service, account: profileV2Account, data: enc)
-            }
+        let env = KeychainSecretEnvelopeV3(
+            version: 3,
+            shortCode: normCode,
+            secret: cleanSec,
+            port: validPort,
+            macUser: cleanUser,
+            macPassword: password
+        )
+        guard let envData = try? JSONEncoder().encode(env),
+              upsertKeychainData(service: secretV3Service, account: secretV3Account, data: envData) else {
+            // Keychain write failed (or temporarily locked while attempting to switch target): DO NOT commit new route!
+            return false
         }
+
+        let syncedProf = SavedMacProfile(
+            rememberEnabled: true,
+            shortCode: normCode,
+            secret: cleanSec,
+            candidateIps: mergedIps,
+            port: validPort,
+            macUser: cleanUser,
+            macPassword: password
+        )
+        if let enc = try? JSONEncoder().encode(syncedProf) {
+            _ = upsertKeychainData(service: profileV2Service, account: profileV2Account, data: enc)
+        }
+        deleteKeychainItem(service: legacyService, account: legacyAccount)
+
+        vaultLock.lock()
+        cachedUnlockedPassword = password
+        cachedUnlockedSecret = nextOwnerKey
+        vaultLock.unlock()
+
+        saveNonSecretRoute(rec)
+        return true
     }
 
-    static func saveOrClear(password: String, remember: Bool) {
+    @discardableResult
+    static func saveOrClear(password: String, remember: Bool) -> Bool {
         if !remember {
             clear()
-            return
+            return true
         }
         let cur = loadRouteMetadataOnly()
-        savePairing(
+        guard cur.rememberEnabled, !cur.shortCode.isEmpty, !cur.secret.isEmpty else {
+            return false
+        }
+        return savePairing(
             shortCode: cur.shortCode,
             secret: cur.secret,
             ips: cur.candidateIps,
@@ -801,27 +1023,83 @@ enum IOSMacPasswordVault {
         )
     }
 
-    /// Updates ONLY non-secret route cache (`candidateIps`, `shortCode`, `macUser`) so locked-pocket roaming
-    /// NEVER reads or overwrites the Keychain password item!
+    /// Updates non-secret route cache (`candidateIps`, and when unlocked `shortCode` / `macUser` synced with Keychain owner envelope)
+    /// so locked-pocket roaming NEVER desynchronizes owner identity or overwrites the Keychain password item!
     static func updateDiscoveredRouteIfRemembered(secret: String, ips: [String], latestShortCode: String? = nil, macUser: String? = nil) {
-        let cleanSec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let cleanSec = normalizeOwnerSecret(secret)
         guard !cleanSec.isEmpty else { return }
         let cur = loadRouteMetadataOnly()
-        guard cur.rememberEnabled, cur.secret.uppercased() == cleanSec else { return }
+        guard cur.rememberEnabled, normalizeOwnerSecret(cur.secret) == cleanSec else { return }
         let mergedIps = IOSVoiceCodeParser.sanitizeHostList(ips + cur.candidateIps, maxCount: 6)
-        let updatedCode = (latestShortCode?.isEmpty == false) ? latestShortCode! : cur.shortCode
-        let trimmedUser = macUser?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let updatedUser = !trimmedUser.isEmpty ? trimmedUser : cur.macUser
+        guard !mergedIps.isEmpty else { return }
 
-        let rec = NonSecretRouteRecord(
+        let candidateCode = (latestShortCode?.isEmpty == false) ? normalizeOwnerShortCode(latestShortCode!) : cur.shortCode
+        let trimmedUser = normalizeOwnerUser(macUser ?? "")
+        let candidateUser = !trimmedUser.isEmpty ? trimmedUser : cur.macUser
+        let ownerChanged = (candidateCode != cur.shortCode) || (candidateUser != cur.macUser)
+
+        if !ownerChanged {
+            let rec = NonSecretRouteRecord(
+                rememberEnabled: true,
+                shortCode: cur.shortCode,
+                secret: cleanSec,
+                candidateIps: mergedIps,
+                port: cur.port,
+                macUser: cur.macUser
+            )
+            saveNonSecretRoute(rec)
+            return
+        }
+
+        // Owner metadata (`shortCode` via DHCP or `macUser` via handshake) changed: update Keychain envelope FIRST if unlocked;
+        // if Keychain is temporarily locked, update ONLY `candidateIps` so owner binding stays 100% intact!
+        let curRouteRec = NonSecretRouteRecord(
             rememberEnabled: true,
-            shortCode: updatedCode,
+            shortCode: cur.shortCode,
             secret: cleanSec,
-            candidateIps: mergedIps,
+            candidateIps: cur.candidateIps,
             port: cur.port,
-            macUser: updatedUser
+            macUser: cur.macUser
         )
-        saveNonSecretRoute(rec)
+        switch readKeychainData(service: secretV3Service, account: secretV3Account) {
+        case .found(let d):
+            let existingPass: String
+            if let env = try? JSONDecoder().decode(KeychainSecretEnvelopeV3.self, from: d),
+               envelopeMatchesRoute(env, route: curRouteRec) {
+                existingPass = env.macPassword
+            } else {
+                existingPass = ""
+            }
+            _ = savePairing(
+                shortCode: candidateCode,
+                secret: cleanSec,
+                ips: mergedIps,
+                port: cur.port,
+                macUser: candidateUser,
+                password: existingPass,
+                remember: true
+            )
+        case .notFound:
+            _ = savePairing(
+                shortCode: candidateCode,
+                secret: cleanSec,
+                ips: mergedIps,
+                port: cur.port,
+                macUser: candidateUser,
+                password: "",
+                remember: true
+            )
+        case .temporarilyLocked:
+            let rec = NonSecretRouteRecord(
+                rememberEnabled: true,
+                shortCode: cur.shortCode,
+                secret: cleanSec,
+                candidateIps: mergedIps,
+                port: cur.port,
+                macUser: cur.macUser
+            )
+            saveNonSecretRoute(rec)
+        }
     }
 
     private static func clearSavedPreferencesOnly() {
@@ -891,8 +1169,15 @@ final class DesktopCanvasUIView: UIView {
 
     var onNeedVideoKeyframe: (() -> Void)?
     var onDecoderFailedNeedKeyframe: (() -> Void)?
-    var onVideoFrameEnqueuedForDisplay: ((CMTime) -> Void)?
+    var onVideoFrameEnqueuedForDisplay: ((CMTime, UInt64) -> Void)?
     var onBoundsChanged: ((CGSize) -> Void)?
+
+    var acceptsVisibleLiveVideo: Bool {
+        renderStateLock.lock()
+        let ok = showImage && !phoneBackgroundPaused
+        renderStateLock.unlock()
+        return ok
+    }
 
     var requiresLiveKeyframe: Bool {
         renderStateLock.lock()
@@ -1059,6 +1344,7 @@ final class DesktopCanvasUIView: UIView {
 
     private func handleIsolatedCanvasDecodeFailure() {
         renderStateLock.lock()
+        renderEpoch &+= 1
         isActivelyPlayingLive = false
         needsLiveKeyframe = true
         previewedStreamEpoch = 0
@@ -1138,17 +1424,33 @@ final class DesktopCanvasUIView: UIView {
         }
     }
 
-    func onVideoFormatChanged(streamEpoch newEpoch: UInt64, formatVersion newFormatVer: UInt64, logicalSize newSize: CGSize) {
+    /// Authoritative thread-safe stream & format advancement gate:
+    /// - ONLY advances `(streamEpoch, formatVersion)` when strictly newer;
+    /// - Atomically bumps `renderEpoch` under `renderStateLock` and flushes queued decoder state so no stale
+    ///   in-flight IDR, P-frame, or static preview can ever render or downgrade the active format!
+    @discardableResult
+    func configureStreamFormat(streamEpoch newEpoch: UInt64, formatVersion newFormatVer: UInt64) -> Bool {
+        guard newEpoch != 0, newFormatVer != 0 else { return false }
         renderStateLock.lock()
-        if streamEpoch != newEpoch || formatVersion != newFormatVer {
+        let isNewer = (newEpoch > streamEpoch) || (newEpoch == streamEpoch && newFormatVer > formatVersion)
+        if isNewer {
             streamEpoch = newEpoch
             formatVersion = newFormatVer
+            renderEpoch &+= 1
             isActivelyPlayingLive = false
             needsLiveKeyframe = true
             previewedStreamEpoch = 0
             previewedFormatVersion = 0
         }
         renderStateLock.unlock()
+        if isNewer {
+            flushVideoLayerAndRenderer(removeImage: false)
+        }
+        return isNewer
+    }
+
+    func onVideoFormatChanged(streamEpoch newEpoch: UInt64, formatVersion newFormatVer: UInt64, logicalSize newSize: CGSize) {
+        _ = configureStreamFormat(streamEpoch: newEpoch, formatVersion: newFormatVer)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1162,8 +1464,8 @@ final class DesktopCanvasUIView: UIView {
     /// Unified per-canvas recovery gate across mount, reappear, zero-to-nonzero bounds layout, foreground resume,
     /// decode failure, and SPS/PPS format change.
     /// - NEVER re-injects `cachedKeyframe` when the canvas is already actively playing `(streamEpoch, formatVersion)`!
-    /// - Uses `cachedKeyframe` strictly as a static initial preview (`isStaticPreview = true`), keeping
-    ///   `needsLiveKeyframe = true` and requesting a live IDR so P-frames never decode against a stale cached IDR!
+    /// - NEVER regresses `(streamEpoch, formatVersion)` if called with stale metadata!
+    /// - Bumps `renderEpoch` whenever `(streamEpoch, formatVersion)` advances or `forceFlush` is requested!
     func recoverVideoPresentationIfNeeded(
         streamEpoch targetEpoch: UInt64,
         formatVersion targetFormatVer: UInt64,
@@ -1192,6 +1494,14 @@ final class DesktopCanvasUIView: UIView {
         CATransaction.commit()
 
         renderStateLock.lock()
+        let isStaleTarget = (targetEpoch == 0) ||
+            (targetFormatVer == 0) ||
+            (targetEpoch < self.streamEpoch) ||
+            (targetEpoch == self.streamEpoch && targetFormatVer < self.formatVersion)
+        if isStaleTarget {
+            renderStateLock.unlock()
+            return
+        }
         if !forceFlush &&
            showImage &&
            !phoneBackgroundPaused &&
@@ -1208,6 +1518,10 @@ final class DesktopCanvasUIView: UIView {
         }
 
         let canOffMain = showImage && !phoneBackgroundPaused
+        let generationChanged = (self.streamEpoch != targetEpoch) || (self.formatVersion != targetFormatVer)
+        if generationChanged || forceFlush {
+            self.renderEpoch &+= 1
+        }
         self.streamEpoch = targetEpoch
         self.formatVersion = targetFormatVer
         self.isActivelyPlayingLive = false
@@ -1220,14 +1534,14 @@ final class DesktopCanvasUIView: UIView {
             cachedKeyframe != nil &&
             cachedEpoch == targetEpoch &&
             cachedFormatVer == targetFormatVer &&
-            (forceFlush || self.previewedStreamEpoch != cachedEpoch || self.previewedFormatVersion != cachedFormatVer)
+            (forceFlush || generationChanged || self.previewedStreamEpoch != cachedEpoch || self.previewedFormatVersion != cachedFormatVer)
         if canUsePreview {
             self.previewedStreamEpoch = cachedEpoch
             self.previewedFormatVersion = cachedFormatVer
         }
         renderStateLock.unlock()
 
-        if forceFlush {
+        if forceFlush || generationChanged {
             flushVideoLayerAndRenderer(removeImage: false)
         }
         if canUsePreview, let kf = cachedKeyframe {
@@ -1282,7 +1596,12 @@ final class DesktopCanvasUIView: UIView {
     ) {
         renderStateLock.lock()
         let epoch = renderEpoch
-        let allowedNow = showImage && !phoneBackgroundPaused
+        let allowedNow = showImage &&
+            !phoneBackgroundPaused &&
+            sampleStreamEpoch != 0 &&
+            sampleFormatVersion != 0 &&
+            self.streamEpoch == sampleStreamEpoch &&
+            self.formatVersion == sampleFormatVersion
         renderStateLock.unlock()
         guard allowedNow else { return }
 
@@ -1290,24 +1609,27 @@ final class DesktopCanvasUIView: UIView {
             videoRenderQueue.async { [weak self] in
                 guard let self = self else { return }
                 self.renderStateLock.lock()
-                guard self.offMainRenderAllowed && !self.phoneBackgroundPaused && self.renderEpoch == epoch else {
+                guard self.offMainRenderAllowed &&
+                      !self.phoneBackgroundPaused &&
+                      self.renderEpoch == epoch &&
+                      sampleStreamEpoch != 0 &&
+                      sampleFormatVersion != 0 &&
+                      self.streamEpoch == sampleStreamEpoch &&
+                      self.formatVersion == sampleFormatVersion else {
                     self.renderStateLock.unlock()
                     return
                 }
-                if !isStaticPreview {
-                    if self.streamEpoch != sampleStreamEpoch || self.formatVersion != sampleFormatVersion {
-                        self.streamEpoch = sampleStreamEpoch
-                        self.formatVersion = sampleFormatVersion
-                        self.isActivelyPlayingLive = false
-                        self.needsLiveKeyframe = true
-                    }
-                    if !isKeyframe && self.needsLiveKeyframe {
+                if isStaticPreview {
+                    if self.isActivelyPlayingLive || !self.needsLiveKeyframe {
                         self.renderStateLock.unlock()
-                        DispatchQueue.main.async { [weak self] in
-                            self?.onNeedVideoKeyframe?()
-                        }
                         return
                     }
+                } else if !isKeyframe && self.needsLiveKeyframe {
+                    self.renderStateLock.unlock()
+                    DispatchQueue.main.async { [weak self] in
+                        self?.onNeedVideoKeyframe?()
+                    }
+                    return
                 }
                 self.renderStateLock.unlock()
 
@@ -1339,19 +1661,24 @@ final class DesktopCanvasUIView: UIView {
                 }
 
                 renderer.enqueue(sbuf)
-                if !isStaticPreview && isKeyframe {
+                var acceptedLive = false
+                if !isStaticPreview {
                     self.renderStateLock.lock()
-                    if self.renderEpoch == epoch && !self.phoneBackgroundPaused {
-                        self.streamEpoch = sampleStreamEpoch
-                        self.formatVersion = sampleFormatVersion
-                        self.needsLiveKeyframe = false
-                        self.isActivelyPlayingLive = true
+                    if self.renderEpoch == epoch &&
+                       !self.phoneBackgroundPaused &&
+                       self.streamEpoch == sampleStreamEpoch &&
+                       self.formatVersion == sampleFormatVersion {
+                        if isKeyframe {
+                            self.needsLiveKeyframe = false
+                            self.isActivelyPlayingLive = true
+                        }
+                        acceptedLive = true
                     }
                     self.renderStateLock.unlock()
                 }
-                if !isStaticPreview {
+                if acceptedLive {
                     let pts = CMSampleBufferGetPresentationTimeStamp(sbuf)
-                    self.onVideoFrameEnqueuedForDisplay?(pts)
+                    self.onVideoFrameEnqueuedForDisplay?(pts, sampleStreamEpoch)
                 }
             }
             return
@@ -1360,22 +1687,25 @@ final class DesktopCanvasUIView: UIView {
         let performLegacyEnqueue = { [weak self] in
             guard let self = self else { return }
             self.renderStateLock.lock()
-            guard self.showImage && !self.phoneBackgroundPaused && self.renderEpoch == epoch else {
+            guard self.showImage &&
+                  !self.phoneBackgroundPaused &&
+                  self.renderEpoch == epoch &&
+                  sampleStreamEpoch != 0 &&
+                  sampleFormatVersion != 0 &&
+                  self.streamEpoch == sampleStreamEpoch &&
+                  self.formatVersion == sampleFormatVersion else {
                 self.renderStateLock.unlock()
                 return
             }
-            if !isStaticPreview {
-                if self.streamEpoch != sampleStreamEpoch || self.formatVersion != sampleFormatVersion {
-                    self.streamEpoch = sampleStreamEpoch
-                    self.formatVersion = sampleFormatVersion
-                    self.isActivelyPlayingLive = false
-                    self.needsLiveKeyframe = true
-                }
-                if !isKeyframe && self.needsLiveKeyframe {
+            if isStaticPreview {
+                if self.isActivelyPlayingLive || !self.needsLiveKeyframe {
                     self.renderStateLock.unlock()
-                    self.onNeedVideoKeyframe?()
                     return
                 }
+            } else if !isKeyframe && self.needsLiveKeyframe {
+                self.renderStateLock.unlock()
+                self.onNeedVideoKeyframe?()
+                return
             }
             self.renderStateLock.unlock()
 
@@ -1403,19 +1733,24 @@ final class DesktopCanvasUIView: UIView {
             }
 
             self.videoLayer.enqueue(sbuf)
-            if !isStaticPreview && isKeyframe {
+            var acceptedLive = false
+            if !isStaticPreview {
                 self.renderStateLock.lock()
-                if self.renderEpoch == epoch && !self.phoneBackgroundPaused {
-                    self.streamEpoch = sampleStreamEpoch
-                    self.formatVersion = sampleFormatVersion
-                    self.needsLiveKeyframe = false
-                    self.isActivelyPlayingLive = true
+                if self.renderEpoch == epoch &&
+                   !self.phoneBackgroundPaused &&
+                   self.streamEpoch == sampleStreamEpoch &&
+                   self.formatVersion == sampleFormatVersion {
+                    if isKeyframe {
+                        self.needsLiveKeyframe = false
+                        self.isActivelyPlayingLive = true
+                    }
+                    acceptedLive = true
                 }
                 self.renderStateLock.unlock()
             }
-            if !isStaticPreview {
+            if acceptedLive {
                 let pts = CMSampleBufferGetPresentationTimeStamp(sbuf)
-                self.onVideoFrameEnqueuedForDisplay?(pts)
+                self.onVideoFrameEnqueuedForDisplay?(pts, sampleStreamEpoch)
             }
         }
 
@@ -2368,7 +2703,14 @@ final class IOSHardwareVideoEngine: ObservableObject {
     private var lockedLogicalEpoch: UInt64 = 0
     private var _connection: NWConnection?
     private var lastInboundPacketTime: CFAbsoluteTime = 0
+    private var lastVideoFrameRxAt: CFAbsoluteTime = 0
+    private var lastServerIdleHeartbeatAt: CFAbsoluteTime = 0
+    private var videoFramesRxCount: UInt64 = 0
     private var connectedEstablishedAt: CFAbsoluteTime = 0
+    private var healthPrevVideoFramesRx: UInt64 = 0
+    private var healthPrevCanvasEnqueued: UInt64 = 0
+    private var healthDecoderStallTicks: Int = 0
+    private var healthNeedsKeyframeSince: CFAbsoluteTime = 0
 
     private func currentLockedVideoConn() -> NWConnection? {
         videoSessionLock.lock()
@@ -2392,11 +2734,25 @@ final class IOSHardwareVideoEngine: ObservableObject {
         return old
     }
 
-    private func recordInboundVideoPacket() {
+    private func recordInboundVideoPacket(isVideoFrame: Bool = false, isIdleHeartbeat: Bool = false) {
         let now = CFAbsoluteTimeGetCurrent()
         videoSessionLock.lock()
         lastInboundPacketTime = now
+        if isVideoFrame {
+            lastVideoFrameRxAt = now
+            videoFramesRxCount &+= 1
+        }
+        if isIdleHeartbeat {
+            lastServerIdleHeartbeatAt = now
+        }
         videoSessionLock.unlock()
+    }
+
+    private func currentVideoHealthSnapshot() -> (lastPacketAt: CFAbsoluteTime, lastVideoRxAt: CFAbsoluteTime, lastIdleHeartbeatAt: CFAbsoluteTime, videoRxCount: UInt64) {
+        videoSessionLock.lock()
+        let snap = (lastInboundPacketTime, lastVideoFrameRxAt, lastServerIdleHeartbeatAt, videoFramesRxCount)
+        videoSessionLock.unlock()
+        return snap
     }
 
     private func currentLastInboundPacketTime() -> CFAbsoluteTime {
@@ -2472,7 +2828,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
 
     func start(hosts: [String], port: UInt16, secret: String, logicalEpoch: UInt64) {
         let cleanHosts = IOSVoiceCodeParser.sanitizeHostList(hosts, maxCount: 6)
-        guard !cleanHosts.isEmpty, port > 0, port < 65535 else { return }
+        guard !cleanHosts.isEmpty, IOSVoiceCodeParser.isValidVideoOrOtaPort(port) else { return }
 
         stop(notifyHub: false)
         boundLogicalEpoch = logicalEpoch
@@ -2752,18 +3108,21 @@ final class IOSHardwareVideoEngine: ObservableObject {
                 }
                 let capturedRemainder = remainder
                 DispatchQueue.main.async { [weak self] in
+                    let oid = ObjectIdentifier(conn)
                     guard let self = self,
                           self.sessionDesired,
+                          self.connecting,
+                          !self.connected,
                           self.attemptId == attempt,
                           self.boundLogicalEpoch == logicalEpoch,
-                          SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else {
+                          SharedVoiceDesktopHub.shared.currentLogicalSessionEpoch() == logicalEpoch,
+                          SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch),
+                          self.handshakeInFlightConn === conn,
+                          !self.settledCandidates.contains(oid) else {
                         conn.cancel()
                         return
                     }
-                    if self.connected {
-                        if self.currentLockedVideoConn() !== conn { conn.cancel() }
-                        return
-                    }
+                    self.settledCandidates.insert(oid)
                     self.connectWatchdogWorkItem?.cancel()
                     self.connectWatchdogWorkItem = nil
                     self.handshakeWatchdogWorkItem?.cancel()
@@ -2791,12 +3150,31 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     self.videoSessionLock.lock()
                     self._connection = conn
                     self.lastInboundPacketTime = now
+                    self.lastVideoFrameRxAt = 0
+                    self.lastServerIdleHeartbeatAt = now
+                    self.videoFramesRxCount = 0
                     self.connectedEstablishedAt = now
                     self.videoSessionLock.unlock()
+                    self.healthPrevVideoFramesRx = 0
+                    self.healthPrevCanvasEnqueued = SharedVoiceDesktopHub.shared.currentCanvasEnqueuedCount()
+                    self.healthDecoderStallTicks = 0
+                    self.healthNeedsKeyframeSince = 0
 
                     self.connecting = false
                     self.connected = true
                     self.decoderStalled = false
+                    let confirmedHost: String? = {
+                        if case .hostPort(let h, _) = conn.endpoint {
+                            return IOSVoiceCodeParser.sanitizeHostIp("\(h)")
+                        }
+                        return nil
+                    }()
+                    SharedVoiceDesktopHub.shared.confirmPendingPairingIfAuthenticated(
+                        verifiedHost: confirmedHost,
+                        resolvedMacUser: nil,
+                        logicalEpoch: logicalEpoch,
+                        configGen: SharedVoiceDesktopHub.shared.currentConfigGeneration()
+                    )
                     self.startVideoHealthTimer(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
 
                     self.sendTouchActive(SharedVoiceDesktopHub.shared.userTouchingCursor)
@@ -2837,25 +3215,81 @@ final class IOSHardwareVideoEngine: ObservableObject {
                   SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else {
                 return
             }
+            let now = CFAbsoluteTimeGetCurrent()
             let hub = SharedVoiceDesktopHub.shared
             hub.tickVideoHealthAndFps()
 
+            let snap = self.currentVideoHealthSnapshot()
+            let curCanvasEnqueued = hub.currentCanvasEnqueuedCount()
+            let rxDelta = snap.videoRxCount &- self.healthPrevVideoFramesRx
+            let enqDelta = curCanvasEnqueued &- self.healthPrevCanvasEnqueued
+            self.healthPrevVideoFramesRx = snap.videoRxCount
+            self.healthPrevCanvasEnqueued = curCanvasEnqueued
+
             let anyCanvasNeedsIdr = hub.anyVisibleCanvasNeedsLiveKeyframe()
+            let hasVisibleCanvas = hub.hasVisibleLiveVideoCanvas()
             let waitingInitial = !self.hasFirstFrame && !self.permissionNeeded && !hub.macReportedLocked
-            let idleSec = CFAbsoluteTimeGetCurrent() - self.currentLastInboundPacketTime()
+            let idleSec = now - snap.lastPacketAt
 
-            if anyCanvasNeedsIdr || (waitingInitial && idleSec > 0.85) {
-                self.requestImmediateKeyframe()
-            }
-
-            if (anyCanvasNeedsIdr || waitingInitial) && idleSec > 6.5 {
-                if !self.decoderStalled {
+            // 1. Track unfulfilled keyframe / initial-frame demand (> 1.5s triggers recovery IDR; prolonged silence reconnects)
+            if anyCanvasNeedsIdr || waitingInitial {
+                if self.healthNeedsKeyframeSince <= 0 {
+                    self.healthNeedsKeyframeSince = now
+                }
+                let unfulfilledSec = now - self.healthNeedsKeyframeSince
+                if anyCanvasNeedsIdr || unfulfilledSec > 0.85 {
+                    self.requestImmediateKeyframe()
+                }
+                if anyCanvasNeedsIdr && unfulfilledSec > 1.5 {
+                    hub.forceRecoverVisibleCanvasesNeedingKeyframe()
+                }
+                if unfulfilledSec > 5.0 && !self.decoderStalled {
                     self.decoderStalled = true
                 }
-                if idleSec > 9.5 {
+                if unfulfilledSec > 8.5 {
                     self.handleStreamDisconnected(attempt: attempt, logicalEpoch: logicalEpoch, cleanServerEOF: false)
+                    return
                 }
-            } else if self.decoderStalled && !anyCanvasNeedsIdr {
+            } else {
+                self.healthNeedsKeyframeSince = 0
+            }
+
+            // 2. Detect local hardware decoder stall (`videoFramesRx` advancing while `canvasEnqueuedCount` stops on visible canvas)
+            if self.hasFirstFrame && hasVisibleCanvas && rxDelta > 0 && enqDelta == 0 {
+                self.healthDecoderStallTicks += 1
+                if self.healthDecoderStallTicks >= 2 {
+                    if !self.decoderStalled {
+                        self.decoderStalled = true
+                    }
+                    hub.forceRecoverVisibleCanvases()
+                    self.requestImmediateKeyframe()
+                }
+                if self.healthDecoderStallTicks >= 6 {
+                    self.handleStreamDisconnected(attempt: attempt, logicalEpoch: logicalEpoch, cleanServerEOF: false)
+                    return
+                }
+            } else if enqDelta > 0 || !hasVisibleCanvas {
+                self.healthDecoderStallTicks = 0
+            }
+
+            // 3. Distinguish static desktop (`0x17 IDLE_HEARTBEAT` / `:48021` traffic alive) from dead/half-open post-first-frame stream!
+            if self.hasFirstFrame && !self.permissionNeeded && !hub.macReportedLocked {
+                if idleSec > 3.5 {
+                    // No video frames AND no `0x17 IDLE_HEARTBEAT` on `:48021`: probe pipeline with IDR request first!
+                    self.requestImmediateKeyframe()
+                }
+                if idleSec > 6.0 {
+                    if !self.decoderStalled {
+                        self.decoderStalled = true
+                    }
+                }
+                if idleSec > 8.5 {
+                    self.handleStreamDisconnected(attempt: attempt, logicalEpoch: logicalEpoch, cleanServerEOF: false)
+                    return
+                }
+            }
+
+            if self.decoderStalled && !anyCanvasNeedsIdr && self.healthDecoderStallTicks == 0 && idleSec <= 3.5 {
                 self.decoderStalled = false
             }
         }
@@ -2893,10 +3327,16 @@ final class IOSHardwareVideoEngine: ObservableObject {
             guard rxStreamBuf.count >= totalNeeded else {
                 break
             }
-            recordInboundVideoPacket()
+            recordInboundVideoPacket(
+                isVideoFrame: ptype == 0x01,
+                isIdleHeartbeat: ptype == 0x17
+            )
             if plen == 0 {
                 rxStreamBuf.removeFirst(10)
-                if ptype == 0x16 {
+                if ptype == 0x17 {
+                    // `0x17 IDLE_HEARTBEAT` (0-byte payload): static desktop keepalive already recorded above.
+                    continue
+                } else if ptype == 0x16 {
                     DispatchQueue.main.async {
                         SharedVoiceDesktopHub.shared.onLogicalSessionSuperseded(
                             epoch: logicalEpoch,
@@ -2999,6 +3439,8 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     )
                 }
             }
+        case 0x17: // IDLE_HEARTBEAT (optional timestamp/metrics payload)
+            break
         default:
             break
         }
@@ -3057,8 +3499,16 @@ final class IOSHardwareVideoEngine: ObservableObject {
         let curFormatVer = formatVersion
         decoderLock.unlock()
 
-        if formatChanged && hadPreviousDesc {
-            requestImmediateKeyframe()
+        if formatChanged {
+            // Advance per-canvas `(streamEpoch, formatVersion)` & bump `renderEpoch` IMMEDIATELY before any subsequent
+            // `0x01 VIDEO_AU` packet in the same TCP read buffer dispatches off-main to `AVSampleBufferVideoRenderer`!
+            SharedVoiceDesktopHub.shared.advanceCanvasStreamFormatImmediately(
+                streamEpoch: curStreamEpoch,
+                formatVersion: curFormatVer
+            )
+            if hadPreviousDesc {
+                requestImmediateKeyframe()
+            }
         }
 
         let newEnc = CGSize(width: CGFloat(max(2, encW)), height: CGFloat(max(2, encH)))
@@ -3084,6 +3534,13 @@ final class IOSHardwareVideoEngine: ObservableObject {
     func currentCachedKeyframeSnapshot() -> (sample: CMSampleBuffer?, streamEpoch: UInt64, formatVersion: UInt64) {
         decoderLock.lock()
         let snap = (latestKeyframeSample, latestKeyframeStreamEpoch, latestKeyframeFormatVersion)
+        decoderLock.unlock()
+        return snap
+    }
+
+    func currentAuthoritativeStreamFormat() -> (streamEpoch: UInt64, formatVersion: UInt64) {
+        decoderLock.lock()
+        let snap = (streamEpoch, formatVersion)
         decoderLock.unlock()
         return snap
     }
@@ -3561,9 +4018,11 @@ final class IOSBuiltinVncEngine: ObservableObject {
         let attemptId: UInt64
         let logicalEpoch: UInt64
         private let lock = NSLock()
-        private var activeOps: Int = 1 // Initial 1 owned by `runStreamLoop`
+        private var activeLeases: Int = 1 // Initial 1 owned by `runStreamLoop`
+        private var acceptingLeases: Bool = true
         private var closing: Bool = false
-        private var destroyed: Bool = false
+        private var closeCompleted: Bool = false
+        private var destroyScheduled: Bool = false
 
         init(cli: OpaquePointer, attemptId: UInt64, logicalEpoch: UInt64) {
             self.cli = cli
@@ -3574,19 +4033,19 @@ final class IOSBuiltinVncEngine: ObservableObject {
         func acquireLease() -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            guard !closing && !destroyed && activeOps > 0 else { return false }
-            activeOps += 1
+            guard acceptingLeases && !closing && !destroyScheduled && activeLeases > 0 else { return false }
+            activeLeases += 1
             return true
         }
 
         func releaseLease() {
             var shouldDestroy = false
             lock.lock()
-            if activeOps > 0 {
-                activeOps -= 1
+            if activeLeases > 0 {
+                activeLeases -= 1
             }
-            if activeOps == 0 && !destroyed {
-                destroyed = true
+            if closing && closeCompleted && activeLeases == 0 && !destroyScheduled {
+                destroyScheduled = true
                 shouldDestroy = true
             }
             lock.unlock()
@@ -3599,15 +4058,46 @@ final class IOSBuiltinVncEngine: ObservableObject {
         }
 
         func beginClose() {
-            var doShutdown = false
+            var ptrToClose: OpaquePointer? = nil
             lock.lock()
-            if !closing {
+            acceptingLeases = false
+            if !closing && !destroyScheduled {
                 closing = true
-                doShutdown = true
+                activeLeases += 1
+                ptrToClose = cli
             }
             lock.unlock()
-            if doShutdown {
-                phud_rfb_close(cli)
+
+            guard let rawCli = ptrToClose else { return }
+            phud_rfb_close(rawCli)
+
+            var shouldDestroy = false
+            lock.lock()
+            closeCompleted = true
+            if activeLeases > 0 {
+                activeLeases -= 1
+            }
+            if closing && closeCompleted && activeLeases == 0 && !destroyScheduled {
+                destroyScheduled = true
+                shouldDestroy = true
+            }
+            lock.unlock()
+
+            if shouldDestroy {
+                DispatchQueue.global(qos: .utility).async {
+                    phud_rfb_destroy(rawCli)
+                }
+            }
+        }
+
+        func beginCloseOffMain() {
+            lock.lock()
+            acceptingLeases = false
+            let alreadyStarted = closing || destroyScheduled
+            lock.unlock()
+            guard !alreadyStarted else { return }
+            DispatchQueue.global(qos: .userInitiated).async {
+                self.beginClose()
             }
         }
     }
@@ -3740,6 +4230,15 @@ final class IOSBuiltinVncEngine: ObservableObject {
                         let handle = VncSessionHandle(cli: cli, attemptId: myAttempt, logicalEpoch: logicalEpoch)
                         self.activeHandle = handle
                         self.ptrLock.unlock()
+                        let cfgGenSnap = SharedVoiceDesktopHub.shared.currentConfigGeneration()
+                        DispatchQueue.main.async {
+                            SharedVoiceDesktopHub.shared.confirmPendingPairingIfAuthenticated(
+                                verifiedHost: hCandidate,
+                                resolvedMacUser: cleanUser,
+                                logicalEpoch: logicalEpoch,
+                                configGen: cfgGenSnap
+                            )
+                        }
                         self.runStreamLoop(handle: handle)
                     } else {
                         self.ptrLock.unlock()
@@ -3995,8 +4494,8 @@ final class IOSBuiltinVncEngine: ObservableObject {
         pointerDrainScheduled = false
         pointerLock.unlock()
 
-        // Signal non-blocking shutdown (`phud_rfb_close`); `phud_rfb_destroy` runs once `runStreamLoop` AND all queued `inputQueue` ops exit!
-        oldHandle?.beginClose()
+        // Signal non-blocking off-main shutdown (`beginCloseOffMain`); `phud_rfb_destroy` runs ONLY after `beginClose` completes AND all reader/input leases exit!
+        oldHandle?.beginCloseOffMain()
 
         connected = false
         connecting = false
@@ -4455,6 +4954,19 @@ final class SharedVoiceDesktopHub: ObservableObject {
         case cleared
     }
 
+    struct PendingPairingCandidate: Equatable {
+        var displayShortCode: String
+        var canonicalSpec: String
+        var secret: String
+        var candidateIps: [String]
+        var port: UInt16
+        var macUser: String
+        var macPassword: String
+        var rememberRequested: Bool
+        var logicalEpoch: UInt64
+        var configGen: UInt64
+    }
+
     static let shared = SharedVoiceDesktopHub()
 
     let voice = IOSDuplexAudioEngine()
@@ -4470,6 +4982,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     @Published var keyboardHasFocus: Bool = false
     @Published var hudCursorNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
     @Published var measuredRenderFps: Int = 0
+    @Published var confirmedPairingSecret: String = ""
     @Published var phonePocketLocked: Bool = false
     @Published var phoneManualBlackout: Bool = false
     @Published var hidePhoneSystemBars: Bool = false
@@ -4489,10 +5002,13 @@ final class SharedVoiceDesktopHub: ObservableObject {
     private var logicalSessionEpoch: UInt64 = 0
     private var configGeneration: UInt64 = 1
     private var logicalSessionState: LogicalSessionState = .idle
+    private var pendingPairing: PendingPairingCandidate? = nil
 
     private let fpsLock = NSLock()
-    private var lastCountedRenderedPts: CMTime = .invalid
+    private var maxCountedRenderedPts: CMTime = .invalid
+    private var fpsStreamEpoch: UInt64 = 0
     private var renderedFramesInWindow: Int = 0
+    private var canvasEnqueuedFrameTotal: UInt64 = 0
     private var fpsWindowStartTime: CFAbsoluteTime = 0
     private var lastRenderedFrameAt: CFAbsoluteTime = 0
 
@@ -4548,6 +5064,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
             configGeneration &+= 1
         }
         logicalSessionState = .active
+        pendingPairing = nil
         let ep = logicalSessionEpoch
         let gen = configGeneration
         sessionStateLock.unlock()
@@ -4556,10 +5073,109 @@ final class SharedVoiceDesktopHub: ObservableObject {
         return (ep, gen)
     }
 
+    func stagePendingPairing(_ candidate: PendingPairingCandidate) {
+        sessionStateLock.lock()
+        if logicalSessionEpoch == candidate.logicalEpoch && configGeneration == candidate.configGen && logicalSessionState == .active {
+            pendingPairing = candidate
+        }
+        sessionStateLock.unlock()
+    }
+
+    func updatePendingPairingDiscoveredIps(secret: String, ips: [String], latestShortCode: String?, logicalEpoch: UInt64, configGen: UInt64) {
+        let cleanSec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let cleanIps = IOSVoiceCodeParser.sanitizeHostList(ips, maxCount: 6)
+        guard !cleanSec.isEmpty, !cleanIps.isEmpty else { return }
+        sessionStateLock.lock()
+        if var p = pendingPairing,
+           p.logicalEpoch == logicalEpoch,
+           p.configGen == configGen,
+           logicalSessionEpoch == logicalEpoch,
+           configGeneration == configGen,
+           logicalSessionState == .active,
+           p.secret.uppercased() == cleanSec {
+            p.candidateIps = IOSVoiceCodeParser.sanitizeHostList(cleanIps + p.candidateIps, maxCount: 6)
+            if let code = latestShortCode, !code.isEmpty {
+                p.displayShortCode = IOSVoiceCodeParser.displayShortCode(code)
+            }
+            pendingPairing = p
+        }
+        sessionStateLock.unlock()
+    }
+
+    /// Commits a pending pairing candidate to `IOSMacPasswordVault` ONLY AFTER peer authentication succeeds
+    /// AND the transactional Keychain+UserDefaults write succeeds!
+    func confirmPendingPairingIfAuthenticated(
+        verifiedHost: String?,
+        resolvedMacUser: String?,
+        logicalEpoch: UInt64,
+        configGen: UInt64
+    ) {
+        sessionStateLock.lock()
+        guard epochIsCurrentLocked(logicalEpoch),
+              configGeneration == configGen,
+              let pending = pendingPairing,
+              pending.logicalEpoch == logicalEpoch,
+              pending.configGen == configGen else {
+            sessionStateLock.unlock()
+            return
+        }
+        sessionStateLock.unlock()
+
+        guard pending.rememberRequested else {
+            sessionStateLock.lock()
+            if pendingPairing?.logicalEpoch == logicalEpoch && pendingPairing?.configGen == configGen {
+                pendingPairing = nil
+            }
+            sessionStateLock.unlock()
+            return
+        }
+
+        var finalIps = pending.candidateIps
+        if let vh = verifiedHost, let cleanVh = IOSVoiceCodeParser.sanitizeHostIp(vh) {
+            finalIps = IOSVoiceCodeParser.sanitizeHostList([cleanVh] + finalIps, maxCount: 6)
+        }
+        let trimmedResolvedUser = (resolvedMacUser ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalUser = !trimmedResolvedUser.isEmpty ? trimmedResolvedUser : pending.macUser
+
+        // Re-check epoch/configGen right before committing to persistent vault so late callbacks after Clear/Switch NEVER write!
+        guard isEpochActive(logicalEpoch), currentConfigGeneration() == configGen else { return }
+
+        let persistedOk = IOSMacPasswordVault.savePairing(
+            shortCode: pending.displayShortCode,
+            secret: pending.secret,
+            ips: finalIps,
+            port: pending.port,
+            macUser: finalUser,
+            password: pending.macPassword,
+            remember: true
+        )
+        if persistedOk {
+            sessionStateLock.lock()
+            if pendingPairing?.logicalEpoch == logicalEpoch && pendingPairing?.configGen == configGen {
+                pendingPairing = nil
+            }
+            sessionStateLock.unlock()
+            let confirmedSec = pending.secret
+            if Thread.isMainThread {
+                confirmedPairingSecret = confirmedSec
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.currentConfigGeneration() == configGen else { return }
+                    self.confirmedPairingSecret = confirmedSec
+                }
+            }
+        }
+    }
+
+    private func epochIsCurrentLocked(_ epoch: UInt64) -> Bool {
+        return (epoch != 0) && (logicalSessionEpoch == epoch) && (logicalSessionState == .active)
+    }
+
     func markLogicalSessionUserStopped() {
         sessionStateLock.lock()
         logicalSessionEpoch &+= 1
         logicalSessionState = .userStopped
+        pendingPairing = nil
         sessionStateLock.unlock()
         resetMeasuredFps()
         cancelAllTrackpadInteractions(endActiveDrag: false)
@@ -4567,19 +5183,20 @@ final class SharedVoiceDesktopHub: ObservableObject {
 
     func isEpochActive(_ epoch: UInt64) -> Bool {
         sessionStateLock.lock()
-        let ok = (epoch != 0) && (logicalSessionEpoch == epoch) && (logicalSessionState == .active)
+        let ok = epochIsCurrentLocked(epoch)
         sessionStateLock.unlock()
         return ok
     }
 
     func onLogicalSessionSuperseded(epoch: UInt64, message: String) {
         sessionStateLock.lock()
-        guard epoch != 0, logicalSessionEpoch == epoch, logicalSessionState == .active else {
+        guard epochIsCurrentLocked(epoch) else {
             sessionStateLock.unlock()
             return
         }
         logicalSessionState = .superseded
         logicalSessionEpoch &+= 1
+        pendingPairing = nil
         sessionStateLock.unlock()
 
         cancelAllTrackpadInteractions(endActiveDrag: false)
@@ -4596,7 +5213,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
         configGeneration &+= 1
         logicalSessionEpoch &+= 1
         logicalSessionState = .cleared
+        pendingPairing = nil
         sessionStateLock.unlock()
+        confirmedPairingSecret = ""
 
         cancelAllTrackpadInteractions(endActiveDrag: true)
         closeFloatingKeyboardAndReleaseFocus()
@@ -4624,10 +5243,14 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func resetRuntimeTargetOnSecretSwitch() {
-        _ = bumpConfigGeneration()
+        sessionStateLock.lock()
+        configGeneration &+= 1
+        pendingPairing = nil
+        sessionStateLock.unlock()
         if isAnySessionActive {
             voice.userDisconnect()
         }
+        confirmedPairingSecret = ""
         lastKnownHosts = []
         lastMacPassword = ""
         voice.clearSensitiveTargetMemoryOnSwitch()
@@ -4685,18 +5308,33 @@ final class SharedVoiceDesktopHub: ObservableObject {
         }
     }
 
-    private func recordRenderedVideoFramePts(_ pts: CMTime) {
+    /// Deduplicates multi-canvas presentation timestamps strictly monotonically (`CMTimeCompare(pts, maxCountedRenderedPts) > 0`)
+    /// per `streamEpoch`, so two canvases rendering `[0, 1, 2, 3]` count `4` unique video frames, NEVER `8`!
+    private func recordRenderedVideoFramePts(_ pts: CMTime, streamEpoch: UInt64 = 0) {
+        guard pts.isValid else { return }
         let now = CFAbsoluteTimeGetCurrent()
         fpsLock.lock()
         if fpsWindowStartTime <= 0 {
             fpsWindowStartTime = now
         }
-        if !lastCountedRenderedPts.isValid || CMTimeCompare(pts, lastCountedRenderedPts) != 0 {
-            lastCountedRenderedPts = pts
+        if streamEpoch != 0 && streamEpoch != fpsStreamEpoch {
+            fpsStreamEpoch = streamEpoch
+            maxCountedRenderedPts = .invalid
+        }
+        canvasEnqueuedFrameTotal &+= 1
+        if !maxCountedRenderedPts.isValid || CMTimeCompare(pts, maxCountedRenderedPts) > 0 {
+            maxCountedRenderedPts = pts
             renderedFramesInWindow += 1
             lastRenderedFrameAt = now
         }
         fpsLock.unlock()
+    }
+
+    func currentCanvasEnqueuedCount() -> UInt64 {
+        fpsLock.lock()
+        let total = canvasEnqueuedFrameTotal
+        fpsLock.unlock()
+        return total
     }
 
     func tickVideoHealthAndFps() {
@@ -4724,8 +5362,10 @@ final class SharedVoiceDesktopHub: ObservableObject {
 
     private func resetMeasuredFps() {
         fpsLock.lock()
-        lastCountedRenderedPts = .invalid
+        maxCountedRenderedPts = .invalid
+        fpsStreamEpoch = 0
         renderedFramesInWindow = 0
+        canvasEnqueuedFrameTotal = 0
         fpsWindowStartTime = 0
         lastRenderedFrameAt = 0
         fpsLock.unlock()
@@ -4739,6 +5379,34 @@ final class SharedVoiceDesktopHub: ObservableObject {
             return true
         }
         return false
+    }
+
+    func hasVisibleLiveVideoCanvas() -> Bool {
+        for canvas in canvases.allObjects where canvas.acceptsVisibleLiveVideo {
+            return true
+        }
+        return false
+    }
+
+    func forceRecoverVisibleCanvases() {
+        for canvas in canvases.allObjects where canvas.acceptsVisibleLiveVideo {
+            recoverSingleCanvas(canvas, forceFlush: true)
+        }
+    }
+
+    func forceRecoverVisibleCanvasesNeedingKeyframe() {
+        for canvas in canvases.allObjects where canvas.requiresLiveKeyframe {
+            recoverSingleCanvas(canvas, forceFlush: true)
+        }
+    }
+
+    func advanceCanvasStreamFormatImmediately(streamEpoch: UInt64, formatVersion: UInt64) {
+        canvasSnapLock.lock()
+        let refs = offMainCanvasRefs
+        canvasSnapLock.unlock()
+        for ref in refs {
+            _ = ref.view?.configureStreamFormat(streamEpoch: streamEpoch, formatVersion: formatVersion)
+        }
     }
 
     private func syncOffMainCanvasSnapshot() {
@@ -4761,9 +5429,12 @@ final class SharedVoiceDesktopHub: ObservableObject {
     func recoverSingleCanvas(_ view: DesktopCanvasUIView, forceFlush: Bool) {
         guard video.hasFirstFrame else { return }
         let snap = video.currentCachedKeyframeSnapshot()
+        let authFmt = video.currentAuthoritativeStreamFormat()
+        let targetEp = authFmt.streamEpoch != 0 ? authFmt.streamEpoch : snap.streamEpoch
+        let targetVer = authFmt.formatVersion != 0 ? authFmt.formatVersion : snap.formatVersion
         view.recoverVideoPresentationIfNeeded(
-            streamEpoch: snap.streamEpoch,
-            formatVersion: snap.formatVersion,
+            streamEpoch: targetEp,
+            formatVersion: targetVer,
             logicalSize: video.logicalSize,
             normCursor: normCursor,
             userTouching: userTouchingCursor || isKeyboardHoldingCursorFocus,
@@ -4783,8 +5454,8 @@ final class SharedVoiceDesktopHub: ObservableObject {
             view.onDecoderFailedNeedKeyframe = { [weak self] in
                 self?.video.onCanvasDecoderFailedNeedKeyframe()
             }
-            view.onVideoFrameEnqueuedForDisplay = { [weak self] pts in
-                self?.recordRenderedVideoFramePts(pts)
+            view.onVideoFrameEnqueuedForDisplay = { [weak self] pts, ep in
+                self?.recordRenderedVideoFramePts(pts, streamEpoch: ep)
             }
             view.onBoundsChanged = { [weak self] sz in
                 guard let self = self, sz.width > 1, sz.height > 1 else { return }
@@ -4797,6 +5468,10 @@ final class SharedVoiceDesktopHub: ObservableObject {
             }
             canvases.add(view)
             syncOffMainCanvasSnapshot()
+        }
+        let authFmt = video.currentAuthoritativeStreamFormat()
+        if authFmt.streamEpoch != 0 && authFmt.formatVersion != 0 {
+            _ = view.configureStreamFormat(streamEpoch: authFmt.streamEpoch, formatVersion: authFmt.formatVersion)
         }
         if video.hasFirstFrame {
             recoverSingleCanvas(view, forceFlush: false)
@@ -4869,9 +5544,11 @@ final class SharedVoiceDesktopHub: ObservableObject {
         userTouchingCursor = false
         closeFloatingKeyboardAndReleaseFocus()
 
-        let videoPortInt = Int(voicePort) + 1
-        if (1...65534).contains(videoPortInt) {
-            video.start(hosts: cleanHosts, port: UInt16(videoPortInt), secret: secret, logicalEpoch: logicalEpoch)
+        if IOSVoiceCodeParser.isValidVoicePort(voicePort) {
+            let videoPortInt = Int(voicePort) + 1
+            if IOSVoiceCodeParser.isValidVideoOrOtaPort(videoPortInt) {
+                video.start(hosts: cleanHosts, port: UInt16(videoPortInt), secret: secret, logicalEpoch: logicalEpoch)
+            }
         }
         if !password.isEmpty {
             scheduleDelayedVncFallback(hosts: cleanHosts, username: username, password: password, logicalEpoch: logicalEpoch)
@@ -5246,8 +5923,8 @@ final class SharedVoiceDesktopHub: ObservableObject {
             phonePocketLocked = false
             phoneManualBlackout = false
             // CRITICAL: Call `voice.userDisconnect` directly (DO NOT call `stopAllDesktopStreams()` first!)
-            // so `:48021` sends `0x13 END_SESSION` before tearing down its socket!
-            voice.userDisconnect(reason: "检测到头显拔出，已自动断开并把电脑重新锁屏")
+            // so `:48021` sends `0x13 END_SESSION` before tearing down its socket, and report honest lock request status!
+            voice.userDisconnect(reason: "", contextPrefix: "检测到头显拔出")
         }
         reapplyPhonePowerAndBrightnessPolicy()
     }
@@ -6162,9 +6839,12 @@ final class IOSGitHubUpdater: ObservableObject {
         let officialBps: Double
         let mirrorBps: Double
         let decidedAt: CFAbsoluteTime
+        let pairingEpoch: UInt64
+        let updateEpoch: UInt64
     }
 
     static let fallbackVersion = "1.7.4"
+    static let fallbackBuildNumber: Int = 10704902
 
     /// Empty tonight per architecture contract: when unconfigured, UI honestly shows Official GitHub (`国内镜像未配置`).
     /// Once a verified Gitee / GitCode release mirror URL base is configured, bounded `Range: bytes=0-65535` probing activates automatically.
@@ -6180,6 +6860,15 @@ final class IOSGitHubUpdater: ObservableObject {
             return v.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         return fallbackVersion
+    }()
+
+    static let currentBuildNumber: Int = {
+        if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
+           let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+           parsed > 0 {
+            return parsed
+        }
+        return fallbackBuildNumber
     }()
 
     static let displayVersion: String = {
@@ -6204,6 +6893,7 @@ final class IOSGitHubUpdater: ObservableObject {
 
     private let updaterLock = NSLock()
     private var checkGeneration: UInt64 = 1
+    private var updateEpoch: UInt64 = 1
     private var activeSnapshot: ReleaseAssetSnapshot? = nil
     private var httpsVerifiedVersion: String = ""
     private var httpsVerifiedSha256: String = ""
@@ -6217,6 +6907,7 @@ final class IOSGitHubUpdater: ObservableObject {
     func invalidatePairedMacCache() {
         updaterLock.lock()
         checkGeneration &+= 1
+        updateEpoch &+= 1
         cachedRouteDecision = nil
         if let snap = activeSnapshot, !snap.macIntranetIpaUrl.isEmpty {
             activeSnapshot = ReleaseAssetSnapshot(
@@ -6232,6 +6923,8 @@ final class IOSGitHubUpdater: ObservableObject {
         }
         updaterLock.unlock()
         DispatchQueue.main.async { [weak self] in
+            self?.isDownloadingUpdate = false
+            self?.downloadProgressText = ""
             self?.sourceStatusText = Self.defaultSourceStatusDescription
         }
     }
@@ -6325,21 +7018,29 @@ final class IOSGitHubUpdater: ObservableObject {
         return "\(trimmedBase)/\(tag)/\(asset)"
     }
 
-    /// Collects strictly paired canonical Mac IPv4 endpoints + dynamic `voicePort + 1` (`1...65534`) + `authHex`.
+    /// Collects strictly paired canonical Mac IPv4 endpoints + dynamic `voicePort + 1` (`1025...65535`) + `authHex`.
+    /// On cold start (before an active runtime voice target is started), strictly uses `SavedMacProfile.port`
+    /// (`1024...65534`), NEVER letting default `48020` clobber a persisted custom port!
     private static func collectPairedMacIntranetContext() -> (ips: [String], otaPort: UInt16, authHex: String, configGen: UInt64)? {
         let hub = SharedVoiceDesktopHub.shared
         let cfgGen = hub.currentConfigGeneration()
         let routeProf = IOSMacPasswordVault.loadRouteMetadataOnly()
-        let activeSec = hub.voice.currentPairedSecret
+        let activeSec = hub.voice.currentPairedSecret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         let resolvedSecret = !activeSec.isEmpty ? activeSec : (routeProf.rememberEnabled ? routeProf.secret : "")
         let cleanSec = resolvedSecret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !cleanSec.isEmpty else { return nil }
 
-        let voicePort = hub.voice.currentPairedVoicePort > 0
-            ? hub.voice.currentPairedVoicePort
-            : (routeProf.port > 0 ? routeProf.port : IOSVoiceCodeParser.savedPort(forSecret: cleanSec))
+        let voicePort: UInt16
+        if !activeSec.isEmpty && IOSVoiceCodeParser.isValidVoicePort(hub.voice.currentPairedVoicePort) {
+            voicePort = hub.voice.currentPairedVoicePort
+        } else if routeProf.rememberEnabled && routeProf.secret.uppercased() == cleanSec && IOSVoiceCodeParser.isValidVoicePort(routeProf.port) {
+            voicePort = routeProf.port
+        } else {
+            voicePort = IOSVoiceCodeParser.savedPort(forSecret: cleanSec)
+        }
+        guard IOSVoiceCodeParser.isValidVoicePort(voicePort) else { return nil }
         let otaPortInt = Int(voicePort) + 1
-        guard (1...65534).contains(otaPortInt) else { return nil }
+        guard IOSVoiceCodeParser.isValidVideoOrOtaPort(otaPortInt) else { return nil }
 
         var rawCandidates: [String] = []
         if !hub.voice.activeHost.isEmpty {
@@ -6602,6 +7303,10 @@ final class IOSGitHubUpdater: ObservableObject {
                         releasePageUrl: !htmlPage.isEmpty ? htmlPage : cur.releasePageUrl
                     )
                     self.activeSnapshot = updatedSnap
+                    if updatedSnap != cur {
+                        self.updateEpoch &+= 1
+                        self.cachedRouteDecision = nil
+                    }
                     self.updaterLock.unlock()
 
                     self.ipaDownloadUrl = updatedSnap.officialIpaUrl
@@ -6628,6 +7333,7 @@ final class IOSGitHubUpdater: ObservableObject {
                 releasePageUrl: resolvedPage
             )
             self.activeSnapshot = nextSnap
+            self.updateEpoch &+= 1
             self.cachedRouteDecision = nil
             self.updaterLock.unlock()
 
@@ -6661,6 +7367,7 @@ final class IOSGitHubUpdater: ObservableObject {
         let cfgGen = SharedVoiceDesktopHub.shared.currentConfigGeneration()
         updaterLock.lock()
         checkGeneration &+= 1
+        updateEpoch &+= 1
         let myCheckGen = checkGeneration
         updaterLock.unlock()
 
@@ -7000,27 +7707,47 @@ final class IOSGitHubUpdater: ObservableObject {
         }
     }
 
-    private func fetchAuthenticSha256IfMissing(for snapshot: ReleaseAssetSnapshot, completion: @escaping (ReleaseAssetSnapshot) -> Void) {
+    private func fetchAuthenticSha256IfMissing(
+        for snapshot: ReleaseAssetSnapshot,
+        expectedPairingEpoch: UInt64,
+        expectedUpdateEpoch: UInt64,
+        completion: @escaping (ReleaseAssetSnapshot?, UInt64) -> Void
+    ) {
         if snapshot.expectedSha256.count == 64 {
-            completion(snapshot)
+            completion(snapshot, expectedUpdateEpoch)
             return
         }
         guard let tagUrl = URL(string: "https://github.com/xinna2001/armux/releases/tag/voice-v\(snapshot.version)") else {
-            completion(snapshot)
+            completion(snapshot, expectedUpdateEpoch)
             return
         }
         var req = URLRequest(url: tagUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.5)
         req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self = self,
+                  SharedVoiceDesktopHub.shared.currentConfigGeneration() == expectedPairingEpoch else {
+                completion(nil, expectedUpdateEpoch)
+                return
+            }
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let d = data,
                   let html = String(data: d, encoding: .utf8) else {
-                completion(snapshot)
+                self.updaterLock.lock()
+                let stillValid = (self.updateEpoch == expectedUpdateEpoch) && (self.activeSnapshot == snapshot)
+                self.updaterLock.unlock()
+                completion(stillValid ? snapshot : nil, expectedUpdateEpoch)
                 return
             }
             let sha = Self.extractSha256FromText(html, exactVersion: snapshot.version)
+            self.updaterLock.lock()
+            guard self.updateEpoch == expectedUpdateEpoch, self.activeSnapshot == snapshot else {
+                self.updaterLock.unlock()
+                completion(nil, expectedUpdateEpoch)
+                return
+            }
             guard sha.count == 64 else {
-                completion(snapshot)
+                self.updaterLock.unlock()
+                completion(snapshot, expectedUpdateEpoch)
                 return
             }
             let enriched = ReleaseAssetSnapshot(
@@ -7033,20 +7760,21 @@ final class IOSGitHubUpdater: ObservableObject {
                 macIntranetIpaUrl: snapshot.macIntranetIpaUrl,
                 releasePageUrl: snapshot.releasePageUrl
             )
-            self?.updaterLock.lock()
-            if self?.activeSnapshot?.version == snapshot.version {
-                self?.activeSnapshot = enriched
-            }
-            self?.updaterLock.unlock()
-            completion(enriched)
+            self.activeSnapshot = enriched
+            self.updateEpoch &+= 1
+            let nextUpdEpoch = self.updateEpoch
+            self.updaterLock.unlock()
+            completion(enriched, nextUpdEpoch)
         }.resume()
     }
 
     func openOneTapUpdate() {
         guard !isDownloadingUpdate else { return }
+        let probePairingEpoch = SharedVoiceDesktopHub.shared.currentConfigGeneration()
         updaterLock.lock()
         let snapOpt = activeSnapshot
         let cachedDec = cachedRouteDecision
+        var probeUpdateEpoch = updateEpoch
         updaterLock.unlock()
 
         let ver = (snapOpt?.version ?? latestVersion).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -7055,52 +7783,106 @@ final class IOSGitHubUpdater: ObservableObject {
             return
         }
 
-        let baseSnapshot = snapOpt ?? ReleaseAssetSnapshot(
-            version: ver,
-            buildNumber: 0,
-            expectedSize: 0,
-            expectedSha256: "",
-            officialIpaUrl: !ipaDownloadUrl.isEmpty
-                ? ipaDownloadUrl
-                : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa",
-            domesticMirrorIpaUrl: Self.buildConfiguredDomesticMirrorIpaUrl(version: ver),
-            macIntranetIpaUrl: "",
-            releasePageUrl: releaseUrl
-        )
+        let baseSnapshot: ReleaseAssetSnapshot
+        if let existingSnap = snapOpt {
+            baseSnapshot = existingSnap
+        } else {
+            let synthesized = ReleaseAssetSnapshot(
+                version: ver,
+                buildNumber: 0,
+                expectedSize: 0,
+                expectedSha256: "",
+                officialIpaUrl: !ipaDownloadUrl.isEmpty
+                    ? ipaDownloadUrl
+                    : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa",
+                domesticMirrorIpaUrl: Self.buildConfiguredDomesticMirrorIpaUrl(version: ver),
+                macIntranetIpaUrl: "",
+                releasePageUrl: releaseUrl
+            )
+            updaterLock.lock()
+            activeSnapshot = synthesized
+            updateEpoch &+= 1
+            probeUpdateEpoch = updateEpoch
+            updaterLock.unlock()
+            baseSnapshot = synthesized
+        }
 
-        // Reuse short-lived (45s) speed-probe route cache if bound to the exact same version & SHA-256 snapshot!
+        // Reuse short-lived (45s) speed-probe route cache ONLY if bound to the exact same pairing epoch, update epoch, version & SHA-256!
         let now = CFAbsoluteTimeGetCurrent()
         if let cached = cachedDec,
+           cached.pairingEpoch == probePairingEpoch,
+           cached.updateEpoch == probeUpdateEpoch,
            cached.version == baseSnapshot.version,
            cached.sha256 == baseSnapshot.expectedSha256,
            (now - cached.decidedAt) < 45.0 {
-            handoffDirectUrlToSideStore(directIpaUrl: cached.url, kind: cached.kind, version: ver)
+            handoffDirectUrlToSideStore(
+                directIpaUrl: cached.url,
+                kind: cached.kind,
+                version: ver,
+                expectedPairingEpoch: probePairingEpoch,
+                expectedUpdateEpoch: probeUpdateEpoch,
+                expectedSnapshot: baseSnapshot
+            )
             return
         }
 
         // Fast path when neither domestic mirror nor verified Mac intranet source is configured/present:
         // hand off Official GitHub direct URL immediately to SideStore!
         if baseSnapshot.domesticMirrorIpaUrl.isEmpty && baseSnapshot.macIntranetIpaUrl.isEmpty {
-            handoffDirectUrlToSideStore(directIpaUrl: baseSnapshot.officialIpaUrl, kind: .officialGitHub, version: ver)
+            handoffDirectUrlToSideStore(
+                directIpaUrl: baseSnapshot.officialIpaUrl,
+                kind: .officialGitHub,
+                version: ver,
+                expectedPairingEpoch: probePairingEpoch,
+                expectedUpdateEpoch: probeUpdateEpoch,
+                expectedSnapshot: baseSnapshot
+            )
             return
         }
 
         isDownloadingUpdate = true
         downloadProgressText = "正在对 v\(ver) 安装源执行 64KB 真实吞吐测速..."
 
-        fetchAuthenticSha256IfMissing(for: baseSnapshot) { [weak self] lockedSnapshot in
+        fetchAuthenticSha256IfMissing(
+            for: baseSnapshot,
+            expectedPairingEpoch: probePairingEpoch,
+            expectedUpdateEpoch: probeUpdateEpoch
+        ) { [weak self] lockedSnapshotOpt, activeProbeUpdateEpoch in
             guard let self = self else { return }
+            guard let lockedSnapshot = lockedSnapshotOpt,
+                  SharedVoiceDesktopHub.shared.currentConfigGeneration() == probePairingEpoch else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.isDownloadingUpdate = false
+                    self?.downloadProgressText = ""
+                }
+                return
+            }
+            self.updaterLock.lock()
+            let stillValidBeforeProbe = (self.updateEpoch == activeProbeUpdateEpoch) && (self.activeSnapshot == lockedSnapshot)
+            self.updaterLock.unlock()
+            guard stillValidBeforeProbe else {
+                DispatchQueue.main.async { [weak self] in
+                    self?.isDownloadingUpdate = false
+                    self?.downloadProgressText = ""
+                }
+                return
+            }
+
             let canProbeMirror = !lockedSnapshot.domesticMirrorIpaUrl.isEmpty && (lockedSnapshot.expectedSha256.count == 64)
             let canProbeMac = !lockedSnapshot.macIntranetIpaUrl.isEmpty && (lockedSnapshot.expectedSha256.count == 64)
 
             if !canProbeMirror && !canProbeMac {
-                DispatchQueue.main.async {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
                     self.isDownloadingUpdate = false
                     self.downloadProgressText = ""
                     self.handoffDirectUrlToSideStore(
                         directIpaUrl: lockedSnapshot.officialIpaUrl,
                         kind: .officialGitHub,
-                        version: lockedSnapshot.version
+                        version: lockedSnapshot.version,
+                        expectedPairingEpoch: probePairingEpoch,
+                        expectedUpdateEpoch: activeProbeUpdateEpoch,
+                        expectedSnapshot: lockedSnapshot
                     )
                 }
                 return
@@ -7160,6 +7942,17 @@ final class IOSGitHubUpdater: ObservableObject {
                 self.isDownloadingUpdate = false
                 self.downloadProgressText = ""
 
+                // Re-verify pairing epoch, update epoch, and target snapshot BEFORE caching or handing off to SideStore!
+                guard SharedVoiceDesktopHub.shared.currentConfigGeneration() == probePairingEpoch else {
+                    return
+                }
+                self.updaterLock.lock()
+                let snapshotStillMatches = (self.updateEpoch == activeProbeUpdateEpoch) && (self.activeSnapshot == lockedSnapshot)
+                self.updaterLock.unlock()
+                guard snapshotStillMatches else {
+                    return
+                }
+
                 // Ensure any size cross-check between Official and Mirror matches the exact same immutable byte object!
                 let sizesConsistent = !(ghResult.ok && mirrorResult.ok &&
                                         ghResult.totalObjectSize > 0 && mirrorResult.totalObjectSize > 0 &&
@@ -7184,24 +7977,71 @@ final class IOSGitHubUpdater: ObservableObject {
 
                 if ghResult.ok || mirrorResult.ok || macResult.ok {
                     self.updaterLock.lock()
-                    self.cachedRouteDecision = CachedRouteDecision(
-                        version: lockedSnapshot.version,
-                        sha256: lockedSnapshot.expectedSha256,
-                        kind: chosenKind,
-                        url: chosenUrl,
-                        officialBps: ghResult.throughputBps,
-                        mirrorBps: mirrorResult.throughputBps,
-                        decidedAt: CFAbsoluteTimeGetCurrent()
-                    )
+                    if SharedVoiceDesktopHub.shared.currentConfigGeneration() == probePairingEpoch &&
+                       self.updateEpoch == activeProbeUpdateEpoch &&
+                       self.activeSnapshot == lockedSnapshot {
+                        self.cachedRouteDecision = CachedRouteDecision(
+                            version: lockedSnapshot.version,
+                            sha256: lockedSnapshot.expectedSha256,
+                            kind: chosenKind,
+                            url: chosenUrl,
+                            officialBps: ghResult.throughputBps,
+                            mirrorBps: mirrorResult.throughputBps,
+                            decidedAt: CFAbsoluteTimeGetCurrent(),
+                            pairingEpoch: probePairingEpoch,
+                            updateEpoch: activeProbeUpdateEpoch
+                        )
+                    }
                     self.updaterLock.unlock()
                 }
 
-                self.handoffDirectUrlToSideStore(directIpaUrl: chosenUrl, kind: chosenKind, version: lockedSnapshot.version)
+                self.handoffDirectUrlToSideStore(
+                    directIpaUrl: chosenUrl,
+                    kind: chosenKind,
+                    version: lockedSnapshot.version,
+                    expectedPairingEpoch: probePairingEpoch,
+                    expectedUpdateEpoch: activeProbeUpdateEpoch,
+                    expectedSnapshot: lockedSnapshot
+                )
             }
         }
     }
 
-    private func handoffDirectUrlToSideStore(directIpaUrl: String, kind: RouteSourceKind, version: String) {
+    private func handoffDirectUrlToSideStore(
+        directIpaUrl: String,
+        kind: RouteSourceKind,
+        version: String,
+        expectedPairingEpoch: UInt64,
+        expectedUpdateEpoch: UInt64,
+        expectedSnapshot: ReleaseAssetSnapshot
+    ) {
+        // Final synchronous gate right before SideStore handoff: verify epochs, source, version, digest & exact URL!
+        guard SharedVoiceDesktopHub.shared.currentConfigGeneration() == expectedPairingEpoch,
+              Self.isStrictStableTripleVersion(version),
+              expectedSnapshot.version == version,
+              !directIpaUrl.isEmpty else {
+            return
+        }
+        updaterLock.lock()
+        let validState = (updateEpoch == expectedUpdateEpoch) && (activeSnapshot == expectedSnapshot)
+        updaterLock.unlock()
+        guard validState else { return }
+
+        switch kind {
+        case .officialGitHub:
+            guard directIpaUrl == expectedSnapshot.officialIpaUrl,
+                  directIpaUrl.lowercased().hasPrefix("https://") else { return }
+        case .verifiedDomesticMirror:
+            guard directIpaUrl == expectedSnapshot.domesticMirrorIpaUrl,
+                  directIpaUrl.lowercased().hasPrefix("https://"),
+                  expectedSnapshot.expectedSha256.count == 64 else { return }
+        case .pairedMacIntranet:
+            guard directIpaUrl == expectedSnapshot.macIntranetIpaUrl,
+                  expectedSnapshot.expectedSha256.count == 64,
+                  let macCtx = Self.collectPairedMacIntranetContext(),
+                  macCtx.configGen == expectedPairingEpoch else { return }
+        }
+
         let routeLabel: String
         switch kind {
         case .officialGitHub:
@@ -7411,6 +8251,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
     var currentPairedVoicePort: UInt16 {
         return savedVoicePort
+    }
+
+    var currentPairedHosts: [String] {
+        return savedVoiceHosts
     }
 
     func isVoiceDesired(forEpoch epoch: UInt64) -> Bool {
@@ -7745,7 +8589,32 @@ final class IOSDuplexAudioEngine: ObservableObject {
     private var activeSrvEphPubHex: String = ""
     private var lastAutoUnlockSentTime: CFAbsoluteTime = 0
     @Published var macScreenLocked: Bool = false
+    private var remoteAutoLockDisabled: Bool = false
     private var voiceReconnectWorkItem: DispatchWorkItem?
+    private var closingDisconnectConn: NWConnection?
+    private var closingDisconnectWorkItem: DispatchWorkItem?
+
+    func applyColdStartSavedEndpoint(hosts: [String], port: UInt16, macUser: String) {
+        let cleanHosts = IOSVoiceCodeParser.sanitizeHostList(hosts, maxCount: 6)
+        if !cleanHosts.isEmpty {
+            savedVoiceHosts = cleanHosts
+        }
+        if IOSVoiceCodeParser.isValidVoicePort(port) {
+            savedVoicePort = port
+        }
+        let trimmedUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedUser.isEmpty {
+            macVncUser = trimmedUser
+            savedVoiceUser = trimmedUser
+        }
+    }
+
+    private func cancelDetachedClosingDisconnectConn() {
+        closingDisconnectWorkItem?.cancel()
+        closingDisconnectWorkItem = nil
+        closingDisconnectConn?.cancel()
+        closingDisconnectConn = nil
+    }
 
     var hasEffectiveUnlockPassword: Bool {
         let mem = savedVoicePass.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -7754,13 +8623,16 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func clearSensitiveTargetMemoryOnSwitch() {
+        cancelDetachedClosingDisconnectConn()
         savedVoicePass = ""
         activeAuthHex = ""
         activeSrvNonceHex = ""
         activeSrvEphPubHex = ""
+        remoteAutoLockDisabled = false
     }
 
     func clearRuntimePairingMemory() {
+        cancelDetachedClosingDisconnectConn()
         voiceSessionDesired = false
         sessionEstablishedOnce = false
         voiceReconnectWorkItem?.cancel()
@@ -7779,6 +8651,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         statusMessage = ""
         feishuStatusMessage = ""
         macScreenLocked = false
+        remoteAutoLockDisabled = false
     }
 
     func sendEndAndTeardownForPurge() {
@@ -7859,37 +8732,53 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func connectAllInOne(rawInput: String, macUser: String, macPassword: String, rememberPassword: Bool = true) {
-        guard let parsed = IOSVoiceCodeParser.parse(rawInput), !parsed.hosts.isEmpty else {
+        guard let target = IOSVoiceCodeParser.parseTarget(rawInput), !target.hosts.isEmpty else {
             statusMessage = "请输入电脑端显示的连接码"
             return
         }
-        let cleanCode = IOSVoiceCodeParser.cleanShortCode(rawInput)
+        cancelDetachedClosingDisconnectConn()
+        let cleanCode = target.displayShortCode
         let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? macVncUser
             : macUser.trimmingCharacters(in: .whitespacesAndNewlines)
-        let nextSecret = parsed.secret.uppercased()
-        let secretChanged = !currentSecret.isEmpty && currentSecret != nextSecret
+        let nextSecret = target.secret.uppercased()
+        let confirmedRoute = IOSMacPasswordVault.loadRouteMetadataOnly()
+        let matchesConfirmedSecret = confirmedRoute.rememberEnabled &&
+            !confirmedRoute.secret.isEmpty &&
+            confirmedRoute.secret.uppercased() == nextSecret
+        let secretChanged = (!currentSecret.isEmpty && currentSecret != nextSecret) ||
+            (!confirmedRoute.secret.isEmpty && confirmedRoute.secret.uppercased() != nextSecret)
 
         let (myEpoch, myCfgGen) = SharedVoiceDesktopHub.shared.beginNewLogicalSession(bumpConfigGen: secretChanged)
         boundLogicalEpoch = myEpoch
         boundConfigGen = myCfgGen
         currentSecret = nextSecret
+        remoteAutoLockDisabled = false
 
-        let cachedForSec = IOSVoiceCodeParser.savedIps(forSecret: currentSecret)
-        let allHosts = IOSVoiceCodeParser.sanitizeHostList(parsed.hosts + cachedForSec, maxCount: 6)
+        let cachedForSec = matchesConfirmedSecret
+            ? IOSVoiceCodeParser.sanitizeHostList(confirmedRoute.candidateIps + IOSVoiceCodeParser.savedIps(forSecret: currentSecret), maxCount: 6)
+            : []
+        let allHosts = IOSVoiceCodeParser.sanitizeHostList(target.hosts + cachedForSec, maxCount: 6)
         guard !allHosts.isEmpty else {
             statusMessage = "未解析到有效电脑地址"
             return
         }
 
-        IOSMacPasswordVault.savePairing(
-            shortCode: cleanCode,
-            secret: currentSecret,
-            ips: allHosts,
-            port: parsed.port,
-            macUser: cleanUser,
-            password: macPassword,
-            remember: rememberPassword
+        // Keep new target ephemeral in `PendingPairingCandidate` during connection; ONLY commit to `IOSMacPasswordVault`
+        // AFTER peer authentication succeeds AND transactional Keychain+UserDefaults persistence succeeds!
+        SharedVoiceDesktopHub.shared.stagePendingPairing(
+            SharedVoiceDesktopHub.PendingPairingCandidate(
+                displayShortCode: cleanCode,
+                canonicalSpec: target.canonicalPairingSpec,
+                secret: currentSecret,
+                candidateIps: allHosts,
+                port: target.port,
+                macUser: cleanUser,
+                macPassword: macPassword,
+                rememberRequested: rememberPassword,
+                logicalEpoch: myEpoch,
+                configGen: myCfgGen
+            )
         )
         macVncUser = cleanUser
         feishuStatusMessage = ""
@@ -7897,15 +8786,15 @@ final class IOSDuplexAudioEngine: ObservableObject {
         sessionEstablishedOnce = false
         voiceSessionDesired = true
         savedVoiceHosts = allHosts
-        savedVoicePort = parsed.port
+        savedVoicePort = target.port
         savedVoiceUser = cleanUser
         savedVoicePass = macPassword
         voiceReconnectWorkItem?.cancel()
         voiceReconnectWorkItem = nil
 
         let capturedSec = currentSecret
-        // Parallel 1-packet UDP LAN discovery bound to `(myEpoch, myCfgGen)` so cleared/switched targets NEVER write back stale IPs!
-        IOSVoiceCodeParser.discoverMacViaUdpBroadcast(secret: capturedSec, port: parsed.port) { [weak self] foundIp in
+        // Parallel 1-packet UDP LAN discovery bound to `(myEpoch, myCfgGen)` so cleared/switched/unconfirmed targets NEVER write back stale IPs!
+        IOSVoiceCodeParser.discoverMacViaUdpBroadcast(secret: capturedSec, port: target.port) { [weak self] foundIp in
             guard let self = self,
                   let ip = foundIp,
                   self.voiceSessionDesired,
@@ -7916,7 +8805,6 @@ final class IOSDuplexAudioEngine: ObservableObject {
                   self.currentSecret == capturedSec else {
                 return
             }
-            IOSVoiceCodeParser.mergeSavedIps(secret: capturedSec, ips: [ip])
             self.savedVoiceHosts = IOSVoiceCodeParser.sanitizeHostList([ip] + self.savedVoiceHosts, maxCount: 6)
             SharedVoiceDesktopHub.shared.updateDiscoveredMacIps([ip], logicalEpoch: myEpoch, configGen: myCfgGen)
             var nextShort: String? = nil
@@ -7925,7 +8813,18 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 nextShort = codeUpd
                 self.discoveredCodeUpdate = codeUpd
             }
-            IOSMacPasswordVault.updateDiscoveredRouteIfRemembered(secret: capturedSec, ips: [ip], latestShortCode: nextShort)
+            SharedVoiceDesktopHub.shared.updatePendingPairingDiscoveredIps(
+                secret: capturedSec,
+                ips: [ip],
+                latestShortCode: nextShort,
+                logicalEpoch: myEpoch,
+                configGen: myCfgGen
+            )
+            let curConfirmed = IOSMacPasswordVault.loadRouteMetadataOnly()
+            if curConfirmed.rememberEnabled && curConfirmed.secret.uppercased() == capturedSec {
+                IOSVoiceCodeParser.mergeSavedIps(secret: capturedSec, ips: [ip])
+                IOSMacPasswordVault.updateDiscoveredRouteIfRemembered(secret: capturedSec, ips: [ip], latestShortCode: nextShort)
+            }
             if !self.connected && !self.connecting {
                 self.raceCandidates(
                     hosts: self.savedVoiceHosts,
@@ -7942,7 +8841,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         if AVAudioSession.sharedInstance().recordPermission == .granted {
             SharedVoiceDesktopHub.shared.startDesktopStreams(
                 hosts: allHosts,
-                voicePort: parsed.port,
+                voicePort: target.port,
                 secret: capturedSec,
                 username: cleanUser,
                 password: macPassword,
@@ -7950,7 +8849,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
             )
             raceCandidates(
                 hosts: allHosts,
-                port: parsed.port,
+                port: target.port,
                 secret: capturedSec,
                 macUser: cleanUser,
                 macPass: macPassword,
@@ -7972,7 +8871,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 }
                 SharedVoiceDesktopHub.shared.startDesktopStreams(
                     hosts: allHosts,
-                    voicePort: parsed.port,
+                    voicePort: target.port,
                     secret: capturedSec,
                     username: cleanUser,
                     password: macPassword,
@@ -7986,7 +8885,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 }
                 self.raceCandidates(
                     hosts: allHosts,
-                    port: parsed.port,
+                    port: target.port,
                     secret: capturedSec,
                     macUser: cleanUser,
                     macPass: macPassword,
@@ -8008,7 +8907,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     ) {
         let cleanHosts = IOSVoiceCodeParser.sanitizeHostList(hosts, maxCount: 6)
         guard !cleanHosts.isEmpty,
-              port > 0, port < 65535,
+              IOSVoiceCodeParser.isValidVoicePort(port),
               boundLogicalEpoch == logicalEpoch,
               SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch),
               SharedVoiceDesktopHub.shared.currentConfigGeneration() == configGen else {
@@ -8483,19 +9382,23 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 let capturedRemainder = remainder
 
                 DispatchQueue.main.async { [weak self] in
+                    let oid = ObjectIdentifier(conn)
                     guard let self = self,
                           self.voiceSessionDesired,
+                          self.connecting,
+                          !self.connected,
                           self.voiceAttemptId == attempt,
                           self.boundLogicalEpoch == logicalEpoch,
+                          self.boundConfigGen == configGen,
+                          SharedVoiceDesktopHub.shared.currentLogicalSessionEpoch() == logicalEpoch,
                           SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch),
-                          SharedVoiceDesktopHub.shared.currentConfigGeneration() == configGen else {
+                          SharedVoiceDesktopHub.shared.currentConfigGeneration() == configGen,
+                          self.handshakeInFlightConn === conn,
+                          !self.settledCandidates.contains(oid) else {
                         conn.cancel()
                         return
                     }
-                    if self.connected {
-                        if self.connection !== conn { conn.cancel() }
-                        return
-                    }
+                    self.settledCandidates.insert(oid)
                     self.connectWatchdogWorkItem?.cancel()
                     self.connectWatchdogWorkItem = nil
                     self.handshakeWatchdogWorkItem?.cancel()
@@ -8525,6 +9428,12 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     let resolvedUser = !handshakeUser.isEmpty ? handshakeUser : macUser
                     self.macVncUser = resolvedUser
                     self.savedVoiceUser = resolvedUser
+                    SharedVoiceDesktopHub.shared.confirmPendingPairingIfAuthenticated(
+                        verifiedHost: host,
+                        resolvedMacUser: resolvedUser,
+                        logicalEpoch: logicalEpoch,
+                        configGen: configGen
+                    )
                     IOSMacPasswordVault.updateDiscoveredRouteIfRemembered(secret: self.currentSecret, ips: [host], macUser: resolvedUser)
                     self.statusMessage = ""
                     self.recordInboundActivity(isPong: true)
@@ -9113,15 +10022,24 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 macVncUser = rawRest
                 savedVoiceUser = rawRest
             }
-        } else if meta.hasPrefix("MAC_LOCK_STATE:") {
-            let st = String(meta.dropFirst("MAC_LOCK_STATE:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            let isLocked = (st == "LOCKED")
-            macScreenLocked = isLocked
-            SharedVoiceDesktopHub.shared.macReportedLocked = isLocked
-            if isLocked {
+        } else if meta.hasPrefix("MAC_LOCK_STATE:") || meta.hasPrefix("LOCK_STATE:") {
+            let prefixLen = meta.hasPrefix("MAC_LOCK_STATE:") ? "MAC_LOCK_STATE:".count : "LOCK_STATE:".count
+            let st = String(meta.dropFirst(prefixLen)).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            switch st {
+            case "LOCKED":
+                macScreenLocked = true
+                SharedVoiceDesktopHub.shared.macReportedLocked = true
                 triggerEncryptedUnlock(force: false)
-            } else {
+            case "UNLOCKED":
+                macScreenLocked = false
+                SharedVoiceDesktopHub.shared.macReportedLocked = false
                 feishuStatusMessage = ""
+            case "DISABLED":
+                remoteAutoLockDisabled = true
+            case "PENDING":
+                break
+            default:
+                break
             }
         } else if meta.hasPrefix("FEISHU_STATE:") {
             let rest = String(meta.dropFirst("FEISHU_STATE:".count))
@@ -9225,26 +10143,178 @@ final class IOSDuplexAudioEngine: ObservableObject {
         sendCommand("STOP_SKYDIVE", haptic: false)
     }
 
-    func userDisconnect(reason: String = "") {
+    private static func formatDisconnectStatusPrompt(
+        explicitReason: String,
+        contextPrefix: String,
+        wasConnected: Bool,
+        autoLockDisabled: Bool,
+        confirmedLocked: Bool
+    ) -> String {
+        if !explicitReason.isEmpty {
+            return explicitReason
+        }
+        let pfx = contextPrefix.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !wasConnected {
+            return pfx.isEmpty ? "已取消连接" : "\(pfx) · 已取消连接"
+        }
+        if confirmedLocked {
+            return pfx.isEmpty ? "已断开 · Mac 已确认锁屏" : "\(pfx) · Mac 已确认锁屏"
+        }
+        if autoLockDisabled {
+            return pfx.isEmpty ? "已断开" : "\(pfx) · 已断开"
+        }
+        return pfx.isEmpty ? "已断开 · 已请求 Mac 锁屏" : "\(pfx) · 已断开，已请求 Mac 锁屏"
+    }
+
+    private func awaitPostDisconnectLockAck(
+        conn: NWConnection,
+        disconnectEpoch: UInt64,
+        disconnectCfgGen: UInt64,
+        contextPrefix: String
+    ) {
+        cancelDetachedClosingDisconnectConn()
+        closingDisconnectConn = conn
+        let closeWork = DispatchWorkItem { [weak self] in
+            guard let self = self, self.closingDisconnectConn === conn else { return }
+            self.closingDisconnectWorkItem = nil
+            self.closingDisconnectConn = nil
+            conn.cancel()
+        }
+        closingDisconnectWorkItem = closeWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: closeWork)
+
+        var rxAccum = Data()
+        func readClosingFrames() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] chunk, _, isComplete, err in
+                guard let self = self else {
+                    conn.cancel()
+                    return
+                }
+                if let c = chunk, !c.isEmpty {
+                    rxAccum.append(c)
+                    while rxAccum.count >= 8 {
+                        let base = rxAccum.startIndex
+                        guard rxAccum[base] == 0x50,
+                              rxAccum[base + 1] == 0x48,
+                              rxAccum[base + 2] == 0x56,
+                              rxAccum[base + 3] == 0x31 else {
+                            DispatchQueue.main.async { [weak self] in
+                                if self?.closingDisconnectConn === conn {
+                                    self?.cancelDetachedClosingDisconnectConn()
+                                } else {
+                                    conn.cancel()
+                                }
+                            }
+                            return
+                        }
+                        let ftype = rxAccum[base + 4]
+                        let flen = (Int(rxAccum[base + 6]) << 8) | Int(rxAccum[base + 7])
+                        guard rxAccum.count >= 8 + flen else { break }
+                        let payload = flen > 0 ? rxAccum.subdata(in: (base + 8)..<(base + 8 + flen)) : Data()
+                        rxAccum.removeFirst(8 + flen)
+                        if ftype == 0x06,
+                           let meta = String(data: payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           (meta.hasPrefix("LOCK_STATE:") || meta.hasPrefix("MAC_LOCK_STATE:")) {
+                            let pLen = meta.hasPrefix("MAC_LOCK_STATE:") ? "MAC_LOCK_STATE:".count : "LOCK_STATE:".count
+                            let stateToken = String(meta.dropFirst(pLen)).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                            if stateToken == "LOCKED" || stateToken == "DISABLED" {
+                                let isConfirmedLocked = (stateToken == "LOCKED")
+                                let isDisabled = (stateToken == "DISABLED")
+                                DispatchQueue.main.async { [weak self] in
+                                    guard let self = self else {
+                                        conn.cancel()
+                                        return
+                                    }
+                                    if SharedVoiceDesktopHub.shared.currentLogicalSessionEpoch() == disconnectEpoch &&
+                                       SharedVoiceDesktopHub.shared.currentConfigGeneration() == disconnectCfgGen &&
+                                       !self.connected && !self.connecting {
+                                        self.statusMessage = Self.formatDisconnectStatusPrompt(
+                                            explicitReason: "",
+                                            contextPrefix: contextPrefix,
+                                            wasConnected: true,
+                                            autoLockDisabled: isDisabled,
+                                            confirmedLocked: isConfirmedLocked
+                                        )
+                                    }
+                                    if self.closingDisconnectConn === conn {
+                                        self.cancelDetachedClosingDisconnectConn()
+                                    } else {
+                                        conn.cancel()
+                                    }
+                                }
+                                return
+                            }
+                        }
+                    }
+                }
+                if err != nil || isComplete {
+                    DispatchQueue.main.async { [weak self] in
+                        if self?.closingDisconnectConn === conn {
+                            self?.cancelDetachedClosingDisconnectConn()
+                        } else {
+                            conn.cancel()
+                        }
+                    }
+                    return
+                }
+                readClosingFrames()
+            }
+        }
+        readClosingFrames()
+    }
+
+    func userDisconnect(reason: String = "", contextPrefix: String = "") {
+        let wasConnected = connected || SharedVoiceDesktopHub.shared.video.connected || SharedVoiceDesktopHub.shared.vnc.connected || sessionEstablishedOnce
+        let autoLockOff = remoteAutoLockDisabled
         voiceSessionDesired = false
         sessionEstablishedOnce = false
         voiceReconnectWorkItem?.cancel()
         voiceReconnectWorkItem = nil
         SharedVoiceDesktopHub.shared.markLogicalSessionUserStopped()
+        let disconnectEpoch = SharedVoiceDesktopHub.shared.currentLogicalSessionEpoch()
+        let disconnectCfgGen = SharedVoiceDesktopHub.shared.currentConfigGeneration()
         SharedVoiceDesktopHub.shared.stopAllDesktopStreams(explicitEnd: true)
         let activeConn = connection
         connection = nil
+        let initialMsg = Self.formatDisconnectStatusPrompt(
+            explicitReason: reason,
+            contextPrefix: contextPrefix,
+            wasConnected: wasConnected,
+            autoLockDisabled: autoLockOff,
+            confirmedLocked: false
+        )
+        disconnect(message: initialMsg)
         if let conn = activeConn {
             let body = Array("END_SESSION".utf8)
             var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(body.count)])
             frame.append(contentsOf: body)
-            conn.send(content: frame, completion: .contentProcessed { _ in
-                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.18) {
+            conn.send(content: frame, completion: .contentProcessed { [weak self] sendErr in
+                guard let self = self else {
                     conn.cancel()
+                    return
+                }
+                if sendErr != nil || !reason.isEmpty {
+                    conn.cancel()
+                    return
+                }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self,
+                          SharedVoiceDesktopHub.shared.currentLogicalSessionEpoch() == disconnectEpoch,
+                          SharedVoiceDesktopHub.shared.currentConfigGeneration() == disconnectCfgGen,
+                          !self.connected,
+                          !self.connecting else {
+                        conn.cancel()
+                        return
+                    }
+                    self.awaitPostDisconnectLockAck(
+                        conn: conn,
+                        disconnectEpoch: disconnectEpoch,
+                        disconnectCfgGen: disconnectCfgGen,
+                        contextPrefix: contextPrefix
+                    )
                 }
             })
         }
-        disconnect(message: reason)
     }
 
     private func teardownActiveVoiceConnectionOnly() {
@@ -9300,9 +10370,19 @@ final class IOSDuplexAudioEngine: ObservableObject {
                       self.currentSecret == capturedSec else {
                     return
                 }
-                IOSVoiceCodeParser.mergeSavedIps(secret: capturedSec, ips: [ip])
                 self.savedVoiceHosts = IOSVoiceCodeParser.sanitizeHostList([ip] + self.savedVoiceHosts, maxCount: 6)
                 SharedVoiceDesktopHub.shared.updateDiscoveredMacIps([ip], logicalEpoch: logicalEpoch, configGen: configGen)
+                SharedVoiceDesktopHub.shared.updatePendingPairingDiscoveredIps(
+                    secret: capturedSec,
+                    ips: [ip],
+                    latestShortCode: nil,
+                    logicalEpoch: logicalEpoch,
+                    configGen: configGen
+                )
+                let curConfirmed = IOSMacPasswordVault.loadRouteMetadataOnly()
+                if curConfirmed.rememberEnabled && curConfirmed.secret.uppercased() == capturedSec {
+                    IOSVoiceCodeParser.mergeSavedIps(secret: capturedSec, ips: [ip])
+                }
             }
             self.raceCandidates(
                 hosts: self.savedVoiceHosts,
@@ -9753,6 +10833,7 @@ struct PocketHUDVoiceRootView: View {
     private struct PendingDeepLinkPrompt: Identifiable {
         let id = UUID()
         let rawLink: String
+        let canonicalSpec: String
         let displayCode: String
         let port: UInt16
         let secret: String
@@ -9765,6 +10846,7 @@ struct PocketHUDVoiceRootView: View {
     @StateObject private var updater = IOSGitHubUpdater()
 
     @State private var codeText: String = UserDefaults.standard.string(forKey: "saved_voice_code") ?? ""
+    @State private var pendingTargetSpec: String = ""
     @State private var rememberedSecret: String = ""
     @State private var macPassText: String = ""
     @State private var rememberMacPass: Bool = true
@@ -9776,6 +10858,15 @@ struct PocketHUDVoiceRootView: View {
     @State private var pocketLocked = false
     @State private var glidePos: CGPoint?
     @State private var pendingDeepLinkPrompt: PendingDeepLinkPrompt? = nil
+
+    private var effectiveTargetInputSpec: String {
+        let trimmedSpec = pendingTargetSpec.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSpec.isEmpty,
+           IOSVoiceCodeParser.displayShortCode(trimmedSpec) == IOSVoiceCodeParser.displayShortCode(codeText) {
+            return trimmedSpec
+        }
+        return codeText
+    }
 
     private var isWorkspaceActive: Bool {
         voice.connected || video.connected || vnc.connected
@@ -9801,8 +10892,8 @@ struct PocketHUDVoiceRootView: View {
             let fps = hub.measuredRenderFps
             if fps > 0 {
                 let lbl = voice.connected
-                    ? "\(fps)fps 超清 · 语音"
-                    : (voice.connecting ? "\(fps)fps 超清 · 语音重连中" : "\(fps)fps 超清")
+                    ? "视频 \(fps)fps · 语音在线"
+                    : (voice.connecting ? "视频 \(fps)fps · 语音重连中" : "视频 \(fps)fps")
                 return (greenColor, lbl, false)
             } else {
                 let lbl = voice.connected
@@ -9925,16 +11016,25 @@ struct PocketHUDVoiceRootView: View {
                         .cornerRadius(12)
                         .foregroundColor(.white)
                         .onChange(of: codeText) { newVal in
-                            if let parsed = IOSVoiceCodeParser.parse(newVal, includeCachedIps: false) {
-                                let condensed = IOSVoiceCodeParser.cleanShortCode(newVal)
-                                if condensed != newVal && newVal.lowercased().hasPrefix("phudvoice://") {
-                                    codeText = condensed
+                            if let target = IOSVoiceCodeParser.parseTarget(newVal, includeCachedIps: false) {
+                                if newVal.lowercased().hasPrefix("phudvoice://") {
+                                    pendingTargetSpec = target.canonicalPairingSpec
+                                    if target.displayShortCode != newVal {
+                                        codeText = target.displayShortCode
+                                    }
+                                } else if pendingTargetSpec.isEmpty ||
+                                          IOSVoiceCodeParser.displayShortCode(pendingTargetSpec) != target.displayShortCode {
+                                    pendingTargetSpec = target.canonicalPairingSpec
                                 }
-                                if !rememberedSecret.isEmpty && parsed.secret.uppercased() != rememberedSecret.uppercased() {
+                                if !rememberedSecret.isEmpty && target.secret.uppercased() != rememberedSecret.uppercased() {
                                     macPassText = ""
                                     rememberedSecret = ""
                                     hub.resetRuntimeTargetOnSecretSwitch()
                                 }
+                            } else if !newVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                pendingTargetSpec = ""
+                            } else {
+                                pendingTargetSpec = ""
                             }
                         }
 
@@ -9996,19 +11096,25 @@ struct PocketHUDVoiceRootView: View {
                             if !rememberMacPass {
                                 hub.purgeSavedRecordsAndResetRuntime(disconnectIfNeeded: false)
                                 rememberedSecret = ""
-                            } else if let parsed = IOSVoiceCodeParser.parse(codeText) {
-                                IOSMacPasswordVault.savePairing(
-                                    shortCode: IOSVoiceCodeParser.cleanShortCode(codeText),
-                                    secret: parsed.secret,
-                                    ips: parsed.hosts,
-                                    port: parsed.port,
-                                    macUser: voice.macVncUser,
-                                    password: macPassText,
-                                    remember: true
-                                )
-                                rememberedSecret = parsed.secret
                             } else {
-                                IOSMacPasswordVault.saveOrClear(password: macPassText, remember: true)
+                                let curSaved = IOSMacPasswordVault.loadRouteMetadataOnly()
+                                if let target = IOSVoiceCodeParser.parseTarget(effectiveTargetInputSpec),
+                                   curSaved.rememberEnabled,
+                                   !curSaved.secret.isEmpty,
+                                   curSaved.secret.uppercased() == target.secret.uppercased(),
+                                   curSaved.shortCode == target.displayShortCode {
+                                    if IOSMacPasswordVault.savePairing(
+                                        shortCode: target.displayShortCode,
+                                        secret: target.secret,
+                                        ips: target.hosts,
+                                        port: target.port,
+                                        macUser: voice.macVncUser,
+                                        password: macPassText,
+                                        remember: true
+                                    ) {
+                                        rememberedSecret = target.secret
+                                    }
+                                }
                             }
                         }) {
                             HStack(spacing: 5) {
@@ -10027,6 +11133,7 @@ struct PocketHUDVoiceRootView: View {
                             Button(action: {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 codeText = ""
+                                pendingTargetSpec = ""
                                 macPassText = ""
                                 rememberedSecret = ""
                                 rememberMacPass = false
@@ -10047,18 +11154,19 @@ struct PocketHUDVoiceRootView: View {
                         } else {
                             dismissStatusCard = false
                             showScreenPermHint = false
-                            let rawInput = codeText
+                            let fullInput = effectiveTargetInputSpec
+                            if let target = IOSVoiceCodeParser.parseTarget(fullInput, includeCachedIps: false) {
+                                pendingTargetSpec = target.canonicalPairingSpec
+                                if target.displayShortCode != codeText {
+                                    codeText = target.displayShortCode
+                                }
+                            }
                             voice.connectAllInOne(
-                                rawInput: rawInput,
+                                rawInput: fullInput,
                                 macUser: voice.macVncUser,
                                 macPassword: macPassText,
                                 rememberPassword: rememberMacPass
                             )
-                            let cleaned = IOSVoiceCodeParser.cleanShortCode(rawInput)
-                            if cleaned != codeText { codeText = cleaned }
-                            if let parsed = IOSVoiceCodeParser.parse(cleaned) {
-                                rememberedSecret = parsed.secret
-                            }
                         }
                     }) {
                         Text((voice.connecting || video.connecting || vnc.connecting) ? "取消连接" : "一键连接")
@@ -10208,11 +11316,13 @@ struct PocketHUDVoiceRootView: View {
                                         Button(action: {
                                             guard !macPassText.isEmpty else { return }
                                             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                            IOSMacPasswordVault.saveOrClear(password: macPassText, remember: rememberMacPass)
                                             if voice.connected {
+                                                if rememberMacPass {
+                                                    _ = IOSMacPasswordVault.saveOrClear(password: macPassText, remember: true)
+                                                }
                                                 voice.triggerEncryptedUnlock(overridePassword: macPassText, force: true)
                                             } else if !hub.isAnySessionActive {
-                                                voice.connectAllInOne(rawInput: codeText, macUser: voice.macVncUser, macPassword: macPassText, rememberPassword: rememberMacPass)
+                                                voice.connectAllInOne(rawInput: effectiveTargetInputSpec, macUser: voice.macVncUser, macPassword: macPassText, rememberPassword: rememberMacPass)
                                             } else {
                                                 let ep = hub.currentLogicalSessionEpoch()
                                                 let cands = !voice.activeHost.isEmpty ? [voice.activeHost] : hub.fallbackCandidateHosts
@@ -10651,6 +11761,7 @@ struct PocketHUDVoiceRootView: View {
                     hub.resetRuntimeTargetOnSecretSwitch()
                     macPassText = ""
                     rememberedSecret = ""
+                    pendingTargetSpec = prompt.canonicalSpec
                     codeText = prompt.displayCode
                 },
                 secondaryButton: .cancel(Text("取消"))
@@ -10663,20 +11774,32 @@ struct PocketHUDVoiceRootView: View {
                 let prof = IOSMacPasswordVault.loadProfile()
                 rememberMacPass = prof.rememberEnabled
                 macPassText = prof.rememberEnabled ? prof.macPassword : ""
-                if !prof.shortCode.isEmpty {
-                    codeText = prof.shortCode
+                if prof.rememberEnabled && !prof.shortCode.isEmpty && !prof.secret.isEmpty {
+                    let disp = IOSVoiceCodeParser.displayShortCode(prof.shortCode)
+                    pendingTargetSpec = IOSVoiceCodeParser.canonicalPairingSpec(
+                        hosts: prof.candidateIps,
+                        port: prof.port,
+                        secret: prof.secret,
+                        fallbackDisplayCode: disp
+                    )
+                    codeText = disp
                     rememberedSecret = prof.secret
+                    hub.confirmedPairingSecret = prof.secret
+                    voice.applyColdStartSavedEndpoint(hosts: prof.candidateIps, port: prof.port, macUser: prof.macUser)
                 } else if !prof.rememberEnabled {
                     codeText = ""
-                } else if let parsed = IOSVoiceCodeParser.parse(codeText) {
-                    rememberedSecret = parsed.secret
+                    pendingTargetSpec = ""
+                } else if let target = IOSVoiceCodeParser.parseTarget(codeText) {
+                    pendingTargetSpec = target.canonicalPairingSpec
+                    codeText = target.displayShortCode
+                    rememberedSecret = target.secret
                 }
                 if !prof.macUser.isEmpty {
                     voice.macVncUser = prof.macUser
                 }
             }
             if !codeText.isEmpty {
-                let cleaned = IOSVoiceCodeParser.cleanShortCode(codeText)
+                let cleaned = IOSVoiceCodeParser.displayShortCode(codeText)
                 if cleaned != codeText {
                     codeText = cleaned
                 }
@@ -10692,6 +11815,11 @@ struct PocketHUDVoiceRootView: View {
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             updater.check(safeEdition: true)
         }
+        .onChange(of: hub.confirmedPairingSecret) { confirmedSec in
+            if !confirmedSec.isEmpty {
+                rememberedSecret = confirmedSec
+            }
+        }
         .onChange(of: video.hasFirstFrame) { hasVideo in
             if hasVideo && showScreenPermHint {
                 showScreenPermHint = false
@@ -10702,9 +11830,20 @@ struct PocketHUDVoiceRootView: View {
             if let parsed = IOSVoiceCodeParser.parse(updated, includeCachedIps: false),
                !rememberedSecret.isEmpty,
                parsed.secret.uppercased() == rememberedSecret.uppercased() {
+                let curPort = IOSVoiceCodeParser.parseTarget(effectiveTargetInputSpec, includeCachedIps: false)?.port ?? voice.currentPairedVoicePort
+                let curHosts = IOSVoiceCodeParser.sanitizeHostList(parsed.hosts + voice.currentPairedHosts, maxCount: 6)
+                pendingTargetSpec = IOSVoiceCodeParser.canonicalPairingSpec(
+                    hosts: curHosts,
+                    port: curPort,
+                    secret: parsed.secret,
+                    fallbackDisplayCode: updated
+                )
                 codeText = updated
                 if rememberMacPass {
-                    UserDefaults.standard.set(updated, forKey: "saved_voice_code")
+                    let curSaved = IOSMacPasswordVault.loadRouteMetadataOnly()
+                    if curSaved.rememberEnabled && curSaved.secret.uppercased() == rememberedSecret.uppercased() {
+                        UserDefaults.standard.set(updated, forKey: "saved_voice_code")
+                    }
                 }
             }
         }
@@ -10738,11 +11877,11 @@ struct PocketHUDVoiceRootView: View {
     }
 
     private func handleIncomingExternalDeepLink(_ rawLink: String) {
-        guard let parsed = IOSVoiceCodeParser.parse(rawLink, includeCachedIps: false),
-              !parsed.hosts.isEmpty else {
+        guard let target = IOSVoiceCodeParser.parseTarget(rawLink, includeCachedIps: false),
+              !target.hosts.isEmpty else {
             return
         }
-        let cleaned = IOSVoiceCodeParser.cleanShortCode(rawLink)
+        let cleaned = target.displayShortCode
         let savedRoute = IOSMacPasswordVault.loadRouteMetadataOnly()
         let trustedIps = Set(
             savedRoute.candidateIps +
@@ -10751,15 +11890,16 @@ struct PocketHUDVoiceRootView: View {
         let matchesSavedTrustedProfile =
             savedRoute.rememberEnabled &&
             !savedRoute.secret.isEmpty &&
-            parsed.secret.uppercased() == savedRoute.secret.uppercased() &&
-            parsed.port == savedRoute.port &&
-            parsed.hosts.allSatisfy({ trustedIps.contains($0) })
+            target.secret.uppercased() == savedRoute.secret.uppercased() &&
+            target.port == savedRoute.port &&
+            target.hosts.allSatisfy({ trustedIps.contains($0) })
 
         if matchesSavedTrustedProfile {
+            pendingTargetSpec = target.canonicalPairingSpec
             codeText = cleaned
-            rememberedSecret = parsed.secret
+            rememberedSecret = target.secret
             voice.connectAllInOne(
-                rawInput: rawLink,
+                rawInput: target.canonicalPairingSpec,
                 macUser: voice.macVncUser,
                 macPassword: macPassText,
                 rememberPassword: rememberMacPass
@@ -10770,9 +11910,10 @@ struct PocketHUDVoiceRootView: View {
             voice.clearSensitiveTargetMemoryOnSwitch()
             pendingDeepLinkPrompt = PendingDeepLinkPrompt(
                 rawLink: rawLink,
+                canonicalSpec: target.canonicalPairingSpec,
                 displayCode: cleaned,
-                port: parsed.port,
-                secret: parsed.secret
+                port: target.port,
+                secret: target.secret
             )
         }
     }

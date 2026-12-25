@@ -32,11 +32,17 @@ import java.util.concurrent.atomic.AtomicLong;
 /**
  * Manages the built-in macOS ARD VNC desktop stream + Dual-Screen USB-C AR Glasses Presentation.
  * Uses monotonic session generations so exiting worker threads never tear down a newer session/presentation,
- * and dispatches pointer/keyboard events on a bounded single-thread FIFO ExecutorService with move coalescing.
+ * safely absorbs `:48021` PHDV `0x17` `IDLE_HEARTBEAT` control packets without error/disconnect,
+ * and dispatches pointer/keyboard events on a lossless FIFO ExecutorService with in-place move coalescing
+ * and bounded non-motion backpressure.
  */
 public final class VncDesktopController {
     private static final VncDesktopController INSTANCE = new VncDesktopController();
+    public static final int PHDV_CTRL_IDLE_HEARTBEAT = 0x17;
+
     private static final int MAX_INPUT_QUEUE = 256;
+    private static final int MAX_QUEUED_MOVES = 32;
+    private static final int MAX_LOSSLESS_NON_MOTION = 4096;
 
     public static VncDesktopController get() {
         return INSTANCE;
@@ -47,11 +53,18 @@ public final class VncDesktopController {
         void onFrameRendered();
     }
 
+    public interface InputSinkForTest {
+        void onPointer(int buttonMask, int x, int y);
+        void onText(String text);
+        void onKey(boolean down, int keysym);
+    }
+
     private enum InputKind {
         POINTER_MOVE,
         POINTER_CLICK,
         TEXT,
-        KEYSYM
+        KEYSYM,
+        KEY_EVENT
     }
 
     private static final class QueuedVncInput {
@@ -63,8 +76,19 @@ public final class VncDesktopController {
         final int buttonMask;
         final String text;
         final int keysym;
+        final boolean keyDown;
 
-        QueuedVncInput(long gen, RfbArdCore targetCore, InputKind kind, int x, int y, int buttonMask, String text, int keysym) {
+        QueuedVncInput(
+                long gen,
+                RfbArdCore targetCore,
+                InputKind kind,
+                int x,
+                int y,
+                int buttonMask,
+                String text,
+                int keysym,
+                boolean keyDown
+        ) {
             this.gen = gen;
             this.targetCore = targetCore;
             this.kind = kind;
@@ -73,17 +97,24 @@ public final class VncDesktopController {
             this.buttonMask = buttonMask;
             this.text = text;
             this.keysym = keysym;
+            this.keyDown = keyDown;
         }
     }
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicLong sessionGen = new AtomicLong(0L);
+    private final AtomicLong idleHeartbeatCount = new AtomicLong(0L);
+    private volatile long lastIdleHeartbeatAtMs = 0L;
     private final Object bmpLock = new Object();
 
     private final Object inputQueueLock = new Object();
     private final ArrayDeque<QueuedVncInput> inputQueue = new ArrayDeque<>();
     private boolean inputDrainScheduled = false;
+    private boolean inputDrainExecuting = false;
+    private volatile InputSinkForTest testInputSink = null;
+    private volatile long clickHoldDelayMs = 22L;
+    private volatile long keysymTapDelayMs = 18L;
     private final ExecutorService inputExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override
         public Thread newThread(Runnable r) {
@@ -102,37 +133,65 @@ public final class VncDesktopController {
                     item = inputQueue.pollFirst();
                     if (item == null) {
                         inputDrainScheduled = false;
+                        inputDrainExecuting = false;
+                        inputQueueLock.notifyAll();
                         return;
                     }
+                    inputDrainExecuting = true;
+                    inputQueueLock.notifyAll();
                 }
-                if (item.gen != sessionGen.get() || !running.get()) {
-                    continue;
-                }
-                RfbArdCore cur = core;
-                if (cur == null || cur != item.targetCore || !connected) {
-                    continue;
-                }
-                switch (item.kind) {
-                    case POINTER_MOVE:
-                        cur.sendPointer(0, item.x, item.y);
-                        break;
-                    case POINTER_CLICK:
-                        cur.sendPointer(item.buttonMask, item.x, item.y);
-                        try { Thread.sleep(22L); } catch (InterruptedException ignored) {}
-                        if (item.gen == sessionGen.get() && core == cur) {
-                            cur.sendPointer(0, item.x, item.y);
+                try {
+                    if (item.gen != sessionGen.get() || !running.get()) {
+                        continue;
+                    }
+                    RfbArdCore cur = core;
+                    InputSinkForTest sink = testInputSink;
+                    if (!connected || (sink == null && (cur == null || cur != item.targetCore))) {
+                        continue;
+                    }
+                    switch (item.kind) {
+                        case POINTER_MOVE:
+                            if (sink != null) sink.onPointer(0, item.x, item.y);
+                            else cur.sendPointer(0, item.x, item.y);
+                            break;
+                        case POINTER_CLICK:
+                            if (sink != null) sink.onPointer(item.buttonMask, item.x, item.y);
+                            else cur.sendPointer(item.buttonMask, item.x, item.y);
+                            if (clickHoldDelayMs > 0L) {
+                                try { Thread.sleep(clickHoldDelayMs); } catch (InterruptedException ignored) {}
+                            }
+                            if (item.gen == sessionGen.get() && (sink != null || core == cur)) {
+                                if (sink != null) sink.onPointer(0, item.x, item.y);
+                                else cur.sendPointer(0, item.x, item.y);
+                            }
+                            break;
+                        case TEXT:
+                            if (sink != null) sink.onText(item.text);
+                            else cur.sendText(item.text);
+                            break;
+                        case KEYSYM:
+                            if (sink != null) sink.onKey(true, item.keysym);
+                            else cur.sendKey(true, item.keysym);
+                            if (keysymTapDelayMs > 0L) {
+                                try { Thread.sleep(keysymTapDelayMs); } catch (InterruptedException ignored) {}
+                            }
+                            if (item.gen == sessionGen.get() && (sink != null || core == cur)) {
+                                if (sink != null) sink.onKey(false, item.keysym);
+                                else cur.sendKey(false, item.keysym);
+                            }
+                            break;
+                        case KEY_EVENT:
+                            if (sink != null) sink.onKey(item.keyDown, item.keysym);
+                            else cur.sendKey(item.keyDown, item.keysym);
+                            break;
+                    }
+                } finally {
+                    synchronized (inputQueueLock) {
+                        if (inputQueue.isEmpty()) {
+                            inputDrainExecuting = false;
+                            inputQueueLock.notifyAll();
                         }
-                        break;
-                    case TEXT:
-                        cur.sendText(item.text);
-                        break;
-                    case KEYSYM:
-                        cur.sendKey(true, item.keysym);
-                        try { Thread.sleep(18L); } catch (InterruptedException ignored) {}
-                        if (item.gen == sessionGen.get() && core == cur) {
-                            cur.sendKey(false, item.keysym);
-                        }
-                        break;
+                    }
                 }
             }
         }
@@ -267,9 +326,32 @@ public final class VncDesktopController {
     public float getCursorX() { return cursorX; }
     public float getCursorY() { return cursorY; }
 
+    /**
+     * Safely records/ignores `:48021` PHDV `0x17` `IDLE_HEARTBEAT` control packets from Mac
+     * so idle desktop keepalive packets never trigger an unknown-frame error or disconnect.
+     */
+    public boolean handleControlPacket(int packetType, byte[] payload, int offset, int length) {
+        if ((packetType & 0xFF) == PHDV_CTRL_IDLE_HEARTBEAT) {
+            idleHeartbeatCount.incrementAndGet();
+            lastIdleHeartbeatAtMs = System.currentTimeMillis();
+            return true;
+        }
+        return false;
+    }
+
+    public long getIdleHeartbeatCount() {
+        return idleHeartbeatCount.get();
+    }
+
+    public long getLastIdleHeartbeatAtMs() {
+        return lastIdleHeartbeatAtMs;
+    }
+
     public void promoteVerifiedVoiceHost(String host) {
         if (host != null && !host.trim().isEmpty()) {
             this.preferredVoiceHost = host.trim();
+        } else if (host != null) {
+            this.preferredVoiceHost = "";
         }
     }
 
@@ -278,53 +360,123 @@ public final class VncDesktopController {
         preferredVoiceHost = "";
         lastError = "";
         failedPresentationDisplayId = -1;
+        idleHeartbeatCount.set(0L);
+        lastIdleHeartbeatAtMs = 0L;
     }
 
     private void clearQueuedInputs() {
         synchronized (inputQueueLock) {
             inputQueue.clear();
+            inputQueueLock.notifyAll();
+        }
+    }
+
+    private static boolean isAndroidMainUiThread() {
+        Looper main = Looper.getMainLooper();
+        return main != null && Looper.myLooper() == main;
+    }
+
+    private int countQueuedPointerMovesLocked(long gen, RfbArdCore targetCore) {
+        int n = 0;
+        for (QueuedVncInput q : inputQueue) {
+            if (q.kind == InputKind.POINTER_MOVE && q.gen == gen && q.targetCore == targetCore) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private boolean evictOldestPointerMoveLocked() {
+        for (Iterator<QueuedVncInput> it = inputQueue.iterator(); it.hasNext(); ) {
+            QueuedVncInput q = it.next();
+            if (q.kind == InputKind.POINTER_MOVE) {
+                it.remove();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void ensureInputDrainScheduledLocked() {
+        if (!inputDrainScheduled) {
+            inputDrainScheduled = true;
+            inputExecutor.execute(drainInputRunnable);
         }
     }
 
     private void enqueueInput(QueuedVncInput item) {
         if (item == null || item.targetCore == null) return;
+        final boolean onUiThread = isAndroidMainUiThread();
         synchronized (inputQueueLock) {
+            if (item.gen != sessionGen.get() || !running.get()) {
+                return;
+            }
+
             if (item.kind == InputKind.POINTER_MOVE) {
                 QueuedVncInput tail = inputQueue.peekLast();
                 if (tail != null && tail.kind == InputKind.POINTER_MOVE
                         && tail.gen == item.gen && tail.targetCore == item.targetCore) {
                     tail.x = item.x;
                     tail.y = item.y;
-                    if (!inputDrainScheduled) {
-                        inputDrainScheduled = true;
-                        inputExecutor.execute(drainInputRunnable);
-                    }
+                    ensureInputDrainScheduledLocked();
                     return;
                 }
-            }
-            if (inputQueue.size() >= MAX_INPUT_QUEUE) {
-                // Evict oldest coalescable move first; never drop key/click order unless queue is saturated by moves
-                boolean evictedMove = false;
-                for (Iterator<QueuedVncInput> it = inputQueue.iterator(); it.hasNext(); ) {
-                    QueuedVncInput q = it.next();
-                    if (q.kind == InputKind.POINTER_MOVE) {
-                        it.remove();
-                        evictedMove = true;
-                        break;
-                    }
-                }
-                if (!evictedMove && item.kind == InputKind.POINTER_MOVE) {
-                    return;
+                if (countQueuedPointerMovesLocked(item.gen, item.targetCore) >= MAX_QUEUED_MOVES) {
+                    evictOldestPointerMoveLocked();
                 }
                 if (inputQueue.size() >= MAX_INPUT_QUEUE) {
-                    inputQueue.pollFirst();
+                    if (!evictOldestPointerMoveLocked()) {
+                        // Queue is 100% non-motion events: update last queued move in-place if any, else drop ONLY this pure move!
+                        for (Iterator<QueuedVncInput> it = inputQueue.descendingIterator(); it.hasNext(); ) {
+                            QueuedVncInput prev = it.next();
+                            if (prev.kind == InputKind.POINTER_MOVE
+                                    && prev.gen == item.gen && prev.targetCore == item.targetCore) {
+                                prev.x = item.x;
+                                prev.y = item.y;
+                                ensureInputDrainScheduledLocked();
+                                return;
+                            }
+                        }
+                        ensureInputDrainScheduledLocked();
+                        return;
+                    }
+                }
+                inputQueue.addLast(item);
+                ensureInputDrainScheduledLocked();
+                return;
+            }
+
+            // Non-motion input (key down/up, text, return, click): NEVER evict or silently drop!
+            while (inputQueue.size() >= MAX_INPUT_QUEUE) {
+                if (evictOldestPointerMoveLocked()) {
+                    continue;
+                }
+                ensureInputDrainScheduledLocked();
+                if (onUiThread) {
+                    if (inputQueue.size() < MAX_LOSSLESS_NON_MOTION) {
+                        break;
+                    }
+                    return;
+                }
+                if (item.gen != sessionGen.get() || !running.get()) {
+                    return;
+                }
+                try {
+                    inputQueueLock.wait(20L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (inputQueue.size() < MAX_LOSSLESS_NON_MOTION) {
+                    break;
                 }
             }
-            inputQueue.addLast(item);
-            if (!inputDrainScheduled) {
-                inputDrainScheduled = true;
-                inputExecutor.execute(drainInputRunnable);
+
+            if (item.gen != sessionGen.get() || !running.get()) {
+                return;
             }
+            inputQueue.addLast(item);
+            ensureInputDrainScheduledLocked();
         }
     }
 
@@ -352,6 +504,8 @@ public final class VncDesktopController {
 
         final long myGen = sessionGen.incrementAndGet();
         clearQueuedInputs();
+        idleHeartbeatCount.set(0L);
+        lastIdleHeartbeatAtMs = 0L;
         running.set(true);
         connecting = true;
         reconnecting = false;
@@ -507,6 +661,7 @@ public final class VncDesktopController {
         connected = false;
         hasFirstFrame = false;
         port5900Blocked = false;
+        testInputSink = null;
         clearQueuedInputs();
         RfbArdCore c = this.core;
         this.core = null;
@@ -555,7 +710,7 @@ public final class VncDesktopController {
         cursorY = Math.max(0f, Math.min(fbHeight - 1f, cursorY + dyScreen * sensitivity));
         final int ix = Math.round(cursorX);
         final int iy = Math.round(cursorY);
-        enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_MOVE, ix, iy, 0, null, 0));
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_MOVE, ix, iy, 0, null, 0, false));
         notifyFrame();
     }
 
@@ -567,7 +722,7 @@ public final class VncDesktopController {
         cursorY = Math.max(0f, Math.min(fbHeight - 1f, normY * fbHeight));
         final int ix = Math.round(cursorX);
         final int iy = Math.round(cursorY);
-        enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_CLICK, ix, iy, buttonMask, null, 0));
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_CLICK, ix, iy, buttonMask, null, 0, false));
         notifyFrame();
     }
 
@@ -577,7 +732,7 @@ public final class VncDesktopController {
         if (c == null || !connected) return;
         final int ix = Math.round(cursorX);
         final int iy = Math.round(cursorY);
-        enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_CLICK, ix, iy, buttonMask, null, 0));
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_CLICK, ix, iy, buttonMask, null, 0, false));
     }
 
     public void scrollAtCurrentCursor(final boolean up) {
@@ -589,14 +744,47 @@ public final class VncDesktopController {
         RfbArdCore c = this.core;
         long gen = sessionGen.get();
         if (c == null || !connected) return;
-        enqueueInput(new QueuedVncInput(gen, c, InputKind.TEXT, 0, 0, 0, text, 0));
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.TEXT, 0, 0, 0, text, 0, false));
     }
 
     public void sendSpecialKeysym(final int keysym) {
         RfbArdCore c = this.core;
         long gen = sessionGen.get();
         if (c == null || !connected) return;
-        enqueueInput(new QueuedVncInput(gen, c, InputKind.KEYSYM, 0, 0, 0, null, keysym));
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.KEYSYM, 0, 0, 0, null, keysym, false));
+    }
+
+    public void sendKeyEvent(final boolean down, final int keysym) {
+        RfbArdCore c = this.core;
+        long gen = sessionGen.get();
+        if (c == null || !connected) return;
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.KEY_EVENT, 0, 0, 0, null, keysym, down));
+    }
+
+    public void attachConnectedSinkForTest(InputSinkForTest sink, long clickDelayMs, long keyDelayMs) {
+        stop();
+        sessionGen.incrementAndGet();
+        clearQueuedInputs();
+        this.clickHoldDelayMs = Math.max(0L, clickDelayMs);
+        this.keysymTapDelayMs = Math.max(0L, keyDelayMs);
+        this.core = new RfbArdCore();
+        this.testInputSink = sink;
+        this.fbWidth = 1920;
+        this.fbHeight = 1080;
+        this.cursorX = 960f;
+        this.cursorY = 540f;
+        this.running.set(true);
+        this.connected = true;
+    }
+
+    public void waitForInputDrainForTest(long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + Math.max(1L, timeoutMs);
+        synchronized (inputQueueLock) {
+            while ((!inputQueue.isEmpty() || inputDrainScheduled || inputDrainExecuting)
+                    && System.currentTimeMillis() < deadline) {
+                inputQueueLock.wait(15L);
+            }
+        }
     }
 
     private int getActivityDisplayId(Activity activity) {
