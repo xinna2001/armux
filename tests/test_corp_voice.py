@@ -2657,6 +2657,9 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 self.assertTrue(p.is_file() and p.stat().st_size > 200, f"Missing or empty emitted check: {p}")
                 txt = p.read_text(encoding="utf-8")
                 self.assertNotIn("app.run()", txt)
+            pair_txt = (emit_dir / "pair.swift").read_text(encoding="utf-8")
+            self.assertNotIn("SecItemUpdate", pair_txt)
+            self.assertNotIn("SecItemCopyMatching", pair_txt)
 
             out_log = Path(td) / "checks.log"
             subprocess.run(

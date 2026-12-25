@@ -377,13 +377,15 @@ def build_pair_swift(ios_src: str) -> str:
         store.removeValue(forKey: service + "|" + account)
     }
 """
-    vault_block = replace_swift_block(vault_block, r"^    private static func readKeychainData\(", mock_keychain_methods.strip())
     vault_block = replace_swift_block(
         vault_block,
         r"^    @discardableResult\s*\n    private static func upsertKeychainData\(|^    private static func upsertKeychainData\(",
         "",
     )
     vault_block = replace_swift_block(vault_block, r"^    private static func deleteKeychainItem\(", "")
+    vault_block = replace_swift_block(vault_block, r"^    private static func readKeychainData\(", mock_keychain_methods.strip())
+    if "SecItemUpdate" in vault_block or "SecItemCopyMatching" in vault_block or "SecItemDelete" in vault_block:
+        raise ValueError("Real Security.framework Keychain calls still present in isolated pair harness")
 
     return f"""import Foundation
 import Darwin
