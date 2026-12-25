@@ -23,8 +23,8 @@ import java.net.URL;
  * Built-in GitHub Releases version checker & one-tap in-place APK updater for ARMux.
  */
 public final class AppUpdateManager {
-    public static final String CURRENT_VERSION = "1.7.0";
-    private static final String RELEASES_API = "https://api.github.com/repos/xinna2001/armux/releases?per_page=10";
+    public static final String CURRENT_VERSION = "1.7.1";
+    private static final String RELEASES_API = "https://api.github.com/repos/xinna2001/armux/releases?per_page=30";
 
     public static final class ReleaseInfo {
         public final boolean hasUpdate;
@@ -53,8 +53,10 @@ public final class AppUpdateManager {
 
     public static int compareSemver(String a, String b) {
         if (a == null || b == null) return 0;
-        String[] pa = a.trim().replaceFirst("^v", "").split("[^0-9]+");
-        String[] pb = b.trim().replaceFirst("^v", "").split("[^0-9]+");
+        String cleanA = a.trim().replaceFirst("^v", "").split("-")[0];
+        String cleanB = b.trim().replaceFirst("^v", "").split("-")[0];
+        String[] pa = cleanA.split("[^0-9]+");
+        String[] pb = cleanB.split("[^0-9]+");
         int len = Math.max(pa.length, pb.length);
         for (int i = 0; i < len; i++) {
             int va = 0;
@@ -95,7 +97,7 @@ public final class AppUpdateManager {
                     ReleaseInfo best = null;
                     for (int i = 0; i < arr.length(); i++) {
                         JSONObject rel = arr.getJSONObject(i);
-                        if (rel.optBoolean("draft", false)) continue;
+                        if (rel.optBoolean("draft", false) || rel.optBoolean("prerelease", false)) continue;
                         String tag = rel.optString("tag_name", "");
                         String ver = null;
                         if (safeEdition && tag.startsWith("voice-v")) {

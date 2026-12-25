@@ -5,8 +5,10 @@ set -euo pipefail
 # Zero EasyTier, Zero Sunshine, Zero screen capture SDKs, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.7.0}"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.7.0-macos-arm64.pkg> [optional-app-zip]}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.7.1}"
+BUILD_NUM="$(printf '%s' "${VERSION}" | tr -cd '0-9')"
+[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="171"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.7.1-macos-arm64.pkg> [optional-app-zip]}"
 OUT_APP_ZIP="${2:-}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
@@ -51,6 +53,7 @@ fi
 echo "[2/5] Compiling native Swift minimalist app (ARMux-Safe.app)..."
 cp "${SCRIPT_DIR}/PocketHUDVoiceApp/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_BUNDLE}/Contents/Info.plist" || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUM}" "${APP_BUNDLE}/Contents/Info.plist" || true
 for lproj in "zh-Hans.lproj" "zh_CN.lproj" "en.lproj"; do
   cat > "${APP_BUNDLE}/Contents/Resources/${lproj}/InfoPlist.strings" <<'STRINGS'
 "CFBundleDisplayName" = "ARMux";

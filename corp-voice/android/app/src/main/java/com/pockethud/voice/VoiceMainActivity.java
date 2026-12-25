@@ -28,6 +28,7 @@ import android.view.Window;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
@@ -42,6 +43,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
     private EditText codeInput;
     private EditText macPassInput;
+    private CheckBox rememberPassCheck;
     private Button primaryConnectBtn;
     private Button updateBannerBtn;
     private TextView statusView;
@@ -64,6 +66,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     private String lastAutoJumpedUrl = "";
     private AppUpdateManager.ReleaseInfo pendingReleaseInfo = null;
     private String customMacUser = "bytedance";
+    private boolean requestedOptionalPermsOnce = false;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private Runnable inAppUnlockRunnable;
@@ -223,7 +226,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("🕶️ ARMux 安全版 v1.7.0");
+        title.setText("🕶️ ARMux 安全版 v1.7.1");
         title.setTextSize(20.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
         title.setTextColor(Color.WHITE);
@@ -279,7 +282,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         inLp.topMargin = dp(18);
         setupCard.addView(codeInput, inLp);
 
-        macPassInput = styledInput("Mac 锁屏密码（账号 " + customMacUser + "，本机记住）", true);
+        macPassInput = styledInput("电脑开机密码（未锁屏可留空）", true);
         macPassInput.setImeOptions(EditorInfo.IME_ACTION_GO);
         if (!saved.macPassword.isEmpty()) {
             macPassInput.setText(saved.macPassword);
@@ -298,6 +301,32 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         passLp.topMargin = dp(10);
         setupCard.addView(macPassInput, passLp);
+
+        LinearLayout passOptRow = new LinearLayout(this);
+        passOptRow.setOrientation(LinearLayout.HORIZONTAL);
+        passOptRow.setGravity(Gravity.CENTER_VERTICAL);
+        rememberPassCheck = new CheckBox(this);
+        rememberPassCheck.setText("记住密码（Keystore 加密）");
+        rememberPassCheck.setTextSize(12f);
+        rememberPassCheck.setTextColor(0xFF94A3B8);
+        rememberPassCheck.setChecked(saved.rememberPassword);
+        passOptRow.addView(rememberPassCheck, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button clearPassBtn = styledButton("🗑️ 清除", 0xFF1E293B, 11.5f, 6);
+        clearPassBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                macPassInput.setText("");
+                rememberPassCheck.setChecked(false);
+                VoiceCodeConfig.clearSavedPassword(VoiceMainActivity.this);
+                Toast.makeText(VoiceMainActivity.this, "已清除本机保存的开机密码", Toast.LENGTH_SHORT).show();
+            }
+        });
+        passOptRow.addView(clearPassBtn);
+        LinearLayout.LayoutParams optRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        optRowLp.topMargin = dp(6);
+        setupCard.addView(passOptRow, optRowLp);
 
         primaryConnectBtn = styledButton("🚀 一键连接（内置桌面 + 全双工语音）", 0xFF10B981, 15.5f, 14);
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
@@ -444,12 +473,12 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
         });
 
-        Button escBtn = styledButton("⏹ Esc", 0xFF7F1D1D, 12f, 9);
+        Button escBtn = styledButton("⏹ 打断", 0xFF7F1D1D, 12f, 9);
         escBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                VoiceDuplexService.sendShortcutToMac("DOUBLE_ESC");
+                VoiceDuplexService.sendShortcutToMac("STOP_SKYDIVE");
             }
         });
 
@@ -780,12 +809,14 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                     @Override
                     public void onClick(DialogInterface d, int w) {
                         String t = input.getText().toString();
-                        if (VncDesktopController.get().isConnected()) {
+                        if (VoiceDuplexService.isSessionConnected()) {
+                            if (!t.isEmpty()) VoiceDuplexService.sendShortcutToMac("KEY_TEXT:" + t);
+                            VoiceDuplexService.sendShortcutToMac("KEY_SPECIAL:RETURN");
+                        } else if (VncDesktopController.get().isConnected()) {
                             if (!t.isEmpty()) VncDesktopController.get().sendTextToMac(t + "\n");
                             else VncDesktopController.get().sendSpecialKeysym(0xFF0D);
                         } else {
-                            if (!t.isEmpty()) VoiceDuplexService.sendShortcutToMac("KEY_TEXT:" + t);
-                            VoiceDuplexService.sendShortcutToMac("KEY_SPECIAL:RETURN");
+                            Toast.makeText(VoiceMainActivity.this, "当前未连接电脑，文字已保留", Toast.LENGTH_SHORT).show();
                         }
                     }
                 })
@@ -794,10 +825,12 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                     public void onClick(DialogInterface d, int w) {
                         String t = input.getText().toString();
                         if (!t.isEmpty()) {
-                            if (VncDesktopController.get().isConnected()) {
+                            if (VoiceDuplexService.isSessionConnected()) {
+                                VoiceDuplexService.sendShortcutToMac("KEY_TEXT:" + t);
+                            } else if (VncDesktopController.get().isConnected()) {
                                 VncDesktopController.get().sendTextToMac(t);
                             } else {
-                                VoiceDuplexService.sendShortcutToMac("KEY_TEXT:" + t);
+                                Toast.makeText(VoiceMainActivity.this, "当前未连接电脑，文字已保留", Toast.LENGTH_SHORT).show();
                             }
                         }
                     }
@@ -847,6 +880,10 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     }
 
     private void onStartOrCancelClicked() {
+        ensurePermissionsAndStart(false);
+    }
+
+    private void ensurePermissionsAndStart(boolean fromPermCallback) {
         if (VoiceDuplexService.isServiceRunning() || VncDesktopController.get().isConnected() || VncDesktopController.get().isConnecting()) {
             disconnectEverything();
             return;
@@ -854,7 +891,8 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
         String raw = codeInput.getText().toString().trim();
         String pass = macPassInput.getText().toString();
-        VoiceCodeConfig parsed = VoiceCodeConfig.parse(raw);
+        boolean remember = rememberPassCheck != null && rememberPassCheck.isChecked();
+        VoiceCodeConfig parsed = VoiceCodeConfig.parseWithContext(this, raw, true);
         if (!parsed.valid || parsed.candidateHosts.isEmpty()) {
             statusView.setVisibility(View.VISIBLE);
             statusView.setTextColor(0xFFF87171);
@@ -862,34 +900,66 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             return;
         }
 
-        List<String> missing = new ArrayList<>();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !fromPermCallback) {
+            List<String> missing = new ArrayList<>();
+            boolean needMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED;
+            if (needMic) {
                 missing.add(Manifest.permission.RECORD_AUDIO);
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                    && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                missing.add(Manifest.permission.BLUETOOTH_CONNECT);
-            }
-            if (Build.VERSION.SDK_INT >= 33
-                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                missing.add(Manifest.permission.POST_NOTIFICATIONS);
+            // Ask optional Bluetooth & Notification permissions at most ONCE per session; denying them NEVER blocks connection!
+            if (!requestedOptionalPermsOnce) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                        && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                    missing.add(Manifest.permission.BLUETOOTH_CONNECT);
+                }
+                if (Build.VERSION.SDK_INT >= 33
+                        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    missing.add(Manifest.permission.POST_NOTIFICATIONS);
+                }
+                if (!missing.isEmpty()) {
+                    requestedOptionalPermsOnce = true;
+                }
             }
             if (!missing.isEmpty()) {
                 requestPermissions(missing.toArray(new String[0]), REQ_PERMS);
                 return;
             }
         }
-        VoiceCodeConfig.saveAll(this, raw, customMacUser, pass);
+
+        String cleanDisp = VoiceCodeConfig.cleanDisplayCode(this, raw);
+        if (!cleanDisp.isEmpty() && !cleanDisp.equals(raw)) {
+            codeInput.setText(cleanDisp);
+            codeInput.setSelection(cleanDisp.length());
+        }
+        VoiceCodeConfig.saveAll(this, raw, customMacUser, pass, remember);
         hideFeishuCardManually = false;
         lastAutoJumpedUrl = "";
 
-        if (!pass.isEmpty()) {
-            // Launch built-in Apple ARD VNC desktop (:5900 -> unlocks locked Mac!) on same LAN
-            VncDesktopController.get().startWithCandidates(this, parsed.candidateHosts, customMacUser, pass);
-        } else {
-            VncDesktopController.get().stop();
+        boolean micGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+
+        if (!micGranted) {
+            // Mic denied: still allow VNC desktop connection if password is set, and give direct App Settings shortcut!
+            if (!pass.isEmpty()) {
+                VncDesktopController.get().startWithCandidates(this, parsed.candidateHosts, customMacUser, pass);
+            }
+            statusView.setVisibility(View.VISIBLE);
+            statusView.setTextColor(0xFFFBBF24);
+            statusView.setText("⚠️ 未开启麦克风权限（语音暂不可用，点此前往系统设置授权）");
+            statusView.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    try {
+                        Intent it = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivity(it);
+                    } catch (Throwable ignored) {}
+                }
+            });
+            refreshUiState();
+            return;
         }
+        statusView.setOnClickListener(null);
 
         Intent start = new Intent(this, VoiceDuplexService.class).setAction(VoiceDuplexService.ACTION_START);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -904,12 +974,8 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_PERMS) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                onStartOrCancelClicked();
-            } else {
-                Toast.makeText(this, "需要麦克风权限才能传输蓝牙耳机语音", Toast.LENGTH_LONG).show();
-            }
+            requestedOptionalPermsOnce = true;
+            ensurePermissionsAndStart(true);
         }
     }
 

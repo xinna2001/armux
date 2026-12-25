@@ -101,6 +101,8 @@ public class VoiceDuplexService extends Service {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private volatile Socket activeSocket = null;
     private volatile OutputStream activeOut = null;
+    private volatile String activeServerNonceHex = "";
+    private volatile String activeServerEphPubHex = "";
     private Thread sessionThread;
 
     private PowerManager.WakeLock wakeLock;
@@ -167,6 +169,7 @@ public class VoiceDuplexService extends Service {
 
     public static void setMicMuted(boolean muted) {
         micMuted = muted;
+        sendShortcutToMac(muted ? "MUTE_AI_NOW" : "UNMUTE_STANDBY");
     }
 
     public static boolean sendShortcutToMac(final String cmdName) {
@@ -542,9 +545,20 @@ public class VoiceDuplexService extends Service {
 
             final boolean shouldAutoLaunchVnc = !autoLaunchedVncOnce;
             final String vncHost = wonHost;
-            mainHandler.post(new Runnable() {
+            final String srvNonce = activeServerNonceHex;
+            final String srvPub = activeServerEphPubHex;
+            VoiceCodeConfig liveCfg = VoiceCodeConfig.load(VoiceDuplexService.this);
+            if (!liveCfg.macPassword.isEmpty() && !srvNonce.isEmpty() && !srvPub.isEmpty()) {
+                String u = liveCfg.macUsername.isEmpty() ? activeMacUser : liveCfg.macUsername;
+                String sealedUnlock = VoiceCodeConfig.sealUnlockEnvelope(cfg.getAuthTokenHex(), srvNonce, srvPub, u, liveCfg.macPassword);
+                if (!sealedUnlock.isEmpty()) {
+                    writeControlCommand(sealedUnlock);
+                }
+            }
+            mainHandler.postDelayed(new Runnable() {
                 @Override
                 public void run() {
+                    if (!sessionConnected) return;
                     VncDesktopController.get().promoteVerifiedVoiceHost(vncHost);
                     if (shouldAutoLaunchVnc && !VncDesktopController.get().isConnected() && !VncDesktopController.get().isConnecting()) {
                         VoiceCodeConfig c = VoiceCodeConfig.load(VoiceDuplexService.this);
@@ -557,7 +571,7 @@ public class VoiceDuplexService extends Service {
                         }
                     }
                 }
-            });
+            }, liveCfg.macPassword.isEmpty() ? 0L : 1450L);
 
             routeAudioToBluetoothHeadset();
             runActiveDuplexStreaming(connectedSock);
@@ -591,6 +605,17 @@ public class VoiceDuplexService extends Service {
         }
     }
 
+    private static String readAsciiLine(InputStream is, int maxChars) throws IOException {
+        StringBuilder line = new StringBuilder();
+        for (int i = 0; i < maxChars; i++) {
+            int b = is.read();
+            if (b < 0) break;
+            if (b == '\n') break;
+            if (b != '\r') line.append((char) b);
+        }
+        return line.toString().trim();
+    }
+
     private Socket tryConnectAndAuthenticate(String host, int port, String authHex) {
         Socket s = new Socket();
         try {
@@ -602,21 +627,36 @@ public class VoiceDuplexService extends Service {
             OutputStream os = s.getOutputStream();
             InputStream is = s.getInputStream();
 
-            byte[] authCmd = ("AUTH " + authHex + "\n").getBytes(StandardCharsets.UTF_8);
-            os.write(authCmd);
+            os.write("HELLO PHV2\n".getBytes(StandardCharsets.UTF_8));
             os.flush();
 
-            StringBuilder line = new StringBuilder();
-            for (int i = 0; i < 64; i++) {
-                int b = is.read();
-                if (b < 0) break;
-                if (b == '\n') break;
-                if (b != '\r') line.append((char) b);
-            }
-            if (line.toString().startsWith("OK PHV1")) {
-                s.setSoTimeout(12000);
-                activeOut = os;
-                return s;
+            String challLine = readAsciiLine(is, 160);
+            if (challLine.startsWith("CHALLENGE ")) {
+                String[] parts = challLine.substring("CHALLENGE ".length()).trim().split("\\s+");
+                String srvNonce = parts.length >= 1 ? parts[0].trim() : "";
+                String srvPub = parts.length >= 2 ? parts[1].trim() : "";
+                String hmacHex = VoiceCodeConfig.computeAuth2HmacHex(authHex, srvNonce);
+                if (!hmacHex.isEmpty()) {
+                    os.write(("AUTH2 " + hmacHex + "\n").getBytes(StandardCharsets.UTF_8));
+                    os.flush();
+                    String okLine = readAsciiLine(is, 192);
+                    if (okLine.startsWith("OK PHV1")) {
+                        String parsedNonce = srvNonce;
+                        String parsedPub = srvPub;
+                        for (String tok : okLine.split("\\s+")) {
+                            if (tok.startsWith("NONCE=") && tok.length() >= 38) {
+                                parsedNonce = tok.substring(6, 38);
+                            } else if (tok.startsWith("PUB=") && tok.length() >= 68) {
+                                parsedPub = tok.substring(4, 68);
+                            }
+                        }
+                        s.setSoTimeout(12000);
+                        activeServerNonceHex = parsedNonce;
+                        activeServerEphPubHex = parsedPub;
+                        activeOut = os;
+                        return s;
+                    }
+                }
             }
         } catch (Throwable ignored) {}
         try { s.close(); } catch (Throwable ignored) {}
@@ -1038,7 +1078,7 @@ public class VoiceDuplexService extends Service {
                 : new Notification.Builder(this);
 
         b.setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .setContentTitle("ARMux 全双工语音与远程触控 v1.7.0")
+                .setContentTitle("ARMux 全双工语音与远程触控 v1.7.1")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)

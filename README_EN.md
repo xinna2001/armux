@@ -31,7 +31,7 @@ For your own personal Mac, install the **Personal Edition (`v1.6.3`)** — it bu
 
 Of course, P2P NAT-traversal tools and third-party streaming daemons are a non-starter on corporate work laptops. So I stripped out every P2P and third-party streaming component to build a pure intranet **Corporate Safe Edition (`ARMux-Safe`)**.
 
-Full disclosure: **since your humble author is currently grinding in the trenches at ByteDance 😂, I've only built and verified the ByteDance Safe Edition (`voice-v1.7.0` — just turn on Seal / 飞连 when connecting, and it coexists side-by-side with the Personal app on the same phone)**. Fellow engineers at other tech companies are super welcome to **open PRs and add compliant editions for your own workplaces**! 🙌
+Full disclosure: **since your humble author is currently grinding in the trenches at ByteDance 😂, I've only built and verified the ByteDance Safe Edition (`voice-v1.7.1` — just turn on Seal / 飞连 when connecting, and it coexists side-by-side with the Personal app on the same phone)**. Fellow engineers at other tech companies are super welcome to **open PRs and add compliant editions for your own workplaces**! 🙌
 
 ---
 
@@ -41,9 +41,9 @@ Full disclosure: **since your humble author is currently grinding in the trenche
   ```bash
   curl -fsSL https://github.com/xinna2001/armux/releases/download/v1.6.3/install-mac.sh | bash
   ```
-- **ByteDance Safe Edition (`voice-v1.7.0` — Turn on Seal / 飞连 to connect)**:
+- **ByteDance Safe Edition (`voice-v1.7.1` — Turn on Seal / 飞连 to connect)**:
   ```bash
-  curl -fsSL https://github.com/xinna2001/armux/releases/download/voice-v1.7.0/install-safe-mac.sh | bash
+  curl -fsSL https://github.com/xinna2001/armux/releases/download/voice-v1.7.1/install-safe-mac.sh | bash
   ```
 - **iPhone `SideStore 0.7.0` Visual Setup & 404 Fix Guide**:  
   👉 **[📸 Open `docs/sidestore-ios-guide.md`](./docs/sidestore-ios-guide.md)**

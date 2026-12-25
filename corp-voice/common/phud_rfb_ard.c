@@ -1622,17 +1622,75 @@ int phud_rfb_send_key(phud_rfb_client_t *cli, uint8_t down_flag, uint32_t keysym
     return rc;
 }
 
+static size_t phud_utf8_decode_one(const unsigned char *s, uint32_t *out_cp) {
+    unsigned char c0 = s[0];
+    if (c0 < 0x80U) {
+        *out_cp = (uint32_t)c0;
+        return 1u;
+    }
+    if ((c0 & 0xE0U) == 0xC0U) {
+        unsigned char c1 = s[1];
+        if ((c1 & 0xC0U) != 0x80U) { *out_cp = 0; return 1u; }
+        uint32_t cp = ((uint32_t)(c0 & 0x1FU) << 6) | (uint32_t)(c1 & 0x3FU);
+        if (cp < 0x80U) { *out_cp = 0; return 1u; }
+        *out_cp = cp;
+        return 2u;
+    }
+    if ((c0 & 0xF0U) == 0xE0U) {
+        unsigned char c1 = s[1], c2 = s[2];
+        if ((c1 & 0xC0U) != 0x80U || (c2 & 0xC0U) != 0x80U) { *out_cp = 0; return 1u; }
+        uint32_t cp = ((uint32_t)(c0 & 0x0FU) << 12) |
+                      ((uint32_t)(c1 & 0x3FU) << 6) |
+                      (uint32_t)(c2 & 0x3FU);
+        if (cp < 0x800U || (cp >= 0xD800U && cp <= 0xDFFFU)) { *out_cp = 0; return 1u; }
+        *out_cp = cp;
+        return 3u;
+    }
+    if ((c0 & 0xF8U) == 0xF0U) {
+        unsigned char c1 = s[1], c2 = s[2], c3 = s[3];
+        if ((c1 & 0xC0U) != 0x80U || (c2 & 0xC0U) != 0x80U || (c3 & 0xC0U) != 0x80U) {
+            *out_cp = 0;
+            return 1u;
+        }
+        uint32_t cp = ((uint32_t)(c0 & 0x07U) << 18) |
+                      ((uint32_t)(c1 & 0x3FU) << 12) |
+                      ((uint32_t)(c2 & 0x3FU) << 6) |
+                      (uint32_t)(c3 & 0x3FU);
+        if (cp < 0x10000U || cp > 0x10FFFFU) { *out_cp = 0; return 1u; }
+        *out_cp = cp;
+        return 4u;
+    }
+    *out_cp = 0;
+    return 1u;
+}
+
+static uint32_t phud_unicode_to_rfb_keysym(uint32_t cp) {
+    if (cp == '\n' || cp == '\r') return 0xFF0DU;
+    if (cp == '\b') return 0xFF08U;
+    if (cp == '\t') return 0xFF09U;
+    if (cp >= 0x20U && cp <= 0x7EU) return cp;
+    if (cp >= 0xA0U && cp <= 0xFFU) return cp;
+    if (cp >= 0x100U && cp <= 0x10FFFFU) return 0x01000000U | cp;
+    return 0U;
+}
+
 int phud_rfb_send_ascii_text(phud_rfb_client_t *cli, const char *ascii_str) {
     if (!cli || !ascii_str) return -1;
-    for (const unsigned char *p = (const unsigned char *)ascii_str; *p; p++) {
-        uint32_t ks = 0;
-        if (*p == '\n' || *p == '\r') ks = 0xFF0DU;
-        else if (*p == '\b') ks = 0xFF08U;
-        else if (*p == '\t') ks = 0xFF09U;
-        else if (*p >= 0x20U && *p <= 0x7EU) ks = (uint32_t)(*p);
-        if (ks != 0) {
+    const unsigned char *p = (const unsigned char *)ascii_str;
+    while (*p) {
+        uint32_t cp = 0;
+        size_t adv = phud_utf8_decode_one(p, &cp);
+        p += adv;
+        uint32_t ks = phud_unicode_to_rfb_keysym(cp);
+        if (ks != 0U) {
             if (phud_rfb_send_key(cli, 1, ks) != 0) return -1;
+            struct timespec ts_hold = { .tv_sec = 0, .tv_nsec = 1200000L };
+            nanosleep(&ts_hold, NULL);
             if (phud_rfb_send_key(cli, 0, ks) != 0) return -1;
+            if (*p != '\0') {
+                struct timespec ts_gap = { .tv_sec = 0, .tv_nsec = 1800000L };
+                nanosleep(&ts_gap, NULL);
+            }
         }
     }
     return 0;

@@ -542,15 +542,19 @@ public final class RfbArdCore {
 
     public void sendText(String text) {
         if (text == null) return;
-        for (int i = 0; i < text.length(); i++) {
-            char c = text.charAt(i);
+        for (int i = 0; i < text.length(); ) {
+            int cp = text.codePointAt(i);
+            i += Character.charCount(cp);
             int ks = 0;
-            if (c == '\n' || c == '\r') ks = 0xFF0D;
-            else if (c == '\b') ks = 0xFF08;
-            else if (c == '\t') ks = 0xFF09;
-            else if (c >= 0x20 && c <= 0x7E) ks = c;
+            if (cp == '\n' || cp == '\r') ks = 0xFF0D;
+            else if (cp == '\b') ks = 0xFF08;
+            else if (cp == '\t') ks = 0xFF09;
+            else if (cp >= 0x20 && cp <= 0x7E) ks = cp;
+            else if (cp >= 0xA0 && cp <= 0xFF) ks = cp;
+            else if (cp >= 0x100 && cp <= 0x10FFFF) ks = 0x01000000 | cp;
             if (ks != 0) {
                 sendKey(true, ks);
+                try { Thread.sleep(1L); } catch (InterruptedException ignored) {}
                 sendKey(false, ks);
             }
         }

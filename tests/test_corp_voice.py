@@ -134,7 +134,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertNotIn("kVTCompressionPropertyKey_Quality", swift_src)
         self.assertIn("lockAndIlluminateLockScreen", swift_src)
         self.assertIn("requestAudioIsolationSerial", swift_src)
-        self.assertIn("capturesAudio = true", swift_src)
+        self.assertIn("cfg.capturesAudio =", swift_src)
         self.assertIn("/tmp/pockethud-sck-audio.sock", swift_src)
         self.assertIn("bridge_should_exit", c_bridge_src)
         self.assertIn("sck_audio_rx_thread", c_bridge_src)
@@ -154,11 +154,33 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("IOSGitHubUpdater.displayVersion", ios_src)
         self.assertIn("axPermissionNeeded", ios_src)
         self.assertIn("cleanShortCode", ios_src)
-        self.assertIn("UNLOCK_MAC:", ios_src)
+        self.assertIn("UNLOCK_MAC_ENC:", ios_src)
+        self.assertNotIn('"UNLOCK_MAC:\\(', ios_src)
+        self.assertNotIn('set(macPassword, forKey: "saved_mac_pass")', ios_src)
+        self.assertIn("IOSMacPasswordVault", ios_src)
+        self.assertIn("activateForExistingVideoStream", ios_src)
+        self.assertIn("TrackpadGestureOverlayRepresentable", ios_src)
+        self.assertIn("HELLO PHV2", ios_src)
+        self.assertIn("HELLO PHDV2", ios_src)
         self.assertIn("MUTE_AI_NOW", ios_src)
         self.assertIn("sendEndSessionAndStop", ios_src)
         self.assertIn('"一键连接"', ios_src)
         self.assertNotIn("prefer16BitTurbo", ios_src)
+
+        # Verify v1.7.1 security, audio generation guard, and Android optional-permission fixes
+        self.assertIn("g_audio_route_gen", c_bridge_src)
+        self.assertIn("g_audio_isolation_desired", c_bridge_src)
+        self.assertIn("UNLOCK_MAC_ENC:", c_bridge_src)
+        self.assertIn("HELLO PHV2", c_bridge_src)
+        self.assertIn("rfb_clear_and_type_password_for_unlock", c_bridge_src)
+        self.assertIn("HELLO PHDV2", swift_src)
+        self.assertIn("--restore-backlight", swift_src)
+        and_main_src = (
+            CORP_VOICE_DIR / "android/app/src/main/java/com/pockethud/voice/VoiceMainActivity.java"
+        ).read_text(encoding="utf-8")
+        self.assertIn("requestedOptionalPermsOnce", and_main_src)
+        self.assertIn("AndroidKeyStore", java_src)
+        self.assertIn("sealUnlockEnvelope", java_src)
 
         ios_sh_src = (CORP_VOICE_DIR / "ios/build-ios-ipa.sh").read_text(encoding="utf-8")
         self.assertIn("-framework ScreenCaptureKit", pkg_sh_src)
@@ -198,6 +220,97 @@ class CorpVoiceEditionTest(unittest.TestCase):
             run = subprocess.run([str(out_bin), "--self-test"], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"Self-test failed:\n{run.stderr}")
             self.assertIn("[OK]", run.stdout)
+
+    def test_v171_crypto_envelope_and_utf8_rfb_keysym_parity(self) -> None:
+        import ctypes
+        import hmac
+
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        self.assertIsNotNone(cc)
+        assert cc is not None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            shim_c = tmp_path / "v171_shim.c"
+            shim_c.write_text(
+                "#define _POSIX_C_SOURCE 200809L\n"
+                f'#include "{(CORP_VOICE_DIR / "macos/VoiceBridge/phud_voice_proto.h").as_posix()}"\n'
+                f'#include "{(CORP_VOICE_DIR / "common/phud_rfb_ard.c").as_posix()}"\n'
+                "void c_auth2(const char *a, const char *n, char *out) { phud_compute_auth2_hex(a, n, out); }\n"
+                "void c_x25519_pub(const uint8_t *priv, uint8_t *pub) { phud_x25519_public_from_private(pub, priv); }\n"
+                "void c_x25519_dh(const uint8_t *priv, const uint8_t *pub, uint8_t *out) { phud_x25519_scalarmult(out, priv, pub); }\n"
+                "int c_open_unlock(const char *a, const char *sn, const uint8_t *spriv, const char *after, char *out_pt, size_t cap) {\n"
+                "    size_t n = 0;\n"
+                "    return phud_unlock_open(a, sn, spriv, after, (uint8_t *)out_pt, cap, &n) ? (int)n : -1;\n"
+                "}\n"
+                "int c_utf8_keysyms(const char *s, uint32_t *out_ks, int max_ks) {\n"
+                "    const unsigned char *p = (const unsigned char *)s;\n"
+                "    int cnt = 0;\n"
+                "    while (*p && cnt < max_ks) {\n"
+                "        uint32_t cp = 0;\n"
+                "        p += phud_utf8_decode_one(p, &cp);\n"
+                "        uint32_t ks = phud_unicode_to_rfb_keysym(cp);\n"
+                "        if (ks != 0) out_ks[cnt++] = ks;\n"
+                "    }\n"
+                "    return cnt;\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            shim_so = tmp_path / "libv171_shim.so"
+            res = subprocess.run(
+                [cc, "-O2", "-std=c11", "-shared", "-fPIC", str(shim_c), "-lz", "-lpthread", "-o", str(shim_so)],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"Shim compile failed:\n{res.stderr}")
+            lib = ctypes.CDLL(str(shim_so))
+
+            # 1. Verify cross-language Python (matching Swift CryptoKit Curve25519 & Java X25519) <-> C11 AUTH2 & ECDH UNLOCK_MAC_ENC parity
+            secret = "8W3Q7Z"
+            auth_hex = hashlib.sha256(f"PHUD-VOICE-V1:{secret}".encode()).hexdigest()
+            srv_nonce = "0123456789abcdefedcba98765432100"
+            psk = hashlib.sha256(f"PHUD-UNLOCK-KEY-V1:{auth_hex}".encode()).digest()
+
+            py_auth2 = hmac.new(psk, f"AUTH2|{srv_nonce}".encode(), hashlib.sha256).hexdigest()
+            c_auth2_buf = ctypes.create_string_buffer(65)
+            lib.c_auth2(auth_hex.encode(), srv_nonce.encode(), c_auth2_buf)
+            self.assertEqual(c_auth2_buf.value.decode(), py_auth2)
+
+            srv_priv = bytes.fromhex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+            cli_priv = bytes.fromhex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+            srv_pub = ctypes.create_string_buffer(32)
+            cli_pub = ctypes.create_string_buffer(32)
+            shared_buf = ctypes.create_string_buffer(32)
+            lib.c_x25519_pub(srv_priv, srv_pub)
+            lib.c_x25519_pub(cli_priv, cli_pub)
+            lib.c_x25519_dh(cli_priv, srv_pub.raw, shared_buf)
+            cpub_hex = cli_pub.raw.hex()
+            fs_key = hmac.new(psk, shared_buf.raw + f"|{srv_nonce}|{cpub_hex}".encode(), hashlib.sha256).digest()
+
+            pt_bytes = "bytedance\tPass#2026!你好".encode("utf-8")
+            ct = bytearray(len(pt_bytes))
+            ks = b""
+            for i, b in enumerate(pt_bytes):
+                if i % 32 == 0:
+                    ks = hmac.new(fs_key, f"ENC|{srv_nonce}|{cpub_hex}|{i // 32}".encode(), hashlib.sha256).digest()
+                ct[i] = b ^ ks[i % 32]
+            cipher_hex = bytes(ct).hex()
+            tag_hex = hmac.new(fs_key, f"TAG|{srv_nonce}|{cpub_hex}|{cipher_hex}".encode(), hashlib.sha256).hexdigest()
+            after_prefix = f"{cpub_hex}:{cipher_hex}:{tag_hex}"
+
+            out_pt = ctypes.create_string_buffer(228)
+            dec_len = lib.c_open_unlock(auth_hex.encode(), srv_nonce.encode(), srv_priv, after_prefix.encode(), out_pt, 228)
+            self.assertEqual(dec_len, len(pt_bytes))
+            self.assertEqual(out_pt.raw[:dec_len], pt_bytes)
+
+            # 2. Verify UTF-8 Chinese + ASCII + Emoji -> RFB X11 Unicode keysyms ("你好abc🙂")
+            ks_arr = (ctypes.c_uint32 * 16)()
+            n_ks = lib.c_utf8_keysyms("你好abc🙂".encode("utf-8"), ks_arr, 16)
+            self.assertEqual(n_ks, 6)
+            self.assertEqual(
+                list(ks_arr[:n_ks]),
+                [0x01004F60, 0x0100597D, ord("a"), ord("b"), ord("c"), 0x0101F642],
+            )
 
     def test_corp_voice_packaging_scripts_syntax(self) -> None:
         for script in (

@@ -5,8 +5,10 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMMON_DIR="${SCRIPT_DIR}/../common"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.7.0}"
-OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.7.0-ios-arm64.ipa>}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.7.1}"
+BUILD_NUM="$(printf '%s' "${VERSION}" | tr -cd '0-9')"
+[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="171"
+OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.7.1-ios-arm64.ipa>}"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 WORK="$(mktemp -d)"
@@ -17,6 +19,7 @@ mkdir -p "${APP_DIR}"
 
 cp "${SCRIPT_DIR}/PocketHUDVoiceiOS/Info.plist" "${APP_DIR}/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_DIR}/Info.plist" || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUM}" "${APP_DIR}/Info.plist" || true
 echo -n "APPL????" > "${APP_DIR}/PkgInfo"
 swift "${SCRIPT_DIR}/../../scripts/gen_armux_icon.swift" safe ios-appdir "${APP_DIR}"
 
@@ -33,7 +36,7 @@ xcrun --sdk iphoneos swiftc -O \
   -target arm64-apple-ios16.0 \
   -parse-as-library \
   -import-objc-header "${COMMON_DIR}/phud_rfb_ard.h" \
-  -framework UIKit -framework SwiftUI -framework AVFoundation -framework Network -framework CryptoKit -framework CoreGraphics -framework CoreMedia -framework VideoToolbox -framework QuartzCore \
+  -framework UIKit -framework SwiftUI -framework AVFoundation -framework Network -framework CryptoKit -framework Security -framework CoreGraphics -framework CoreMedia -framework VideoToolbox -framework QuartzCore \
   "${SCRIPT_DIR}/PocketHUDVoiceiOS/AppMain.swift" \
   "${WORK}/phud_rfb_ard.o" \
   -lz \

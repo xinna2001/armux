@@ -7,9 +7,18 @@ if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -d "/Users/$CONSOLE_USE
   CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || echo "")"
 fi
 
-/usr/bin/pkill -9 -x "ARMuxSafe" >/dev/null 2>&1 || true
-/usr/bin/pkill -9 -x "PocketHUDVoice" >/dev/null 2>&1 || true
-/usr/bin/pkill -9 -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "ARMuxSafe" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "PocketHUDVoice" >/dev/null 2>&1 || true
+/usr/bin/pkill -TERM -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
+for _ in 1 2 3 4 5; do
+  if ! /usr/bin/pgrep -x "ARMuxSafe" >/dev/null 2>&1 && ! /usr/bin/pgrep -x "pockethud-voice-bridge" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.15
+done
+/usr/bin/pkill -KILL -x "ARMuxSafe" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "PocketHUDVoice" >/dev/null 2>&1 || true
+/usr/bin/pkill -KILL -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
 rm -rf "/Applications/PocketHUD-Voice.app" >/dev/null 2>&1 || true
 
 # Remove quarantine flags from ARMux-Safe.app & Apple-notarized BlackHole drivers
@@ -27,8 +36,17 @@ if [[ -x "$LSREGISTER" ]]; then
   "$LSREGISTER" -f "/Applications/ARMux-Safe.app" >/dev/null 2>&1 || true
 fi
 
-# Reload CoreAudio HAL so BlackHole 2ch & BlackHole 16ch appear immediately without reboot
-/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall coreaudiod >/dev/null 2>&1 || true
+# Only reload CoreAudio HAL when BlackHole 2ch/16ch drivers were newly installed or changed
+BH_SIG_FILE="/tmp/armux-preinstall-bh.sha256"
+NEED_AUDIO_RELOAD=1
+if [[ -f "$BH_SIG_FILE" ]] && /usr/bin/shasum -a 256 -c "$BH_SIG_FILE" >/dev/null 2>&1; then
+  NEED_AUDIO_RELOAD=0
+fi
+rm -f "$BH_SIG_FILE" >/dev/null 2>&1 || true
+
+if [[ "$NEED_AUDIO_RELOAD" -eq 1 ]]; then
+  /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall coreaudiod >/dev/null 2>&1 || true
+fi
 
 # Auto-launch ARMux-Safe.app in the active user session
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
