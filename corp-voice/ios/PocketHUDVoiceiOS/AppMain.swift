@@ -627,7 +627,13 @@ struct PocketLockAbsorberRepresentable: UIViewRepresentable {
 // MARK: - 60fps Hardware H.264 Intranet Stream Engine (:48021) — Zero-Copy AVSampleBufferDisplayLayer
 
 final class IOSHardwareVideoEngine: ObservableObject {
-    @Published var connected = false
+    @Published var connected = false {
+        didSet {
+            videoSessionLock.lock()
+            lockedConnected = connected
+            videoSessionLock.unlock()
+        }
+    }
     @Published var connecting = false
     @Published var hasFirstFrame = false
     @Published var permissionNeeded = false
@@ -635,9 +641,33 @@ final class IOSHardwareVideoEngine: ObservableObject {
     @Published var logicalSize = CGSize(width: 1440, height: 900)
     @Published var encodedSize = CGSize(width: 1920, height: 1080)
 
-    private var connection: NWConnection?
+    private let videoSessionLock = NSLock()
+    private var lockedConnected = false
+    private var lockedAttempt: UInt64 = 0
+    private weak var lockedConn: NWConnection?
+
+    private var connection: NWConnection? {
+        didSet {
+            videoSessionLock.lock()
+            lockedConn = connection
+            videoSessionLock.unlock()
+        }
+    }
     private var candidateConnections: [NWConnection] = []
-    private var attemptId: UInt64 = 0
+    private var attemptId: UInt64 = 0 {
+        didSet {
+            videoSessionLock.lock()
+            lockedAttempt = attemptId
+            videoSessionLock.unlock()
+        }
+    }
+
+    private func isCurrentActiveVideoConn(_ conn: NWConnection, attempt: UInt64) -> Bool {
+        videoSessionLock.lock()
+        let ok = lockedConnected && (lockedAttempt == attempt) && (lockedConn === conn)
+        videoSessionLock.unlock()
+        return ok
+    }
     private var failedCount: Int = 0
     private var sessionDesired = false
     private var savedHosts: [String] = []
@@ -792,7 +822,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     conn.cancel()
                     return
                 }
-                self.rxStreamBuf = remainder
+                let capturedRemainder = remainder
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.sessionDesired, self.attemptId == attempt else {
                         conn.cancel()
@@ -813,7 +843,9 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     self.sendTouchActive(SharedVoiceDesktopHub.shared.userTouchingCursor)
                     self.requestImmediateKeyframe()
                     self.rxQueue.async { [weak self] in
-                        self?.drainAndReceiveVideoStream(conn: conn, attempt: attempt)
+                        guard let self = self else { return }
+                        self.rxStreamBuf = capturedRemainder
+                        self.drainAndReceiveVideoStream(conn: conn, attempt: attempt)
                     }
                 }
                 return
@@ -827,6 +859,8 @@ final class IOSHardwareVideoEngine: ObservableObject {
     }
 
     private func drainAndReceiveVideoStream(conn: NWConnection, attempt: UInt64) {
+        guard isCurrentActiveVideoConn(conn, attempt: attempt) else { return }
+
         while rxStreamBuf.count >= 10 {
             let base = rxStreamBuf.startIndex
             guard rxStreamBuf[base] == 0x50,
@@ -882,7 +916,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
         }
 
         conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] chunk, _, isComplete, err in
-            guard let self = self else { return }
+            guard let self = self, self.isCurrentActiveVideoConn(conn, attempt: attempt) else { return }
             if err != nil {
                 DispatchQueue.main.async {
                     self.handleStreamDisconnected(attempt: attempt)
@@ -2539,6 +2573,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     private var pendingStartupBuffers: [AVAudioPCMBuffer] = []
     private var upSeq: UInt32 = 0
     private var lastInboundRxTime: CFAbsoluteTime = 0
+    private var lastPongTime: CFAbsoluteTime = 0
     private var pingTimer: Timer?
     private var savedBrightness: CGFloat?
     private let downFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 24000, channels: 1, interleaved: false)!
@@ -2554,15 +2589,19 @@ final class IOSDuplexAudioEngine: ObservableObject {
         audioObservers.removeAll()
     }
 
-    private func recordInboundActivity() {
+    private func recordInboundActivity(isPong: Bool = false) {
+        let now = CFAbsoluteTimeGetCurrent()
         stateLock.lock()
-        lastInboundRxTime = CFAbsoluteTimeGetCurrent()
+        lastInboundRxTime = now
+        if isPong {
+            lastPongTime = now
+        }
         stateLock.unlock()
     }
 
-    private func currentLastInboundTime() -> CFAbsoluteTime {
+    private func currentLastPongTime() -> CFAbsoluteTime {
         stateLock.lock()
-        let ts = lastInboundRxTime
+        let ts = lastPongTime
         stateLock.unlock()
         return ts
     }
@@ -2936,8 +2975,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     return
                 }
 
-                self.voiceRxBuf = remainder
-                self.recordInboundActivity()
+                let capturedRemainder = remainder
 
                 DispatchQueue.main.async { [weak self] in
                     guard let self = self, self.voiceSessionDesired, self.voiceAttemptId == attempt else {
@@ -2958,6 +2996,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     self.activeHost = host
                     self.aiVoiceState = self.muted ? "MUTED" : "SLEEP"
                     self.statusMessage = ""
+                    self.recordInboundActivity(isPong: true)
 
                     // Auto-unlock locked Mac across ANY Wi-Fi / 5G via local 127.0.0.1:5900 loopback!
                     let cleanPass = macPass.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2979,7 +3018,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     self.pingTimer?.invalidate()
                     self.pingTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
                         guard let self = self, self.connected, self.voiceAttemptId == attempt, let activeConn = self.connection, activeConn === conn else { return }
-                        if CFAbsoluteTimeGetCurrent() - self.currentLastInboundTime() > 8.5 {
+                        if CFAbsoluteTimeGetCurrent() - self.currentLastPongTime() > 9.5 {
                             self.handleVoiceSocketLost(conn: conn, attempt: attempt)
                             return
                         }
@@ -2994,7 +3033,9 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     }
                     self.startAudioSessionInBackground(conn: conn, attempt: attempt)
                     self.netQueue.async { [weak self] in
-                        self?.drainAndReceiveVoiceStream(conn: conn, attempt: attempt)
+                        guard let self = self else { return }
+                        self.voiceRxBuf = capturedRemainder
+                        self.drainAndReceiveVoiceStream(conn: conn, attempt: attempt)
                     }
                 }
                 return
@@ -3243,6 +3284,9 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     private func drainAndReceiveVoiceStream(conn: NWConnection, attempt: UInt64) {
+        let snap = currentLockedSession()
+        guard snap.connected, snap.attempt == attempt, snap.conn === conn else { return }
+
         while voiceRxBuf.count >= 8 {
             let base = voiceRxBuf.startIndex
             guard voiceRxBuf[base] == 0x50,
@@ -3261,7 +3305,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
             guard voiceRxBuf.count >= totalNeeded else {
                 break
             }
-            recordInboundActivity()
+            recordInboundActivity(isPong: ftype == 0x05)
             if flen == 0 {
                 voiceRxBuf.removeFirst(8)
             } else {
@@ -3279,6 +3323,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
         conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] chunk, _, isComplete, err in
             guard let self = self else { return }
+            let cur = self.currentLockedSession()
+            guard cur.connected, cur.attempt == attempt, cur.conn === conn else { return }
             if err != nil {
                 DispatchQueue.main.async {
                     self.handleVoiceSocketLost(conn: conn, attempt: attempt)

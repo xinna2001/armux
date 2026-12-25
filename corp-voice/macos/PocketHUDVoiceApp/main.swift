@@ -2412,6 +2412,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var lastObservedBridgePid: Int32 = 0
     private var lastHandledCmdSeq: UInt64 = 0
     private var ignoredVoiceSessionId: UInt64 = 0
+    private var ignoredVoiceBridgePid: Int32 = 0
     private var sessionEndingCooldownUntil: CFAbsoluteTime = 0
     private var wasConnected: Bool = false
     private var wasScreenLocked: Bool = false
@@ -2557,13 +2558,19 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func pollUntilLockedThenIlluminate(attempt: Int) {
-        if MacSessionLockController.isScreenLocked() || attempt >= 7 {
+        if MacSessionLockController.isScreenLocked() {
             lockController.wakeDisplayForLockScreenConfirmation()
             backlight.restoreOriginal()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
                 guard let self = self, !self.wasConnected else { return }
                 self.backlight.restoreOriginal()
             }
+            return
+        }
+        if attempt == 8 {
+            lockController.lockScreenImmediateOnly()
+        }
+        if attempt >= 18 {
             return
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) { [weak self] in
@@ -2576,15 +2583,21 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if snap.bridgePid > 0 && snap.bridgePid != lastObservedBridgePid {
             lastObservedBridgePid = snap.bridgePid
             lastHandledCmdSeq = 0
+            ignoredVoiceSessionId = 0
+            ignoredVoiceBridgePid = 0
+            sessionEndingCooldownUntil = 0
         }
         let liveBridgePid = supervisor.currentBridgePid
         let snapMatchesLiveBridge = (snap.bridgePid == 0 || liveBridgePid == 0 || snap.bridgePid == liveBridgePid)
         let nowTs = CFAbsoluteTimeGetCurrent()
         let inEndingCooldown = (nowTs < sessionEndingCooldownUntil)
+        let isIgnoredSession = (ignoredVoiceSessionId > 0 &&
+            snap.sessionId == ignoredVoiceSessionId &&
+            (ignoredVoiceBridgePid == 0 || snap.bridgePid == 0 || snap.bridgePid == ignoredVoiceBridgePid))
         let voiceConnectedValid = snap.connected &&
             snapMatchesLiveBridge &&
             !inEndingCooldown &&
-            (ignoredVoiceSessionId == 0 || snap.sessionId != ignoredVoiceSessionId)
+            !isIgnoredSession
         let activeNow = !inEndingCooldown && (voiceConnectedValid || videoServer.hasActiveClient)
         let lockedNow = MacSessionLockController.isScreenLocked()
 
@@ -2716,6 +2729,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let curSnap = supervisor.readSessionSnapshot()
         if curSnap.sessionId > 0 {
             ignoredVoiceSessionId = curSnap.sessionId
+            ignoredVoiceBridgePid = curSnap.bridgePid
         }
 
         // Immediately tear down active H.264 video socket so next 120ms poll CANNOT mistake dying video connection for a new session!

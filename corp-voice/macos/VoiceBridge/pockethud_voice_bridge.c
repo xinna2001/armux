@@ -287,6 +287,9 @@ typedef struct {
     atomic_bool downlink_ready;
     atomic_bool duplex_setup_inflight;
     atomic_bool duplex_force_rebuild;
+    atomic_bool route_check_inflight;
+    atomic_bool missing_bh_cached;
+    atomic_bool pending_hal_teardown;
     atomic_uint in_render_err_streak;
     atomic_ullong last_sck_audio_ms;
     float render_scratch[PHUD_MAX_IO_FRAMES];
@@ -1077,12 +1080,15 @@ static bool setup_coreaudio_duplex_once(duplex_ctx_t *ctx) {
     if (!up_ok) {
         up_ok = setup_uplink_unit_locked(ctx, comp);
     }
+    uint64_t last_sck = (uint64_t)atomic_load_explicit(&ctx->last_sck_audio_ms, memory_order_acquire);
+    uint64_t now_ms = monotonic_ms_now();
+    bool sck_active = (last_sck > 0u && now_ms >= last_sck && (now_ms - last_sck) < 1500ULL);
     bool down_ok = atomic_load_explicit(&ctx->downlink_ready, memory_order_acquire);
-    if (!down_ok) {
+    if (!down_ok && !sck_active) {
         down_ok = setup_downlink_unit_locked(ctx, comp);
     }
     /* Consider ready as long as uplink (BlackHole 2ch) is running; SCK system audio covers downlink even without HAL 16ch! */
-    atomic_store_explicit(&ctx->duplex_ready, up_ok && (down_ok || atomic_load_explicit(&ctx->last_sck_audio_ms, memory_order_acquire) > 0u), memory_order_release);
+    atomic_store_explicit(&ctx->duplex_ready, up_ok && (down_ok || sck_active), memory_order_release);
     return up_ok;
 }
 
@@ -1091,13 +1097,21 @@ static void *coreaudio_async_setup_worker(void *arg) {
     while (!bridge_should_exit()) {
         bool want_rebuild = atomic_exchange_explicit(&ctx->duplex_force_rebuild, false, memory_order_acq_rel);
         pthread_mutex_lock(&g_duplex_unit_mu);
-        if (!bridge_should_exit() && atomic_load_explicit(&g_active_client_fd, memory_order_acquire) >= 0) {
+        if (bridge_should_exit() ||
+            atomic_load_explicit(&g_active_client_fd, memory_order_acquire) < 0 ||
+            atomic_exchange_explicit(&ctx->pending_hal_teardown, false, memory_order_acq_rel)) {
+            teardown_coreaudio_duplex(ctx);
+        } else {
             if (want_rebuild) {
                 teardown_coreaudio_duplex(ctx);
             }
             if (!atomic_load_explicit(&ctx->uplink_ready, memory_order_acquire) ||
                 !atomic_load_explicit(&ctx->downlink_ready, memory_order_acquire)) {
                 (void)setup_coreaudio_duplex_once(ctx);
+            }
+            if (atomic_load_explicit(&g_active_client_fd, memory_order_acquire) < 0 ||
+                atomic_exchange_explicit(&ctx->pending_hal_teardown, false, memory_order_acq_rel)) {
+                teardown_coreaudio_duplex(ctx);
             }
         }
         pthread_mutex_unlock(&g_duplex_unit_mu);
@@ -1224,12 +1238,37 @@ static void bridge_on_session_periodic_check(duplex_ctx_t *ctx, bool *out_missin
     }
 }
 
+static void *periodic_route_check_worker(void *arg) {
+    duplex_ctx_t *ctx = (duplex_ctx_t *)arg;
+    if (!bridge_should_exit() && atomic_load_explicit(&g_active_client_fd, memory_order_acquire) >= 0) {
+        bool missing_bh = false;
+        bridge_on_session_periodic_check(ctx, &missing_bh);
+        atomic_store_explicit(&ctx->missing_bh_cached, missing_bh, memory_order_release);
+    }
+    atomic_store_explicit(&ctx->route_check_inflight, false, memory_order_release);
+    return NULL;
+}
+
+static void trigger_async_route_check(duplex_ctx_t *ctx) {
+    if (!ctx || bridge_should_exit()) return;
+    bool expected = false;
+    if (atomic_compare_exchange_strong_explicit(
+            &ctx->route_check_inflight, &expected, true,
+            memory_order_acq_rel, memory_order_relaxed)) {
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&tid, &attr, periodic_route_check_worker, ctx) != 0) {
+            atomic_store_explicit(&ctx->route_check_inflight, false, memory_order_release);
+        }
+        pthread_attr_destroy(&attr);
+    }
+}
+
 static void bridge_on_session_ended_explicit(duplex_ctx_t *ctx) {
     if (!ctx || !ctx->manage_system_audio) return;
-    pthread_mutex_lock(&g_duplex_unit_mu);
-    teardown_coreaudio_duplex(ctx);
-    pthread_mutex_unlock(&g_duplex_unit_mu);
-
+    /* Restore physical audio FIRST without waiting on g_duplex_unit_mu so TCC/HAL setup can NEVER stall audio recovery! */
     pthread_mutex_lock(&g_audio_route_mu);
     g_pending_restore_since = 0;
     if (g_bridge_owns_isolation) {
@@ -1237,6 +1276,13 @@ static void bridge_on_session_ended_explicit(duplex_ctx_t *ctx) {
         restore_physical_audio_locked();
     }
     pthread_mutex_unlock(&g_audio_route_mu);
+
+    if (pthread_mutex_trylock(&g_duplex_unit_mu) == 0) {
+        teardown_coreaudio_duplex(ctx);
+        pthread_mutex_unlock(&g_duplex_unit_mu);
+    } else {
+        atomic_store_explicit(&ctx->pending_hal_teardown, true, memory_order_release);
+    }
 }
 
 static void bridge_on_session_dropped(duplex_ctx_t *ctx) {
@@ -1281,9 +1327,8 @@ static void bridge_on_session_connected(duplex_ctx_t *ctx, bool *out_missing_bh)
     if (out_missing_bh) *out_missing_bh = false;
 }
 
-static void bridge_on_session_periodic_check(duplex_ctx_t *ctx, bool *out_missing_bh) {
+static void trigger_async_route_check(duplex_ctx_t *ctx) {
     (void)ctx;
-    if (out_missing_bh) *out_missing_bh = false;
 }
 
 static void bridge_on_session_ended_explicit(duplex_ctx_t *ctx) {
@@ -1638,9 +1683,9 @@ static void *downlink_sender_thread(void *arg) {
                 is_active_sess = (g_active_session == sess && sess->alive != 0);
                 pthread_mutex_unlock(&g_active_mu);
                 if (is_active_sess) {
-                    bool missing_bh = false;
-                    bridge_on_session_periodic_check(ctx, &missing_bh);
-                    if (missing_bh && !sess->warned_missing_bh) {
+                    /* Offload CoreAudio HAL inspection to async worker so downlink_sender_thread NEVER blocks on TCC/HAL! */
+                    trigger_async_route_check(ctx);
+                    if (atomic_load_explicit(&ctx->missing_bh_cached, memory_order_acquire) && !sess->warned_missing_bh) {
                         const char *warn_msg = "FEISHU_STATE:AUDIO_WARN:⚠️ Mac 未检测到 BlackHole 16ch/2ch 虚拟声卡，请重装 Mac 端 ARMux-Safe.pkg";
                         if (send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)warn_msg, (uint16_t)strlen(warn_msg))) {
                             sess->warned_missing_bh = true;
@@ -2261,6 +2306,9 @@ static int run_self_test(void) {
     atomic_init(&ctx->downlink_ready, false);
     atomic_init(&ctx->duplex_setup_inflight, false);
     atomic_init(&ctx->duplex_force_rebuild, false);
+    atomic_init(&ctx->route_check_inflight, false);
+    atomic_init(&ctx->missing_bh_cached, false);
+    atomic_init(&ctx->pending_hal_teardown, false);
     atomic_init(&ctx->in_render_err_streak, 0u);
     atomic_init(&ctx->last_sck_audio_ms, 0ULL);
     ctx->out_dev_sr = 48000.0;
@@ -2562,6 +2610,9 @@ int main(int argc, char **argv) {
     atomic_init(&ctx->downlink_ready, false);
     atomic_init(&ctx->duplex_setup_inflight, false);
     atomic_init(&ctx->duplex_force_rebuild, false);
+    atomic_init(&ctx->route_check_inflight, false);
+    atomic_init(&ctx->missing_bh_cached, false);
+    atomic_init(&ctx->pending_hal_teardown, false);
     atomic_init(&ctx->in_render_err_streak, 0u);
     atomic_init(&ctx->last_sck_audio_ms, 0ULL);
     ctx->manage_system_audio = true;
@@ -2727,10 +2778,13 @@ int main(int argc, char **argv) {
     }
     pthread_mutex_unlock(&g_audio_route_mu);
 
-    pthread_mutex_lock(&g_duplex_unit_mu);
-    teardown_coreaudio_duplex(ctx);
-    pthread_mutex_unlock(&g_duplex_unit_mu);
-    free(ctx);
+    if (pthread_mutex_trylock(&g_duplex_unit_mu) == 0) {
+        teardown_coreaudio_duplex(ctx);
+        pthread_mutex_unlock(&g_duplex_unit_mu);
+        free(ctx);
+    } else {
+        atomic_store_explicit(&ctx->pending_hal_teardown, true, memory_order_release);
+    }
     return 0;
 #else
     (void)port;
