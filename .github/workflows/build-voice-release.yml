@@ -347,7 +347,10 @@ jobs:
           done
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          if [[ ! -x "$APKSIGNER" ]]; then
+            APKSIGNER="$(find "$SDK_ROOT/build-tools" -type f -name apksigner ! -path '*-rc*' 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
           if [[ -z "$APKSIGNER" || ! -x "$APKSIGNER" ]]; then
             curl -fsSL -L "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdtools.zip
             mkdir -p "$SDK_ROOT/cmdline-tools"
@@ -358,8 +361,9 @@ jobs:
             APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
           fi
 
-          CERT_REPORT="$("$APKSIGNER" verify --verbose --print-certs "$AND_APK")"
-          ACTUAL_CERT_SHA256="$(printf '%s\n' "$CERT_REPORT" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+          CERT_REPORT="$("$APKSIGNER" verify --verbose --print-certs "$AND_APK" 2>&1)"
+          printf '%s\n' "$CERT_REPORT"
+          ACTUAL_CERT_SHA256="$(printf '%s\n' "$CERT_REPORT" | grep -ioE 'certificate SHA-256 digest:[[:space:]]*[0-9a-f]{64}' | head -n 1 | awk '{print tolower($NF)}')"
           if [[ -z "$ACTUAL_CERT_SHA256" ]]; then
             echo "::error::Unable to read APK certificate SHA-256 digest" >&2
             exit 1
@@ -560,9 +564,13 @@ jobs:
           test -s "$AND_APK"
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
-          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          if [[ ! -x "$APKSIGNER" ]]; then
+            APKSIGNER="$(find "$SDK_ROOT/build-tools" -type f -name apksigner ! -path '*-rc*' 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
           if [[ -n "$APKSIGNER" && -x "$APKSIGNER" ]]; then
-            ACTUAL_CERT_SHA256="$("$APKSIGNER" verify --verbose --print-certs "$AND_APK" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+            CERT_REPORT="$("$APKSIGNER" verify --verbose --print-certs "$AND_APK" 2>&1)"
+            ACTUAL_CERT_SHA256="$(printf '%s\n' "$CERT_REPORT" | grep -ioE 'certificate SHA-256 digest:[[:space:]]*[0-9a-f]{64}' | head -n 1 | awk '{print tolower($NF)}')"
             if [[ "$ACTUAL_CERT_SHA256" != "$EXPECTED_ANDROID_CERT_SHA256" ]]; then
               echo "::error::Publish gate blocked: APK cert SHA-256 ${ACTUAL_CERT_SHA256} != ${EXPECTED_ANDROID_CERT_SHA256}" >&2
               exit 1
