@@ -34,7 +34,12 @@ func renderIconPng(size sz: Int, safeEdition: Bool) -> Data {
     }
 
     let fullRect = CGRect(x: 0, y: 0, width: s, height: s)
-    ctx.clear(fullRect)
+    if mode == "ios-appdir" {
+        ctx.setFillColor(CGColor(red: 11.0 / 255.0, green: 16.0 / 255.0, blue: 28.0 / 255.0, alpha: 1.0))
+        ctx.fill(fullRect)
+    } else {
+        ctx.clear(fullRect)
+    }
 
     ctx.saveGState()
     if mode == "macos-iconset" {
@@ -216,7 +221,7 @@ func renderIconPng(size sz: Int, safeEdition: Bool) -> Data {
         ctx.restoreGState()
     }
 
-    // Pass 1: Left half of Wing (x < 0.50) tucked BEHIND left leg of A
+    // Pass 1: Left half of Wing [0, 0.50*s] tucked BEHIND left leg of A
     ctx.saveGState()
     ctx.clip(to: CGRect(x: 0, y: 0, width: s * 0.50, height: s))
     paintWing()
@@ -225,9 +230,9 @@ func renderIconPng(size sz: Int, safeEdition: Bool) -> Data {
     // Pass 2: Full Brushed Silver-Titanium "A" Arch sitting cleanly ON TOP OF left half of Wing
     paintArch()
 
-    // Pass 3: Right half of Wing (x >= 0.45) passing IN FRONT OF right leg of A + refraction & specular seam
+    // Pass 3: Right half of Wing [0.50*s, 1.0*s] passing IN FRONT OF right leg of A + refraction & specular seam
     ctx.saveGState()
-    ctx.clip(to: CGRect(x: s * 0.45, y: 0, width: s * 0.55, height: s))
+    ctx.clip(to: CGRect(x: s * 0.50, y: 0, width: s * 0.50, height: s))
     paintWing()
 
     // Subtle white glass-refraction overlay where Wing & Right Leg intersect
@@ -281,14 +286,54 @@ func renderIconPng(size sz: Int, safeEdition: Bool) -> Data {
 
     ctx.restoreGState()
     NSGraphicsContext.restoreGraphicsState()
+
+    if mode == "ios-appdir" {
+        // Export opaque 24-bit RGB PNG (no alpha channel) required by iOS AppIcon validation
+        let rgbRep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: sz,
+            pixelsHigh: sz,
+            bitsPerSample: 8,
+            samplesPerPixel: 3,
+            hasAlpha: false,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: sz * 3,
+            bitsPerPixel: 24
+        )!
+        if let srcBase = rep.bitmapData, let dstBase = rgbRep.bitmapData {
+            let srcBpr = rep.bytesPerRow
+            let dstBpr = rgbRep.bytesPerRow
+            for y in 0..<sz {
+                let srcRow = srcBase.advanced(by: y * srcBpr)
+                let dstRow = dstBase.advanced(by: y * dstBpr)
+                for x in 0..<sz {
+                    dstRow[x * 3 + 0] = srcRow[x * 4 + 0]
+                    dstRow[x * 3 + 1] = srcRow[x * 4 + 1]
+                    dstRow[x * 3 + 2] = srcRow[x * 4 + 2]
+                }
+            }
+        }
+        return rgbRep.representation(using: .png, properties: [:])!
+    }
+
     return rep.representation(using: .png, properties: [:])!
+}
+
+let outDirUrl = URL(fileURLWithPath: outDir, isDirectory: true)
+do {
+    try FileManager.default.createDirectory(at: outDirUrl, withIntermediateDirectories: true, attributes: nil)
+} catch {
+    fputs("[ERR] Failed to create icon output directory \(outDir): \(error)\n", stderr)
+    exit(1)
 }
 
 let isSafe = (edition == "safe")
 if mode == "macos-iconset" {
     for sz in [16, 32, 64, 128, 256, 512, 1024] {
         let data = renderIconPng(size: sz, safeEdition: isSafe)
-        try! data.write(to: URL(fileURLWithPath: "\(outDir)/icon_\(sz)x\(sz).png"))
+        let dst = outDirUrl.appendingPathComponent("icon_\(sz)x\(sz).png")
+        try data.write(to: dst, options: .atomic)
     }
 } else {
     var cache: [Int: Data] = [:]
@@ -312,6 +357,7 @@ if mode == "macos-iconset" {
             cache[px] = rendered
             pngData = rendered
         }
-        try! pngData.write(to: URL(fileURLWithPath: "\(outDir)/\(filename)"))
+        let dst = outDirUrl.appendingPathComponent(filename)
+        try pngData.write(to: dst, options: .atomic)
     }
 }

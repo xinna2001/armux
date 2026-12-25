@@ -3,6 +3,7 @@ package com.pockethud.voice;
 import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Handler;
@@ -23,28 +24,46 @@ import java.net.URL;
 import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
-import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Multi-source OTA version checker & SHA-256 verified one-tap APK updater for ARMux:
- * 1) Intranet Mac `:48021/ota/latest.json` (when connected or paired on intranet)
- * 2) Official GitHub Releases API (`api.github.com`)
- * 3) Domestic-friendly jsDelivr package metadata mirror (`data.jsdelivr.com/v1/package/gh/xinna2001/armux`)
+ * Strict SHA-256 fail-closed OTA version checker & bounded speed-probed APK updater for ARMux:
+ * - Official GitHub Releases API (`api.github.com`) + jsDelivr tag index fallback (`data.jsdelivr.com/v1/package/gh/xinna2001/armux`)
+ * - Bounded real GET/Range throughput probe between Official GitHub Release URL and optional configured verified HTTPS domestic mirror
+ * - Strictly fail-closed SHA-256 verification before launching Android PackageInstaller (never accepts empty or mismatched digests)
  */
 public final class AppUpdateManager {
-    public static final String CURRENT_VERSION = "1.7.3";
+    public static final String CURRENT_VERSION = "1.7.4";
+
+    private static final String UPDATER_PREFS = "PocketHudUpdaterPrefs";
+    private static final String KEY_DOMESTIC_MIRROR_BASE = "verified_domestic_mirror_base_v1";
+
     private static final String RELEASES_API = "https://api.github.com/repos/xinna2001/armux/releases?per_page=30";
     private static final String JSDELIVR_API = "https://data.jsdelivr.com/v1/package/gh/xinna2001/armux";
     private static final String RELEASES_WEB = "https://github.com/xinna2001/armux/releases";
-    private static final int INTRANET_OTA_PORT = 48021;
+
+    private static final int PROBE_MAX_BYTES = 65536;
+    private static final int PROBE_CONNECT_TIMEOUT_MS = 2500;
+    private static final int PROBE_READ_TIMEOUT_MS = 3000;
+    private static final long ROUTE_CACHE_TTL_MS = 90000L;
+
+    private static final AtomicBoolean DOWNLOAD_IN_FLIGHT = new AtomicBoolean(false);
+    private static final AtomicLong CHECK_EPOCH = new AtomicLong(1L);
+
+    private static volatile String cachedChosenSourceUrl = "";
+    private static volatile String cachedChosenVersion = "";
+    private static volatile long cachedRouteAtMs = 0L;
 
     private static final Pattern BODY_ANDROID_SHA256_PATTERN =
             Pattern.compile("(?i)\\b([0-9a-f]{64})\\s+([^\\r\\n]*?-android-arm64\\.apk)\\b");
+
+    private static final Pattern PRERELEASE_STAGE_PATTERN =
+            Pattern.compile("^(rc|beta|alpha)[._-]?(\\d*)$");
 
     public static final class ReleaseInfo {
         public final boolean hasUpdate;
@@ -53,9 +72,10 @@ public final class AppUpdateManager {
         public final String htmlReleaseUrl;
         public final String expectedSha256;
         public final List<String> fallbackApkUrls;
+        public final String routeSummary;
 
         public ReleaseInfo(boolean hasUpdate, String latestVersion, String apkDownloadUrl, String htmlReleaseUrl) {
-            this(hasUpdate, latestVersion, apkDownloadUrl, htmlReleaseUrl, "", Collections.<String>emptyList());
+            this(hasUpdate, latestVersion, apkDownloadUrl, htmlReleaseUrl, "", Collections.<String>emptyList(), "GitHub 官方源（国内镜像未配置）");
         }
 
         public ReleaseInfo(
@@ -66,6 +86,18 @@ public final class AppUpdateManager {
                 String expectedSha256,
                 List<String> fallbackApkUrls
         ) {
+            this(hasUpdate, latestVersion, apkDownloadUrl, htmlReleaseUrl, expectedSha256, fallbackApkUrls, "GitHub 官方源（国内镜像未配置）");
+        }
+
+        public ReleaseInfo(
+                boolean hasUpdate,
+                String latestVersion,
+                String apkDownloadUrl,
+                String htmlReleaseUrl,
+                String expectedSha256,
+                List<String> fallbackApkUrls,
+                String routeSummary
+        ) {
             this.hasUpdate = hasUpdate;
             this.latestVersion = latestVersion != null ? latestVersion : "";
             this.apkDownloadUrl = apkDownloadUrl != null ? apkDownloadUrl : "";
@@ -74,6 +106,21 @@ public final class AppUpdateManager {
             this.fallbackApkUrls = fallbackApkUrls != null
                     ? Collections.unmodifiableList(new ArrayList<>(fallbackApkUrls))
                     : Collections.<String>emptyList();
+            this.routeSummary = (routeSummary != null && !routeSummary.isEmpty())
+                    ? routeSummary
+                    : "GitHub 官方源（国内镜像未配置）";
+        }
+    }
+
+    private static final class ProbeMetrics {
+        final boolean ok;
+        final long ttfbMs;
+        final double bytesPerSec;
+
+        ProbeMetrics(boolean ok, long ttfbMs, double bytesPerSec) {
+            this.ok = ok;
+            this.ttfbMs = ttfbMs;
+            this.bytesPerSec = bytesPerSec;
         }
     }
 
@@ -88,9 +135,84 @@ public final class AppUpdateManager {
 
     private AppUpdateManager() {}
 
+    public static void invalidatePendingState() {
+        CHECK_EPOCH.incrementAndGet();
+        cachedChosenSourceUrl = "";
+        cachedChosenVersion = "";
+        cachedRouteAtMs = 0L;
+    }
+
+    public static boolean isDownloadInFlight() {
+        return DOWNLOAD_IN_FLIGHT.get();
+    }
+
+    public static String getConfiguredDomesticMirrorBaseUrl(Context ctx) {
+        if (ctx == null) return "";
+        try {
+            SharedPreferences sp = ctx.getSharedPreferences(UPDATER_PREFS, Context.MODE_PRIVATE);
+            String raw = sp.getString(KEY_DOMESTIC_MIRROR_BASE, "");
+            return sanitizeHttpsMirrorBaseUrl(raw);
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    public static boolean setConfiguredDomesticMirrorBaseUrl(Context ctx, String baseUrl) {
+        if (ctx == null) return false;
+        String clean = sanitizeHttpsMirrorBaseUrl(baseUrl);
+        if (baseUrl != null && !baseUrl.trim().isEmpty() && clean.isEmpty()) {
+            return false;
+        }
+        ctx.getSharedPreferences(UPDATER_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_DOMESTIC_MIRROR_BASE, clean)
+                .apply();
+        invalidatePendingState();
+        return true;
+    }
+
+    private static String sanitizeHttpsMirrorBaseUrl(String raw) {
+        if (raw == null) return "";
+        String t = raw.trim();
+        while (t.endsWith("/")) {
+            t = t.substring(0, t.length() - 1);
+        }
+        if (t.isEmpty()) return "";
+        if (!t.toLowerCase(Locale.US).startsWith("https://")) return "";
+        try {
+            URL u = new URL(t);
+            String host = u.getHost();
+            if (host == null || host.isEmpty() || host.contains(" ")) return "";
+            return t;
+        } catch (Throwable ignored) {
+            return "";
+        }
+    }
+
+    public static String getUpdateSourceSummary(Context ctx) {
+        String mirror = getConfiguredDomesticMirrorBaseUrl(ctx);
+        if (mirror.isEmpty()) {
+            return "GitHub 官方源（国内镜像未配置）";
+        }
+        return "GitHub 官方源 ⇄ 已配置国内镜像自动测速";
+    }
+
+    private static String buildMirrorApkUrl(String mirrorBase, boolean safeEdition, String ver) {
+        String cleanBase = sanitizeHttpsMirrorBaseUrl(mirrorBase);
+        if (cleanBase.isEmpty() || ver == null || ver.isEmpty()) return "";
+        String tag = safeEdition ? ("voice-v" + ver) : ("v" + ver);
+        String asset = safeEdition
+                ? ("ARMux-Safe-" + ver + "-android-arm64.apk")
+                : ("ARMux-" + ver + "-android-arm64.apk");
+        return cleanBase + "/releases/download/" + tag + "/" + asset;
+    }
+
     public static String normalizeSha256(String raw) {
         if (raw == null) return "";
         String clean = raw.trim().toLowerCase(Locale.US);
+        if (clean.startsWith("sha256:")) {
+            clean = clean.substring("sha256:".length()).trim();
+        }
         if (clean.length() != 64) return "";
         for (int i = 0; i < 64; i++) {
             char c = clean.charAt(i);
@@ -103,22 +225,28 @@ public final class AppUpdateManager {
     public static String extractAndroidSha256FromBody(String body, String version) {
         if (body == null || body.isEmpty()) return "";
         Matcher m = BODY_ANDROID_SHA256_PATTERN.matcher(body);
-        String firstMatch = "";
-        String exactSuffix = (version != null && !version.isEmpty())
-                ? ("ARMux-Safe-" + version + "-android-arm64.apk")
-                : "";
+        String cleanVer = version != null ? version.trim().replaceFirst("^(?:voice-)?v", "") : "";
+        String exactSafeName = !cleanVer.isEmpty() ? ("ARMux-Safe-" + cleanVer + "-android-arm64.apk") : "";
+        String exactStdName = !cleanVer.isEmpty() ? ("ARMux-" + cleanVer + "-android-arm64.apk") : "";
+        String fallbackUnversionedMatch = "";
+
         while (m.find()) {
             String hash = normalizeSha256(m.group(1));
             String fileName = m.group(2) != null ? m.group(2).trim() : "";
-            if (hash.isEmpty()) continue;
-            if (!exactSuffix.isEmpty() && fileName.equalsIgnoreCase(exactSuffix)) {
-                return hash;
+            int slash = Math.max(fileName.lastIndexOf('/'), fileName.lastIndexOf('\\'));
+            if (slash >= 0) {
+                fileName = fileName.substring(slash + 1);
             }
-            if (firstMatch.isEmpty()) {
-                firstMatch = hash;
+            if (hash.isEmpty()) continue;
+            if (!cleanVer.isEmpty()) {
+                if (fileName.equalsIgnoreCase(exactSafeName) || fileName.equalsIgnoreCase(exactStdName)) {
+                    return hash;
+                }
+            } else if (fallbackUnversionedMatch.isEmpty()) {
+                fallbackUnversionedMatch = hash;
             }
         }
-        return firstMatch;
+        return cleanVer.isEmpty() ? fallbackUnversionedMatch : "";
     }
 
     public static String sha256HexOfFile(File file) {
@@ -142,9 +270,12 @@ public final class AppUpdateManager {
         }
     }
 
+    /**
+     * Strictly fail-closed SHA-256 verifier: empty, malformed, or mismatched expectedSha256 ALWAYS returns false.
+     */
     public static boolean verifyFileSha256(File file, String expectedSha256) {
         String normExpected = normalizeSha256(expectedSha256);
-        if (normExpected.isEmpty()) return true;
+        if (normExpected.isEmpty()) return false;
         String actual = sha256HexOfFile(file);
         return !actual.isEmpty() && actual.equalsIgnoreCase(normExpected);
     }
@@ -157,21 +288,91 @@ public final class AppUpdateManager {
         return sb.toString();
     }
 
+    private static String stripVersionPrefixAndBuildMeta(String raw) {
+        if (raw == null) return "";
+        String s = raw.trim().replaceFirst("(?i)^(?:voice-)?v", "");
+        int plus = s.indexOf('+');
+        if (plus >= 0) {
+            s = s.substring(0, plus);
+        }
+        return s.trim();
+    }
+
+    public static boolean isPrereleaseVersion(String raw) {
+        String s = stripVersionPrefixAndBuildMeta(raw);
+        int dash = s.indexOf('-');
+        return dash >= 0 && dash + 1 < s.length();
+    }
+
+    private static int comparePrereleaseTag(String preA, String preB) {
+        boolean emptyA = preA == null || preA.isEmpty();
+        boolean emptyB = preB == null || preB.isEmpty();
+        if (emptyA && emptyB) return 0;
+        // Stable final release ranks strictly higher than any prerelease of the same X.Y.Z!
+        if (emptyA) return 1;
+        if (emptyB) return -1;
+
+        String a = preA.trim().toLowerCase(Locale.US);
+        String b = preB.trim().toLowerCase(Locale.US);
+        if (a.equals(b)) return 0;
+
+        Matcher ma = PRERELEASE_STAGE_PATTERN.matcher(a);
+        Matcher mb = PRERELEASE_STAGE_PATTERN.matcher(b);
+        int rankA = stageRank(ma.matches() ? ma.group(1) : "");
+        int rankB = stageRank(mb.matches() ? mb.group(1) : "");
+        if (rankA != rankB) {
+            return rankA > rankB ? 1 : -1;
+        }
+        if (rankA > 0 && ma.matches() && mb.matches()) {
+            int numA = parsePositiveOrDefault(ma.group(2), 0);
+            int numB = parsePositiveOrDefault(mb.group(2), 0);
+            if (numA != numB) {
+                return numA > numB ? 1 : -1;
+            }
+            return 0;
+        }
+        int cmp = a.compareTo(b);
+        return cmp == 0 ? 0 : (cmp > 0 ? 1 : -1);
+    }
+
+    private static int stageRank(String stage) {
+        if ("rc".equals(stage)) return 3;
+        if ("beta".equals(stage)) return 2;
+        if ("alpha".equals(stage)) return 1;
+        return 0;
+    }
+
+    private static int parsePositiveOrDefault(String s, int defVal) {
+        if (s == null || s.isEmpty()) return defVal;
+        try {
+            return Integer.parseInt(s);
+        } catch (Throwable ignored) {
+            return defVal;
+        }
+    }
+
     public static int compareSemver(String a, String b) {
         if (a == null || b == null) return 0;
-        String cleanA = a.trim().replaceFirst("^(?:voice-)?v", "").split("-")[0];
-        String cleanB = b.trim().replaceFirst("^(?:voice-)?v", "").split("-")[0];
-        String[] pa = cleanA.split("[^0-9]+");
-        String[] pb = cleanB.split("[^0-9]+");
+        String cleanA = stripVersionPrefixAndBuildMeta(a);
+        String cleanB = stripVersionPrefixAndBuildMeta(b);
+        int dashA = cleanA.indexOf('-');
+        int dashB = cleanB.indexOf('-');
+        String coreA = dashA >= 0 ? cleanA.substring(0, dashA) : cleanA;
+        String coreB = dashB >= 0 ? cleanB.substring(0, dashB) : cleanB;
+        String preA = dashA >= 0 ? cleanA.substring(dashA + 1) : "";
+        String preB = dashB >= 0 ? cleanB.substring(dashB + 1) : "";
+
+        String[] pa = coreA.split("\\.");
+        String[] pb = coreB.split("\\.");
         int len = Math.max(pa.length, pb.length);
         for (int i = 0; i < len; i++) {
             int va = 0;
             int vb = 0;
-            try { if (i < pa.length && !pa[i].isEmpty()) va = Integer.parseInt(pa[i]); } catch (Throwable ignored) {}
-            try { if (i < pb.length && !pb[i].isEmpty()) vb = Integer.parseInt(pb[i]); } catch (Throwable ignored) {}
+            try { if (i < pa.length && !pa[i].isEmpty()) va = Integer.parseInt(pa[i].replaceAll("[^0-9]", "")); } catch (Throwable ignored) {}
+            try { if (i < pb.length && !pb[i].isEmpty()) vb = Integer.parseInt(pb[i].replaceAll("[^0-9]", "")); } catch (Throwable ignored) {}
             if (va != vb) return va > vb ? 1 : -1;
         }
-        return 0;
+        return comparePrereleaseTag(preA, preB);
     }
 
     private static String httpGetUtf8(String urlStr, int connectTimeoutMs, int readTimeoutMs, String acceptHeader) throws Exception {
@@ -193,8 +394,13 @@ public final class AppUpdateManager {
             is = conn.getInputStream();
             ByteArrayOutputStream bos = new ByteArrayOutputStream();
             byte[] buf = new byte[4096];
+            int total = 0;
             int n;
             while ((n = is.read(buf)) > 0) {
+                total += n;
+                if (total > 2 * 1024 * 1024) {
+                    throw new RuntimeException("Metadata response exceeded 2 MiB limit");
+                }
                 bos.write(buf, 0, n);
             }
             return new String(bos.toByteArray(), "UTF-8");
@@ -206,6 +412,135 @@ public final class AppUpdateManager {
                 conn.disconnect();
             }
         }
+    }
+
+    private static ProbeMetrics probeBinarySource(String urlStr) {
+        if (urlStr == null || !urlStr.toLowerCase(Locale.US).startsWith("https://")) {
+            return new ProbeMetrics(false, Long.MAX_VALUE, 0.0);
+        }
+        HttpURLConnection conn = null;
+        InputStream is = null;
+        long startNs = System.nanoTime();
+        try {
+            conn = (HttpURLConnection) new URL(urlStr).openConnection();
+            conn.setInstanceFollowRedirects(true);
+            conn.setConnectTimeout(PROBE_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(PROBE_READ_TIMEOUT_MS);
+            conn.setRequestProperty("Range", "bytes=0-" + (PROBE_MAX_BYTES - 1));
+            conn.setRequestProperty("Accept", "application/octet-stream");
+            conn.setRequestProperty("User-Agent", "ARMux-Updater/" + CURRENT_VERSION);
+
+            int code = conn.getResponseCode();
+            if (code != 200 && code != 206) {
+                return new ProbeMetrics(false, Long.MAX_VALUE, 0.0);
+            }
+            String ctype = conn.getContentType();
+            if (ctype != null && ctype.toLowerCase(Locale.US).contains("text/html")) {
+                return new ProbeMetrics(false, Long.MAX_VALUE, 0.0);
+            }
+
+            is = conn.getInputStream();
+            byte[] buf = new byte[8192];
+            int totalRead = 0;
+            long ttfbMs = -1L;
+            long deadlineNs = startNs + 3500_000_000L;
+            while (totalRead < PROBE_MAX_BYTES && System.nanoTime() < deadlineNs) {
+                int want = Math.min(buf.length, PROBE_MAX_BYTES - totalRead);
+                int n = is.read(buf, 0, want);
+                if (n < 0) break;
+                if (n > 0 && ttfbMs < 0L) {
+                    ttfbMs = Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L);
+                }
+                totalRead += n;
+            }
+            if (totalRead < 1024) {
+                return new ProbeMetrics(false, Long.MAX_VALUE, 0.0);
+            }
+            long elapsedMs = Math.max(1L, (System.nanoTime() - startNs) / 1_000_000L);
+            double bps = (totalRead * 1000.0) / elapsedMs;
+            return new ProbeMetrics(true, ttfbMs > 0 ? ttfbMs : elapsedMs, bps);
+        } catch (Throwable ignored) {
+            return new ProbeMetrics(false, Long.MAX_VALUE, 0.0);
+        } finally {
+            if (is != null) {
+                try { is.close(); } catch (Throwable ignored) {}
+            }
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private static ReleaseInfo selectDownloadRoute(Context appCtx, ReleaseInfo base, boolean safeEdition) {
+        if (base == null || !base.hasUpdate || base.apkDownloadUrl.isEmpty()) {
+            return base;
+        }
+        String mirrorBase = getConfiguredDomesticMirrorBaseUrl(appCtx);
+        if (mirrorBase.isEmpty()) {
+            return new ReleaseInfo(
+                    base.hasUpdate,
+                    base.latestVersion,
+                    base.apkDownloadUrl,
+                    base.htmlReleaseUrl,
+                    base.expectedSha256,
+                    Collections.<String>emptyList(),
+                    "GitHub 官方源（国内镜像未配置）");
+        }
+
+        String mirrorApkUrl = buildMirrorApkUrl(mirrorBase, safeEdition, base.latestVersion);
+        if (mirrorApkUrl.isEmpty() || mirrorApkUrl.equals(base.apkDownloadUrl)) {
+            return base;
+        }
+
+        long now = System.currentTimeMillis();
+        if (base.latestVersion.equals(cachedChosenVersion)
+                && (now - cachedRouteAtMs) < ROUTE_CACHE_TTL_MS
+                && !cachedChosenSourceUrl.isEmpty()) {
+            boolean mirrorCached = mirrorApkUrl.equals(cachedChosenSourceUrl);
+            List<String> fb = Collections.singletonList(mirrorCached ? base.apkDownloadUrl : mirrorApkUrl);
+            return new ReleaseInfo(
+                    base.hasUpdate,
+                    base.latestVersion,
+                    cachedChosenSourceUrl,
+                    base.htmlReleaseUrl,
+                    base.expectedSha256,
+                    fb,
+                    mirrorCached ? "已选国内镜像源（自动回退官方源）" : "已选 GitHub 官方源（自动回退国内镜像）");
+        }
+
+        ProbeMetrics ghProbe = probeBinarySource(base.apkDownloadUrl);
+        ProbeMetrics mirrorProbe = probeBinarySource(mirrorApkUrl);
+
+        boolean chooseMirror = false;
+        if (!ghProbe.ok && mirrorProbe.ok) {
+            chooseMirror = true;
+        } else if (ghProbe.ok && mirrorProbe.ok) {
+            // Hysteresis: keep official GitHub if already fast (>= 512 KiB/s & TTFB <= 2200ms), unless mirror is >= 1.25x faster
+            boolean ghHealthy = ghProbe.bytesPerSec >= (512.0 * 1024.0) && ghProbe.ttfbMs <= 2200L;
+            if (!ghHealthy && mirrorProbe.bytesPerSec > ghProbe.bytesPerSec * 1.10) {
+                chooseMirror = true;
+            } else if (mirrorProbe.bytesPerSec > ghProbe.bytesPerSec * 1.25) {
+                chooseMirror = true;
+            }
+        }
+
+        String primary = chooseMirror ? mirrorApkUrl : base.apkDownloadUrl;
+        String secondary = chooseMirror ? base.apkDownloadUrl : mirrorApkUrl;
+        cachedChosenVersion = base.latestVersion;
+        cachedChosenSourceUrl = primary;
+        cachedRouteAtMs = now;
+
+        String summary = chooseMirror
+                ? "测速优选：国内镜像源（官方源保底）"
+                : "测速优选：GitHub 官方源（国内镜像保底）";
+        return new ReleaseInfo(
+                base.hasUpdate,
+                base.latestVersion,
+                primary,
+                base.htmlReleaseUrl,
+                base.expectedSha256,
+                Collections.singletonList(secondary),
+                summary);
     }
 
     private static String defaultGithubApkUrl(boolean safeEdition, String ver) {
@@ -221,89 +556,35 @@ public final class AppUpdateManager {
         return "https://github.com/xinna2001/armux/releases/tag/" + (safeEdition ? ("voice-v" + ver) : ("v" + ver));
     }
 
-    private static ReleaseInfo tryCheckIntranetMacOta(Context appCtx, boolean safeEdition) {
-        Set<String> hosts = new LinkedHashSet<>();
-        String activeHost = VoiceDuplexService.getActiveHost();
-        if (activeHost != null && !activeHost.trim().isEmpty()) {
-            hosts.add(activeHost.trim());
-        }
-        if (appCtx != null) {
-            try {
-                VoiceCodeConfig cfg = VoiceCodeConfig.load(appCtx);
-                if (cfg != null && cfg.candidateHosts != null) {
-                    for (String h : cfg.candidateHosts) {
-                        if (h != null && !h.trim().isEmpty()) {
-                            hosts.add(h.trim());
-                        }
-                        if (hosts.size() >= 3) break;
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
-        for (String host : hosts) {
-            try {
-                String baseUrl = "http://" + host + ":" + INTRANET_OTA_PORT;
-                String raw = httpGetUtf8(baseUrl + "/ota/latest.json", 1100, 1400, "application/json");
-                JSONObject obj = new JSONObject(raw);
-                String rawVer = obj.optString("version", obj.optString("latest_version", obj.optString("tag_name", ""))).trim();
-                String ver = rawVer.replaceFirst("^(?:voice-)?v", "").trim();
-                if (ver.isEmpty()) continue;
-
-                String apkUrl = obj.optString("android_apk_url", obj.optString("apk_url", "")).trim();
-                if (apkUrl.startsWith("/")) {
-                    apkUrl = baseUrl + apkUrl;
-                }
-                String ghApk = defaultGithubApkUrl(safeEdition, ver);
-                List<String> fallbacks = new ArrayList<>();
-                if (apkUrl.isEmpty()) {
-                    apkUrl = ghApk;
-                } else if (!ghApk.isEmpty() && !ghApk.equals(apkUrl)) {
-                    fallbacks.add(ghApk);
-                }
-
-                String sha = normalizeSha256(obj.optString("android_sha256",
-                        obj.optString("apk_sha256", obj.optString("sha256_android", ""))));
-                if (sha.isEmpty()) {
-                    JSONObject shaObj = obj.optJSONObject("sha256");
-                    if (shaObj != null) {
-                        sha = normalizeSha256(shaObj.optString("android", shaObj.optString("apk", "")));
-                    }
-                }
-                if (sha.isEmpty()) {
-                    sha = extractAndroidSha256FromBody(obj.optString("body", obj.optString("notes", "")), ver);
-                }
-                String htmlUrl = obj.optString("html_url", defaultGithubReleasePage(safeEdition, ver));
-                boolean newer = compareSemver(ver, CURRENT_VERSION) > 0;
-                return new ReleaseInfo(newer, ver, apkUrl, htmlUrl, sha, fallbacks);
-            } catch (Throwable ignored) {}
-        }
-        return null;
-    }
-
     private static ReleaseInfo tryCheckGithubReleasesApi(boolean safeEdition) throws Exception {
         String raw = httpGetUtf8(RELEASES_API, 5000, 6500, "application/vnd.github+json");
         JSONArray arr = new JSONArray(raw);
         for (int i = 0; i < arr.length(); i++) {
             JSONObject rel = arr.getJSONObject(i);
             if (rel.optBoolean("draft", false) || rel.optBoolean("prerelease", false)) continue;
-            String tag = rel.optString("tag_name", "");
+            String tag = rel.optString("tag_name", "").trim();
             String ver = null;
             if (safeEdition && tag.startsWith("voice-v")) {
-                ver = tag.substring("voice-v".length());
+                ver = tag.substring("voice-v".length()).trim();
             } else if (!safeEdition && tag.startsWith("v") && tag.length() > 1 && Character.isDigit(tag.charAt(1))) {
-                ver = tag.substring(1);
+                ver = tag.substring(1).trim();
             }
-            if (ver == null || ver.isEmpty()) continue;
+            if (ver == null || ver.isEmpty() || isPrereleaseVersion(ver)) continue;
 
             String htmlUrl = rel.optString("html_url", defaultGithubReleasePage(safeEdition, ver));
+            String expectedAssetName = safeEdition
+                    ? ("ARMux-Safe-" + ver + "-android-arm64.apk")
+                    : ("ARMux-" + ver + "-android-arm64.apk");
             String apkUrl = "";
+            String assetDigestSha = "";
             JSONArray assets = rel.optJSONArray("assets");
             if (assets != null) {
                 for (int j = 0; j < assets.length(); j++) {
                     JSONObject a = assets.getJSONObject(j);
                     String aname = a.optString("name", "");
-                    if (aname.endsWith("-android-arm64.apk")) {
+                    if (aname.equalsIgnoreCase(expectedAssetName)) {
                         apkUrl = a.optString("browser_download_url", "");
+                        assetDigestSha = normalizeSha256(a.optString("digest", ""));
                         break;
                     }
                 }
@@ -311,7 +592,14 @@ public final class AppUpdateManager {
             if (apkUrl.isEmpty()) {
                 apkUrl = defaultGithubApkUrl(safeEdition, ver);
             }
-            String sha = extractAndroidSha256FromBody(rel.optString("body", ""), ver);
+            String bodySha = extractAndroidSha256FromBody(rel.optString("body", ""), ver);
+            String sha;
+            if (!assetDigestSha.isEmpty() && !bodySha.isEmpty() && !assetDigestSha.equalsIgnoreCase(bodySha)) {
+                // Conflicting hashes -> fail closed!
+                sha = "";
+            } else {
+                sha = !assetDigestSha.isEmpty() ? assetDigestSha : bodySha;
+            }
             boolean newer = compareSemver(ver, CURRENT_VERSION) > 0;
             return new ReleaseInfo(newer, ver, apkUrl, htmlUrl, sha, Collections.<String>emptyList());
         }
@@ -351,7 +639,7 @@ public final class AppUpdateManager {
                     ver = stripped;
                 }
             }
-            if (ver != null && !ver.isEmpty()) {
+            if (ver != null && !ver.isEmpty() && !isPrereleaseVersion(ver)) {
                 if (bestVer.isEmpty() || compareSemver(ver, bestVer) > 0) {
                     bestVer = ver;
                 }
@@ -380,22 +668,11 @@ public final class AppUpdateManager {
 
     public static void checkForUpdates(final Context context, final boolean safeEdition, final CheckCallback cb) {
         final Context appCtx = context != null ? context.getApplicationContext() : null;
+        final long reqEpoch = CHECK_EPOCH.get();
         final Handler main = new Handler(Looper.getMainLooper());
         new Thread(new Runnable() {
             @Override
             public void run() {
-                ReleaseInfo macInfo = tryCheckIntranetMacOta(appCtx, safeEdition);
-                if (macInfo != null && macInfo.hasUpdate && !macInfo.apkDownloadUrl.isEmpty()) {
-                    final ReleaseInfo hit = macInfo;
-                    main.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (cb != null) cb.onResult(hit, null);
-                        }
-                    });
-                    return;
-                }
-
                 Throwable lastErr = null;
                 ReleaseInfo cloudInfo = null;
                 try {
@@ -409,33 +686,16 @@ public final class AppUpdateManager {
                     }
                 }
 
-                if (cloudInfo == null && macInfo != null) {
-                    cloudInfo = macInfo;
+                if (CHECK_EPOCH.get() != reqEpoch) {
+                    return;
                 }
 
                 if (cloudInfo != null) {
-                    // If Mac intranet OTA serves the exact same latest version, prefer Mac intranet APK URL first for LAN speed
-                    if (macInfo != null
-                            && compareSemver(macInfo.latestVersion, cloudInfo.latestVersion) == 0
-                            && !macInfo.apkDownloadUrl.isEmpty()) {
-                        List<String> fb = new ArrayList<>();
-                        if (!cloudInfo.apkDownloadUrl.isEmpty() && !cloudInfo.apkDownloadUrl.equals(macInfo.apkDownloadUrl)) {
-                            fb.add(cloudInfo.apkDownloadUrl);
-                        }
-                        fb.addAll(macInfo.fallbackApkUrls);
-                        String mergedSha = !cloudInfo.expectedSha256.isEmpty() ? cloudInfo.expectedSha256 : macInfo.expectedSha256;
-                        cloudInfo = new ReleaseInfo(
-                                cloudInfo.hasUpdate,
-                                cloudInfo.latestVersion,
-                                macInfo.apkDownloadUrl,
-                                cloudInfo.htmlReleaseUrl,
-                                mergedSha,
-                                fb);
-                    }
-                    final ReleaseInfo finalRes = cloudInfo;
+                    final ReleaseInfo finalRes = selectDownloadRoute(appCtx, cloudInfo, safeEdition);
                     main.post(new Runnable() {
                         @Override
                         public void run() {
+                            if (CHECK_EPOCH.get() != reqEpoch) return;
                             if (cb != null) cb.onResult(finalRes, null);
                         }
                     });
@@ -446,6 +706,7 @@ public final class AppUpdateManager {
                     main.post(new Runnable() {
                         @Override
                         public void run() {
+                            if (CHECK_EPOCH.get() != reqEpoch) return;
                             if (cb != null) cb.onResult(null, errMsg);
                         }
                     });
@@ -461,22 +722,38 @@ public final class AppUpdateManager {
             final Handler main,
             final DownloadCallback cb
     ) throws Exception {
+        String normExpected = normalizeSha256(expectedSha256);
+        if (normExpected.isEmpty()) {
+            if (tmpFile != null && tmpFile.exists()) tmpFile.delete();
+            throw new SecurityException("缺少可信 SHA-256 校验值，已拒绝应用内静默安装");
+        }
+        if (urlStr == null || !urlStr.toLowerCase(Locale.US).startsWith("https://")) {
+            if (tmpFile != null && tmpFile.exists()) tmpFile.delete();
+            throw new SecurityException("拒绝通过非加密 HTTP 通道下载安装包");
+        }
+
         HttpURLConnection conn = null;
         InputStream is = null;
         FileOutputStream fos = null;
         try {
+            if (tmpFile.exists()) tmpFile.delete();
             conn = (HttpURLConnection) new URL(urlStr).openConnection();
             conn.setInstanceFollowRedirects(true);
             conn.setConnectTimeout(8000);
             conn.setReadTimeout(20000);
+            conn.setRequestProperty("Accept", "application/octet-stream");
             conn.setRequestProperty("User-Agent", "ARMux-Updater/" + CURRENT_VERSION);
             int code = conn.getResponseCode();
             if (code != 200) throw new RuntimeException("HTTP " + code);
+            String ctype = conn.getContentType();
+            if (ctype != null && ctype.toLowerCase(Locale.US).contains("text/html")) {
+                throw new RuntimeException("下载源返回了网页而非 APK 安装包");
+            }
 
             int total = conn.getContentLength();
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             is = conn.getInputStream();
-            fos = new FileOutputStream(tmpFile);
+            fos = new FileOutputStream(tmpFile, false);
             byte[] buf = new byte[16384];
             long read = 0;
             int lastPct = -1;
@@ -509,13 +786,10 @@ public final class AppUpdateManager {
                 throw new RuntimeException("APK 下载不完整");
             }
 
-            String normExpected = normalizeSha256(expectedSha256);
-            if (!normExpected.isEmpty()) {
-                String actualSha = toHexLower(md.digest());
-                if (!actualSha.equalsIgnoreCase(normExpected)) {
-                    tmpFile.delete();
-                    throw new SecurityException("安装包 SHA-256 校验未通过，已拦截损坏文件");
-                }
+            String actualSha = toHexLower(md.digest());
+            if (!actualSha.equalsIgnoreCase(normExpected) || !verifyFileSha256(tmpFile, normExpected)) {
+                tmpFile.delete();
+                throw new SecurityException("安装包 SHA-256 校验未通过，已拦截损坏或被篡改文件");
             }
         } finally {
             if (fos != null) {
@@ -556,80 +830,108 @@ public final class AppUpdateManager {
             return;
         }
 
+        final String normExpectedSha = normalizeSha256(info.expectedSha256);
+        if (normExpectedSha.isEmpty()) {
+            openBrowserFallback(activity, info.htmlReleaseUrl);
+            if (cb != null) cb.onFinished(false, "未能获取可信 SHA-256 校验值，已转至官方页面核验下载");
+            return;
+        }
+
+        if (!DOWNLOAD_IN_FLIGHT.compareAndSet(false, true)) {
+            if (cb != null) cb.onFinished(false, "安装包正在下载中，请勿重复点击");
+            return;
+        }
+
         final Handler main = new Handler(Looper.getMainLooper());
         new Thread(new Runnable() {
             @Override
             public void run() {
-                File out = new File(activity.getCacheDir(), ApkUpdateProvider.FILE_NAME);
-                File tmp = new File(activity.getCacheDir(), ApkUpdateProvider.FILE_NAME + ".part");
-                List<String> urls = new ArrayList<>();
-                urls.add(info.apkDownloadUrl);
-                if (info.fallbackApkUrls != null) {
-                    for (String u : info.fallbackApkUrls) {
-                        if (u != null && !u.isEmpty() && !urls.contains(u)) {
-                            urls.add(u);
+                try {
+                    File out = new File(activity.getCacheDir(), ApkUpdateProvider.FILE_NAME);
+                    File tmp = new File(activity.getCacheDir(), ApkUpdateProvider.FILE_NAME + ".part");
+                    List<String> urls = new ArrayList<>();
+                    urls.add(info.apkDownloadUrl);
+                    if (info.fallbackApkUrls != null) {
+                        for (String u : info.fallbackApkUrls) {
+                            if (u != null && !u.isEmpty() && !urls.contains(u)) {
+                                urls.add(u);
+                            }
                         }
                     }
-                }
 
-                Throwable lastFailure = null;
-                boolean downloadedOk = false;
-                for (String candidateUrl : urls) {
-                    try {
-                        streamApkWithDigest(candidateUrl, tmp, info.expectedSha256, main, cb);
-                        downloadedOk = true;
-                        break;
-                    } catch (SecurityException secEx) {
-                        lastFailure = secEx;
-                        break;
-                    } catch (Throwable netEx) {
-                        lastFailure = netEx;
+                    Throwable lastFailure = null;
+                    boolean downloadedOk = false;
+                    for (String candidateUrl : urls) {
+                        try {
+                            streamApkWithDigest(candidateUrl, tmp, normExpectedSha, main, cb);
+                            downloadedOk = true;
+                            break;
+                        } catch (Throwable attemptErr) {
+                            if (tmp.exists()) tmp.delete();
+                            lastFailure = attemptErr;
+                            // Continue to next verified candidate (e.g. mirror -> official GitHub fallback)
+                        }
                     }
-                }
 
-                if (!downloadedOk) {
-                    final Throwable fail = lastFailure;
+                    if (!downloadedOk) {
+                        final Throwable fail = lastFailure;
+                        main.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (fail instanceof SecurityException) {
+                                    if (cb != null) cb.onFinished(false, fail.getMessage());
+                                } else {
+                                    openBrowserFallback(activity, info.htmlReleaseUrl);
+                                    if (cb != null) cb.onFinished(false, "直连下载受限，已为您打开官方发布页下载");
+                                }
+                            }
+                        });
+                        return;
+                    }
+
+                    if (!verifyFileSha256(tmp, normExpectedSha)) {
+                        tmp.delete();
+                        main.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (cb != null) cb.onFinished(false, "安装包二次 SHA-256 核验未通过，已拦截安装");
+                            }
+                        });
+                        return;
+                    }
+
+                    if (out.exists()) out.delete();
+                    if (!tmp.renameTo(out) || !verifyFileSha256(out, normExpectedSha)) {
+                        if (tmp.exists()) tmp.delete();
+                        if (out.exists()) out.delete();
+                        main.post(new Runnable() {
+                            @Override
+                            public void run() {
+                                if (cb != null) cb.onFinished(false, "保存安装包失败");
+                            }
+                        });
+                        return;
+                    }
+
                     main.post(new Runnable() {
                         @Override
                         public void run() {
-                            if (fail instanceof SecurityException) {
-                                if (cb != null) cb.onFinished(false, fail.getMessage());
-                            } else {
+                            try {
+                                Uri uri = Uri.parse("content://" + providerAuthority + "/" + ApkUpdateProvider.FILE_NAME);
+                                Intent install = new Intent(Intent.ACTION_VIEW);
+                                install.setDataAndType(uri, "application/vnd.android.package-archive");
+                                install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                                activity.startActivity(install);
+                                if (cb != null) cb.onFinished(true, "已校验 SHA-256 并拉起系统安装器升级 v" + info.latestVersion);
+                            } catch (Throwable ex) {
                                 openBrowserFallback(activity, info.htmlReleaseUrl);
-                                if (cb != null) cb.onFinished(false, "直连下载受限，已为您打开浏览器下载");
+                                if (cb != null) cb.onFinished(false, "已跳转浏览器下载安装包");
                             }
                         }
                     });
-                    return;
+                } finally {
+                    DOWNLOAD_IN_FLIGHT.set(false);
                 }
-
-                if (out.exists()) out.delete();
-                if (!tmp.renameTo(out)) {
-                    main.post(new Runnable() {
-                        @Override
-                        public void run() {
-                            if (cb != null) cb.onFinished(false, "保存安装包失败");
-                        }
-                    });
-                    return;
-                }
-
-                main.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        try {
-                            Uri uri = Uri.parse("content://" + providerAuthority + "/" + ApkUpdateProvider.FILE_NAME);
-                            Intent install = new Intent(Intent.ACTION_VIEW);
-                            install.setDataAndType(uri, "application/vnd.android.package-archive");
-                            install.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
-                            activity.startActivity(install);
-                            if (cb != null) cb.onFinished(true, "已校验完整性并拉起系统安装器升级 v" + info.latestVersion);
-                        } catch (Throwable ex) {
-                            openBrowserFallback(activity, info.htmlReleaseUrl);
-                            if (cb != null) cb.onFinished(false, "已跳转浏览器下载安装包");
-                        }
-                    }
-                });
             }
         }, "ARMux-ApkDownload").start();
     }

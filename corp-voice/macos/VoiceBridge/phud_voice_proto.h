@@ -1,11 +1,29 @@
 #ifndef PHUD_VOICE_PROTO_H
 #define PHUD_VOICE_PROTO_H
 
+#ifndef __STDC_WANT_LIB_EXT1__
+#define __STDC_WANT_LIB_EXT1__ 1
+#endif
+
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+
+static inline void phud_secure_zero(void *ptr, size_t len) {
+    if (!ptr || len == 0u) return;
+#if defined(__STDC_LIB_EXT1__)
+    (void)memset_s(ptr, len, 0, len);
+#endif
+    volatile unsigned char *vp = (volatile unsigned char *)ptr;
+    while (len--) {
+        *vp++ = 0u;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+    __asm__ __volatile__("" : : "r"(ptr) : "memory");
+#endif
+}
 
 #define PHUD_VOICE_DEFAULT_PORT 48020
 #define PHUD_UPLINK_SAMPLE_RATE 16000u
@@ -141,11 +159,16 @@ static inline bool phud_decode_pcm_header(
     return true;
 }
 
+/* Strict SPSC float ring:
+ * - write_idx is EXCLUSIVELY written by producer (serialized by uplink_push_mu across TCP session threads).
+ * - read_idx is EXCLUSIVELY written by consumer (CoreAudio RT render callback / quiescent reset).
+ * Producers NEVER write read_idx, eliminating backward-jump CAS races with RT audio consumer! */
 typedef struct {
     float samples[PHUD_RING_CAPACITY];
     atomic_uint write_idx;
     atomic_uint read_idx;
     atomic_uint src_rate;
+    atomic_uint preroll_active;
     atomic_ulong packets_ok;
 } phud_float_ring_t;
 
@@ -154,6 +177,7 @@ static inline void phud_float_ring_init(phud_float_ring_t *ring, uint32_t defaul
     atomic_init(&ring->write_idx, 0u);
     atomic_init(&ring->read_idx, 0u);
     atomic_init(&ring->src_rate, default_rate);
+    atomic_init(&ring->preroll_active, 0u);
     atomic_init(&ring->packets_ok, 0ul);
 }
 
@@ -173,23 +197,18 @@ static inline bool phud_float_ring_ingest_packet(
     }
     atomic_store_explicit(&ring->src_rate, (uint32_t)hdr.sample_rate, memory_order_release);
 
-    uint32_t prefill_samples = ((uint32_t)hdr.sample_rate * PHUD_JITTER_PREFILL_MS) / 1000u;
-    uint32_t max_lat_samples = ((uint32_t)hdr.sample_rate * PHUD_MAX_LATENCY_MS) / 1000u;
-
     uint32_t w = atomic_load_explicit(&ring->write_idx, memory_order_relaxed);
     uint32_t r = atomic_load_explicit(&ring->read_idx, memory_order_acquire);
-
-    while ((w - r) + (uint32_t)hdr.pcm_samples > max_lat_samples) {
-        uint32_t new_r = (w + (uint32_t)hdr.pcm_samples) - prefill_samples;
-        if ((int32_t)(new_r - r) <= 0) break;
-        if (atomic_compare_exchange_weak_explicit(
-                &ring->read_idx, &r, new_r, memory_order_acq_rel, memory_order_acquire)) {
-            break;
-        }
+    uint32_t used = w - r;
+    uint32_t max_cap = PHUD_RING_CAPACITY - 1u;
+    if (used >= max_cap) {
+        return false;
     }
+    uint32_t space = max_cap - used;
+    size_t to_write = hdr.pcm_samples <= (size_t)space ? hdr.pcm_samples : (size_t)space;
 
     const uint8_t *pcm = packet + PHUD_HEADER_BYTES;
-    for (size_t i = 0; i < hdr.pcm_samples; i++) {
+    for (size_t i = 0; i < to_write; i++) {
         float mono = 0.0f;
         if (hdr.channels == 1u) {
             int16_t s = (int16_t)((uint16_t)pcm[i * 2] | ((uint16_t)pcm[i * 2 + 1] << 8));
@@ -202,7 +221,7 @@ static inline bool phud_float_ring_ingest_packet(
         ring->samples[(w + (uint32_t)i) & PHUD_RING_MASK] = mono;
     }
 
-    atomic_store_explicit(&ring->write_idx, w + (uint32_t)hdr.pcm_samples, memory_order_release);
+    atomic_store_explicit(&ring->write_idx, w + (uint32_t)to_write, memory_order_release);
     atomic_fetch_add_explicit(&ring->packets_ok, 1ul, memory_order_relaxed);
     return true;
 }
@@ -223,14 +242,17 @@ static inline void phud_float_ring_ingest_floats_unclamped(
     }
     uint32_t w = atomic_load_explicit(&ring->write_idx, memory_order_relaxed);
     uint32_t r = atomic_load_explicit(&ring->read_idx, memory_order_acquire);
-    while ((w - r) + (uint32_t)count > max_preroll_keep) {
-        uint32_t new_r = (w + (uint32_t)count) - max_preroll_keep;
-        if ((int32_t)(new_r - r) <= 0) break;
-        if (atomic_compare_exchange_weak_explicit(
-                &ring->read_idx, &r, new_r, memory_order_acq_rel, memory_order_acquire)) {
-            break;
-        }
+    uint32_t used = w - r;
+    uint32_t max_cap = PHUD_RING_CAPACITY - 1u;
+    if (used >= max_cap) {
+        return;
     }
+    uint32_t space = max_cap - used;
+    if (count > (size_t)space) {
+        mono += (count - (size_t)space);
+        count = (size_t)space;
+    }
+    atomic_store_explicit(&ring->preroll_active, 1u, memory_order_release);
     for (size_t i = 0; i < count; i++) {
         ring->samples[(w + (uint32_t)i) & PHUD_RING_MASK] = mono[i];
     }
@@ -273,8 +295,27 @@ static inline void phud_resampler_render(
     uint32_t src_sr = atomic_load_explicit(&ring->src_rate, memory_order_acquire);
     if (src_sr < 8000u) src_sr = PHUD_UPLINK_SAMPLE_RATE;
     uint32_t prefill = (src_sr * PHUD_JITTER_PREFILL_MS) / 1000u;
+    uint32_t max_lat = (src_sr * PHUD_MAX_LATENCY_MS) / 1000u;
 
-    uint32_t avail = phud_float_ring_available(ring);
+    /* Consumer-side latency bounding (sole owner of read_idx!) */
+    uint32_t r = atomic_load_explicit(&ring->read_idx, memory_order_relaxed);
+    uint32_t w = atomic_load_explicit(&ring->write_idx, memory_order_acquire);
+    uint32_t avail = w - r;
+    uint32_t preroll = atomic_load_explicit(&ring->preroll_active, memory_order_acquire);
+    if (preroll != 0u) {
+        if (avail <= ((src_sr * 160u) / 1000u)) {
+            atomic_store_explicit(&ring->preroll_active, 0u, memory_order_release);
+        } else if (avail > 28672u) {
+            r = w - 28672u;
+            atomic_store_explicit(&ring->read_idx, r, memory_order_release);
+            avail = 28672u;
+        }
+    } else if (avail > max_lat && prefill < max_lat) {
+        r = w - prefill;
+        atomic_store_explicit(&ring->read_idx, r, memory_order_release);
+        avail = prefill;
+    }
+
     if (!rs->primed) {
         if (avail < prefill) {
             for (size_t i = 0; i < frames; i++) {
@@ -308,6 +349,7 @@ static inline void phud_resampler_render(
                 rs->primed = false;
                 rs->have_cur = false;
                 rs->frac_pos = 0.0;
+                atomic_store_explicit(&ring->preroll_active, 0u, memory_order_release);
                 for (; i < frames; i++) {
                     rs->cur_sample *= 0.92f;
                     out_mono[i] = rs->cur_sample;
@@ -322,7 +364,9 @@ static inline void phud_resampler_render(
     }
 }
 
-/* Lock-free SPSC int16 capture ring for Mac BlackHole 16ch -> 24kHz Downlink */
+/* Strict SPSC int16 capture ring for Mac BlackHole 16ch / SCK -> 24kHz Downlink:
+ * - write_idx is EXCLUSIVELY written by producer under downlink_push_mu.
+ * - read_idx is EXCLUSIVELY written by consumer under downlink_pop_mu. */
 typedef struct {
     int16_t samples[PHUD_RING_CAPACITY];
     atomic_uint write_idx;
@@ -350,10 +394,11 @@ static inline void phud_downlink_push_float_resampled(
     double in_sr,
     double out_sr) {
     if (in_sr < 8000.0) in_sr = 48000.0;
+    if (out_sr < 8000.0) out_sr = (double)PHUD_DOWNLINK_SAMPLE_RATE;
     double ratio = in_sr / out_sr;
     uint32_t w = atomic_load_explicit(&r->write_idx, memory_order_relaxed);
     uint32_t rd = atomic_load_explicit(&r->read_idx, memory_order_acquire);
-    uint32_t max_keep = (uint32_t)((out_sr * PHUD_MAX_LATENCY_MS) / 1000.0);
+    uint32_t max_cap = PHUD_RING_CAPACITY - 1u;
 
     while (r->phase < (double)in_frames) {
         size_t idx = (size_t)r->phase;
@@ -369,30 +414,32 @@ static inline void phud_downlink_push_float_resampled(
         if (!(s == s)) s = 0.0f;
         if (s > 1.0f) s = 1.0f;
         if (s < -1.0f) s = -1.0f;
-        int32_t pcm = (int32_t)(s * 32767.0f);
-        r->samples[w & PHUD_RING_MASK] = (int16_t)pcm;
-        w++;
+        if ((w - rd) < max_cap) {
+            int32_t pcm = (int32_t)(s * 32767.0f);
+            r->samples[w & PHUD_RING_MASK] = (int16_t)pcm;
+            w++;
+        }
         r->phase += ratio;
     }
     r->phase -= (double)in_frames;
     if (r->phase < 0.0) r->phase = 0.0;
 
     atomic_store_explicit(&r->write_idx, w, memory_order_release);
-    rd = atomic_load_explicit(&r->read_idx, memory_order_acquire);
-    while ((w - rd) > max_keep) {
-        uint32_t desired = w - (max_keep / 2u);
-        if ((int32_t)(desired - rd) <= 0) break;
-        if (atomic_compare_exchange_weak_explicit(
-                &r->read_idx, &rd, desired, memory_order_acq_rel, memory_order_acquire)) {
-            break;
-        }
-    }
 }
 
 static inline bool phud_downlink_pop_frame(phud_downlink_ring_t *r, int16_t *out_pcm, size_t frame_samples) {
+    if (!r || !out_pcm || frame_samples == 0u) return false;
     uint32_t rd = atomic_load_explicit(&r->read_idx, memory_order_relaxed);
     uint32_t w = atomic_load_explicit(&r->write_idx, memory_order_acquire);
-    if ((w - rd) < (uint32_t)frame_samples) {
+    uint32_t avail = w - rd;
+    uint32_t max_keep = (PHUD_DOWNLINK_SAMPLE_RATE * PHUD_MAX_LATENCY_MS) / 1000u;
+    if (avail > max_keep) {
+        uint32_t keep = max_keep / 2u;
+        if (keep < (uint32_t)frame_samples) keep = (uint32_t)frame_samples;
+        rd = w - keep;
+        avail = keep;
+    }
+    if (avail < (uint32_t)frame_samples) {
         return false;
     }
     for (size_t i = 0; i < frame_samples; i++) {
@@ -519,9 +566,10 @@ static inline void phud_hmac_sha256(
         for (size_t i = 0; i < 64u; i++) inner_buf[i] = (uint8_t)(k_pad[i] ^ 0x36u);
         if (msg_len > 0u && msg != NULL) memcpy(inner_buf + 64u, msg, msg_len);
         phud_sha256(inner_buf, 64u + msg_len, inner_digest);
-        memset(inner_buf, 0, sizeof(inner_buf));
+        phud_secure_zero(inner_buf, sizeof(inner_buf));
     } else {
         /* Fallback for large messages not used by control envelopes */
+        phud_secure_zero(k_pad, sizeof(k_pad));
         memset(out, 0, 32u);
         return;
     }
@@ -530,8 +578,9 @@ static inline void phud_hmac_sha256(
     for (size_t i = 0; i < 64u; i++) outer_buf[i] = (uint8_t)(k_pad[i] ^ 0x5Cu);
     memcpy(outer_buf + 64u, inner_digest, 32u);
     phud_sha256(outer_buf, sizeof(outer_buf), out);
-    memset(k_pad, 0, sizeof(k_pad));
-    memset(outer_buf, 0, sizeof(outer_buf));
+    phud_secure_zero(k_pad, sizeof(k_pad));
+    phud_secure_zero(inner_digest, sizeof(inner_digest));
+    phud_secure_zero(outer_buf, sizeof(outer_buf));
 }
 
 static inline void phud_hex_encode_lower(const uint8_t *src, size_t len, char *dst_hex) {
@@ -590,7 +639,7 @@ static inline void phud_derive_session_key(const char *auth_hex, uint8_t out_key
         n++;
     }
     phud_sha256((const uint8_t *)material, pfx + n, out_key);
-    memset(material, 0, sizeof(material));
+    phud_secure_zero(material, sizeof(material));
 }
 
 static inline void phud_compute_auth2_hex(
@@ -611,7 +660,7 @@ static inline void phud_compute_auth2_hex(
     uint8_t mac[32];
     phud_hmac_sha256(key, 32u, (const uint8_t *)msg, mlen, mac);
     phud_hex_encode_lower(mac, 32u, out_hmac_hex);
-    memset(key, 0, sizeof(key));
+    phud_secure_zero(key, sizeof(key));
 }
 
 static inline void phud_compute_srv_pub_mac_hex(
@@ -637,7 +686,7 @@ static inline void phud_compute_srv_pub_mac_hex(
     uint8_t mac[32];
     phud_hmac_sha256(key, 32u, (const uint8_t *)msg, mlen, mac);
     phud_hex_encode_lower(mac, 32u, out_hmac_hex);
-    memset(key, 0, sizeof(key));
+    phud_secure_zero(key, sizeof(key));
 }
 
 /* ============================================================================
@@ -768,7 +817,7 @@ static inline void phud_x25519_scalarmult(uint8_t out[32], const uint8_t scalar[
         out[2 * i] = (uint8_t)(a[i] & 0xFF);
         out[2 * i + 1] = (uint8_t)((a[i] >> 8) & 0xFF);
     }
-    memset(z, 0, sizeof(z));
+    phud_secure_zero(z, sizeof(z));
 }
 
 static inline void phud_x25519_public_from_private(uint8_t out_pub[32], const uint8_t priv[32]) {
@@ -802,8 +851,8 @@ static inline bool phud_derive_ecdh_unlock_key(
     memcpy(kdf_msg + pos, cli_pub_hex_lower, 64u); pos += 64u;
 
     phud_hmac_sha256(psk, 32u, kdf_msg, pos, out_fs_key);
-    memset(psk, 0, sizeof(psk));
-    memset(kdf_msg, 0, sizeof(kdf_msg));
+    phud_secure_zero(psk, sizeof(psk));
+    phud_secure_zero(kdf_msg, sizeof(kdf_msg));
     return true;
 }
 
@@ -838,13 +887,14 @@ static inline bool phud_unlock_seal(
 
     uint8_t fs_key[32];
     if (!phud_derive_ecdh_unlock_key(auth_hex, sn, shared, cpub_hex, fs_key)) {
-        memset(shared, 0, sizeof(shared));
+        phud_secure_zero(shared, sizeof(shared));
         return false;
     }
-    memset(shared, 0, sizeof(shared));
+    phud_secure_zero(shared, sizeof(shared));
 
     uint8_t ct[224];
     uint8_t ks[32];
+    memset(ks, 0, sizeof(ks));
     for (size_t i = 0; i < pt_len; i++) {
         if ((i % 32u) == 0u) {
             unsigned int blk = (unsigned int)(i / 32u);
@@ -887,8 +937,9 @@ static inline bool phud_unlock_seal(
     memcpy(out_cmd + pos, tag_hex, 64u); pos += 64u;
     out_cmd[pos] = '\0';
 
-    memset(fs_key, 0, sizeof(fs_key));
-    memset(ks, 0, sizeof(ks));
+    phud_secure_zero(fs_key, sizeof(fs_key));
+    phud_secure_zero(ks, sizeof(ks));
+    phud_secure_zero(ct, sizeof(ct));
     return true;
 }
 
@@ -945,10 +996,10 @@ static inline bool phud_unlock_open(
 
     uint8_t fs_key[32];
     if (!phud_derive_ecdh_unlock_key(auth_hex, sn, shared, cpub_hex, fs_key)) {
-        memset(shared, 0, sizeof(shared));
+        phud_secure_zero(shared, sizeof(shared));
         return false;
     }
-    memset(shared, 0, sizeof(shared));
+    phud_secure_zero(shared, sizeof(shared));
 
     uint8_t tag_msg[600];
     size_t tm_len = 0u;
@@ -964,18 +1015,19 @@ static inline bool phud_unlock_open(
     phud_hmac_sha256(fs_key, 32u, tag_msg, tm_len, expected_tag);
     phud_hex_encode_lower(expected_tag, 32u, expected_tag_hex);
     if (!phud_ct_hex_eq_ci(expected_tag_hex, tag_hex, 64u)) {
-        memset(fs_key, 0, sizeof(fs_key));
+        phud_secure_zero(fs_key, sizeof(fs_key));
         return false;
     }
 
     uint8_t ct[224];
     size_t pt_len = 0u;
     if (!phud_hex_decode(chex, cipher_hex_len, ct, sizeof(ct), &pt_len)) {
-        memset(fs_key, 0, sizeof(fs_key));
+        phud_secure_zero(fs_key, sizeof(fs_key));
         return false;
     }
 
     uint8_t ks[32];
+    memset(ks, 0, sizeof(ks));
     for (size_t i = 0; i < pt_len; i++) {
         if ((i % 32u) == 0u) {
             unsigned int blk = (unsigned int)(i / 32u);
@@ -994,9 +1046,9 @@ static inline bool phud_unlock_open(
     }
     out_pt[pt_len] = '\0';
     if (out_pt_len) *out_pt_len = pt_len;
-    memset(fs_key, 0, sizeof(fs_key));
-    memset(ks, 0, sizeof(ks));
-    memset(ct, 0, sizeof(ct));
+    phud_secure_zero(fs_key, sizeof(fs_key));
+    phud_secure_zero(ks, sizeof(ks));
+    phud_secure_zero(ct, sizeof(ct));
     return true;
 }
 

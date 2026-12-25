@@ -12,6 +12,7 @@ import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -55,6 +56,8 @@ public final class VoiceCodeConfig {
 
     private static volatile String transientSessionCode = "";
     private static volatile String transientSessionPassword = "";
+    private static volatile List<String> transientCandidateHosts = Collections.emptyList();
+    private static volatile int transientSessionPort = DEFAULT_PORT;
 
     private VoiceCodeConfig(
             boolean valid,
@@ -70,7 +73,9 @@ public final class VoiceCodeConfig {
         this.rawInput = rawInput;
         this.secret = secret;
         this.port = port;
-        this.candidateHosts = candidateHosts;
+        this.candidateHosts = candidateHosts != null
+                ? Collections.unmodifiableList(new ArrayList<>(candidateHosts))
+                : Collections.<String>emptyList();
         this.macUsername = macUsername != null ? macUsername : "bytedance";
         this.macPassword = macPassword != null ? macPassword : "";
         this.rememberPassword = rememberPassword;
@@ -84,6 +89,23 @@ public final class VoiceCodeConfig {
 
     public static void setTransientSessionPassword(String pass) {
         transientSessionPassword = (pass == null) ? "" : pass;
+    }
+
+    public static void clearTransientSessionState() {
+        transientSessionCode = "";
+        transientSessionPassword = "";
+        transientCandidateHosts = Collections.emptyList();
+        transientSessionPort = DEFAULT_PORT;
+    }
+
+    public static boolean isSameTarget(VoiceCodeConfig a, VoiceCodeConfig b) {
+        if (a == null || b == null || !a.valid || !b.valid) return false;
+        if (a.secret == null || b.secret == null || a.secret.isEmpty() || !a.secret.equalsIgnoreCase(b.secret)) {
+            return false;
+        }
+        if (a.port != b.port) return false;
+        if (a.candidateHosts.isEmpty() || b.candidateHosts.isEmpty()) return false;
+        return a.candidateHosts.containsAll(b.candidateHosts);
     }
 
     public static String encodeIpv4(String ip) {
@@ -140,11 +162,27 @@ public final class VoiceCodeConfig {
         return SHORT_CODE_PATTERN.matcher(t).matches() || IP_SECRET_PATTERN.matcher(t).matches();
     }
 
+    public static String formatCleanDisplayCodeWithoutPersist(String raw) {
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.toLowerCase(Locale.US).startsWith("phudvoice://")) {
+            VoiceCodeConfig parsed = parseWithContext(null, trimmed, false);
+            if (parsed.valid && !parsed.candidateHosts.isEmpty()) {
+                String ipTok = encodeIpv4(parsed.candidateHosts.get(0));
+                if (ipTok != null) {
+                    return ipTok + "-" + parsed.secret;
+                }
+                return parsed.rawInput;
+            }
+        }
+        return trimmed.replaceAll("\\s+", "");
+    }
+
     public static String cleanDisplayCode(Context ctx, String raw) {
         if (raw == null) return "";
         String trimmed = raw.trim();
         if (trimmed.toLowerCase(Locale.US).startsWith("phudvoice://")) {
-            VoiceCodeConfig parsed = parseWithContext(ctx, trimmed, true);
+            VoiceCodeConfig parsed = parseWithContext(ctx, trimmed, false);
             if (parsed.valid && !parsed.candidateHosts.isEmpty()) {
                 String ipTok = encodeIpv4(parsed.candidateHosts.get(0));
                 if (ipTok != null) {
@@ -198,7 +236,9 @@ public final class VoiceCodeConfig {
                     if (ipsParam != null && !ipsParam.isEmpty()) {
                         for (String p : ipsParam.split("[,;\\s]+")) {
                             String h = p.trim();
-                            if (!h.isEmpty()) hosts.add(h);
+                            if (!h.isEmpty() && decodeIpv4(encodeIpv4(h)) != null && !"127.0.0.1".equals(h)) {
+                                hosts.add(h);
+                            }
                         }
                     }
                     if (ctx != null && persistRouteMeta) {
@@ -246,6 +286,9 @@ public final class VoiceCodeConfig {
         Matcher mIp = IP_SECRET_PATTERN.matcher(compact);
         if (mIp.matches()) {
             String secPart = mIp.group(3).toUpperCase(Locale.US);
+            if (encodeIpv4(mIp.group(1)) == null) {
+                return new VoiceCodeConfig(false, trimmed, "", DEFAULT_PORT, new ArrayList<String>(), "bytedance", "", false);
+            }
             hosts.add(mIp.group(1));
             if (mIp.group(2) != null && !mIp.group(2).isEmpty()) {
                 try {
@@ -299,7 +342,7 @@ public final class VoiceCodeConfig {
         }
         SharedPreferences.Editor ed = sp.edit();
         ed.putString("saved_ips_" + sec, sb.toString());
-        if (port > 0 && port <= 65535) {
+        if (port > 0 && port < 65535) {
             ed.putInt("saved_port_" + sec, port);
         }
         ed.apply();
@@ -323,7 +366,7 @@ public final class VoiceCodeConfig {
         if (ctx == null || secret == null || secret.isEmpty()) return DEFAULT_PORT;
         int p = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getInt("saved_port_" + secret.trim().toUpperCase(Locale.US), DEFAULT_PORT);
-        return (p > 0 && p <= 65535) ? p : DEFAULT_PORT;
+        return (p > 0 && p < 65535) ? p : DEFAULT_PORT;
     }
 
     private static SecretKey getOrCreateKeystoreSecretKey() throws Exception {
@@ -380,8 +423,14 @@ public final class VoiceCodeConfig {
     }
 
     public static void clearSavedPassword(Context ctx) {
-        transientSessionCode = "";
-        transientSessionPassword = "";
+        clearTransientSessionState();
+        try {
+            KeyStore ks = KeyStore.getInstance("AndroidKeyStore");
+            ks.load(null);
+            if (ks.containsAlias(KEYSTORE_ALIAS)) {
+                ks.deleteEntry(KEYSTORE_ALIAS);
+            }
+        } catch (Throwable ignored) {}
         if (ctx == null) return;
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         SharedPreferences.Editor ed = sp.edit();
@@ -416,6 +465,20 @@ public final class VoiceCodeConfig {
         boolean remember = sp.contains(KEY_REMEMBER_PASS) ? sp.getBoolean(KEY_REMEMBER_PASS, true) : true;
         String storedCode = remember ? sp.getString(KEY_RAW_INPUT, "") : transientSessionCode;
         VoiceCodeConfig base = parseWithContext(ctx, storedCode, false);
+        if (!remember && base.valid && !transientCandidateHosts.isEmpty()) {
+            Set<String> merged = new LinkedHashSet<>(base.candidateHosts);
+            merged.addAll(transientCandidateHosts);
+            int p = (transientSessionPort > 0 && transientSessionPort < 65535) ? transientSessionPort : base.port;
+            base = new VoiceCodeConfig(
+                    base.valid,
+                    base.rawInput,
+                    base.secret,
+                    p,
+                    new ArrayList<>(merged),
+                    base.macUsername,
+                    base.macPassword,
+                    false);
+        }
         String u = sp.getString(KEY_MAC_USER, "bytedance");
         String p = "";
         if (remember) {
@@ -438,9 +501,12 @@ public final class VoiceCodeConfig {
 
     public static void saveAll(Context ctx, String rawInput, String macUser, String macPass, boolean rememberPass) {
         String cleanUser = (macUser == null || macUser.trim().isEmpty()) ? "bytedance" : macUser.trim();
+        VoiceCodeConfig parsed = parseWithContext(ctx, rawInput, rememberPass);
         String disp = cleanDisplayCode(ctx, rawInput);
         transientSessionCode = disp;
         transientSessionPassword = (macPass == null) ? "" : macPass;
+        transientCandidateHosts = parsed.valid ? parsed.candidateHosts : Collections.<String>emptyList();
+        transientSessionPort = parsed.valid ? parsed.port : DEFAULT_PORT;
 
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         SharedPreferences.Editor ed = sp.edit();
@@ -458,6 +524,12 @@ public final class VoiceCodeConfig {
                 }
             } else {
                 ed.remove(KEY_MAC_PASS_ENC);
+            }
+            for (String k : sp.getAll().keySet()) {
+                if ((k.startsWith("saved_ips_") || k.startsWith("saved_port_"))
+                        && (!parsed.valid || !k.endsWith("_" + parsed.secret))) {
+                    ed.remove(k);
+                }
             }
         } else {
             ed.remove(KEY_RAW_INPUT);

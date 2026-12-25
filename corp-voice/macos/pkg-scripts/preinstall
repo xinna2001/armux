@@ -1,22 +1,64 @@
 #!/bin/bash
 set -e
 
-BH_SIG_FILE="/tmp/armux-preinstall-bh.sha256"
-rm -f "$BH_SIG_FILE" >/dev/null 2>&1 || true
-if [[ -f "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" && \
-      -f "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" ]]; then
-  /usr/bin/shasum -a 256 \
-    "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
-    "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" \
-    > "$BH_SIG_FILE" 2>/dev/null || true
+CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
+CONSOLE_UID=""
+CONSOLE_HOME=""
+USER_RUN_DIR=""
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -d "/Users/$CONSOLE_USER" ]]; then
+  CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || echo "")"
+  CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || echo "")"
+  if [[ -z "$CONSOLE_HOME" || ! -d "$CONSOLE_HOME" ]]; then
+    CONSOLE_HOME="/Users/$CONSOLE_USER"
+  fi
+  if [[ -n "$CONSOLE_UID" ]]; then
+    PREF_RUN_DIR="${CONSOLE_HOME}/.pockethud-voice/run"
+    SOCK_CAND="${PREF_RUN_DIR}/sck-audio.sock"
+    SOCK_LEN="$(printf '%s' "$SOCK_CAND" | /usr/bin/wc -c | /usr/bin/tr -d ' ')"
+    if [[ -n "$SOCK_LEN" && "$SOCK_LEN" -le 100 ]]; then
+      USER_RUN_DIR="$PREF_RUN_DIR"
+    else
+      USER_RUN_DIR="/private/tmp/phud-${CONSOLE_UID}"
+    fi
+  fi
 fi
 
-# Restore physical audio & screen brightness BEFORE stopping running processes so even a cancelled upgrade leaves Mac clean
-if [[ -x "/Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge" ]]; then
-  "/Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge" --restore-audio >/dev/null 2>&1 || true
+# Store BlackHole preinstall SHA-256 snapshot in root-owned 0700 /private/var/run/armux-installer
+BH_SIG_DIR="/private/var/run/armux-installer"
+BH_SIG_FILE="${BH_SIG_DIR}/preinstall-bh.sha256"
+if [[ -L "$BH_SIG_DIR" ]]; then
+  rm -f "$BH_SIG_DIR" >/dev/null 2>&1 || true
 fi
-if [[ -x "/Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe" ]]; then
-  "/Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe" --restore-backlight >/dev/null 2>&1 || true
+mkdir -p -m 0700 "$BH_SIG_DIR" >/dev/null 2>&1 || true
+chmod 0700 "$BH_SIG_DIR" >/dev/null 2>&1 || true
+if [[ -d "$BH_SIG_DIR" && ! -L "$BH_SIG_DIR" && -O "$BH_SIG_DIR" ]]; then
+  rm -f "$BH_SIG_FILE" >/dev/null 2>&1 || true
+  if [[ ! -e "$BH_SIG_FILE" && ! -L "$BH_SIG_FILE" && \
+        -f "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" && \
+        -f "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" ]]; then
+    /usr/bin/shasum -a 256 \
+      "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
+      "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" \
+      > "$BH_SIG_FILE" 2>/dev/null || true
+    chmod 0600 "$BH_SIG_FILE" >/dev/null 2>&1 || true
+  fi
+fi
+
+# Restore physical audio & screen brightness AS CONSOLE USER (never as root) BEFORE stopping running processes
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
+  if [[ -x "/Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge" ]]; then
+    if [[ -n "$USER_RUN_DIR" ]]; then
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
+        "/Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge" --run-dir "$USER_RUN_DIR" --restore-audio >/dev/null 2>&1 || true
+    else
+      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
+        "/Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge" --restore-audio >/dev/null 2>&1 || true
+    fi
+  fi
+  if [[ -x "/Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe" ]]; then
+    /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
+      "/Applications/ARMux-Safe.app/Contents/MacOS/ARMuxSafe" --restore-backlight >/dev/null 2>&1 || true
+  fi
 fi
 
 # Graceful SIGTERM first (triggers signal guard cleanup), escalating to SIGKILL only after 1.2s timeout

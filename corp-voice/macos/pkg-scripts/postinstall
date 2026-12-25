@@ -3,8 +3,24 @@ set -e
 
 CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
 CONSOLE_UID=""
+CONSOLE_HOME=""
+USER_RUN_DIR=""
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -d "/Users/$CONSOLE_USER" ]]; then
   CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || echo "")"
+  CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || echo "")"
+  if [[ -z "$CONSOLE_HOME" || ! -d "$CONSOLE_HOME" ]]; then
+    CONSOLE_HOME="/Users/$CONSOLE_USER"
+  fi
+  if [[ -n "$CONSOLE_UID" ]]; then
+    PREF_RUN_DIR="${CONSOLE_HOME}/.pockethud-voice/run"
+    SOCK_CAND="${PREF_RUN_DIR}/sck-audio.sock"
+    SOCK_LEN="$(printf '%s' "$SOCK_CAND" | /usr/bin/wc -c | /usr/bin/tr -d ' ')"
+    if [[ -n "$SOCK_LEN" && "$SOCK_LEN" -le 100 ]]; then
+      USER_RUN_DIR="$PREF_RUN_DIR"
+    else
+      USER_RUN_DIR="/private/tmp/phud-${CONSOLE_UID}"
+    fi
+  fi
 fi
 
 /usr/bin/pkill -TERM -x "ARMuxSafe" >/dev/null 2>&1 || true
@@ -20,6 +36,12 @@ done
 /usr/bin/pkill -KILL -x "PocketHUDVoice" >/dev/null 2>&1 || true
 /usr/bin/pkill -KILL -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
 rm -rf "/Applications/PocketHUD-Voice.app" >/dev/null 2>&1 || true
+
+# Ensure console user's private 0700 runtime directory exists with strict ownership if pre-created
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" && -n "$USER_RUN_DIR" ]]; then
+  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
+    /bin/mkdir -p -m 0700 "$USER_RUN_DIR" >/dev/null 2>&1 || true
+fi
 
 # Remove quarantine flags from ARMux-Safe.app & Apple-notarized BlackHole drivers
 for target in \
@@ -37,20 +59,26 @@ if [[ -x "$LSREGISTER" ]]; then
 fi
 
 # Only reload CoreAudio HAL when BlackHole 2ch/16ch drivers were newly installed or changed
-BH_SIG_FILE="/tmp/armux-preinstall-bh.sha256"
+BH_SIG_DIR="/private/var/run/armux-installer"
+BH_SIG_FILE="${BH_SIG_DIR}/preinstall-bh.sha256"
 NEED_AUDIO_RELOAD=1
-if [[ -f "$BH_SIG_FILE" ]] && /usr/bin/shasum -a 256 -c "$BH_SIG_FILE" >/dev/null 2>&1; then
+if [[ -d "$BH_SIG_DIR" && ! -L "$BH_SIG_DIR" && -O "$BH_SIG_DIR" && \
+      -f "$BH_SIG_FILE" && ! -L "$BH_SIG_FILE" && -O "$BH_SIG_FILE" ]] && \
+   /usr/bin/shasum -a 256 -c "$BH_SIG_FILE" >/dev/null 2>&1; then
   NEED_AUDIO_RELOAD=0
 fi
-rm -f "$BH_SIG_FILE" >/dev/null 2>&1 || true
+if [[ -d "$BH_SIG_DIR" && ! -L "$BH_SIG_DIR" && -O "$BH_SIG_DIR" ]]; then
+  rm -f "$BH_SIG_FILE" >/dev/null 2>&1 || true
+  rmdir "$BH_SIG_DIR" >/dev/null 2>&1 || true
+fi
 
 if [[ "$NEED_AUDIO_RELOAD" -eq 1 ]]; then
   /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall coreaudiod >/dev/null 2>&1 || true
 fi
 
-# Auto-launch ARMux-Safe.app in the active user session
+# Auto-launch ARMux-Safe.app in the active user session (root dropped via launchctl asuser + sudo -u)
 if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
-  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -a "/Applications/ARMux-Safe.app" >/dev/null 2>&1 || true
+  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" /usr/bin/open -a "/Applications/ARMux-Safe.app" >/dev/null 2>&1 || true
 fi
 
 exit 0

@@ -4,6 +4,7 @@ on:
   pull_request:
     branches:
       - main
+      - 'feat/**'
     paths:
       - 'corp-voice/**'
       - 'scripts/**'
@@ -15,26 +16,54 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading prefix (e.g. 1.7.3)'
+        description: 'Version number without leading prefix (e.g. 1.7.4 or 1.7.4-beta1)'
         required: false
-        default: '1.7.3'
+        default: '1.7.4'
+      mode:
+        description: 'Execution mode: build verified candidate artifacts only, or publish GitHub Release'
+        required: false
+        type: choice
+        options:
+          - candidate
+          - publish
+        default: 'candidate'
+      candidate_run_id:
+        description: 'Optional Actions run ID whose verified candidate artifacts should be published without rebuilding'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
+  actions: read
+
+env:
+  EXPECTED_ANDROID_CERT_SHA256: '87f7d0305e4cb5eaeaff4d6c1d844de579c03a3deb5a74b76a752710f550bbd5'
 
 jobs:
   unit-and-duplex-tests:
     name: Full-Duplex Protocol & ARD VNC Engine Tests
     runs-on: ubuntu-24.04
+    if: github.event_name != 'workflow_dispatch' || inputs.candidate_run_id == ''
     steps:
       - uses: actions/checkout@v5
+
+      - name: Setup JDK 21 for Cross-Language Behavioral Tests
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
       - name: Run full Python, C11 & Java ARD VNC test suite
+        env:
+          CI: 'true'
         run: python3 -m unittest discover -s tests -v
 
   build-voice-android:
     name: Build ARMux Safe Android APK
     runs-on: ubuntu-24.04
     needs: unit-and-duplex-tests
+    if: github.event_name != 'workflow_dispatch' || inputs.candidate_run_id == ''
     steps:
       - uses: actions/checkout@v5
 
@@ -49,7 +78,7 @@ jobs:
         with:
           gradle-version: '8.10.2'
 
-      - name: Provision Android SDK 35 & Build Signed APK
+      - name: Provision Android SDK 35, Build Signed APK & Verify Pinned Cert
         env:
           ARMUX_ANDROID_KEYSTORE_B64: ${{ secrets.ARMUX_ANDROID_KEYSTORE_B64 }}
           ARMUX_ANDROID_KEYSTORE_PASS: ${{ secrets.ARMUX_ANDROID_KEYSTORE_PASS }}
@@ -58,10 +87,27 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
-            VER="${GITHUB_REF_NAME#voice-v}"
+            RAW_VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.7.3' }}"
+            RAW_VER="${{ inputs.version || '1.7.4' }}"
           fi
+
+          eval "$(python3 - "$RAW_VER" <<'PY'
+          import json, shlex, subprocess, sys
+          meta = json.loads(subprocess.check_output(
+              [sys.executable, "scripts/compute_build_version.py", sys.argv[1]],
+              text=True,
+          ))
+          print("DISPLAY_VER=" + shlex.quote(meta["display_version"]))
+          print("MARKETING_VER=" + shlex.quote(meta["marketing_version"]))
+          print("BUILD_NUM=" + shlex.quote(str(meta["build_number"])))
+          print("IS_PRERELEASE=" + shlex.quote("true" if meta["is_prerelease"] else "false"))
+          print("VOICE_TAG=" + shlex.quote(meta["voice_tag"]))
+          PY
+          )"
+          VER="$DISPLAY_VER"
+          export POCKETHUD_VOICE_VERSION="$DISPLAY_VER"
+          export POCKETHUD_VOICE_VERSION_CODE="$BUILD_NUM"
 
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
           mkdir -p "$SDK_ROOT"
@@ -87,13 +133,17 @@ jobs:
           export ANDROID_SDK_ROOT="$SDK_ROOT"
 
           KEYSTORE_FILE="$RUNNER_TEMP/armux-safe.p12"
+          trap 'rm -f "$KEYSTORE_FILE"' EXIT
+
           if [[ -n "${ARMUX_ANDROID_KEYSTORE_B64:-}" ]]; then
-            printf '%s' "$ARMUX_ANDROID_KEYSTORE_B64" | base64 -d > "$KEYSTORE_FILE"
+            printf '%s' "$ARMUX_ANDROID_KEYSTORE_B64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_FILE"
+            test -s "$KEYSTORE_FILE"
             export POCKETHUD_KEYSTORE_PATH="$KEYSTORE_FILE"
             export POCKETHUD_KEYSTORE_PASSWORD="${ARMUX_ANDROID_KEYSTORE_PASS:-PocketHudVoiceKey2026}"
             export POCKETHUD_KEY_ALIAS="${ARMUX_ANDROID_KEY_ALIAS:-pockethudvoice}"
             export POCKETHUD_KEY_PASSWORD="${ARMUX_ANDROID_KEY_PASS:-PocketHudVoiceKey2026}"
-          else
+          elif [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
+            echo "Notice: pull_request without release secret; generating non-publishable ephemeral PR test keystore."
             keytool -genkeypair -noprompt \
               -keystore "$KEYSTORE_FILE" \
               -storetype PKCS12 \
@@ -101,11 +151,14 @@ jobs:
               -alias pockethudvoice \
               -storepass PocketHudVoiceKey2026 \
               -keypass PocketHudVoiceKey2026 \
-              -dname "CN=ARMuxSafe, OU=CorpCompliant, O=ARMux, L=Beijing, ST=Beijing, C=CN"
+              -dname "CN=ARMuxSafe-PR-Only, OU=CI, O=ARMux, L=Beijing, ST=Beijing, C=CN"
             export POCKETHUD_KEYSTORE_PATH="$KEYSTORE_FILE"
             export POCKETHUD_KEYSTORE_PASSWORD="PocketHudVoiceKey2026"
             export POCKETHUD_KEY_ALIAS="pockethudvoice"
             export POCKETHUD_KEY_PASSWORD="PocketHudVoiceKey2026"
+          else
+            echo "::error::ARMUX_ANDROID_KEYSTORE_B64 is empty on non-PR event (${GITHUB_EVENT_NAME})! Refusing ephemeral signing key." >&2
+            exit 1
           fi
 
           pushd corp-voice/android
@@ -120,8 +173,44 @@ jobs:
           OUT_APK="voice-artifacts/ARMux-Safe-${VER}-android-arm64.apk"
           cp "$APK_FOUND" "$OUT_APK"
 
-          "$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose "$OUT_APK"
-          "$SDK_ROOT/build-tools/35.0.0/aapt" dump badging "$OUT_APK" | grep -E "^package:|^application-label:|^launchable-activity:"
+          APKANALYZER=""
+          for acand in \
+            "$SDK_ROOT/cmdline-tools/latest/bin/apkanalyzer" \
+            $(find "$SDK_ROOT/cmdline-tools" -name apkanalyzer 2>/dev/null || true); do
+            if [[ -x "$acand" ]]; then
+              APKANALYZER="$acand"
+              break
+            fi
+          done
+
+          if [[ -n "$APKANALYZER" ]]; then
+            APK_VER_NAME="$("$APKANALYZER" manifest version-name "$OUT_APK" | tr -d '[:space:]')"
+            APK_VER_CODE="$("$APKANALYZER" manifest version-code "$OUT_APK" | tr -d '[:space:]')"
+          else
+            BADGING="$("$SDK_ROOT/build-tools/35.0.0/aapt2" dump badging "$OUT_APK")"
+            APK_VER_NAME="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionName='\([^']*\)'.*/\1/p" | head -n 1)"
+            APK_VER_CODE="$(printf '%s\n' "$BADGING" | sed -n "s/.*versionCode='\([^']*\)'.*/\1/p" | head -n 1)"
+          fi
+
+          echo "Verified APK manifest: versionName=${APK_VER_NAME}, versionCode=${APK_VER_CODE}"
+          if [[ "$APK_VER_NAME" != "$DISPLAY_VER" || "$APK_VER_CODE" != "$BUILD_NUM" ]]; then
+            echo "::error::APK version mismatch! Expected ${DISPLAY_VER} (${BUILD_NUM}), got ${APK_VER_NAME} (${APK_VER_CODE})" >&2
+            exit 1
+          fi
+
+          CERT_REPORT="$("$SDK_ROOT/build-tools/35.0.0/apksigner" verify --verbose --print-certs "$OUT_APK")"
+          printf '%s\n' "$CERT_REPORT"
+          ACTUAL_CERT_SHA256="$(printf '%s\n' "$CERT_REPORT" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+          if [[ -z "$ACTUAL_CERT_SHA256" ]]; then
+            echo "::error::Failed to extract Signer #1 SHA-256 certificate digest from $OUT_APK" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" && "$ACTUAL_CERT_SHA256" != "$EXPECTED_ANDROID_CERT_SHA256" ]]; then
+            echo "::error::Android signing certificate SHA-256 mismatch! Expected ${EXPECTED_ANDROID_CERT_SHA256}, got ${ACTUAL_CERT_SHA256}" >&2
+            exit 1
+          fi
+
+          "$SDK_ROOT/build-tools/35.0.0/aapt2" dump badging "$OUT_APK" | grep -E "^package:|^application-label:|^launchable-activity:"
           ls -lh "$OUT_APK"
 
       - name: Upload ARMux Safe Android APK
@@ -134,6 +223,8 @@ jobs:
   build-voice-apple:
     name: Build ARMux Safe macOS PKG & iOS IPA (arm64)
     runs-on: macos-15-intel
+    needs: unit-and-duplex-tests
+    if: github.event_name != 'workflow_dispatch' || inputs.candidate_run_id == ''
     steps:
       - uses: actions/checkout@v5
 
@@ -141,11 +232,29 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
-            VER="${GITHUB_REF_NAME#voice-v}"
+            RAW_VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.7.3' }}"
+            RAW_VER="${{ inputs.version || '1.7.4' }}"
           fi
-          export POCKETHUD_VOICE_VERSION="$VER"
+
+          eval "$(python3 - "$RAW_VER" <<'PY'
+          import json, shlex, subprocess, sys
+          meta = json.loads(subprocess.check_output(
+              [sys.executable, "scripts/compute_build_version.py", sys.argv[1]],
+              text=True,
+          ))
+          print("DISPLAY_VER=" + shlex.quote(meta["display_version"]))
+          print("MARKETING_VER=" + shlex.quote(meta["marketing_version"]))
+          print("BUILD_NUM=" + shlex.quote(str(meta["build_number"])))
+          print("IS_PRERELEASE=" + shlex.quote("true" if meta["is_prerelease"] else "false"))
+          print("VOICE_TAG=" + shlex.quote(meta["voice_tag"]))
+          PY
+          )"
+          VER="$DISPLAY_VER"
+          export POCKETHUD_VOICE_VERSION="$DISPLAY_VER"
+          export POCKETHUD_VOICE_MARKETING_VERSION="$MARKETING_VER"
+          export POCKETHUD_VOICE_BUILD_NUMBER="$BUILD_NUM"
+          export POCKETHUD_VOICE_VERSION_CODE="$BUILD_NUM"
           mkdir -p voice-artifacts
 
           OUT_IPA="voice-artifacts/ARMux-Safe-${VER}-ios-arm64.ipa"
@@ -181,47 +290,347 @@ jobs:
             voice-artifacts/ARMux-Safe-*-ios-arm64.ipa
           if-no-files-found: error
 
-  publish-voice-release:
-    name: Publish ARMux Safe GitHub Release
+  candidate-manifest:
+    name: Verify Candidate Artifacts & Emit Release Manifest
     runs-on: ubuntu-24.04
     needs: [unit-and-duplex-tests, build-voice-android, build-voice-apple]
-    if: startsWith(github.ref, 'refs/tags/voice-v') || github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'workflow_dispatch' || inputs.candidate_run_id == ''
     steps:
       - uses: actions/checkout@v5
 
-      - name: Download Built Voice Artifacts
+      - name: Setup JDK 21 for apksigner Verification
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Download Candidate Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: candidate-staging
+          merge-multiple: true
+
+      - name: Verify All Candidate Assets, Cert Digest & Generate Manifest
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
+            RAW_VER="${GITHUB_REF_NAME#voice-v}"
+          else
+            RAW_VER="${{ inputs.version || '1.7.4' }}"
+          fi
+
+          eval "$(python3 - "$RAW_VER" <<'PY'
+          import json, shlex, subprocess, sys
+          meta = json.loads(subprocess.check_output(
+              [sys.executable, "scripts/compute_build_version.py", sys.argv[1]],
+              text=True,
+          ))
+          print("DISPLAY_VER=" + shlex.quote(meta["display_version"]))
+          print("MARKETING_VER=" + shlex.quote(meta["marketing_version"]))
+          print("BUILD_NUM=" + shlex.quote(str(meta["build_number"])))
+          print("IS_PRERELEASE=" + shlex.quote("true" if meta["is_prerelease"] else "false"))
+          print("VOICE_TAG=" + shlex.quote(meta["voice_tag"]))
+          PY
+          )"
+          VER="$DISPLAY_VER"
+
+          MAC_PKG="candidate-staging/ARMux-Safe-${VER}-macos-arm64.pkg"
+          MAC_ZIP="candidate-staging/ARMux-Safe-${VER}-macos-app.zip"
+          IOS_IPA="candidate-staging/ARMux-Safe-${VER}-ios-arm64.ipa"
+          AND_APK="candidate-staging/ARMux-Safe-${VER}-android-arm64.apk"
+
+          for f in "$MAC_PKG" "$MAC_ZIP" "$IOS_IPA" "$AND_APK"; do
+            if [[ ! -s "$f" ]]; then
+              echo "::error::Missing or empty candidate artifact: $f" >&2
+              exit 1
+            fi
+          done
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -z "$APKSIGNER" || ! -x "$APKSIGNER" ]]; then
+            curl -fsSL -L "https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip" -o /tmp/cmdtools.zip
+            mkdir -p "$SDK_ROOT/cmdline-tools"
+            unzip -q /tmp/cmdtools.zip -d "$SDK_ROOT/cmdline-tools"
+            mv "$SDK_ROOT/cmdline-tools/cmdline-tools" "$SDK_ROOT/cmdline-tools/latest"
+            yes | "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" --licenses >/dev/null || true
+            "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK_ROOT" "build-tools;35.0.0"
+            APKSIGNER="$SDK_ROOT/build-tools/35.0.0/apksigner"
+          fi
+
+          CERT_REPORT="$("$APKSIGNER" verify --verbose --print-certs "$AND_APK")"
+          ACTUAL_CERT_SHA256="$(printf '%s\n' "$CERT_REPORT" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+          if [[ -z "$ACTUAL_CERT_SHA256" ]]; then
+            echo "::error::Unable to read APK certificate SHA-256 digest" >&2
+            exit 1
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" != "pull_request" && "$ACTUAL_CERT_SHA256" != "$EXPECTED_ANDROID_CERT_SHA256" ]]; then
+            echo "::error::Candidate APK cert digest ${ACTUAL_CERT_SHA256} != pinned ${EXPECTED_ANDROID_CERT_SHA256}" >&2
+            exit 1
+          fi
+
+          mkdir -p candidate-manifest
+          python3 - "$DISPLAY_VER" "$MARKETING_VER" "$BUILD_NUM" "$IS_PRERELEASE" "$VOICE_TAG" \
+            "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_EVENT_NAME" "$ACTUAL_CERT_SHA256" \
+            "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_ZIP" <<'PY'
+          import hashlib, json, pathlib, sys
+
+          (
+              display_ver,
+              marketing_ver,
+              build_num,
+              is_pre,
+              voice_tag,
+              git_sha,
+              run_id,
+              event_name,
+              apk_cert_sha256,
+              mac_pkg,
+              ios_ipa,
+              and_apk,
+              mac_zip,
+          ) = sys.argv[1:14]
+
+          def file_meta(p_str: str) -> dict:
+              p = pathlib.Path(p_str)
+              data = p.read_bytes()
+              return {
+                  "name": p.name,
+                  "size_bytes": len(data),
+                  "sha256": hashlib.sha256(data).hexdigest(),
+              }
+
+          pkg_m = file_meta(mac_pkg)
+          ipa_m = file_meta(ios_ipa)
+          apk_m = file_meta(and_apk)
+          zip_m = file_meta(mac_zip)
+
+          upgrade_note = (
+              "APKs prior to v1.7.4 (<=1.7.3) used per-build ephemeral signing keys; "
+              "upgrading from <=1.7.3 on Android requires a one-time reinstall, after which "
+              "v1.7.4+ supports seamless in-place updates under pinned cert "
+              f"{apk_cert_sha256}."
+          )
+
+          manifest = {
+              "version": display_ver,
+              "marketing_version": marketing_ver,
+              "build_number": int(build_num),
+              "is_prerelease": (is_pre.lower() == "true"),
+              "voice_tag": voice_tag,
+              "git_sha": git_sha,
+              "candidate_run_id": str(run_id),
+              "event_name": event_name,
+              "apk_cert_sha256": apk_cert_sha256,
+              "android_upgrade_note": upgrade_note,
+              "assets": {
+                  "macos_pkg": pkg_m,
+                  "ios_ipa": ipa_m,
+                  "android_apk": apk_m,
+                  "macos_app_zip": zip_m,
+              },
+          }
+
+          out_dir = pathlib.Path("candidate-manifest")
+          (out_dir / "release-manifest.json").write_text(
+              json.dumps(manifest, indent=2, ensure_ascii=False) + "\n",
+              encoding="utf-8",
+          )
+
+          sums_lines = [
+              f"# ARMux Safe v{display_ver} (build {build_num}, git {git_sha})",
+              f"# Android Release Cert SHA-256: {apk_cert_sha256}",
+              f"# Note: {upgrade_note}",
+              f"{pkg_m['sha256']}  {pkg_m['name']}",
+              f"{ipa_m['sha256']}  {ipa_m['name']}",
+              f"{apk_m['sha256']}  {apk_m['name']}",
+              f"{zip_m['sha256']}  {zip_m['name']}",
+          ]
+          (out_dir / "SHA256SUMS.txt").write_text("\n".join(sums_lines) + "\n", encoding="utf-8")
+          PY
+
+          cat candidate-manifest/release-manifest.json
+          cat candidate-manifest/SHA256SUMS.txt
+
+      - name: Upload Candidate Release Manifest
+        uses: actions/upload-artifact@v4
+        with:
+          name: armux-safe-release-manifest
+          path: |
+            candidate-manifest/release-manifest.json
+            candidate-manifest/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-voice-release:
+    name: Publish ARMux Safe GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [unit-and-duplex-tests, build-voice-android, build-voice-apple, candidate-manifest]
+    if: |
+      always() &&
+      (
+        (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/voice-v')) ||
+        (github.event_name == 'workflow_dispatch' && inputs.mode == 'publish')
+      ) &&
+      (
+        (github.event_name == 'workflow_dispatch' && inputs.candidate_run_id != '' &&
+         needs.candidate-manifest.result == 'skipped') ||
+        (needs.unit-and-duplex-tests.result == 'success' &&
+         needs.build-voice-android.result == 'success' &&
+         needs.build-voice-apple.result == 'success' &&
+         needs.candidate-manifest.result == 'success')
+      )
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup JDK 21 for Release APK Cert Re-Verification
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Download Current Run Artifacts (Direct Publish Mode)
+        if: github.event_name != 'workflow_dispatch' || inputs.candidate_run_id == ''
         uses: actions/download-artifact@v4
         with:
           path: voice-release
           merge-multiple: true
 
-      - name: Create GitHub Release & Verify URLs
+      - name: Download Verified Candidate Run Artifacts (Candidate Promotion Mode)
+        if: github.event_name == 'workflow_dispatch' && inputs.candidate_run_id != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$CANDIDATE_RUN_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Invalid candidate_run_id: ${CANDIDATE_RUN_ID}" >&2
+            exit 1
+          fi
+          RUN_CONCLUSION="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${CANDIDATE_RUN_ID}" --jq '.conclusion')"
+          if [[ "$RUN_CONCLUSION" != "success" ]]; then
+            echo "::error::Candidate run ${CANDIDATE_RUN_ID} conclusion is '${RUN_CONCLUSION}' (expected 'success')" >&2
+            exit 1
+          fi
+          mkdir -p voice-release
+          gh run download "$CANDIDATE_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            -n armux-safe-apk \
+            -n armux-safe-apple \
+            -n armux-safe-release-manifest \
+            -D voice-release
+
+      - name: Verify Candidate Manifest, CheckExisting Tag Immutability & Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           if [[ "${GITHUB_REF_NAME}" == voice-v* ]]; then
-            VER="${GITHUB_REF_NAME#voice-v}"
+            RAW_VER="${GITHUB_REF_NAME#voice-v}"
           else
-            VER="${{ inputs.version || '1.7.3' }}"
+            RAW_VER="${{ inputs.version || '1.7.4' }}"
           fi
-          TAG="voice-v${VER}"
+
+          eval "$(python3 - "$RAW_VER" <<'PY'
+          import json, shlex, subprocess, sys
+          meta = json.loads(subprocess.check_output(
+              [sys.executable, "scripts/compute_build_version.py", sys.argv[1]],
+              text=True,
+          ))
+          print("DISPLAY_VER=" + shlex.quote(meta["display_version"]))
+          print("MARKETING_VER=" + shlex.quote(meta["marketing_version"]))
+          print("BUILD_NUM=" + shlex.quote(str(meta["build_number"])))
+          print("IS_PRERELEASE=" + shlex.quote("true" if meta["is_prerelease"] else "false"))
+          print("VOICE_TAG=" + shlex.quote(meta["voice_tag"]))
+          PY
+          )"
+
+          VER="$DISPLAY_VER"
+          TAG="$VOICE_TAG"
           TITLE="ARMux 合规版 v${VER}"
+          MANIFEST_JSON="voice-release/release-manifest.json"
+          SHA256SUMS_TXT="voice-release/SHA256SUMS.txt"
           MAC_PKG="voice-release/ARMux-Safe-${VER}-macos-arm64.pkg"
           IOS_IPA="voice-release/ARMux-Safe-${VER}-ios-arm64.ipa"
           AND_APK="voice-release/ARMux-Safe-${VER}-android-arm64.apk"
           MAC_SH="voice-release/install-safe-mac.sh"
 
-          python3 - "$MAC_SH" "$VER" "$GITHUB_REPOSITORY" "$TAG" <<'PY'
+          test -s "$MANIFEST_JSON"
+          test -s "$SHA256SUMS_TXT"
+          test -s "$MAC_PKG"
+          test -s "$IOS_IPA"
+          test -s "$AND_APK"
+
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          APKSIGNER="$(find "$SDK_ROOT/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [[ -n "$APKSIGNER" && -x "$APKSIGNER" ]]; then
+            ACTUAL_CERT_SHA256="$("$APKSIGNER" verify --verbose --print-certs "$AND_APK" | awk '/Signer #1 certificate SHA-256 digest:/ {print tolower($NF); exit}')"
+            if [[ "$ACTUAL_CERT_SHA256" != "$EXPECTED_ANDROID_CERT_SHA256" ]]; then
+              echo "::error::Publish gate blocked: APK cert SHA-256 ${ACTUAL_CERT_SHA256} != ${EXPECTED_ANDROID_CERT_SHA256}" >&2
+              exit 1
+            fi
+          fi
+
+          TARGET_SHA="$(python3 - "$MANIFEST_JSON" "$DISPLAY_VER" "$BUILD_NUM" "$IS_PRERELEASE" "$EXPECTED_ANDROID_CERT_SHA256" "$MAC_PKG" "$IOS_IPA" "$AND_APK" <<'PY'
+          import hashlib, json, pathlib, sys
+
+          manifest_p, exp_ver, exp_build, exp_pre, exp_cert, pkg_p, ipa_p, apk_p = sys.argv[1:9]
+          m = json.loads(pathlib.Path(manifest_p).read_text(encoding="utf-8"))
+
+          if m.get("version") != exp_ver:
+              raise SystemExit(f"Manifest version {m.get('version')} != requested {exp_ver}")
+          if int(m.get("build_number", -1)) != int(exp_build):
+              raise SystemExit(f"Manifest build_number {m.get('build_number')} != expected {exp_build}")
+          if bool(m.get("is_prerelease")) != (exp_pre.lower() == "true"):
+              raise SystemExit("Manifest is_prerelease mismatch")
+          if str(m.get("apk_cert_sha256", "")).lower() != exp_cert.lower():
+              raise SystemExit(f"Manifest apk_cert_sha256 {m.get('apk_cert_sha256')} != pinned {exp_cert}")
+
+          checks = [
+              ("macos_pkg", pkg_p),
+              ("ios_ipa", ipa_p),
+              ("android_apk", apk_p),
+          ]
+          for key, p_str in checks:
+              p = pathlib.Path(p_str)
+              data = p.read_bytes()
+              actual_sha = hashlib.sha256(data).hexdigest()
+              rec = m["assets"][key]
+              if rec["name"] != p.name:
+                  raise SystemExit(f"{key} filename mismatch: {rec['name']} != {p.name}")
+              if int(rec["size_bytes"]) != len(data):
+                  raise SystemExit(f"{key} size mismatch: {rec['size_bytes']} != {len(data)}")
+              if rec["sha256"].lower() != actual_sha.lower():
+                  raise SystemExit(f"{key} SHA-256 mismatch against release-manifest.json!")
+
+          git_sha = str(m.get("git_sha", "")).strip()
+          if len(git_sha) != 40:
+              raise SystemExit(f"Invalid git_sha in manifest: {git_sha!r}")
+          print(git_sha)
+          PY
+          )"
+
+          SHA_MAC="$(sha256sum "$MAC_PKG" | awk '{print $1}')"
+          SHA_IOS="$(sha256sum "$IOS_IPA" | awk '{print $1}')"
+          SHA_AND="$(sha256sum "$AND_APK" | awk '{print $1}')"
+          SZ_MAC="$(du -h "$MAC_PKG" | awk '{print $1}')"
+          SZ_IOS="$(du -h "$IOS_IPA" | awk '{print $1}')"
+          SZ_AND="$(du -h "$AND_APK" | awk '{print $1}')"
+
+          python3 - "$MAC_SH" "$VER" "$GITHUB_REPOSITORY" "$TAG" "$SHA_MAC" <<'PY'
           import pathlib, sys
-          out, ver, repo, tag = sys.argv[1:5]
+          out, ver, repo, tag, expected_pkg_sha = sys.argv[1:6]
           lines = [
               "#!/bin/bash",
               "set -euo pipefail",
+              f'EXPECTED_PKG_SHA256="{expected_pkg_sha}"',
               'TMP_PKG="$(mktemp -t ARMuxSafe).pkg"',
               'trap \'rm -f "$TMP_PKG"\' EXIT',
               f'echo "⬇️  正在下载 ARMux 安全版 v{ver}（企业内网 AR 头显桌面 + AI 语音合流版）..."',
               f'curl -fL --progress-bar "https://github.com/{repo}/releases/download/{tag}/ARMux-Safe-{ver}-macos-arm64.pkg" -o "$TMP_PKG"',
+              'ACTUAL_PKG_SHA256="$(shasum -a 256 "$TMP_PKG" | awk \'{print tolower($1)}\')"',
+              'if [[ "$ACTUAL_PKG_SHA256" != "$EXPECTED_PKG_SHA256" ]]; then',
+              '  echo "❌ 安装包 SHA-256 校验未通过，已拒绝停止旧进程或执行安装！" >&2',
+              '  exit 1',
+              'fi',
               'pkgutil --payload-files "$TMP_PKG" >/dev/null',
               'xattr -dr com.apple.quarantine "$TMP_PKG" 2>/dev/null || true',
               'if [[ -x "/Applications/ARMux-Safe.app/Contents/MacOS/pockethud-voice-bridge" ]]; then',
@@ -249,24 +658,29 @@ jobs:
           PY
           chmod 755 "$MAC_SH"
 
-          test -s "$MAC_PKG"
-          test -s "$IOS_IPA"
-          test -s "$AND_APK"
-          SHA_MAC="$(sha256sum "$MAC_PKG" | awk '{print $1}')"
-          SHA_IOS="$(sha256sum "$IOS_IPA" | awk '{print $1}')"
-          SHA_AND="$(sha256sum "$AND_APK" | awk '{print $1}')"
-          SZ_MAC="$(du -h "$MAC_PKG" | awk '{print $1}')"
-          SZ_IOS="$(du -h "$IOS_IPA" | awk '{print $1}')"
-          SZ_AND="$(du -h "$AND_APK" | awk '{print $1}')"
-
-          python3 - "$VER" "$TAG" "$SZ_MAC" "$SZ_IOS" "$SZ_AND" "$SHA_MAC" "$SHA_IOS" "$SHA_AND" > /tmp/voice-notes.md <<'PY'
+          python3 - "$VER" "$TAG" "$BUILD_NUM" "$TARGET_SHA" "$EXPECTED_ANDROID_CERT_SHA256" \
+            "$SZ_MAC" "$SZ_IOS" "$SZ_AND" "$SHA_MAC" "$SHA_IOS" "$SHA_AND" > /tmp/voice-notes.md <<'PY'
           import sys
-          ver, tag, sz_mac, sz_ios, sz_and, sha_mac, sha_ios, sha_and = sys.argv[1:9]
-          print(f"""**ARMux 合规版 v{ver}**（连接时打开飞连即可使用）：
+          (
+              ver,
+              tag,
+              build_num,
+              git_sha,
+              cert_sha,
+              sz_mac,
+              sz_ios,
+              sz_and,
+              sha_mac,
+              sha_ios,
+              sha_and,
+          ) = sys.argv[1:12]
+          print(f"""**ARMux 合规版 v{ver}**（Build `{build_num}` · Commit `{git_sha[:12]}` · 连接时打开飞连即可使用）：
 
-          - **60fps 硬件低延迟桌面流 + 丝滑零卡顿光标**：独立渲染队列直推 `AVSampleBufferVideoRenderer` 硬件解码与客户端双模光标无缝接力，边滑触控板边看高动态视频丝滑跟手。
+          - **60fps 自适应低延迟桌面流 + 丝滑零卡顿光标**：实时内核队列感知四档 ABR 动态调节码率与画质，静止瞬间高清补帧，消除触控时关键帧误注入。
           - **全双工 AI 语音 + 系统媒体音直传（支持蓝牙耳机 & 纯 AR 头显双模式）**：内置 `ScreenCaptureKit` 系统音频直采与双向语音桥自动重连守护，支持佩戴蓝牙耳机或直接通过 USB-C AR 头显镜腿扬声器收听电脑声音与语音对话。
           - **0 亮度隐私防窥 + 断开锁屏即亮屏确认 + 闲置正常自动锁屏**：连接期间工位屏幕自动压至 0 亮度，断开瞬间先锁屏再自动恢复亮度点亮锁屏页，闲置不连时完全遵循系统自动休眠锁屏策略。
+
+          > **Android 升级说明**：`v1.7.3` 及更早历史版本使用了单次临时构建证书签名，从 `<= 1.7.3` 升级到 `v1.7.4` 时需一次性卸载旧版后重装；自 `v1.7.4` 起已永久锁定正式发布签名证书（SHA-256: `{cert_sha}`），后续所有版本均支持原位覆盖升级并保留连接配置。
 
           ### ⚡ Mac 端一行命令极速安装
           ```bash
@@ -275,8 +689,8 @@ jobs:
 
           ### 📦 安装包下载
           - **Mac 端（Apple Silicon）**：`ARMux-Safe-{ver}-macos-arm64.pkg` ({sz_mac})
-          - **iPhone 原生双屏端（ARM64 · 支持 SideStore 一键安装/更新）**：`ARMux-Safe-{ver}-ios-arm64.ipa` ({sz_ios})
-          - **Android 原生双屏端（ARM64）**：`ARMux-Safe-{ver}-android-arm64.apk` ({sz_and})
+          - **iPhone 原生双屏端（ARM64 · 支持 SideStore 覆盖安装/更新）**：`ARMux-Safe-{ver}-ios-arm64.ipa` ({sz_ios})
+          - **Android 原生双屏端（ARM64 · `targetSdk 35`）**：`ARMux-Safe-{ver}-android-arm64.apk` ({sz_and})
 
           ### 🔐 SHA-256 校验值
           ```text
@@ -286,12 +700,51 @@ jobs:
           ```""")
           PY
 
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/voice-notes.md
-            gh release upload "$TAG" "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_SH" --clobber
+          PRERELEASE_FLAG=()
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            PRERELEASE_FLAG=(--prerelease)
           else
-            gh release create "$TAG" "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_SH" \
-              --target "$GITHUB_SHA" \
-              --title "$TITLE" \
+            PRERELEASE_FLAG=(--prerelease=false)
+          fi
+
+          if gh release view "$TAG" --json assets >/tmp/existing-release.json 2>/dev/null; then
+            echo "Release $TAG already exists; verifying asset SHA-256 immutability (refusing binary swap)..."
+            mkdir -p /tmp/existing-release-assets
+            gh release download "$TAG" -D /tmp/existing-release-assets
+            UPLOAD_MISSING=()
+            for cand_file in "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_SH" "$MANIFEST_JSON" "$SHA256SUMS_TXT"; do
+              base_name="$(basename "$cand_file")"
+              existing_file="/tmp/existing-release-assets/${base_name}"
+              if [[ -f "$existing_file" ]]; then
+                cand_sha="$(sha256sum "$cand_file" | awk '{print $1}')"
+                exist_sha="$(sha256sum "$existing_file" | awk '{print $1}')"
+                if [[ "$cand_sha" != "$exist_sha" ]]; then
+                  echo "::error::Refusing to overwrite existing release $TAG asset ${base_name}: existing SHA-256 (${exist_sha}) != candidate SHA-256 (${cand_sha})! Bump version instead of clobbering binaries." >&2
+                  exit 1
+                fi
+              else
+                UPLOAD_MISSING+=("$cand_file")
+              fi
+            done
+            gh release edit "$TAG" --title "$TITLE" --notes-file /tmp/voice-notes.md "${PRERELEASE_FLAG[@]}"
+            if [[ "${#UPLOAD_MISSING[@]}" -gt 0 ]]; then
+              gh release upload "$TAG" "${UPLOAD_MISSING[@]}"
+            fi
+          else
+            CREATE_ARGS=(
+              "$TAG"
+              "$MAC_PKG"
+              "$IOS_IPA"
+              "$AND_APK"
+              "$MAC_SH"
+              "$MANIFEST_JSON"
+              "$SHA256SUMS_TXT"
+              --target "$TARGET_SHA"
+              --title "$TITLE"
               --notes-file /tmp/voice-notes.md
+            )
+            if [[ "$IS_PRERELEASE" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
           fi

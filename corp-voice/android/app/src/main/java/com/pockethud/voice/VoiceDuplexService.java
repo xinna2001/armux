@@ -1,18 +1,19 @@
 package com.pockethud.voice;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
-import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Color;
-import android.graphics.PixelFormat;
+import android.content.pm.PackageManager;
+import android.content.pm.ServiceInfo;
 import android.hardware.display.DisplayManager;
 import android.media.AudioAttributes;
+import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioFormat;
 import android.media.AudioManager;
@@ -28,17 +29,8 @@ import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
 import android.os.Process;
-import android.os.VibrationEffect;
-import android.os.Vibrator;
-import android.provider.Settings;
 import android.util.Log;
 import android.view.Display;
-import android.view.Gravity;
-import android.view.MotionEvent;
-import android.view.View;
-import android.view.WindowManager;
-import android.widget.FrameLayout;
-import android.widget.TextView;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -54,12 +46,19 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Enumeration;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class VoiceDuplexService extends Service {
     private static final String TAG = "PocketHUD-Voice";
@@ -70,6 +69,12 @@ public class VoiceDuplexService extends Service {
     public static final String ACTION_STOP = "com.pockethud.voice.STOP";
     public static final String ACTION_WAKE_AI = "com.pockethud.voice.WAKE_AI";
     public static final String ACTION_TOGGLE_TOUCH_LOCK = "com.pockethud.voice.TOGGLE_TOUCH_LOCK";
+    public static final String EXTRA_ENGAGE_POCKET_LOCK = "com.pockethud.voice.EXTRA_ENGAGE_POCKET_LOCK";
+
+    public static final int MAX_KEY_TEXT_WIRE_BYTES = 1024;
+    private static final String KEY_TEXT_PREFIX = "KEY_TEXT:";
+    private static final String MOUSE_REL_PREFIX = "MOUSE_REL:";
+    private static final int MAX_CMD_QUEUE = 256;
 
     private static final byte PHV1_TYPE_AUDIO_UP = 0x01;
     private static final byte PHV1_TYPE_AUDIO_DOWN = 0x02;
@@ -93,34 +98,139 @@ public class VoiceDuplexService extends Service {
     private static volatile long feishuEventSeq = 0L;
     private static volatile VoiceDuplexService activeInstance = null;
 
-    private final AtomicBoolean workerRunning = new AtomicBoolean(false);
-    private final AtomicBoolean supersededByPeer = new AtomicBoolean(false);
-    private final Object sendLock = new Object();
-    private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private volatile Socket activeSocket = null;
-    private volatile OutputStream activeOut = null;
-    private volatile String activeServerNonceHex = "";
-    private volatile String activeServerEphPubHex = "";
+    private static final class SessionToken {
+        final long gen;
+        final AtomicBoolean cancelled = new AtomicBoolean(false);
+        final AtomicBoolean superseded = new AtomicBoolean(false);
+        final Object connWriteLock = new Object();
+        volatile boolean micAllowedForFgs = true;
+        volatile Socket pendingConnectSocket = null;
+        volatile Socket activeConnSocket = null;
+        volatile OutputStream activeConnOut = null;
+        volatile String serverNonceHex = "";
+        volatile String serverEphPubHex = "";
+        volatile Runnable pendingVncLaunchRunnable = null;
+
+        SessionToken(long gen, boolean micAllowedForFgs) {
+            this.gen = gen;
+            this.micAllowedForFgs = micAllowedForFgs;
+        }
+
+        boolean isActive() {
+            return !cancelled.get() && !superseded.get() && !Thread.currentThread().isInterrupted();
+        }
+    }
+
+    private static final class QueuedControlCmd {
+        final SessionToken token;
+        final OutputStream targetOut;
+        final Object writeLock;
+        final boolean isPointerMove;
+        final boolean isCritical;
+        int moveDx;
+        int moveDy;
+        final String rawCmd;
+
+        QueuedControlCmd(
+                SessionToken token,
+                OutputStream targetOut,
+                Object writeLock,
+                boolean isPointerMove,
+                boolean isCritical,
+                int moveDx,
+                int moveDy,
+                String rawCmd
+        ) {
+            this.token = token;
+            this.targetOut = targetOut;
+            this.writeLock = writeLock;
+            this.isPointerMove = isPointerMove;
+            this.isCritical = isCritical;
+            this.moveDx = moveDx;
+            this.moveDy = moveDy;
+            this.rawCmd = rawCmd;
+        }
+
+        String materializeCommand() {
+            if (isPointerMove) {
+                return MOUSE_REL_PREFIX + moveDx + "," + moveDy;
+            }
+            return rawCmd;
+        }
+    }
+
+    private final AtomicLong serviceGen = new AtomicLong(0L);
+    private volatile int latestStartId = 0;
+    private volatile boolean isInForeground = false;
+    private volatile SessionToken currentSession = null;
     private Thread sessionThread;
+
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final Object cmdQueueLock = new Object();
+    private final ArrayDeque<QueuedControlCmd> cmdQueue = new ArrayDeque<>();
+    private boolean cmdDrainScheduled = false;
+    private final ExecutorService cmdExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "PHUD-CmdFIFO");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+
+    private final Runnable drainCmdRunnable = new Runnable() {
+        @Override
+        public void run() {
+            while (true) {
+                QueuedControlCmd item;
+                synchronized (cmdQueueLock) {
+                    item = cmdQueue.pollFirst();
+                    if (item == null) {
+                        cmdDrainScheduled = false;
+                        return;
+                    }
+                }
+                if (item.token == null || item.targetOut == null) continue;
+                if (!item.isCritical && (item.token != currentSession || item.token.cancelled.get())) {
+                    continue;
+                }
+                if (item.isPointerMove && item.moveDx == 0 && item.moveDy == 0) {
+                    continue;
+                }
+                writeControlCommandToStream(item.targetOut, item.writeLock, item.materializeCommand());
+            }
+        }
+    };
 
     private PowerManager.WakeLock wakeLock;
     private WifiManager.WifiLock wifiLock;
-
-    private int savedSysBrightness = -1;
-    private int savedSysBrightnessMode = -1;
-    private boolean didModifySysBrightness = false;
-    private View overlayGuardView = null;
-    private Runnable longPressUnlockRunnable = null;
-    private long lastTapMs = 0L;
     private DisplayManager displayManager = null;
     private int trackedHmdDisplayId = -1;
+    private boolean audioCallbackRegistered = false;
+    private volatile boolean externalCommHeadsetActive = false;
+
+    private final AudioDeviceCallback audioRouteCallback = new AudioDeviceCallback() {
+        @Override
+        public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+            if (serviceRunning && sessionConnected) {
+                refreshSmartAudioRouting();
+            }
+        }
+
+        @Override
+        public void onAudioDevicesRemoved(AudioDeviceInfo[] removedDevices) {
+            if (serviceRunning && sessionConnected) {
+                refreshSmartAudioRouting();
+            }
+        }
+    };
 
     private int findPhysicalPresentationDisplayId() {
         if (displayManager == null) return -1;
         Display[] pres = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
         if (pres != null) {
             for (Display d : pres) {
-                if (d.getDisplayId() != Display.DEFAULT_DISPLAY) {
+                if (d != null && d.isValid() && d.getDisplayId() != Display.DEFAULT_DISPLAY) {
                     return d.getDisplayId();
                 }
             }
@@ -164,6 +274,28 @@ public class VoiceDuplexService extends Service {
     public static String getActiveFeishuStateText() { return activeFeishuStateText; }
     public static long getFeishuEventSeq() { return feishuEventSeq; }
 
+    public static void resetTransientState() {
+        if (!serviceRunning) {
+            activeHost = "";
+            activeMacUser = "bytedance";
+            activeFeishuStateText = "";
+            statusText = "未连接";
+            touchGuardActive = false;
+        }
+    }
+
+    public static void setInAppPocketLockActive(boolean active) {
+        if (touchGuardActive != active) {
+            touchGuardActive = active;
+            VoiceDuplexService inst = activeInstance;
+            if (inst != null && serviceRunning && inst.isInForeground) {
+                inst.updateNotification(active
+                        ? "揣兜防误触已锁定 · 点通知栏唤醒或断开"
+                        : (sessionConnected ? "双工语音在线 · 可点通知栏唤醒或断开" : statusText));
+            }
+        }
+    }
+
     private static String stripLeadingWarningEmoji(String s) {
         if (s == null || s.isEmpty()) return "";
         int i = 0;
@@ -179,6 +311,59 @@ public class VoiceDuplexService extends Service {
         return s.substring(i).trim();
     }
 
+    private static int utf8BytesForCodePoint(int cp) {
+        if (cp <= 0x7F) return 1;
+        if (cp <= 0x7FF) return 2;
+        if (cp <= 0xFFFF) return 3;
+        return 4;
+    }
+
+    /**
+     * Splits arbitrary text into `KEY_TEXT:<chunk>` wire commands where every command is strictly <= 1024 UTF-8 bytes
+     * and never splits a Unicode surrogate pair or multi-byte UTF-8 sequence.
+     */
+    public static List<String> chunkKeyTextCommands(String text) {
+        if (text == null || text.isEmpty()) {
+            return Collections.emptyList();
+        }
+        int prefixBytes = KEY_TEXT_PREFIX.getBytes(StandardCharsets.UTF_8).length;
+        int maxChunkBytes = MAX_KEY_TEXT_WIRE_BYTES - prefixBytes;
+        List<String> out = new ArrayList<>();
+        int start = 0;
+        int curBytes = 0;
+        int len = text.length();
+
+        for (int i = 0; i < len; ) {
+            int cp = text.codePointAt(i);
+            int chars = Character.charCount(cp);
+            int cpBytes = utf8BytesForCodePoint(cp);
+            if (curBytes + cpBytes > maxChunkBytes && start < i) {
+                out.add(KEY_TEXT_PREFIX + text.substring(start, i));
+                start = i;
+                curBytes = 0;
+            }
+            i += chars;
+            curBytes += cpBytes;
+        }
+        if (start < len) {
+            out.add(KEY_TEXT_PREFIX + text.substring(start, len));
+        }
+        return out;
+    }
+
+    public static boolean sendTextToMacChunked(String text) {
+        List<String> cmds = chunkKeyTextCommands(text);
+        if (cmds.isEmpty()) return false;
+        boolean ok = true;
+        for (String cmd : cmds) {
+            if (!sendShortcutToMac(cmd)) {
+                ok = false;
+                break;
+            }
+        }
+        return ok;
+    }
+
     public static void setMicMuted(boolean muted) {
         micMuted = muted;
         sendShortcutToMac(muted ? "MUTE_AI_NOW" : "UNMUTE_STANDBY");
@@ -186,26 +371,81 @@ public class VoiceDuplexService extends Service {
 
     public static boolean sendShortcutToMac(final String cmdName) {
         final VoiceDuplexService inst = activeInstance;
-        if (inst == null || !sessionConnected) return false;
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                inst.writeControlCommand(cmdName);
-            }
-        }, "PHUD-SendCmd").start();
-        return true;
+        if (inst == null || cmdName == null || cmdName.isEmpty()) return false;
+        if (cmdName.startsWith(KEY_TEXT_PREFIX)
+                && cmdName.getBytes(StandardCharsets.UTF_8).length > MAX_KEY_TEXT_WIRE_BYTES) {
+            return sendTextToMacChunked(cmdName.substring(KEY_TEXT_PREFIX.length()));
+        }
+        return inst.enqueueControlCommand(cmdName, false);
     }
 
-    public static void requestOverlayTouchLock(boolean enable) {
-        final VoiceDuplexService inst = activeInstance;
-        if (inst == null) return;
-        inst.mainHandler.post(new Runnable() {
-            @Override
-            public void run() {
-                if (enable) inst.showTransparentTouchGuard();
-                else inst.hideTransparentTouchGuard();
+    private boolean enqueueControlCommand(String cmdName, boolean critical) {
+        SessionToken tok = this.currentSession;
+        if (tok == null || (!critical && !sessionConnected)) return false;
+        OutputStream out = tok.activeConnOut;
+        if (out == null) return false;
+
+        boolean isMove = false;
+        int dx = 0;
+        int dy = 0;
+        if (cmdName.startsWith(MOUSE_REL_PREFIX)) {
+            String rest = cmdName.substring(MOUSE_REL_PREFIX.length());
+            int comma = rest.indexOf(',');
+            if (comma > 0) {
+                try {
+                    dx = Integer.parseInt(rest.substring(0, comma).trim());
+                    dy = Integer.parseInt(rest.substring(comma + 1).trim());
+                    isMove = true;
+                } catch (Throwable ignored) {}
             }
-        });
+        }
+
+        synchronized (cmdQueueLock) {
+            if (isMove) {
+                QueuedControlCmd tail = cmdQueue.peekLast();
+                if (tail != null && tail.isPointerMove && tail.token == tok && tail.targetOut == out) {
+                    tail.moveDx += dx;
+                    tail.moveDy += dy;
+                    if (!cmdDrainScheduled) {
+                        cmdDrainScheduled = true;
+                        cmdExecutor.execute(drainCmdRunnable);
+                    }
+                    return true;
+                }
+            }
+            if (cmdQueue.size() >= MAX_CMD_QUEUE) {
+                boolean evictedMove = false;
+                for (Iterator<QueuedControlCmd> it = cmdQueue.iterator(); it.hasNext(); ) {
+                    QueuedControlCmd q = it.next();
+                    if (q.isPointerMove) {
+                        it.remove();
+                        evictedMove = true;
+                        break;
+                    }
+                }
+                if (!evictedMove && isMove) {
+                    return false;
+                }
+                if (!evictedMove && !critical) {
+                    for (Iterator<QueuedControlCmd> it = cmdQueue.iterator(); it.hasNext(); ) {
+                        QueuedControlCmd q = it.next();
+                        if (!q.isCritical) {
+                            it.remove();
+                            break;
+                        }
+                    }
+                }
+                if (cmdQueue.size() >= MAX_CMD_QUEUE && !critical) {
+                    return false;
+                }
+            }
+            cmdQueue.addLast(new QueuedControlCmd(tok, out, tok.connWriteLock, isMove, critical, dx, dy, cmdName));
+            if (!cmdDrainScheduled) {
+                cmdDrainScheduled = true;
+                cmdExecutor.execute(drainCmdRunnable);
+            }
+            return true;
+        }
     }
 
     @Override
@@ -223,218 +463,201 @@ public class VoiceDuplexService extends Service {
             trackedHmdDisplayId = findPhysicalPresentationDisplayId();
             displayManager.registerDisplayListener(hmdDisplayListener, mainHandler);
         }
+        try {
+            AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+            if (am != null) {
+                am.registerAudioDeviceCallback(audioRouteCallback, mainHandler);
+                audioCallbackRegistered = true;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private boolean hasRecordAudioPermission() {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    /**
+     * Promotes service to foreground safely under Android 14/15 (`targetSdk 35`):
+     * - Checks RECORD_AUDIO runtime permission before requesting FOREGROUND_SERVICE_TYPE_MICROPHONE
+     * - Catches Android 14/15 WIU SecurityException on MICROPHONE and degrades cleanly to MEDIA_PLAYBACK
+     *   (disabling mic capture rather than crashing the app!)
+     * - Returns Boolean[2]: [0] = foregroundActive, [1] = micFgsAllowed
+     */
+    private boolean[] promoteToForegroundSafely(String notifText, boolean wantMic) {
+        Notification notif = buildNotification(notifText);
+        boolean micPerm = wantMic && hasRecordAudioPermission();
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && micPerm) {
+            int combinedType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                    | ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            try {
+                startForeground(NOTIF_ID, notif, combinedType);
+                isInForeground = true;
+                return new boolean[]{true, true};
+            } catch (SecurityException wiuEx) {
+                Log.w(TAG, "FGS MICROPHONE blocked by Android WIU policy; degrading to MEDIA_PLAYBACK only: " + wiuEx);
+            } catch (Throwable t) {
+                Log.w(TAG, "Combined FGS start warning: " + t);
+            }
+        }
+
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(NOTIF_ID, notif);
+            }
+            isInForeground = true;
+            return new boolean[]{true, Build.VERSION.SDK_INT < Build.VERSION_CODES.R && micPerm};
+        } catch (Throwable fatalFgsEx) {
+            Log.e(TAG, "FGS start blocked completely: " + fatalFgsEx);
+            isInForeground = false;
+            return new boolean[]{false, false};
+        }
+    }
+
+    private void ensureSafeEarlyStop(int startId) {
+        if (!isInForeground) {
+            promoteToForegroundSafely("正在结束后台语音服务...", false);
+        }
+        try {
+            stopForeground(true);
+        } catch (Throwable ignored) {}
+        isInForeground = false;
+        stopSelfResult(startId);
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
+        latestStartId = startId;
         String action = intent != null ? intent.getAction() : null;
+
         if (ACTION_STOP.equals(action)) {
             statusText = "已断开（电脑已自动重新锁屏，双端恢复原亮度）";
+            if (!serviceRunning && currentSession == null) {
+                ensureSafeEarlyStop(startId);
+                return START_NOT_STICKY;
+            }
             gracefulUserStop();
             return START_NOT_STICKY;
         }
+
         if (ACTION_WAKE_AI.equals(action)) {
+            if (!serviceRunning) {
+                ensureSafeEarlyStop(startId);
+                return START_NOT_STICKY;
+            }
             micMuted = false;
             sendShortcutToMac("WAKE_OPTION");
-            return START_STICKY;
-        }
-        if (ACTION_TOGGLE_TOUCH_LOCK.equals(action)) {
-            if (touchGuardActive) hideTransparentTouchGuard();
-            else showTransparentTouchGuard();
-            return START_STICKY;
-        }
-
-        VoiceCodeConfig cfg = VoiceCodeConfig.load(this);
-        if (!cfg.valid) {
-            statusText = "连接码格式有误";
-            stopSelf();
             return START_NOT_STICKY;
         }
 
-        startForeground(NOTIF_ID, buildNotification("正在通过飞连内网连接办公 Mac..."));
+        if (ACTION_TOGGLE_TOUCH_LOCK.equals(action)) {
+            if (!serviceRunning) {
+                ensureSafeEarlyStop(startId);
+                return START_NOT_STICKY;
+            }
+            try {
+                Intent lockUi = new Intent(this, VoiceMainActivity.class)
+                        .setAction(ACTION_TOGGLE_TOUCH_LOCK)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        .putExtra(EXTRA_ENGAGE_POCKET_LOCK, true);
+                startActivity(lockUi);
+            } catch (Throwable t) {
+                Log.w(TAG, "Launch in-app pocket lock note: " + t);
+            }
+            return START_NOT_STICKY;
+        }
+
+        VoiceCodeConfig cfg = VoiceCodeConfig.load(this);
+        if (!cfg.valid || cfg.candidateHosts.isEmpty()) {
+            statusText = "连接码格式有误";
+            ensureSafeEarlyStop(startId);
+            return START_NOT_STICKY;
+        }
+
+        boolean[] fgsState = promoteToForegroundSafely("正在通过飞连内网连接办公 Mac...", true);
+        if (!fgsState[0]) {
+            statusText = "系统后台限制无法启动前台语音服务，请回到界面重试";
+            stopSelfResult(startId);
+            return START_NOT_STICKY;
+        }
+
         acquireLocks();
-        startDuplexEngine(cfg);
-        return START_STICKY;
+        startDuplexEngine(cfg, fgsState[1]);
+        return START_NOT_STICKY;
     }
 
     private void gracefulUserStop() {
+        final long stopGen = serviceGen.incrementAndGet();
+        final int targetStartId = latestStartId;
+        final SessionToken stoppingTok = this.currentSession;
+        final boolean wasConnected = sessionConnected;
+        final OutputStream finalOut = stoppingTok != null ? stoppingTok.activeConnOut : null;
+        final Object finalLock = stoppingTok != null ? stoppingTok.connWriteLock : new Object();
+
+        serviceRunning = false;
+        sessionConnected = false;
+        touchGuardActive = false;
+        if (stoppingTok != null) {
+            Runnable pendingVnc = stoppingTok.pendingVncLaunchRunnable;
+            if (pendingVnc != null) {
+                mainHandler.removeCallbacks(pendingVnc);
+                stoppingTok.pendingVncLaunchRunnable = null;
+            }
+        }
         VncDesktopController.get().stop();
-        new Thread(new Runnable() {
+
+        cmdExecutor.execute(new Runnable() {
             @Override
             public void run() {
-                if (sessionConnected) {
-                    writeControlCommand("END_SESSION");
-                    try { Thread.sleep(80); } catch (InterruptedException ignored) {}
+                if (wasConnected && finalOut != null) {
+                    writeControlCommandToStream(finalOut, finalLock, "END_SESSION");
+                    try { Thread.sleep(60L); } catch (InterruptedException ignored) {}
                 }
-                stopDuplexEngine();
+                if (stoppingTok != null) {
+                    cancelSessionToken(stoppingTok);
+                }
+                if (serviceGen.get() != stopGen) {
+                    return;
+                }
+                stopDuplexEngineForGen(stopGen);
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
-                        hideTransparentTouchGuard();
-                        restoreSystemBrightnessIfModified();
-                        stopForeground(true);
-                        stopSelf();
+                        if (serviceGen.get() != stopGen) return;
+                        try { stopForeground(true); } catch (Throwable ignored) {}
+                        isInForeground = false;
+                        releaseLocks();
+                        stopSelfResult(targetStartId);
                     }
                 });
             }
-        }, "PHUD-GracefulStop").start();
+        });
     }
 
     @Override
     public void onDestroy() {
+        serviceGen.incrementAndGet();
         if (displayManager != null) {
             try { displayManager.unregisterDisplayListener(hmdDisplayListener); } catch (Throwable ignored) {}
         }
-        hideTransparentTouchGuard();
-        restoreSystemBrightnessIfModified();
-        stopDuplexEngine();
+        if (audioCallbackRegistered) {
+            try {
+                AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
+                if (am != null) am.unregisterAudioDeviceCallback(audioRouteCallback);
+            } catch (Throwable ignored) {}
+            audioCallbackRegistered = false;
+        }
+        touchGuardActive = false;
+        stopDuplexEngineImmediate();
+        isInForeground = false;
         releaseLocks();
         if (activeInstance == this) {
             activeInstance = null;
         }
         super.onDestroy();
-    }
-
-    private void dimSystemBrightnessIfPermitted() {
-        try {
-            if (!Settings.System.canWrite(this)) return;
-            ContentResolver cr = getContentResolver();
-            if (!didModifySysBrightness) {
-                savedSysBrightnessMode = Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC);
-                savedSysBrightness = Settings.System.getInt(cr, Settings.System.SCREEN_BRIGHTNESS, 128);
-                didModifySysBrightness = true;
-            }
-            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL);
-            Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, 1);
-        } catch (Throwable t) {
-            Log.w(TAG, "System brightness dim note: " + t);
-        }
-    }
-
-    private void restoreSystemBrightnessIfModified() {
-        if (!didModifySysBrightness) return;
-        try {
-            if (Settings.System.canWrite(this)) {
-                ContentResolver cr = getContentResolver();
-                if (savedSysBrightness > 1) {
-                    Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS, savedSysBrightness);
-                }
-                if (savedSysBrightnessMode >= 0) {
-                    Settings.System.putInt(cr, Settings.System.SCREEN_BRIGHTNESS_MODE, savedSysBrightnessMode);
-                }
-            }
-        } catch (Throwable ignored) {}
-        didModifySysBrightness = false;
-    }
-
-    @SuppressWarnings("deprecation")
-    private void showTransparentTouchGuard() {
-        if (overlayGuardView != null || !Settings.canDrawOverlays(this)) return;
-        try {
-            final WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-            if (wm == null) return;
-
-            int winType = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
-                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                    : WindowManager.LayoutParams.TYPE_PHONE;
-
-            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    WindowManager.LayoutParams.MATCH_PARENT,
-                    winType,
-                    WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
-                            | WindowManager.LayoutParams.FLAG_FULLSCREEN
-                            | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
-                    PixelFormat.TRANSLUCENT);
-            lp.screenBrightness = 0.01f; // Dims phone hardware backlight to 1% without darkening mirrored AR glasses!
-            lp.gravity = Gravity.TOP | Gravity.START;
-
-            FrameLayout guard = new FrameLayout(this);
-            // 100% transparent over VNC so mirrored AR glasses stay crisp & bright while phone screen absorbs pocket touches!
-            guard.setBackgroundColor(Color.TRANSPARENT);
-
-            TextView hintPill = new TextView(this);
-            hintPill.setText("防误触已锁（长按 1.5s 解锁 · 双击唤醒 AI）");
-            hintPill.setTextSize(10.5f);
-            hintPill.setTextColor(0x55FFFFFF);
-            hintPill.setPadding(24, 10, 24, 10);
-            FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(
-                    FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
-            hp.gravity = Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL;
-            hp.bottomMargin = 36;
-            guard.addView(hintPill, hp);
-
-            guard.setOnTouchListener(new View.OnTouchListener() {
-                @Override
-                public boolean onTouch(View v, MotionEvent ev) {
-                    int act = ev.getActionMasked();
-                    if (act == MotionEvent.ACTION_DOWN) {
-                        longPressUnlockRunnable = new Runnable() {
-                            @Override
-                            public void run() {
-                                vibrateShort();
-                                hideTransparentTouchGuard();
-                            }
-                        };
-                        mainHandler.postDelayed(longPressUnlockRunnable, 1450L);
-                    } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
-                        if (longPressUnlockRunnable != null) {
-                            mainHandler.removeCallbacks(longPressUnlockRunnable);
-                            longPressUnlockRunnable = null;
-                        }
-                        if (act == MotionEvent.ACTION_UP) {
-                            long now = System.currentTimeMillis();
-                            if (now - lastTapMs < 350L) {
-                                vibrateShort();
-                                micMuted = false;
-                                sendShortcutToMac("WAKE_OPTION");
-                                lastTapMs = 0L;
-                            } else {
-                                lastTapMs = now;
-                            }
-                        }
-                    }
-                    return true; // Consume all pocket touches
-                }
-            });
-
-            wm.addView(guard, lp);
-            overlayGuardView = guard;
-            touchGuardActive = true;
-            updateNotification("透明防误触已锁 · 长按屏幕 1.5s 或点此断开");
-        } catch (Throwable t) {
-            Log.w(TAG, "Overlay guard warning: " + t);
-        }
-    }
-
-    private void hideTransparentTouchGuard() {
-        if (longPressUnlockRunnable != null) {
-            mainHandler.removeCallbacks(longPressUnlockRunnable);
-            longPressUnlockRunnable = null;
-        }
-        if (overlayGuardView != null) {
-            try {
-                WindowManager wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
-                if (wm != null) wm.removeView(overlayGuardView);
-            } catch (Throwable ignored) {}
-            overlayGuardView = null;
-        }
-        touchGuardActive = false;
-        if (sessionConnected) {
-            updateNotification("双工语音在线 · 可点通知栏唤醒或断开");
-        }
-    }
-
-    private void vibrateShort() {
-        try {
-            Vibrator vib = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
-            if (vib == null) return;
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                vib.vibrate(VibrationEffect.createOneShot(45, VibrationEffect.DEFAULT_AMPLITUDE));
-            } else {
-                vib.vibrate(45);
-            }
-        } catch (Throwable ignored) {}
     }
 
     private void acquireLocks() {
@@ -463,81 +686,175 @@ public class VoiceDuplexService extends Service {
         } catch (Throwable ignored) {}
     }
 
-    private synchronized void startDuplexEngine(final VoiceCodeConfig cfg) {
-        stopDuplexEngine();
-        serviceRunning = true;
-        micMuted = false;
-        activeMacUser = "bytedance";
-        activeFeishuStateText = "";
-        supersededByPeer.set(false);
-        workerRunning.set(true);
-        statusText = "正在连接飞连内网语音桥...";
-
-        sessionThread = new Thread(new Runnable() {
-            @Override
-            public void run() {
-                runSupervisorLoop(cfg);
-            }
-        }, "PocketHUD-VoiceSupervisor");
-        sessionThread.start();
+    private void cancelSessionToken(SessionToken tok) {
+        if (tok == null) return;
+        tok.cancelled.set(true);
+        Runnable pendingVnc = tok.pendingVncLaunchRunnable;
+        if (pendingVnc != null) {
+            mainHandler.removeCallbacks(pendingVnc);
+            tok.pendingVncLaunchRunnable = null;
+        }
+        Socket ps = tok.pendingConnectSocket;
+        tok.pendingConnectSocket = null;
+        if (ps != null) {
+            try { ps.close(); } catch (Throwable ignored) {}
+        }
+        Socket cs = tok.activeConnSocket;
+        tok.activeConnSocket = null;
+        tok.activeConnOut = null;
+        if (cs != null) {
+            try { cs.close(); } catch (Throwable ignored) {}
+        }
     }
 
-    private synchronized void stopDuplexEngine() {
-        workerRunning.set(false);
+    private synchronized void startDuplexEngine(final VoiceCodeConfig cfg, final boolean micAllowedForFgs) {
+        SessionToken prev = this.currentSession;
+        if (prev != null) {
+            cancelSessionToken(prev);
+        }
+        Thread prevThread = this.sessionThread;
+        this.sessionThread = null;
+        if (prevThread != null && prevThread != Thread.currentThread()) {
+            prevThread.interrupt();
+        }
+        synchronized (cmdQueueLock) {
+            cmdQueue.clear();
+        }
+
+        final long gen = serviceGen.incrementAndGet();
+        final SessionToken tok = new SessionToken(gen, micAllowedForFgs);
+        this.currentSession = tok;
+
+        serviceRunning = true;
+        sessionConnected = false;
+        micMuted = false;
+        activeHost = "";
+        activeMacUser = "bytedance";
+        activeFeishuStateText = "";
+        statusText = "正在连接飞连内网语音桥...";
+
+        Thread worker = new Thread(new Runnable() {
+            @Override
+            public void run() {
+                runSupervisorLoop(tok, cfg);
+            }
+        }, "PocketHUD-VoiceSupervisor-" + gen);
+        sessionThread = worker;
+        worker.start();
+    }
+
+    private synchronized void stopDuplexEngineForGen(long expectedGen) {
+        if (serviceGen.get() != expectedGen) return;
+        SessionToken tok = this.currentSession;
+        this.currentSession = null;
+        if (tok != null) {
+            cancelSessionToken(tok);
+        }
         serviceRunning = false;
         sessionConnected = false;
         activeHost = "";
         activeFeishuStateText = "";
-        closeActiveSocket();
-        if (sessionThread != null && sessionThread != Thread.currentThread()) {
-            sessionThread.interrupt();
-            try { sessionThread.join(700); } catch (InterruptedException ignored) {}
-            sessionThread = null;
+        Thread st = this.sessionThread;
+        this.sessionThread = null;
+        if (st != null && st != Thread.currentThread()) {
+            st.interrupt();
+            try { st.join(500); } catch (InterruptedException ignored) {}
         }
         restoreNormalAudioRouting();
     }
 
-    private void closeActiveSocket() {
-        Socket s = activeSocket;
-        activeSocket = null;
-        activeOut = null;
-        if (s != null) {
-            try { s.close(); } catch (Throwable ignored) {}
+    private synchronized void stopDuplexEngineImmediate() {
+        SessionToken tok = this.currentSession;
+        this.currentSession = null;
+        if (tok != null) {
+            cancelSessionToken(tok);
         }
+        synchronized (cmdQueueLock) {
+            cmdQueue.clear();
+        }
+        serviceRunning = false;
+        sessionConnected = false;
+        activeHost = "";
+        activeFeishuStateText = "";
+        Thread st = this.sessionThread;
+        this.sessionThread = null;
+        if (st != null && st != Thread.currentThread()) {
+            st.interrupt();
+            try { st.join(500); } catch (InterruptedException ignored) {}
+        }
+        restoreNormalAudioRouting();
     }
 
-    private void runSupervisorLoop(VoiceCodeConfig cfg) {
+    private void stopServiceIfStillCurrentGen(final long gen, final int startIdSnapshot) {
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                if (serviceGen.get() != gen) return;
+                touchGuardActive = false;
+                try { stopForeground(true); } catch (Throwable ignored) {}
+                isInForeground = false;
+                releaseLocks();
+                stopSelfResult(startIdSnapshot);
+            }
+        });
+    }
+
+    private void runSupervisorLoop(final SessionToken tok, final VoiceCodeConfig cfg) {
         int attempt = 0;
         boolean autoLaunchedVncOnce = false;
+        final int boundStartId = latestStartId;
 
-        while (workerRunning.get() && !supersededByPeer.get() && !Thread.currentThread().isInterrupted()) {
+        while (tok.isActive() && serviceGen.get() == tok.gen) {
             attempt++;
             Set<String> candidates = new LinkedHashSet<>(cfg.candidateHosts);
             List<String> discovered = discoverSameLanHosts(cfg.getDiscoveryTag(), cfg.port);
             candidates.addAll(discovered);
 
             if (candidates.isEmpty()) {
-                statusText = "未找到内网地址：请确认手机已打开飞连 (Seal)";
+                if (serviceGen.get() == tok.gen) {
+                    statusText = "未找到内网地址：请确认手机已打开飞连 (Seal)";
+                }
+                if (!tok.micAllowedForFgs && attempt >= 2) {
+                    // Do not retain idle MEDIA_PLAYBACK FGS when mic is unavailable and no active session exists
+                    serviceRunning = false;
+                    stopServiceIfStillCurrentGen(tok.gen, boundStartId);
+                    return;
+                }
                 try { Thread.sleep(1500); } catch (InterruptedException e) { break; }
                 continue;
             }
 
             Socket connectedSock = null;
+            OutputStream connectedOut = null;
             String wonHost = null;
 
             for (String host : candidates) {
-                if (!workerRunning.get()) return;
+                if (!tok.isActive() || serviceGen.get() != tok.gen) return;
                 statusText = "正在连接 " + host + ":" + cfg.port + " ...";
-                Socket s = tryConnectAndAuthenticate(host, cfg.port, cfg.getAuthTokenHex());
+                Socket s = tryConnectAndAuthenticate(tok, host, cfg.port, cfg.getAuthTokenHex());
                 if (s != null) {
                     connectedSock = s;
+                    connectedOut = tok.activeConnOut;
                     wonHost = host;
                     break;
                 }
             }
 
-            if (connectedSock == null) {
+            if (tok.superseded.get()) {
+                handleSupersededTermination(tok, boundStartId);
+                return;
+            }
+
+            if (connectedSock == null || connectedOut == null) {
+                if (serviceGen.get() != tok.gen || !tok.isActive()) return;
                 sessionConnected = false;
+                if (!tok.micAllowedForFgs && attempt >= 2) {
+                    // Only retain MEDIA_PLAYBACK while an active playback session runs!
+                    statusText = "后台麦克风受系统限制且未连上音频流，已自动释放前台服务";
+                    serviceRunning = false;
+                    stopServiceIfStillCurrentGen(tok.gen, boundStartId);
+                    return;
+                }
                 statusText = attempt >= 2
                         ? "暂未连上电脑：请确认手机已开启飞连 VPN 且电脑已打开 ARMux"
                         : "正在寻址办公电脑语音桥 (" + attempt + ")...";
@@ -547,71 +864,119 @@ public class VoiceDuplexService extends Service {
             }
 
             attempt = 0;
-            activeSocket = connectedSock;
+            tok.activeConnSocket = connectedSock;
             activeHost = wonHost;
             sessionConnected = true;
-            statusText = "双工语音在线 (" + wonHost + ") · 双端已自动调暗";
-            updateNotification("双工语音在线 · 长按 1.5s 解锁或点此断开");
+
+            // Re-check runtime mic permission & FGS state dynamically
+            if (tok.micAllowedForFgs && !hasRecordAudioPermission()) {
+                tok.micAllowedForFgs = false;
+                promoteToForegroundSafely("下行音频与触控在线（麦克风未授权）", false);
+            }
+
+            statusText = tok.micAllowedForFgs
+                    ? ("双工语音在线 (" + wonHost + ") · 双端已自动调暗")
+                    : ("下行音频与触控在线 (" + wonHost + ") · 麦克风受限已停采");
+            updateNotification(tok.micAllowedForFgs
+                    ? "双工语音在线 · 可点通知栏防误触或断开"
+                    : "下行音频与触控在线（后台麦克风已停采）");
 
             final boolean shouldAutoLaunchVnc = !autoLaunchedVncOnce;
             final String vncHost = wonHost;
-            final String srvNonce = activeServerNonceHex;
-            final String srvPub = activeServerEphPubHex;
-            VoiceCodeConfig liveCfg = VoiceCodeConfig.load(VoiceDuplexService.this);
+            final String srvNonce = tok.serverNonceHex;
+            final String srvPub = tok.serverEphPubHex;
+            final OutputStream connOut = connectedOut;
+            final VoiceCodeConfig liveCfg = VoiceCodeConfig.load(VoiceDuplexService.this);
             final String effectivePass = !liveCfg.macPassword.isEmpty() ? liveCfg.macPassword : cfg.macPassword;
-            final String effectiveUser = !liveCfg.macUsername.isEmpty() ? liveCfg.macUsername : (cfg.macUsername.isEmpty() ? activeMacUser : cfg.macUsername);
+            final String effectiveUser = !liveCfg.macUsername.isEmpty()
+                    ? liveCfg.macUsername
+                    : (cfg.macUsername.isEmpty() ? activeMacUser : cfg.macUsername);
+
             if (!effectivePass.isEmpty() && !srvNonce.isEmpty() && !srvPub.isEmpty()) {
-                String sealedUnlock = VoiceCodeConfig.sealUnlockEnvelope(cfg.getAuthTokenHex(), srvNonce, srvPub, effectiveUser, effectivePass);
+                String sealedUnlock = VoiceCodeConfig.sealUnlockEnvelope(
+                        cfg.getAuthTokenHex(), srvNonce, srvPub, effectiveUser, effectivePass);
                 if (!sealedUnlock.isEmpty()) {
-                    writeControlCommand(sealedUnlock);
+                    writeControlCommandToStream(connOut, tok.connWriteLock, sealedUnlock);
                 }
             }
-            mainHandler.postDelayed(new Runnable() {
+
+            Runnable prevVncRunnable = tok.pendingVncLaunchRunnable;
+            if (prevVncRunnable != null) {
+                mainHandler.removeCallbacks(prevVncRunnable);
+            }
+            Runnable vncLaunchRunnable = new Runnable() {
                 @Override
                 public void run() {
-                    if (!sessionConnected) return;
+                    if (!tok.isActive() || serviceGen.get() != tok.gen || !sessionConnected) return;
                     VncDesktopController.get().promoteVerifiedVoiceHost(vncHost);
-                    if (shouldAutoLaunchVnc && !VncDesktopController.get().isConnected() && !VncDesktopController.get().isConnecting()) {
+                    if (shouldAutoLaunchVnc
+                            && !VncDesktopController.get().isConnected()
+                            && !VncDesktopController.get().isConnecting()) {
                         if (!effectivePass.isEmpty()) {
                             List<String> hosts = new ArrayList<>();
                             hosts.add(vncHost);
                             hosts.addAll(liveCfg.candidateHosts);
-                            VncDesktopController.get().startWithCandidates(VoiceDuplexService.this, hosts, effectiveUser, effectivePass);
+                            VncDesktopController.get().startWithCandidates(
+                                    VoiceDuplexService.this, hosts, effectiveUser, effectivePass);
                         }
                     }
                 }
-            }, effectivePass.isEmpty() ? 0L : 1450L);
+            };
+            tok.pendingVncLaunchRunnable = vncLaunchRunnable;
+            mainHandler.postDelayed(vncLaunchRunnable, effectivePass.isEmpty() ? 0L : 1450L);
 
-            routeAudioToBluetoothHeadset();
-            runActiveDuplexStreaming(connectedSock, cfg.getAuthTokenHex(), effectiveUser, effectivePass);
+            refreshSmartAudioRouting();
+            runActiveDuplexStreaming(tok, connectedSock, connOut, cfg.getAuthTokenHex(), effectiveUser, effectivePass);
             autoLaunchedVncOnce = true;
 
-            sessionConnected = false;
-            closeActiveSocket();
+            mainHandler.removeCallbacks(vncLaunchRunnable);
+            if (tok.pendingVncLaunchRunnable == vncLaunchRunnable) {
+                tok.pendingVncLaunchRunnable = null;
+            }
+            if (serviceGen.get() == tok.gen) {
+                sessionConnected = false;
+            }
+            tok.activeConnOut = null;
+            tok.activeConnSocket = null;
+            try { connectedSock.close(); } catch (Throwable ignored) {}
 
-            if (supersededByPeer.get()) {
-                statusText = "已在另一台手机接管语音，本机已自动释放";
-                workerRunning.set(false);
-                serviceRunning = false;
-                VncDesktopController.get().stop();
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        hideTransparentTouchGuard();
-                        restoreSystemBrightnessIfModified();
-                        stopForeground(true);
-                        stopSelf();
-                    }
-                });
+            if (tok.superseded.get()) {
+                handleSupersededTermination(tok, boundStartId);
                 return;
             }
 
-            if (workerRunning.get()) {
+            if (!tok.micAllowedForFgs) {
+                // Playback ended and mic is unavailable -> release MEDIA_PLAYBACK foreground service cleanly
+                if (serviceGen.get() == tok.gen) {
+                    serviceRunning = false;
+                    restoreNormalAudioRouting();
+                    stopServiceIfStillCurrentGen(tok.gen, boundStartId);
+                }
+                return;
+            }
+
+            if (tok.isActive() && serviceGen.get() == tok.gen) {
                 statusText = "网络切换，正在秒级自动重连...";
                 updateNotification(statusText);
                 try { Thread.sleep(600); } catch (InterruptedException e) { break; }
             }
         }
+
+        if (serviceGen.get() == tok.gen) {
+            restoreNormalAudioRouting();
+        }
+    }
+
+    private void handleSupersededTermination(SessionToken tok, int boundStartId) {
+        if (serviceGen.get() != tok.gen) return;
+        statusText = "已在另一台手机接管会话，本机已自动释放";
+        tok.cancelled.set(true);
+        serviceRunning = false;
+        sessionConnected = false;
+        activeHost = "";
+        VncDesktopController.get().stop();
+        restoreNormalAudioRouting();
+        stopServiceIfStillCurrentGen(tok.gen, boundStartId);
     }
 
     private static String readAsciiLine(InputStream is, int maxChars) throws IOException {
@@ -625,11 +990,23 @@ public class VoiceDuplexService extends Service {
         return line.toString().trim();
     }
 
-    private Socket tryConnectAndAuthenticate(String host, int port, String authHex) {
+    private Socket tryConnectAndAuthenticate(SessionToken tok, String host, int port, String authHex) {
+        if (!tok.isActive()) return null;
         Socket s = new Socket();
+        tok.pendingConnectSocket = s;
+        boolean succeeded = false;
         try {
+            if (!tok.isActive()) {
+                s.close();
+                return null;
+            }
             s.connect(new InetSocketAddress(host, port), 1400);
+            if (!tok.isActive()) {
+                s.close();
+                return null;
+            }
             s.setTcpNoDelay(true);
+            try { s.setKeepAlive(true); } catch (Throwable ignored) {}
             try { s.setTrafficClass(0x10); } catch (Throwable ignored) {}
             s.setSoTimeout(4000);
 
@@ -640,6 +1017,10 @@ public class VoiceDuplexService extends Service {
             os.flush();
 
             String challLine = readAsciiLine(is, 160);
+            if (challLine.contains("SUPERSEDED")) {
+                tok.superseded.set(true);
+                return null;
+            }
             if (challLine.startsWith("CHALLENGE ")) {
                 String[] parts = challLine.substring("CHALLENGE ".length()).trim().split("\\s+");
                 String srvNonce = parts.length >= 1 ? parts[0].trim() : "";
@@ -649,61 +1030,79 @@ public class VoiceDuplexService extends Service {
                     os.write(("AUTH2 " + hmacHex + "\n").getBytes(StandardCharsets.UTF_8));
                     os.flush();
                     String okLine = readAsciiLine(is, 280);
+                    if (okLine.contains("SUPERSEDED")) {
+                        tok.superseded.set(true);
+                        return null;
+                    }
                     if (okLine.startsWith("OK PHV1")) {
                         String parsedNonce = srvNonce;
                         String parsedPub = srvPub;
                         String parsedSmac = "";
-                        for (String tok : okLine.split("\\s+")) {
-                            if (tok.startsWith("NONCE=") && tok.length() >= 38) {
-                                parsedNonce = tok.substring(6, 38);
-                            } else if (tok.startsWith("PUB=") && tok.length() >= 68) {
-                                parsedPub = tok.substring(4, 68);
-                            } else if (tok.startsWith("SMAC=") && tok.length() >= 69) {
-                                parsedSmac = tok.substring(5, 69);
-                            } else if (tok.startsWith("USER=") && tok.length() > 5) {
-                                activeMacUser = tok.substring(5);
+                        for (String tokStr : okLine.split("\\s+")) {
+                            if (tokStr.startsWith("NONCE=") && tokStr.length() >= 38) {
+                                parsedNonce = tokStr.substring(6, 38);
+                            } else if (tokStr.startsWith("PUB=") && tokStr.length() >= 68) {
+                                parsedPub = tokStr.substring(4, 68);
+                            } else if (tokStr.startsWith("SMAC=") && tokStr.length() >= 69) {
+                                parsedSmac = tokStr.substring(5, 69);
+                            } else if (tokStr.startsWith("USER=") && tokStr.length() > 5) {
+                                activeMacUser = tokStr.substring(5);
                             }
                         }
                         if (!VoiceCodeConfig.verifyServerPubMac(authHex, parsedNonce, parsedPub, parsedSmac)) {
-                            try { s.close(); } catch (Throwable ignored) {}
                             return null;
                         }
                         s.setSoTimeout(12000);
-                        activeServerNonceHex = parsedNonce;
-                        activeServerEphPubHex = parsedPub;
-                        activeOut = os;
+                        tok.serverNonceHex = parsedNonce;
+                        tok.serverEphPubHex = parsedPub;
+                        tok.activeConnOut = os;
+                        succeeded = true;
                         return s;
                     }
                 }
             }
-        } catch (Throwable ignored) {}
-        try { s.close(); } catch (Throwable ignored) {}
+        } catch (Throwable ignored) {
+        } finally {
+            if (tok.pendingConnectSocket == s) {
+                tok.pendingConnectSocket = null;
+            }
+            if (!succeeded) {
+                try { s.close(); } catch (Throwable ignored) {}
+            }
+        }
         return null;
     }
 
-    private void runActiveDuplexStreaming(final Socket sock, final String authHex, final String macUser, final String macPass) {
+    private void runActiveDuplexStreaming(
+            final SessionToken tok,
+            final Socket sock,
+            final OutputStream connOut,
+            final String authHex,
+            final String macUser,
+            final String macPass
+    ) {
         final AtomicBoolean linkAlive = new AtomicBoolean(true);
+        final Object writeLock = tok.connWriteLock;
 
         Thread uplinkThread = new Thread(new Runnable() {
             @Override
             public void run() {
-                runMicUplinkLoop(linkAlive);
+                runMicUplinkLoop(tok, linkAlive, connOut, writeLock);
             }
-        }, "PHUD-VoiceUplink");
+        }, "PHUD-VoiceUplink-" + tok.gen);
 
         Thread keepaliveThread = new Thread(new Runnable() {
             @Override
             public void run() {
                 byte[] ping = new byte[8];
                 writePhv1Header(ping, PHV1_TYPE_PING, (byte) 0, 0);
-                while (workerRunning.get() && linkAlive.get()) {
+                while (tok.isActive() && linkAlive.get()) {
                     try {
                         Thread.sleep(3000);
-                        synchronized (sendLock) {
-                            if (activeOut != null) {
-                                activeOut.write(ping);
-                                activeOut.flush();
-                            }
+                        if (!tok.isActive() || !linkAlive.get()) break;
+                        synchronized (writeLock) {
+                            connOut.write(ping);
+                            connOut.flush();
                         }
                     } catch (Throwable t) {
                         linkAlive.set(false);
@@ -711,150 +1110,217 @@ public class VoiceDuplexService extends Service {
                     }
                 }
             }
-        }, "PHUD-VoicePing");
+        }, "PHUD-VoicePing-" + tok.gen);
 
         uplinkThread.start();
         keepaliveThread.start();
 
-        runSpeakerDownlinkLoop(sock, linkAlive, authHex, macUser, macPass);
-
-        linkAlive.set(false);
-        closeActiveSocket();
-        uplinkThread.interrupt();
-        keepaliveThread.interrupt();
-        try { uplinkThread.join(500); } catch (InterruptedException ignored) {}
+        try {
+            runSpeakerDownlinkLoop(tok, sock, connOut, writeLock, linkAlive, authHex, macUser, macPass);
+        } finally {
+            linkAlive.set(false);
+            try { sock.close(); } catch (Throwable ignored) {}
+            uplinkThread.interrupt();
+            keepaliveThread.interrupt();
+            try { uplinkThread.join(500); } catch (InterruptedException ignored) {}
+            try { keepaliveThread.join(500); } catch (InterruptedException ignored) {}
+        }
     }
 
     @SuppressLint("MissingPermission")
-    private void runMicUplinkLoop(AtomicBoolean linkAlive) {
+    private void runMicUplinkLoop(
+            final SessionToken tok,
+            final AtomicBoolean linkAlive,
+            final OutputStream connOut,
+            final Object writeLock
+    ) {
+        if (!tok.micAllowedForFgs || !hasRecordAudioPermission()) {
+            Log.i(TAG, "Mic uplink skipped cleanly (permission or WIU FGS unavailable)");
+            return;
+        }
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         int minBuf = AudioRecord.getMinBufferSize(
                 UP_SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minBuf <= 0) minBuf = 2048;
         int bufSize = Math.max(minBuf * 2, UP_SAMPLES_20MS * 8);
 
-        AudioRecord recorder = null;
-        AcousticEchoCanceler aec = null;
-        NoiseSuppressor ns = null;
+        short[] pcm = new short[UP_SAMPLES_20MS];
+        int phudLen = 12 + UP_SAMPLES_20MS * 2;
+        byte[] wire = new byte[8 + phudLen];
+        writePhv1Header(wire, PHV1_TYPE_AUDIO_UP, (byte) 0, phudLen);
+        ByteBuffer leBuf = ByteBuffer.wrap(wire, 8 + 12, UP_SAMPLES_20MS * 2).order(ByteOrder.LITTLE_ENDIAN);
+        int seq = 0;
+        long backoffMs = 250L;
 
-        try {
-            int[] sources = new int[] {
-                    MediaRecorder.AudioSource.VOICE_COMMUNICATION,
-                    MediaRecorder.AudioSource.MIC
-            };
-            for (int src : sources) {
-                try {
-                    AudioRecord r = new AudioRecord(
-                            src, UP_SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
-                    if (r.getState() == AudioRecord.STATE_INITIALIZED) {
-                        recorder = r;
+        while (tok.isActive() && linkAlive.get() && tok.micAllowedForFgs && hasRecordAudioPermission()) {
+            AudioRecord recorder = null;
+            AcousticEchoCanceler aec = null;
+            NoiseSuppressor ns = null;
+            boolean fatalWriteErr = false;
+
+            try {
+                int[] sources = externalCommHeadsetActive
+                        ? new int[]{MediaRecorder.AudioSource.VOICE_COMMUNICATION, MediaRecorder.AudioSource.MIC}
+                        : new int[]{MediaRecorder.AudioSource.MIC, MediaRecorder.AudioSource.VOICE_COMMUNICATION};
+                for (int src : sources) {
+                    try {
+                        AudioRecord r = new AudioRecord(
+                                src, UP_SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, bufSize);
+                        if (r.getState() == AudioRecord.STATE_INITIALIZED) {
+                            recorder = r;
+                            break;
+                        }
+                        r.release();
+                    } catch (SecurityException se) {
+                        tok.micAllowedForFgs = false;
+                        return;
+                    } catch (Throwable ignored) {}
+                }
+
+                if (recorder == null) {
+                    Log.w(TAG, "AudioRecord unavailable; backing off " + backoffMs + "ms");
+                    try { Thread.sleep(backoffMs); } catch (InterruptedException ie) { return; }
+                    backoffMs = Math.min(1500L, backoffMs * 2L);
+                    continue;
+                }
+
+                int sid = recorder.getAudioSessionId();
+                if (AcousticEchoCanceler.isAvailable()) {
+                    try {
+                        aec = AcousticEchoCanceler.create(sid);
+                        if (aec != null) aec.setEnabled(true);
+                    } catch (Throwable ignored) {}
+                }
+                if (NoiseSuppressor.isAvailable()) {
+                    try {
+                        ns = NoiseSuppressor.create(sid);
+                        if (ns != null) ns.setEnabled(true);
+                    } catch (Throwable ignored) {}
+                }
+
+                recorder.startRecording();
+                if (recorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) {
+                    throw new IllegalStateException("AudioRecord did not enter RECORDSTATE_RECORDING");
+                }
+
+                int consecutiveZeroReads = 0;
+                while (tok.isActive() && linkAlive.get() && tok.micAllowedForFgs) {
+                    int readTotal = 0;
+                    boolean brokenRecorder = false;
+                    while (readTotal < UP_SAMPLES_20MS && tok.isActive() && linkAlive.get()) {
+                        int n = recorder.read(pcm, readTotal, UP_SAMPLES_20MS - readTotal);
+                        if (n < 0) {
+                            // Never spin 100% CPU on ERROR_DEAD_OBJECT / ERROR_INVALID_OPERATION: break & recreate with backoff!
+                            Log.w(TAG, "AudioRecord.read returned " + n + "; recreating with backoff");
+                            brokenRecorder = true;
+                            break;
+                        }
+                        if (n == 0) {
+                            consecutiveZeroReads++;
+                            if (consecutiveZeroReads >= 6) {
+                                brokenRecorder = true;
+                                break;
+                            }
+                            try { Thread.sleep(8L); } catch (InterruptedException ie) { return; }
+                            continue;
+                        }
+                        consecutiveZeroReads = 0;
+                        readTotal += n;
+                    }
+
+                    if (brokenRecorder) {
                         break;
                     }
-                    r.release();
-                } catch (Throwable ignored) {}
-            }
-            if (recorder == null) {
-                Log.w(TAG, "Microphone unavailable; keeping voice socket open for downlink & shortcuts");
+                    if (readTotal < UP_SAMPLES_20MS) {
+                        break;
+                    }
+                    backoffMs = 250L;
+
+                    if (micMuted) {
+                        continue;
+                    }
+
+                    writePhudPcmHeader(wire, 8, seq++, UP_SAMPLE_RATE, 1);
+                    leBuf.position(0);
+                    leBuf.asShortBuffer().put(pcm, 0, UP_SAMPLES_20MS);
+
+                    try {
+                        synchronized (writeLock) {
+                            connOut.write(wire);
+                        }
+                    } catch (IOException ioEx) {
+                        fatalWriteErr = true;
+                        linkAlive.set(false);
+                        break;
+                    }
+                }
+            } catch (SecurityException secEx) {
+                tok.micAllowedForFgs = false;
                 return;
-            }
-
-            int sid = recorder.getAudioSessionId();
-            if (AcousticEchoCanceler.isAvailable()) {
-                try {
-                    aec = AcousticEchoCanceler.create(sid);
-                    if (aec != null) aec.setEnabled(true);
-                } catch (Throwable ignored) {}
-            }
-            if (NoiseSuppressor.isAvailable()) {
-                try {
-                    ns = NoiseSuppressor.create(sid);
-                    if (ns != null) ns.setEnabled(true);
-                } catch (Throwable ignored) {}
-            }
-
-            recorder.startRecording();
-
-            short[] pcm = new short[UP_SAMPLES_20MS];
-            int phudLen = 12 + UP_SAMPLES_20MS * 2;
-            byte[] wire = new byte[8 + phudLen];
-            writePhv1Header(wire, PHV1_TYPE_AUDIO_UP, (byte) 0, phudLen);
-            ByteBuffer leBuf = ByteBuffer.wrap(wire, 8 + 12, UP_SAMPLES_20MS * 2).order(ByteOrder.LITTLE_ENDIAN);
-            int seq = 0;
-
-            while (workerRunning.get() && linkAlive.get() && !Thread.currentThread().isInterrupted()) {
-                int readTotal = 0;
-                while (readTotal < UP_SAMPLES_20MS && workerRunning.get() && linkAlive.get()) {
-                    int n = recorder.read(pcm, readTotal, UP_SAMPLES_20MS - readTotal);
-                    if (n <= 0) break;
-                    readTotal += n;
-                }
-                if (readTotal < UP_SAMPLES_20MS) continue;
-                if (micMuted) continue;
-
-                writePhudPcmHeader(wire, 8, seq++, UP_SAMPLE_RATE, 1);
-                leBuf.position(0);
-                leBuf.asShortBuffer().put(pcm, 0, UP_SAMPLES_20MS);
-
-                synchronized (sendLock) {
-                    OutputStream os = activeOut;
-                    if (os == null) break;
-                    os.write(wire);
+            } catch (Throwable t) {
+                Log.w(TAG, "AudioRecord loop warning: " + t);
+            } finally {
+                if (aec != null) { try { aec.release(); } catch (Throwable ignored) {} }
+                if (ns != null) { try { ns.release(); } catch (Throwable ignored) {} }
+                if (recorder != null) {
+                    try { recorder.stop(); } catch (Throwable ignored) {}
+                    try { recorder.release(); } catch (Throwable ignored) {}
                 }
             }
-        } catch (Throwable t) {
-            linkAlive.set(false);
-        } finally {
-            if (aec != null) { try { aec.release(); } catch (Throwable ignored) {} }
-            if (ns != null) { try { ns.release(); } catch (Throwable ignored) {} }
-            if (recorder != null) {
-                try { recorder.stop(); } catch (Throwable ignored) {}
-                try { recorder.release(); } catch (Throwable ignored) {}
+
+            if (fatalWriteErr || !tok.isActive() || !linkAlive.get() || !tok.micAllowedForFgs || !hasRecordAudioPermission()) {
+                break;
             }
+            try {
+                Thread.sleep(backoffMs);
+            } catch (InterruptedException ie) {
+                break;
+            }
+            backoffMs = Math.min(1500L, backoffMs * 2L);
         }
     }
 
-    private AudioTrack createResilientAudioTrack(int trackBufBytes) {
+    private AudioTrack createResilientAudioTrack(int trackBufBytes, boolean preferVoiceCommUsage) {
         AudioFormat fmt = new AudioFormat.Builder()
                 .setSampleRate(DOWN_SAMPLE_RATE)
                 .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                 .build();
 
-        // Tier 1: Standard VOICE_COMMUNICATION without PERFORMANCE_MODE_LOW_LATENCY
-        // (USB-C DisplayPort AR glasses HDMI audio HALs reject LOW_LATENCY @ 24kHz with UnsupportedOperationException!)
-        try {
-            AudioAttributes voiceAttrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build();
-            AudioTrack t = new AudioTrack(
-                    voiceAttrs, fmt, trackBufBytes, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
-            if (t.getState() == AudioTrack.STATE_INITIALIZED) {
-                t.play();
-                return t;
-            }
-            t.release();
-        } catch (Throwable ignored) {}
+        // When wearing USB-C DP AR glasses without an external BT/wired comm headset, prefer USAGE_MEDIA
+        // in MODE_NORMAL so Android routes audio cleanly to the AR glasses temple speakers instead of phone earpiece!
+        int[] usages = preferVoiceCommUsage
+                ? new int[]{AudioAttributes.USAGE_VOICE_COMMUNICATION, AudioAttributes.USAGE_MEDIA}
+                : new int[]{AudioAttributes.USAGE_MEDIA, AudioAttributes.USAGE_VOICE_COMMUNICATION};
 
-        // Tier 2: Standard USAGE_MEDIA fallback (guaranteed resampler path on all USB-C DP / HDMI HMD audio sinks)
-        try {
-            AudioAttributes mediaAttrs = new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build();
-            AudioTrack t = new AudioTrack(
-                    mediaAttrs, fmt, trackBufBytes, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
-            if (t.getState() == AudioTrack.STATE_INITIALIZED) {
-                t.play();
-                return t;
-            }
-            t.release();
-        } catch (Throwable ignored) {}
-
+        for (int usage : usages) {
+            try {
+                AudioAttributes attrs = new AudioAttributes.Builder()
+                        .setUsage(usage)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build();
+                AudioTrack t = new AudioTrack(
+                        attrs, fmt, trackBufBytes, AudioTrack.MODE_STREAM, AudioManager.AUDIO_SESSION_ID_GENERATE);
+                if (t.getState() == AudioTrack.STATE_INITIALIZED) {
+                    t.play();
+                    return t;
+                }
+                t.release();
+            } catch (Throwable ignored) {}
+        }
         return null;
     }
 
-    private void runSpeakerDownlinkLoop(Socket sock, AtomicBoolean linkAlive, String authHex, String macUser, String macPass) {
+    private void runSpeakerDownlinkLoop(
+            SessionToken tok,
+            Socket sock,
+            OutputStream connOut,
+            Object writeLock,
+            AtomicBoolean linkAlive,
+            String authHex,
+            String macUser,
+            String macPass
+    ) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
         long lastAutoUnlockMs = 0L;
         int minTrackBuf = AudioTrack.getMinBufferSize(
@@ -862,13 +1328,14 @@ public class VoiceDuplexService extends Service {
         if (minTrackBuf <= 0) minTrackBuf = 4096;
         int trackBufBytes = Math.max(minTrackBuf * 2, (DOWN_SAMPLE_RATE * 2 * 100) / 1000);
 
-        AudioTrack track = createResilientAudioTrack(trackBufBytes);
+        boolean lastRouteHeadset = externalCommHeadsetActive;
+        AudioTrack track = createResilientAudioTrack(trackBufBytes, lastRouteHeadset);
         try {
             InputStream is = sock.getInputStream();
             byte[] hdr = new byte[8];
             byte[] payload = new byte[4096];
 
-            while (workerRunning.get() && linkAlive.get()) {
+            while (tok.isActive() && linkAlive.get()) {
                 readFully(is, hdr, 8);
                 if (hdr[0] != 'P' || hdr[1] != 'H' || hdr[2] != 'V' || hdr[3] != '1') {
                     break;
@@ -883,6 +1350,15 @@ public class VoiceDuplexService extends Service {
                 }
 
                 if (ftype == PHV1_TYPE_AUDIO_DOWN && flen > 12) {
+                    boolean curHeadset = externalCommHeadsetActive;
+                    if (curHeadset != lastRouteHeadset) {
+                        lastRouteHeadset = curHeadset;
+                        if (track != null) {
+                            try { track.stop(); } catch (Throwable ignored) {}
+                            try { track.release(); } catch (Throwable ignored) {}
+                        }
+                        track = createResilientAudioTrack(trackBufBytes, curHeadset);
+                    }
                     if (track != null && payload[0] == 'P' && payload[1] == 'H' && payload[2] == 'U' && payload[3] == 'D') {
                         try {
                             track.write(payload, 12, flen - 12);
@@ -891,7 +1367,7 @@ public class VoiceDuplexService extends Service {
                 } else if (ftype == PHV1_TYPE_META && flen > 0) {
                     String meta = new String(payload, 0, flen, StandardCharsets.UTF_8).trim();
                     if ("SUPERSEDED".equals(meta)) {
-                        supersededByPeer.set(true);
+                        tok.superseded.set(true);
                         linkAlive.set(false);
                         break;
                     } else if (meta.startsWith("VNC_USER:")) {
@@ -905,14 +1381,16 @@ public class VoiceDuplexService extends Service {
                         }
                     } else if (meta.startsWith("MAC_LOCK_STATE:")) {
                         String st = meta.substring("MAC_LOCK_STATE:".length()).trim();
-                        if ("LOCKED".equals(st) && !macPass.isEmpty() && !activeServerNonceHex.isEmpty() && !activeServerEphPubHex.isEmpty()) {
+                        if ("LOCKED".equals(st) && !macPass.isEmpty()
+                                && !tok.serverNonceHex.isEmpty() && !tok.serverEphPubHex.isEmpty()) {
                             long nowMs = System.currentTimeMillis();
                             if (nowMs - lastAutoUnlockMs >= 3200L) {
                                 lastAutoUnlockMs = nowMs;
                                 String u = !macUser.isEmpty() ? macUser : activeMacUser;
-                                String sealedUnlock = VoiceCodeConfig.sealUnlockEnvelope(authHex, activeServerNonceHex, activeServerEphPubHex, u, macPass);
+                                String sealedUnlock = VoiceCodeConfig.sealUnlockEnvelope(
+                                        authHex, tok.serverNonceHex, tok.serverEphPubHex, u, macPass);
                                 if (!sealedUnlock.isEmpty()) {
-                                    writeControlCommand(sealedUnlock);
+                                    writeControlCommandToStream(connOut, writeLock, sealedUnlock);
                                 }
                             }
                         }
@@ -935,57 +1413,129 @@ public class VoiceDuplexService extends Service {
         }
     }
 
-    public void writeControlCommand(String cmd) {
-        if (cmd == null || cmd.isEmpty()) return;
+    private static void writeControlCommandToStream(OutputStream out, Object writeLock, String cmd) {
+        if (out == null || cmd == null || cmd.isEmpty()) return;
         byte[] cmdBytes = cmd.getBytes(StandardCharsets.UTF_8);
+        if (cmdBytes.length > 4096) return;
         byte[] frame = new byte[8 + cmdBytes.length];
         writePhv1Header(frame, PHV1_TYPE_CMD_KEY, (byte) 0, cmdBytes.length);
         System.arraycopy(cmdBytes, 0, frame, 8, cmdBytes.length);
         try {
-            synchronized (sendLock) {
-                if (activeOut != null) {
-                    activeOut.write(frame);
-                    activeOut.flush();
-                }
+            synchronized (writeLock) {
+                out.write(frame);
+                out.flush();
             }
         } catch (Throwable ignored) {}
     }
 
+    public void writeControlCommand(String cmd) {
+        SessionToken tok = this.currentSession;
+        if (tok == null) return;
+        writeControlCommandToStream(tok.activeConnOut, tok.connWriteLock, cmd);
+    }
+
+    private static boolean isExternalCommunicationHeadsetType(int type, boolean btAllowed) {
+        if (type == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                || type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                || type == AudioDeviceInfo.TYPE_USB_HEADSET) {
+            return true;
+        }
+        if (btAllowed) {
+            if (type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                return true;
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                    && (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Only switches AudioManager to MODE_IN_COMMUNICATION when an external BT / wired / USB communication headset
+     * is actually connected; preserves MODE_NORMAL when using USB-C DisplayPort AR glasses temple speakers!
+     */
     @SuppressLint("MissingPermission")
-    private void routeAudioToBluetoothHeadset() {
+    private void refreshSmartAudioRouting() {
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
-            am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+
+            boolean btAllowed = Build.VERSION.SDK_INT < Build.VERSION_CODES.S
+                    || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                boolean btAllowed = checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT)
-                        == android.content.pm.PackageManager.PERMISSION_GRANTED;
                 List<AudioDeviceInfo> devs = am.getAvailableCommunicationDevices();
                 AudioDeviceInfo chosen = null;
-                for (AudioDeviceInfo d : devs) {
-                    int t = d.getType();
-                    if (btAllowed && (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || t == AudioDeviceInfo.TYPE_BLE_HEADSET)) {
-                        chosen = d;
-                        break;
-                    }
-                    if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET || t == AudioDeviceInfo.TYPE_USB_HEADSET) {
-                        chosen = d;
+                if (devs != null) {
+                    for (AudioDeviceInfo d : devs) {
+                        if (d == null) continue;
+                        int t = d.getType();
+                        if (btAllowed && (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || t == AudioDeviceInfo.TYPE_BLE_HEADSET)) {
+                            chosen = d;
+                            break;
+                        }
+                        if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET
+                                || t == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
+                                || t == AudioDeviceInfo.TYPE_USB_HEADSET) {
+                            chosen = d;
+                        }
                     }
                 }
                 if (chosen != null) {
+                    externalCommHeadsetActive = true;
+                    if (am.getMode() != AudioManager.MODE_IN_COMMUNICATION) {
+                        am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                    }
                     am.setCommunicationDevice(chosen);
+                } else {
+                    externalCommHeadsetActive = false;
+                    am.clearCommunicationDevice();
+                    if (am.getMode() != AudioManager.MODE_NORMAL) {
+                        am.setMode(AudioManager.MODE_NORMAL);
+                    }
                 }
             } else {
-                am.startBluetoothSco();
-                am.setBluetoothScoOn(true);
+                AudioDeviceInfo[] outs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+                boolean hasBtSco = false;
+                boolean hasWiredOrUsbHeadset = false;
+                if (outs != null) {
+                    for (AudioDeviceInfo d : outs) {
+                        if (d == null) continue;
+                        int t = d.getType();
+                        if (btAllowed && t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                            hasBtSco = true;
+                        } else if (isExternalCommunicationHeadsetType(t, btAllowed)) {
+                            hasWiredOrUsbHeadset = true;
+                        }
+                    }
+                }
+                if (hasBtSco || hasWiredOrUsbHeadset) {
+                    externalCommHeadsetActive = true;
+                    am.setMode(AudioManager.MODE_IN_COMMUNICATION);
+                    if (hasBtSco) {
+                        am.startBluetoothSco();
+                        am.setBluetoothScoOn(true);
+                    } else {
+                        am.setBluetoothScoOn(false);
+                        am.stopBluetoothSco();
+                    }
+                } else {
+                    externalCommHeadsetActive = false;
+                    am.setBluetoothScoOn(false);
+                    am.stopBluetoothSco();
+                    am.setMode(AudioManager.MODE_NORMAL);
+                }
             }
         } catch (Throwable t) {
-            Log.w(TAG, "Bluetooth audio routing note: " + t);
+            Log.w(TAG, "Smart audio routing note: " + t);
         }
     }
 
     @SuppressLint("MissingPermission")
     private void restoreNormalAudioRouting() {
+        externalCommHeadsetActive = false;
         try {
             AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
             if (am == null) return;
@@ -1087,16 +1637,21 @@ public class VoiceDuplexService extends Service {
     }
 
     private Notification buildNotification(String content) {
-        int piFlags = Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0;
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT
+                | (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M ? PendingIntent.FLAG_IMMUTABLE : 0);
 
-        Intent openIntent = new Intent(this, VoiceMainActivity.class);
+        Intent openIntent = new Intent(this, VoiceMainActivity.class)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         PendingIntent openPi = PendingIntent.getActivity(this, 1, openIntent, piFlags);
 
         Intent wakeIntent = new Intent(this, VoiceDuplexService.class).setAction(ACTION_WAKE_AI);
         PendingIntent wakePi = PendingIntent.getService(this, 2, wakeIntent, piFlags);
 
-        Intent lockIntent = new Intent(this, VoiceDuplexService.class).setAction(ACTION_TOGGLE_TOUCH_LOCK);
-        PendingIntent lockPi = PendingIntent.getService(this, 4, lockIntent, piFlags);
+        Intent lockIntent = new Intent(this, VoiceMainActivity.class)
+                .setAction(ACTION_TOGGLE_TOUCH_LOCK)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                .putExtra(EXTRA_ENGAGE_POCKET_LOCK, true);
+        PendingIntent lockPi = PendingIntent.getActivity(this, 4, lockIntent, piFlags);
 
         Intent stopIntent = new Intent(this, VoiceDuplexService.class).setAction(ACTION_STOP);
         PendingIntent stopPi = PendingIntent.getService(this, 3, stopIntent, piFlags);
@@ -1106,18 +1661,19 @@ public class VoiceDuplexService extends Service {
                 : new Notification.Builder(this);
 
         b.setSmallIcon(R.drawable.ic_stat_armux)
-                .setContentTitle("ARMux 全双工语音与远程触控 v1.7.3")
+                .setContentTitle("ARMux 全双工语音与远程触控 v1.7.4")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)
                 .addAction(android.R.drawable.ic_media_play, "唤醒 AI", wakePi)
-                .addAction(android.R.drawable.ic_lock_idle_lock, touchGuardActive ? "解锁触摸" : "防误触", lockPi)
+                .addAction(android.R.drawable.ic_lock_idle_lock, touchGuardActive ? "已锁防误触" : "防误触", lockPi)
                 .addAction(android.R.drawable.ic_menu_close_clear_cancel, "断开锁屏", stopPi);
 
         return b.build();
     }
 
     private void updateNotification(String text) {
+        if (!isInForeground) return;
         NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
         if (nm != null) {
             nm.notify(NOTIF_ID, buildNotification(text));

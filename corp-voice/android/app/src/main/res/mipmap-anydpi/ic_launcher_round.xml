@@ -92,7 +92,7 @@
     </path>
 
     <group>
-        <clip-path android:pathData="M50.4,24h33.6v60h-33.6z" />
+        <clip-path android:pathData="M54,24h30v60h-30z" />
         <path android:pathData="M29.52,65.36C39.60,55.28 59.76,50.96 79.20,53.12C82.80,53.70 82.44,59.24 77.76,60.18C59.76,62.84 42.48,64.64 32.40,71.48C28.44,73.86 27.00,68.60 29.52,65.36Z">
             <aapt:attr name="android:fillColor">
                 <gradient

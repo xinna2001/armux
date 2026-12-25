@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builder for ARMux-Safe-1.7.3-macos-arm64.pkg (ByteDance Corporate Compliant Edition)
+# Builder for ARMux-Safe-1.7.4-macos-arm64.pkg (ByteDance Corporate Compliant Edition)
 # Zero P2P tunnels, Zero third-party screen capture SDKs, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.7.3}"
-BUILD_NUM="$(printf '%s' "${VERSION}" | tr -cd '0-9')"
-[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="173"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.7.3-macos-arm64.pkg> [optional-app-zip] [optional-embed-ios-ipa]}"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.7.4}"
+VERSION_TOOL="${SCRIPT_DIR}/../../scripts/compute_build_version.py"
+MARKETING_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field marketing_version)"
+DISPLAY_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field display_version)"
+BUILD_NUM="$(python3 "${VERSION_TOOL}" "${VERSION}" --field build_number)"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.7.4-macos-arm64.pkg> [optional-app-zip] [optional-embed-ios-ipa]}"
 OUT_APP_ZIP="${2:-}"
 EMBED_IOS_IPA="${3:-}"
 
@@ -29,8 +31,9 @@ mkdir -p \
   "${WORK}/pkgroot/Library/Audio/Plug-Ins/HAL" \
   "${WORK}/dl"
 
-echo "[1/5] Compiling native C11 CoreAudio full-duplex intranet bridge (pockethud-voice-bridge)..."
+echo "[1/5] Compiling native C11 CoreAudio full-duplex intranet bridge (pockethud-voice-bridge v${DISPLAY_VER})..."
 clang -O2 -Wall -Wextra -std=c11 \
+  -DPHUD_BRIDGE_VERSION=\"${DISPLAY_VER}\" \
   -target arm64-apple-macos13.0 \
   -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework ApplicationServices \
   "${SCRIPT_DIR}/VoiceBridge/pockethud_voice_bridge.c" \
@@ -42,6 +45,7 @@ if [[ "$(uname -m)" == "arm64" ]]; then
   "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge" --self-test
 else
   clang -O2 -Wall -Wextra -std=c11 \
+    -DPHUD_BRIDGE_VERSION=\"${DISPLAY_VER}\" \
     -target x86_64-apple-macos13.0 \
     -framework CoreAudio -framework AudioToolbox -framework CoreFoundation -framework ApplicationServices \
     "${SCRIPT_DIR}/VoiceBridge/pockethud_voice_bridge.c" \
@@ -51,10 +55,12 @@ else
   "${WORK}/bridge-selftest-x86_64" --self-test
 fi
 
-echo "[2/5] Compiling native Swift minimalist app (ARMux-Safe.app)..."
+echo "[2/5] Compiling native Swift minimalist app (ARMux-Safe.app ${MARKETING_VER} / build ${BUILD_NUM})..."
 cp "${SCRIPT_DIR}/PocketHUDVoiceApp/Info.plist" "${APP_BUNDLE}/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_BUNDLE}/Contents/Info.plist" || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${MARKETING_VER}" "${APP_BUNDLE}/Contents/Info.plist" || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUM}" "${APP_BUNDLE}/Contents/Info.plist" || true
+/usr/libexec/PlistBuddy -c "Delete :ARMuxDisplayVersion" "${APP_BUNDLE}/Contents/Info.plist" >/dev/null 2>&1 || true
+/usr/libexec/PlistBuddy -c "Add :ARMuxDisplayVersion string ${DISPLAY_VER}" "${APP_BUNDLE}/Contents/Info.plist" || true
 for lproj in "zh-Hans.lproj" "zh_CN.lproj" "en.lproj"; do
   cat > "${APP_BUNDLE}/Contents/Resources/${lproj}/InfoPlist.strings" <<'STRINGS'
 "CFBundleDisplayName" = "ARMux";
@@ -65,6 +71,7 @@ done
 swiftc -O \
   -target arm64-apple-macos13.0 \
   -framework AVFoundation -framework Cocoa -framework Foundation -framework CryptoKit -framework Network -framework Security -framework ApplicationServices -framework CoreGraphics -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+  -lz \
   "${SCRIPT_DIR}/PocketHUDVoiceApp/main.swift" \
   -o "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
 chmod 755 "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
@@ -74,6 +81,7 @@ else
   swiftc -O \
     -target x86_64-apple-macos13.0 \
     -framework AVFoundation -framework Cocoa -framework Foundation -framework CryptoKit -framework Network -framework Security -framework ApplicationServices -framework CoreGraphics -framework ScreenCaptureKit -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
+    -lz \
     "${SCRIPT_DIR}/PocketHUDVoiceApp/main.swift" \
     -o "${WORK}/app-selftest-x86_64"
   "${WORK}/app-selftest-x86_64" --self-test
@@ -98,14 +106,14 @@ if [[ -n "${EMBED_IOS_IPA}" && -s "${EMBED_IOS_IPA}" ]]; then
 fi
 
 echo "[4/5] Staging Apple-notarized BlackHole 2ch + BlackHole 16ch drivers..."
-curl -fsSL -L "${BH2_URL}" -o "${WORK}/dl/BlackHole2ch.pkg"
+curl --retry 4 --retry-delay 2 -fsSL -L "${BH2_URL}" -o "${WORK}/dl/BlackHole2ch.pkg"
 echo "${BH2_SHA256}  ${WORK}/dl/BlackHole2ch.pkg" | shasum -a 256 -c -
 pkgutil --expand-full "${WORK}/dl/BlackHole2ch.pkg" "${WORK}/bh2_exp"
 BH2_DRV="$(find "${WORK}/bh2_exp" -type d -name "BlackHole2ch.driver" | head -n 1)"
 codesign --verify --deep --strict "${BH2_DRV}"
 ditto "${BH2_DRV}" "${WORK}/pkgroot/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver"
 
-curl -fsSL -L "${BH16_URL}" -o "${WORK}/dl/BlackHole16ch.pkg"
+curl --retry 4 --retry-delay 2 -fsSL -L "${BH16_URL}" -o "${WORK}/dl/BlackHole16ch.pkg"
 echo "${BH16_SHA256}  ${WORK}/dl/BlackHole16ch.pkg" | shasum -a 256 -c -
 pkgutil --expand-full "${WORK}/dl/BlackHole16ch.pkg" "${WORK}/bh16_exp"
 BH16_DRV="$(find "${WORK}/bh16_exp" -type d -name "BlackHole16ch.driver" | head -n 1)"
@@ -122,7 +130,7 @@ if [[ -n "${OUT_APP_ZIP}" ]]; then
   ditto -c -k --sequesterRsrc --keepParent "${APP_BUNDLE}" "${OUT_APP_ZIP}"
 fi
 
-echo "[5/5] Building Apple Installer package (ARMux-Safe-${VERSION}-macos-arm64.pkg)..."
+echo "[5/5] Building Apple Installer package (ARMux-Safe-${DISPLAY_VER}-macos-arm64.pkg)..."
 SCRIPTS_STAGE="${WORK}/scripts"
 mkdir -p "${SCRIPTS_STAGE}"
 cp "${SCRIPT_DIR}/pkg-scripts/preinstall" "${SCRIPTS_STAGE}/preinstall"
@@ -139,7 +147,7 @@ with open(p, "rb") as f:
 for item in items:
     item["BundleIsRelocatable"] = False
     item["BundleHasStrictIdentifier"] = False
-    item["BundleOverwriteAction"] = "upgrade"
+    item["BundleOverwriteAction"] = "overwrite"
 with open(p, "wb") as f:
     plistlib.dump(items, f)
 PY
@@ -150,7 +158,7 @@ pkgbuild \
   --component-plist "${COMP_PLIST}" \
   --scripts "${SCRIPTS_STAGE}" \
   --identifier "com.pockethud.voice.macos.installer" \
-  --version "${VERSION}" \
+  --version "${MARKETING_VER}" \
   --install-location "/" \
   "${COMP_PKG}"
 
@@ -171,7 +179,7 @@ cat > "${RES_DIR}/welcome.html" <<HTML
     <path d="M8.8 24.4Q13.9 5.8 16.0 5.8Q17.5 5.8 19.6 12.6" stroke="#F8FAFC" stroke-width="3.4" stroke-linecap="round"/>
     <path d="M21.6 19.6L23.2 24.4" stroke="#CBD5E1" stroke-width="3.4" stroke-linecap="round"/>
   </svg>
-  <span>欢迎安装 ARMux 安全版 v${VERSION}</span>
+  <span>欢迎安装 ARMux 安全版 v${DISPLAY_VER}</span>
 </h2>
 <p>专为办公 Mac + 飞连内网 + AR 头显打造的企业安全合规空间工作站套件（<code>ARMux-Safe.app</code>）：</p>
 <ul>
@@ -187,7 +195,7 @@ DIST_XML="${WORK}/Distribution.xml"
 cat > "${DIST_XML}" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>ARMux 安全版 v${VERSION}</title>
+    <title>ARMux 安全版 v${DISPLAY_VER}</title>
     <options customize="never" require-scripts="true" hostArchitectures="arm64"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <welcome file="welcome.html" mime-type="text/html"/>
@@ -200,7 +208,7 @@ cat > "${DIST_XML}" <<XML
     <choice id="com.pockethud.voice.macos.installer" visible="false">
         <pkg-ref id="com.pockethud.voice.macos.installer"/>
     </choice>
-    <pkg-ref id="com.pockethud.voice.macos.installer" version="${VERSION}" onConclusion="none">ARMux-Safe-component.pkg</pkg-ref>
+    <pkg-ref id="com.pockethud.voice.macos.installer" version="${MARKETING_VER}" onConclusion="none">ARMux-Safe-component.pkg</pkg-ref>
 </installer-gui-script>
 XML
 

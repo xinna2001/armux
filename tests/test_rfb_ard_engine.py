@@ -470,12 +470,17 @@ class RfbArdEngineEndToEndTest(unittest.TestCase):
             srv_sock.close()
 
     def test_java_ard_type30_and_zrle_zlib_client_e2e(self) -> None:
+        is_ci = os.environ.get("CI", "").lower() == "true"
         javac = shutil.which("javac")
         java = shutil.which("java")
         if not javac or not java:
+            if is_ci:
+                self.fail("JDK (javac/java) must be installed on CI runner")
             self.skipTest("JDK not installed on runner")
         probe = subprocess.run([javac, "-version"], capture_output=True, text=True)
         if probe.returncode != 0:
+            if is_ci:
+                self.fail(f"javac -version failed in CI: {probe.stderr}")
             self.skipTest("Working JDK runtime not installed on host (macOS stub only)")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -509,7 +514,7 @@ public class JavaArdDriver {
         core.sendPointer(1, 50, 12);
         core.sendText("Z\\n");
         Thread.sleep(60);
-        core.close();
+        core.dispose();
         System.out.println("JAVA_ARD_E2E_OK");
     }
 }
@@ -517,7 +522,7 @@ public class JavaArdDriver {
                 encoding="utf-8",
             )
             c_res = subprocess.run(
-                [javac, str(pkg_dir / "RfbArdCore.java"), str(driver)],
+                [javac, "--release", "8", str(pkg_dir / "RfbArdCore.java"), str(driver)],
                 capture_output=True,
                 text=True,
             )

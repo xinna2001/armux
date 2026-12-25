@@ -11,13 +11,55 @@ import SwiftUI
 import UIKit
 import VideoToolbox
 
-// MARK: - PocketHUD-Voice iOS v1.7.3 All-in-One (60fps Hardware H.264 + Instant 127.0.0.1 SideStore OTA + Spatial Obsidian HUD)
+// MARK: - PocketHUD-Voice iOS v1.7.4 All-in-One (Hardware H.264 + Verified Speed-Probed SideStore OTA + Spatial Obsidian HUD)
 
 enum IOSVoiceCodeParser {
     static let alphabet: [Character] = Array("ABCDEFGHJKLMNPQRSTUVWXYZ23456789")
 
+    /// Canonicalizes a dotted-quad IPv4 host string, strictly rejecting loopback (`127.0.0.0/8`),
+    /// unspecified (`0.0.0.0/8`), multicast/broadcast (`>= 224.0.0.0`), IPv6/mapped forms, and non-canonical encodings.
+    static func sanitizeHostIp(_ raw: String) -> String? {
+        let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !clean.isEmpty,
+              !clean.contains(":"),
+              !clean.contains("/"),
+              !clean.contains("%") else {
+            return nil
+        }
+        let octets = clean.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return nil }
+        for part in octets {
+            guard !part.isEmpty, part.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+            if part.count > 1 && part.first == "0" { return nil }
+            guard UInt8(part) != nil else { return nil }
+        }
+        var addr = in_addr()
+        guard clean.withCString({ inet_pton(AF_INET, $0, &addr) }) == 1 else { return nil }
+        let hostOrder = UInt32(bigEndian: addr.s_addr)
+        let topOctet = UInt8((hostOrder >> 24) & 0xFF)
+        if topOctet == 0 || topOctet == 127 || topOctet >= 224 {
+            return nil
+        }
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        guard inet_ntop(AF_INET, &addr, &buf, socklen_t(INET_ADDRSTRLEN)) != nil else { return nil }
+        let normalized = String(cString: buf)
+        return normalized == clean ? normalized : nil
+    }
+
+    static func sanitizeHostList(_ rawHosts: [String], maxCount: Int = 6) -> [String] {
+        var out: [String] = []
+        out.reserveCapacity(min(maxCount, rawHosts.count))
+        for raw in rawHosts {
+            guard let clean = sanitizeHostIp(raw), !out.contains(clean) else { continue }
+            out.append(clean)
+            if out.count >= maxCount { break }
+        }
+        return out
+    }
+
     static func encodeIpv4(_ ip: String) -> String? {
-        let parts = ip.split(separator: ".").compactMap { UInt8($0) }
+        guard let clean = sanitizeHostIp(ip) else { return nil }
+        let parts = clean.split(separator: ".").compactMap { UInt8($0) }
         guard parts.count == 4 else { return nil }
         let a = parts[0], b = parts[1], c = parts[2], d = parts[3]
         let ipVal = (UInt64(a) << 24) | (UInt64(b) << 16) | (UInt64(c) << 8) | UInt64(d)
@@ -48,10 +90,10 @@ enum IOSVoiceCodeParser {
         let c = UInt8((ipVal >> 8) & 0xFF)
         let d = UInt8(ipVal & 0xFF)
         guard chk == (((a ^ b ^ c ^ d) ^ 0x5A) & 0x07) else { return nil }
-        return "\(a).\(b).\(c).\(d)"
+        return sanitizeHostIp("\(a).\(b).\(c).\(d)")
     }
 
-    static func parse(_ raw: String) -> (hosts: [String], port: UInt16, secret: String)? {
+    static func parse(_ raw: String, includeCachedIps: Bool = true) -> (hosts: [String], port: UInt16, secret: String)? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
 
@@ -59,12 +101,15 @@ enum IOSVoiceCodeParser {
             let code = (comps.host ?? "").uppercased()
             let parts = code.split(separator: "-")
             if parts.count == 2, parts[0].count == 7 {
-                let secret = String(parts[1])
-                var hosts: [String] = []
-                if let ip = decodeIpv4(String(parts[0])) { hosts.append(ip) }
+                let secret = String(parts[1]).uppercased()
+                guard secret.count >= 4, secret.count <= 16, secret.allSatisfy({ $0.isLetter || $0.isNumber }) else {
+                    return nil
+                }
+                var rawHosts: [String] = []
+                if let ip = decodeIpv4(String(parts[0])) { rawHosts.append(ip) }
                 if let ipsStr = comps.queryItems?.first(where: { $0.name == "ips" })?.value {
-                    for h in ipsStr.split(separator: ",").map({ String($0).trimmingCharacters(in: .whitespaces) }) where !h.isEmpty && !hosts.contains(h) {
-                        hosts.append(h)
+                    for h in ipsStr.split(separator: ",") {
+                        rawHosts.append(String(h))
                     }
                 }
                 let p: UInt16
@@ -74,10 +119,12 @@ enum IOSVoiceCodeParser {
                 } else {
                     p = 48020
                 }
+                let hosts = sanitizeHostList(rawHosts, maxCount: 6)
                 if !hosts.isEmpty {
-                    return (Array(hosts.prefix(6)), p, secret)
+                    return (hosts, p, secret)
                 }
             }
+            return nil
         }
 
         let compact = trimmed.replacingOccurrences(of: " ", with: "")
@@ -89,33 +136,21 @@ enum IOSVoiceCodeParser {
                 return nil
             }
             let cachedPort = savedPort(forSecret: right)
+            let extraCached = includeCachedIps ? savedIps(forSecret: right) : []
             if left.count == 7, let ip = decodeIpv4(left.uppercased()) {
-                var hosts = [ip]
-                for extra in savedIps(forSecret: right) where !hosts.contains(extra) {
-                    hosts.append(extra)
-                }
-                return (Array(hosts.prefix(6)), cachedPort, right)
+                return (sanitizeHostList([ip] + extraCached, maxCount: 6), cachedPort, right)
             }
             if left.contains(":") {
                 let hp = left.split(separator: ":")
                 if hp.count == 2,
-                   hp[0].split(separator: ".").compactMap({ UInt8($0) }).count == 4,
+                   let validIp = sanitizeHostIp(String(hp[0])),
                    let explicitPort = UInt16(hp[1]), explicitPort > 0, explicitPort < 65535 {
-                    var hosts = [String(hp[0])]
-                    for extra in savedIps(forSecret: right) where !hosts.contains(extra) {
-                        hosts.append(extra)
-                    }
-                    return (Array(hosts.prefix(6)), explicitPort, right)
+                    return (sanitizeHostList([validIp] + extraCached, maxCount: 6), explicitPort, right)
                 }
                 return nil
             }
-            let octets = left.split(separator: ".").compactMap { UInt8($0) }
-            if octets.count == 4 {
-                var hosts = [left]
-                for extra in savedIps(forSecret: right) where !hosts.contains(extra) {
-                    hosts.append(extra)
-                }
-                return (Array(hosts.prefix(6)), cachedPort, right)
+            if let validIp = sanitizeHostIp(left) {
+                return (sanitizeHostList([validIp] + extraCached, maxCount: 6), cachedPort, right)
             }
         }
         return nil
@@ -124,7 +159,7 @@ enum IOSVoiceCodeParser {
     static func cleanShortCode(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.lowercased().hasPrefix("phudvoice://") {
-            guard let parsed = parse(trimmed),
+            guard let parsed = parse(trimmed, includeCachedIps: false),
                   let comps = URLComponents(string: trimmed) else {
                 return trimmed
             }
@@ -137,7 +172,7 @@ enum IOSVoiceCodeParser {
             }
             return trimmed
         }
-        if parse(trimmed) != nil {
+        if parse(trimmed, includeCachedIps: false) != nil {
             return trimmed.replacingOccurrences(of: " ", with: "").uppercased()
         }
         return trimmed
@@ -151,30 +186,28 @@ enum IOSVoiceCodeParser {
 
     static func savePort(secret: String, port: UInt16) {
         let sec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        guard !sec.isEmpty, port > 0, port < UInt16.max else { return }
+        guard !sec.isEmpty, port > 0, port < 65535 else { return }
         UserDefaults.standard.set(Int(port), forKey: "saved_mac_port_\(sec)")
     }
 
     static func savedIps(forSecret secret: String) -> [String] {
-        let key = "saved_mac_ips_\(secret.uppercased())"
-        return UserDefaults.standard.stringArray(forKey: key) ?? []
+        let sec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !sec.isEmpty else { return [] }
+        let key = "saved_mac_ips_\(sec)"
+        let raw = UserDefaults.standard.stringArray(forKey: key) ?? []
+        return sanitizeHostList(raw, maxCount: 6)
     }
 
     static func mergeSavedIps(secret: String, ips: [String]) {
         let sec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !sec.isEmpty else { return }
         let key = "saved_mac_ips_\(sec)"
-        var cur = UserDefaults.standard.stringArray(forKey: key) ?? []
-        for ip in ips {
-            let clean = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty && clean != "127.0.0.1" && !cur.contains(clean) {
-                cur.append(clean)
-            }
+        let existing = UserDefaults.standard.stringArray(forKey: key) ?? []
+        var merged = sanitizeHostList(ips + existing, maxCount: 6)
+        if merged.count > 6 {
+            merged = Array(merged.prefix(6))
         }
-        if cur.count > 6 {
-            cur = Array(cur.suffix(6))
-        }
-        UserDefaults.standard.set(cur, forKey: key)
+        UserDefaults.standard.set(merged, forKey: key)
     }
 
     static func authHex(secret: String) -> String {
@@ -191,6 +224,36 @@ enum IOSVoiceCodeParser {
         let symKey = deriveSessionSymmetricKey(authHex: authHex)
         let mac = HMAC<SHA256>.authenticationCode(for: Data(("AUTH2|" + srvNonceHex.lowercased()).utf8), using: symKey)
         return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func verifyOtaManifestHmac(
+        authHex: String,
+        version: String,
+        build: Int,
+        size: Int64,
+        sha256Lower: String,
+        providedHmacHex: String
+    ) -> Bool {
+        let cleanAuth = authHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanSha = sha256Lower.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMac = providedHmacHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard cleanAuth.count == 64,
+              cleanSha.count == 64, cleanSha.allSatisfy({ $0.isHexDigit }),
+              cleanMac.count == 64, cleanMac.allSatisfy({ $0.isHexDigit }),
+              build > 0, size > 0 else {
+            return false
+        }
+        let symKey = SymmetricKey(data: Data(cleanAuth.utf8))
+        let msg = Data("ARMuxOTA|\(version)|\(build)|\(size)|\(cleanSha)".utf8)
+        let expected = HMAC<SHA256>.authenticationCode(for: msg, using: symKey)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        let a = Array(expected.utf8)
+        let b = Array(cleanMac.utf8)
+        guard a.count == b.count else { return false }
+        var diff: UInt8 = 0
+        for i in 0..<a.count { diff |= (a[i] ^ b[i]) }
+        return diff == 0
     }
 
     static func verifyServerPubMac(authHex: String, srvNonceHex: String, srvEphPubHex: String, srvMacHex: String) -> Bool {
@@ -323,19 +386,21 @@ enum IOSVoiceCodeParser {
             }
             var ipStrBuf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
             var sinAddr = peer.sin_addr
-            let foundIp: String? = inet_ntop(AF_INET, &sinAddr, &ipStrBuf, socklen_t(INET_ADDRSTRLEN)) != nil
+            let rawFoundIp: String? = inet_ntop(AF_INET, &sinAddr, &ipStrBuf, socklen_t(INET_ADDRSTRLEN)) != nil
                 ? String(cString: ipStrBuf)
                 : nil
+            let cleanFoundIp = rawFoundIp.flatMap { Self.sanitizeHostIp($0) }
             DispatchQueue.main.async {
-                completion((foundIp?.isEmpty == false && foundIp != "127.0.0.1") ? foundIp : nil)
+                completion(cleanFoundIp)
             }
         }
     }
 }
 
-/// Hardware-backed iOS Keychain Pairing + Password Vault (`WhenUnlockedThisDeviceOnly`).
-/// Persists Connection Code + Candidate LAN/Feilian IPs + Port + Mac Password across app updates AND reinstalls (same Team/Access Group),
-/// and never writes plaintext password into UserDefaults!
+/// Hardware-backed iOS Keychain Pairing + Password Vault (`AfterFirstUnlockThisDeviceOnly`).
+/// Separates non-secret pairing route metadata from the sensitive Mac unlock password, uses tri-state
+/// `.found / .notFound / .temporarilyLocked` reads + atomic `SecItemUpdate`, and never wipes a saved password
+/// during locked-pocket Wi-Fi/Feilian roaming!
 enum IOSMacPasswordVault {
     struct SavedMacProfile: Codable {
         var rememberEnabled: Bool
@@ -347,14 +412,36 @@ enum IOSMacPasswordVault {
         var macPassword: String
     }
 
+    private struct NonSecretRouteRecord: Codable {
+        var rememberEnabled: Bool
+        var shortCode: String
+        var secret: String
+        var candidateIps: [String]
+        var port: UInt16
+        var macUser: String
+    }
+
+    private enum KeychainReadResult {
+        case found(Data)
+        case notFound
+        case temporarilyLocked(OSStatus)
+    }
+
     private static let legacyService = "com.pockethud.voice.ios.macpass"
     private static let legacyAccount = "default_mac_unlock"
-    private static let profileService = "com.pockethud.voice.ios.pairing_v2"
-    private static let profileAccount = "active_mac_profile"
+    private static let profileV2Service = "com.pockethud.voice.ios.pairing_v2"
+    private static let profileV2Account = "active_mac_profile"
+    private static let secretV3Service = "com.pockethud.voice.ios.macpass_v3"
+    private static let secretV3Account = "active_mac_unlock_secret"
+    private static let routeRecordKey = "saved_route_record_v3"
     private static let rememberKey = "remember_mac_pass_v1"
     private static let legacyPlainKey = "saved_mac_pass"
 
-    private static func readKeychainData(service: String, account: String) -> Data? {
+    private static let vaultLock = NSLock()
+    private static var cachedUnlockedPassword: String? = nil
+    private static var cachedUnlockedSecret: String = ""
+
+    private static func readKeychainData(service: String, account: String) -> KeychainReadResult {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -364,21 +451,44 @@ enum IOSMacPasswordVault {
         ]
         var item: CFTypeRef?
         let status = SecItemCopyMatching(query as CFDictionary, &item)
-        return (status == errSecSuccess) ? (item as? Data) : nil
+        if status == errSecSuccess, let data = item as? Data {
+            return .found(data)
+        }
+        if status == errSecItemNotFound {
+            return .notFound
+        }
+        return .temporarilyLocked(status)
     }
 
     @discardableResult
-    private static func writeKeychainData(service: String, account: String, data: Data) -> Bool {
+    private static func upsertKeychainData(service: String, account: String, data: Data) -> Bool {
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
-        SecItemDelete(baseQuery as CFDictionary)
-        var addQuery = baseQuery
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
-        return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        let attrsWithAccess: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let updStatus = SecItemUpdate(baseQuery as CFDictionary, attrsWithAccess as CFDictionary)
+        if updStatus == errSecSuccess {
+            return true
+        }
+        if updStatus == errSecParam {
+            // Existing item had an older kSecAttrAccessible attribute; update data atomically first without risking loss!
+            let dataOnly: [String: Any] = [kSecValueData as String: data]
+            if SecItemUpdate(baseQuery as CFDictionary, dataOnly as CFDictionary) == errSecSuccess {
+                return true
+            }
+        }
+        if updStatus == errSecItemNotFound {
+            var addQuery = baseQuery
+            addQuery[kSecValueData as String] = data
+            addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return false
     }
 
     private static func deleteKeychainItem(service: String, account: String) {
@@ -390,6 +500,64 @@ enum IOSMacPasswordVault {
         SecItemDelete(baseQuery as CFDictionary)
     }
 
+    private static func saveNonSecretRoute(_ rec: NonSecretRouteRecord) {
+        let ud = UserDefaults.standard
+        if let enc = try? JSONEncoder().encode(rec) {
+            ud.set(enc, forKey: routeRecordKey)
+        }
+        ud.set(rec.rememberEnabled, forKey: rememberKey)
+        if rec.rememberEnabled {
+            if !rec.shortCode.isEmpty {
+                ud.set(rec.shortCode, forKey: "saved_voice_code")
+            }
+            if !rec.macUser.isEmpty {
+                ud.set(rec.macUser, forKey: "saved_mac_user")
+            }
+            if !rec.secret.isEmpty {
+                if !rec.candidateIps.isEmpty {
+                    IOSVoiceCodeParser.mergeSavedIps(secret: rec.secret, ips: rec.candidateIps)
+                }
+                if rec.port > 0 && rec.port < 65535 {
+                    IOSVoiceCodeParser.savePort(secret: rec.secret, port: rec.port)
+                }
+            }
+        }
+    }
+
+    static func loadRouteMetadataOnly() -> SavedMacProfile {
+        let ud = UserDefaults.standard
+        if let raw = ud.data(forKey: routeRecordKey),
+           let rec = try? JSONDecoder().decode(NonSecretRouteRecord.self, from: raw) {
+            if !rec.rememberEnabled {
+                return SavedMacProfile(
+                    rememberEnabled: false,
+                    shortCode: "",
+                    secret: "",
+                    candidateIps: [],
+                    port: 48020,
+                    macUser: "",
+                    macPassword: ""
+                )
+            }
+            let cleanSec = rec.secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            let cleanIps = IOSVoiceCodeParser.sanitizeHostList(
+                rec.candidateIps + (cleanSec.isEmpty ? [] : IOSVoiceCodeParser.savedIps(forSecret: cleanSec)),
+                maxCount: 6
+            )
+            let validPort = (rec.port > 0 && rec.port < 65535) ? rec.port : 48020
+            return SavedMacProfile(
+                rememberEnabled: true,
+                shortCode: rec.shortCode,
+                secret: cleanSec,
+                candidateIps: cleanIps,
+                port: validPort,
+                macUser: rec.macUser,
+                macPassword: ""
+            )
+        }
+        return loadProfile()
+    }
+
     static func loadProfile() -> SavedMacProfile {
         let ud = UserDefaults.standard
         let legacyPlain = ud.string(forKey: legacyPlainKey) ?? ""
@@ -397,76 +565,153 @@ enum IOSMacPasswordVault {
             ud.removeObject(forKey: legacyPlainKey)
         }
 
-        if let data = readKeychainData(service: profileService, account: profileAccount),
-           var prof = try? JSONDecoder().decode(SavedMacProfile.self, from: data) {
-            if !legacyPlain.isEmpty && prof.macPassword.isEmpty && prof.rememberEnabled {
-                prof.macPassword = legacyPlain
-                if let enc = try? JSONEncoder().encode(prof) {
-                    _ = writeKeychainData(service: profileService, account: profileAccount, data: enc)
-                }
-            }
-            if prof.rememberEnabled {
-                if !prof.shortCode.isEmpty && (ud.string(forKey: "saved_voice_code") ?? "").isEmpty {
-                    ud.set(prof.shortCode, forKey: "saved_voice_code")
-                }
-                if !prof.secret.isEmpty {
-                    if !prof.candidateIps.isEmpty {
-                        IOSVoiceCodeParser.mergeSavedIps(secret: prof.secret, ips: prof.candidateIps)
-                    }
-                    if prof.port > 0 && prof.port < 65535 {
-                        IOSVoiceCodeParser.savePort(secret: prof.secret, port: prof.port)
-                    }
-                }
-                if !prof.macUser.isEmpty && (ud.string(forKey: "saved_mac_user") ?? "").isEmpty {
-                    ud.set(prof.macUser, forKey: "saved_mac_user")
-                }
-            } else {
-                prof.shortCode = ""
-                prof.secret = ""
-                prof.candidateIps = []
-                prof.macPassword = ""
-            }
-            return prof
+        // 1. Load or migrate non-secret route metadata
+        var routeRec: NonSecretRouteRecord? = nil
+        if let raw = ud.data(forKey: routeRecordKey),
+           let decoded = try? JSONDecoder().decode(NonSecretRouteRecord.self, from: raw) {
+            routeRec = decoded
         }
 
-        // One-time migration from v1.7.0/v1.7.1 UserDefaults + legacy Keychain (works even if UserDefaults was wiped on reinstall!)
-        let explicitRememberObj = ud.object(forKey: rememberKey) as? Bool
-        let legacyKcPass: String = {
-            guard let d = readKeychainData(service: legacyService, account: legacyAccount),
-                  let s = String(data: d, encoding: .utf8) else { return "" }
-            return s
-        }()
-        let migratedPass = !legacyPlain.isEmpty ? legacyPlain : legacyKcPass
-        let udCode = IOSVoiceCodeParser.cleanShortCode(ud.string(forKey: "saved_voice_code") ?? "")
-        let parsedUd = IOSVoiceCodeParser.parse(udCode)
-        let sec = parsedUd?.secret ?? ""
-        let ips = parsedUd?.hosts ?? (sec.isEmpty ? [] : IOSVoiceCodeParser.savedIps(forSecret: sec))
-        let port = parsedUd?.port ?? 48020
-        let udUser = ud.string(forKey: "saved_mac_user") ?? ""
-
-        let remember: Bool
-        if let exp = explicitRememberObj {
-            remember = exp || !udCode.isEmpty
-        } else {
-            // Fresh install OR reinstalled after uninstall: default ON so code & password persist naturally!
-            remember = true
+        var v2LegacyPass = ""
+        if routeRec == nil {
+            switch readKeychainData(service: profileV2Service, account: profileV2Account) {
+            case .found(let v2Data):
+                if let v2Prof = try? JSONDecoder().decode(SavedMacProfile.self, from: v2Data) {
+                    let cleanSec = v2Prof.secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                    let rec = NonSecretRouteRecord(
+                        rememberEnabled: v2Prof.rememberEnabled,
+                        shortCode: v2Prof.rememberEnabled ? v2Prof.shortCode : "",
+                        secret: v2Prof.rememberEnabled ? cleanSec : "",
+                        candidateIps: v2Prof.rememberEnabled ? IOSVoiceCodeParser.sanitizeHostList(v2Prof.candidateIps, maxCount: 6) : [],
+                        port: (v2Prof.port > 0 && v2Prof.port < 65535) ? v2Prof.port : 48020,
+                        macUser: v2Prof.rememberEnabled ? v2Prof.macUser : ""
+                    )
+                    routeRec = rec
+                    saveNonSecretRoute(rec)
+                    if v2Prof.rememberEnabled {
+                        v2LegacyPass = v2Prof.macPassword
+                    }
+                }
+            case .notFound, .temporarilyLocked:
+                break
+            }
         }
 
-        let prof = SavedMacProfile(
-            rememberEnabled: remember,
-            shortCode: remember ? (parsedUd != nil ? udCode : "") : "",
-            secret: remember ? sec : "",
-            candidateIps: remember ? ips : [],
-            port: port,
-            macUser: remember ? udUser : "",
-            macPassword: (remember && explicitRememberObj != false) ? migratedPass : ""
+        if routeRec == nil {
+            let explicitRememberObj = ud.object(forKey: rememberKey) as? Bool
+            let udCode = IOSVoiceCodeParser.cleanShortCode(ud.string(forKey: "saved_voice_code") ?? "")
+            let parsedUd = IOSVoiceCodeParser.parse(udCode)
+            let sec = parsedUd?.secret.uppercased() ?? ""
+            let ips = IOSVoiceCodeParser.sanitizeHostList(
+                parsedUd?.hosts ?? (sec.isEmpty ? [] : IOSVoiceCodeParser.savedIps(forSecret: sec)),
+                maxCount: 6
+            )
+            let port = parsedUd?.port ?? 48020
+            let udUser = ud.string(forKey: "saved_mac_user") ?? ""
+            let remember = explicitRememberObj.map { $0 || !udCode.isEmpty } ?? true
+            let rec = NonSecretRouteRecord(
+                rememberEnabled: remember,
+                shortCode: remember ? (parsedUd != nil ? udCode : "") : "",
+                secret: remember ? sec : "",
+                candidateIps: remember ? ips : [],
+                port: port,
+                macUser: remember ? udUser : ""
+            )
+            routeRec = rec
+            if !rec.shortCode.isEmpty || explicitRememberObj != nil {
+                saveNonSecretRoute(rec)
+            }
+        }
+
+        guard let activeRoute = routeRec, activeRoute.rememberEnabled else {
+            return SavedMacProfile(
+                rememberEnabled: false,
+                shortCode: "",
+                secret: "",
+                candidateIps: [],
+                port: 48020,
+                macUser: "",
+                macPassword: ""
+            )
+        }
+
+        let cleanSec = activeRoute.secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let cleanIps = IOSVoiceCodeParser.sanitizeHostList(
+            activeRoute.candidateIps + (cleanSec.isEmpty ? [] : IOSVoiceCodeParser.savedIps(forSecret: cleanSec)),
+            maxCount: 6
         )
-        if (!prof.shortCode.isEmpty || !prof.macPassword.isEmpty),
-           let enc = try? JSONEncoder().encode(prof),
-           writeKeychainData(service: profileService, account: profileAccount, data: enc) {
-            deleteKeychainItem(service: legacyService, account: legacyAccount)
+        let validPort = (activeRoute.port > 0 && activeRoute.port < 65535) ? activeRoute.port : 48020
+
+        // 2. Read secret password with tri-state semantics so `.temporarilyLocked` NEVER wipes saved password!
+        var resolvedPass = ""
+        switch readKeychainData(service: secretV3Service, account: secretV3Account) {
+        case .found(let d):
+            resolvedPass = String(data: d, encoding: .utf8) ?? ""
+            vaultLock.lock()
+            cachedUnlockedPassword = resolvedPass
+            cachedUnlockedSecret = cleanSec
+            vaultLock.unlock()
+        case .temporarilyLocked:
+            vaultLock.lock()
+            if cachedUnlockedSecret == cleanSec || cachedUnlockedSecret.isEmpty {
+                resolvedPass = cachedUnlockedPassword ?? ""
+            }
+            vaultLock.unlock()
+        case .notFound:
+            // Migrate from v2 or v1 keychain if present, without touching if v2 itself is temporarily locked!
+            if !v2LegacyPass.isEmpty {
+                resolvedPass = v2LegacyPass
+            } else {
+                switch readKeychainData(service: profileV2Service, account: profileV2Account) {
+                case .found(let v2Data):
+                    if let v2Prof = try? JSONDecoder().decode(SavedMacProfile.self, from: v2Data), v2Prof.rememberEnabled {
+                        resolvedPass = v2Prof.macPassword
+                    }
+                case .temporarilyLocked:
+                    vaultLock.lock()
+                    if cachedUnlockedSecret == cleanSec || cachedUnlockedSecret.isEmpty {
+                        resolvedPass = cachedUnlockedPassword ?? ""
+                    }
+                    vaultLock.unlock()
+                    return SavedMacProfile(
+                        rememberEnabled: true,
+                        shortCode: activeRoute.shortCode,
+                        secret: cleanSec,
+                        candidateIps: cleanIps,
+                        port: validPort,
+                        macUser: activeRoute.macUser,
+                        macPassword: resolvedPass
+                    )
+                case .notFound:
+                    if case .found(let legData) = readKeychainData(service: legacyService, account: legacyAccount),
+                       let legStr = String(data: legData, encoding: .utf8) {
+                        resolvedPass = legStr
+                    }
+                }
+            }
+            if resolvedPass.isEmpty && !legacyPlain.isEmpty {
+                resolvedPass = legacyPlain
+            }
+            if !resolvedPass.isEmpty,
+               let passData = resolvedPass.data(using: .utf8),
+               upsertKeychainData(service: secretV3Service, account: secretV3Account, data: passData) {
+                deleteKeychainItem(service: legacyService, account: legacyAccount)
+                vaultLock.lock()
+                cachedUnlockedPassword = resolvedPass
+                cachedUnlockedSecret = cleanSec
+                vaultLock.unlock()
+            }
         }
-        return prof
+
+        return SavedMacProfile(
+            rememberEnabled: true,
+            shortCode: activeRoute.shortCode,
+            secret: cleanSec,
+            candidateIps: cleanIps,
+            port: validPort,
+            macUser: activeRoute.macUser,
+            macPassword: resolvedPass
+        )
     }
 
     static func load() -> (password: String, remember: Bool) {
@@ -485,70 +730,66 @@ enum IOSMacPasswordVault {
     ) {
         let ud = UserDefaults.standard
         ud.removeObject(forKey: legacyPlainKey)
-        ud.set(remember, forKey: rememberKey)
 
         if !remember {
-            clearSavedPreferencesOnly()
-            let disabledProf = SavedMacProfile(
-                rememberEnabled: false,
-                shortCode: "",
-                secret: "",
-                candidateIps: [],
-                port: 48020,
-                macUser: "",
-                macPassword: ""
-            )
-            if let enc = try? JSONEncoder().encode(disabledProf) {
-                _ = writeKeychainData(service: profileService, account: profileAccount, data: enc)
-            }
-            deleteKeychainItem(service: legacyService, account: legacyAccount)
+            clear()
             return
         }
 
         let cleanSec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        var mergedIps: [String] = []
-        for ip in ips {
-            let c = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !c.isEmpty && c != "127.0.0.1" && !mergedIps.contains(c) {
-                mergedIps.append(c)
-            }
-        }
-        if !cleanSec.isEmpty {
-            for cached in IOSVoiceCodeParser.savedIps(forSecret: cleanSec) where !mergedIps.contains(cached) {
-                mergedIps.append(cached)
-            }
-        }
-        mergedIps = Array(mergedIps.prefix(6))
+        let prevRoute = loadRouteMetadataOnly()
+        let sameSecret = !cleanSec.isEmpty && prevRoute.secret.uppercased() == cleanSec
+        let existingIps = (!cleanSec.isEmpty && sameSecret) ? IOSVoiceCodeParser.savedIps(forSecret: cleanSec) : []
+        let mergedIps = IOSVoiceCodeParser.sanitizeHostList(ips + existingIps, maxCount: 6)
         let validPort = (port > 0 && port < 65535) ? port : 48020
         let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        let prof = SavedMacProfile(
+        let rec = NonSecretRouteRecord(
             rememberEnabled: true,
             shortCode: shortCode,
             secret: cleanSec,
             candidateIps: mergedIps,
             port: validPort,
-            macUser: cleanUser,
-            macPassword: password
+            macUser: cleanUser
         )
-        if let enc = try? JSONEncoder().encode(prof),
-           writeKeychainData(service: profileService, account: profileAccount, data: enc) {
+        saveNonSecretRoute(rec)
+
+        // Never overwrite an existing locked Keychain password with an empty string during a locked-state reconnect!
+        if password.isEmpty && sameSecret {
+            if case .temporarilyLocked = readKeychainData(service: secretV3Service, account: secretV3Account) {
+                return
+            }
+        }
+
+        if let passData = password.data(using: .utf8),
+           upsertKeychainData(service: secretV3Service, account: secretV3Account, data: passData) {
+            vaultLock.lock()
+            cachedUnlockedPassword = password
+            cachedUnlockedSecret = cleanSec
+            vaultLock.unlock()
             deleteKeychainItem(service: legacyService, account: legacyAccount)
-        }
-        if !shortCode.isEmpty {
-            ud.set(shortCode, forKey: "saved_voice_code")
-        }
-        if !cleanUser.isEmpty {
-            ud.set(cleanUser, forKey: "saved_mac_user")
-        }
-        if !cleanSec.isEmpty {
-            IOSVoiceCodeParser.mergeSavedIps(secret: cleanSec, ips: mergedIps)
-            IOSVoiceCodeParser.savePort(secret: cleanSec, port: validPort)
+            // Keep pairing_v2 synced when unlocked so reinstalls also preserve full profile
+            let syncedProf = SavedMacProfile(
+                rememberEnabled: true,
+                shortCode: shortCode,
+                secret: cleanSec,
+                candidateIps: mergedIps,
+                port: validPort,
+                macUser: cleanUser,
+                macPassword: password
+            )
+            if let enc = try? JSONEncoder().encode(syncedProf) {
+                _ = upsertKeychainData(service: profileV2Service, account: profileV2Account, data: enc)
+            }
         }
     }
 
     static func saveOrClear(password: String, remember: Bool) {
-        let cur = loadProfile()
+        if !remember {
+            clear()
+            return
+        }
+        let cur = loadRouteMetadataOnly()
         savePairing(
             shortCode: cur.shortCode,
             secret: cur.secret,
@@ -556,38 +797,37 @@ enum IOSMacPasswordVault {
             port: cur.port,
             macUser: cur.macUser,
             password: password,
-            remember: remember
+            remember: true
         )
     }
 
+    /// Updates ONLY non-secret route cache (`candidateIps`, `shortCode`, `macUser`) so locked-pocket roaming
+    /// NEVER reads or overwrites the Keychain password item!
     static func updateDiscoveredRouteIfRemembered(secret: String, ips: [String], latestShortCode: String? = nil, macUser: String? = nil) {
         let cleanSec = secret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
         guard !cleanSec.isEmpty else { return }
-        var cur = loadProfile()
+        let cur = loadRouteMetadataOnly()
         guard cur.rememberEnabled, cur.secret.uppercased() == cleanSec else { return }
-        for ip in ips {
-            let c = ip.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !c.isEmpty && c != "127.0.0.1" && !cur.candidateIps.contains(c) {
-                cur.candidateIps.insert(c, at: 0)
-            }
-        }
-        cur.candidateIps = Array(cur.candidateIps.prefix(6))
-        if let sc = latestShortCode, !sc.isEmpty {
-            cur.shortCode = sc
-            UserDefaults.standard.set(sc, forKey: "saved_voice_code")
-        }
-        if let mu = macUser?.trimmingCharacters(in: .whitespacesAndNewlines), !mu.isEmpty {
-            cur.macUser = mu
-            UserDefaults.standard.set(mu, forKey: "saved_mac_user")
-        }
-        if let enc = try? JSONEncoder().encode(cur) {
-            _ = writeKeychainData(service: profileService, account: profileAccount, data: enc)
-        }
+        let mergedIps = IOSVoiceCodeParser.sanitizeHostList(ips + cur.candidateIps, maxCount: 6)
+        let updatedCode = (latestShortCode?.isEmpty == false) ? latestShortCode! : cur.shortCode
+        let trimmedUser = macUser?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let updatedUser = !trimmedUser.isEmpty ? trimmedUser : cur.macUser
+
+        let rec = NonSecretRouteRecord(
+            rememberEnabled: true,
+            shortCode: updatedCode,
+            secret: cleanSec,
+            candidateIps: mergedIps,
+            port: cur.port,
+            macUser: updatedUser
+        )
+        saveNonSecretRoute(rec)
     }
 
     private static func clearSavedPreferencesOnly() {
         let ud = UserDefaults.standard
         ud.removeObject(forKey: legacyPlainKey)
+        ud.removeObject(forKey: routeRecordKey)
         ud.removeObject(forKey: "saved_voice_code")
         ud.removeObject(forKey: "saved_mac_user")
         for k in ud.dictionaryRepresentation().keys {
@@ -598,9 +838,25 @@ enum IOSMacPasswordVault {
     }
 
     static func clear() {
+        vaultLock.lock()
+        cachedUnlockedPassword = nil
+        cachedUnlockedSecret = ""
+        vaultLock.unlock()
         clearSavedPreferencesOnly()
+        let disabledRec = NonSecretRouteRecord(
+            rememberEnabled: false,
+            shortCode: "",
+            secret: "",
+            candidateIps: [],
+            port: 48020,
+            macUser: ""
+        )
+        if let enc = try? JSONEncoder().encode(disabledRec) {
+            UserDefaults.standard.set(enc, forKey: routeRecordKey)
+        }
         UserDefaults.standard.set(false, forKey: rememberKey)
-        deleteKeychainItem(service: profileService, account: profileAccount)
+        deleteKeychainItem(service: secretV3Service, account: secretV3Account)
+        deleteKeychainItem(service: profileV2Service, account: profileV2Account)
         deleteKeychainItem(service: legacyService, account: legacyAccount)
     }
 }
@@ -612,17 +868,38 @@ final class DesktopCanvasUIView: UIView {
     private let videoLayer = AVSampleBufferDisplayLayer()
     private let remoteCursorLayer = CAShapeLayer()
     private let cursorLayer = CALayer()
-    private let videoRenderQueue = DispatchQueue(label: "com.pockethud.voice.canvas.render", qos: .userInteractive)
+    private let videoRenderQueue = DispatchQueue(
+        label: "com.pockethud.voice.canvas.render",
+        qos: .userInteractive,
+        attributes: [],
+        autoreleaseFrequency: .workItem
+    )
     private let renderStateLock = NSLock()
     private var boxedSampleRenderer: AnyObject?
+    private var decodeFailObservers: [NSObjectProtocol] = []
     private var offMainRenderAllowed: Bool = false
     private var primedForOffMain: Bool = false
     private var mainBootstrapPending: Bool = false
     private var phoneBackgroundPaused: Bool = false
     private var renderEpoch: UInt64 = 0
+    private var streamEpoch: UInt64 = 0
+    private var formatVersion: UInt64 = 0
+    private var needsLiveKeyframe: Bool = true
+    private var isActivelyPlayingLive: Bool = false
+    private var previewedStreamEpoch: UInt64 = 0
+    private var previewedFormatVersion: UInt64 = 0
 
     var onNeedVideoKeyframe: (() -> Void)?
     var onDecoderFailedNeedKeyframe: (() -> Void)?
+    var onVideoFrameEnqueuedForDisplay: ((CMTime) -> Void)?
+    var onBoundsChanged: ((CGSize) -> Void)?
+
+    var requiresLiveKeyframe: Bool {
+        renderStateLock.lock()
+        let need = showImage && !phoneBackgroundPaused && hasVideoFrame && needsLiveKeyframe
+        renderStateLock.unlock()
+        return need
+    }
 
     var fillFullScreen: Bool = false {
         didSet {
@@ -635,12 +912,19 @@ final class DesktopCanvasUIView: UIView {
         didSet {
             if oldValue != showImage {
                 renderStateLock.lock()
-                let canOffMain = showImage && hasVideoFrame && !phoneBackgroundPaused
-                offMainRenderAllowed = canOffMain
-                primedForOffMain = canOffMain
-                mainBootstrapPending = false
                 if !showImage {
+                    offMainRenderAllowed = false
+                    primedForOffMain = false
+                    mainBootstrapPending = false
+                    isActivelyPlayingLive = false
+                    needsLiveKeyframe = true
+                    previewedStreamEpoch = 0
+                    previewedFormatVersion = 0
                     renderEpoch &+= 1
+                } else {
+                    mainBootstrapPending = false
+                    isActivelyPlayingLive = false
+                    needsLiveKeyframe = true
                 }
                 renderStateLock.unlock()
 
@@ -654,16 +938,7 @@ final class DesktopCanvasUIView: UIView {
                 updateLayerVisibilityNoTransaction()
                 CATransaction.commit()
                 if showImage {
-                    if let cachedKf = SharedVoiceDesktopHub.shared.video.currentCachedKeyframe() {
-                        enqueueVideoSampleBuffer(
-                            cachedKf,
-                            isKeyframe: true,
-                            logicalSize: SharedVoiceDesktopHub.shared.activeLogicalSize,
-                            normCursor: SharedVoiceDesktopHub.shared.normCursor,
-                            userTouching: SharedVoiceDesktopHub.shared.userTouchingCursor
-                        )
-                    }
-                    onNeedVideoKeyframe?()
+                    SharedVoiceDesktopHub.shared.recoverSingleCanvas(self, forceFlush: false)
                 }
             }
         }
@@ -696,6 +971,13 @@ final class DesktopCanvasUIView: UIView {
         setupLayers()
     }
 
+    deinit {
+        for obs in decodeFailObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        decodeFailObservers.removeAll()
+    }
+
     private func setupLayers() {
         backgroundColor = .black
         isOpaque = true
@@ -712,8 +994,28 @@ final class DesktopCanvasUIView: UIView {
         videoLayer.backgroundColor = UIColor.black.cgColor
         videoLayer.isOpaque = true
         videoLayer.isHidden = true
+        let nc = NotificationCenter.default
+        decodeFailObservers.append(
+            nc.addObserver(
+                forName: NSNotification.Name.AVSampleBufferDisplayLayerFailedToDecode,
+                object: videoLayer,
+                queue: nil
+            ) { [weak self] _ in
+                self?.handleIsolatedCanvasDecodeFailure()
+            }
+        )
         if #available(iOS 17.0, *) {
-            boxedSampleRenderer = videoLayer.sampleBufferRenderer
+            let renderer = videoLayer.sampleBufferRenderer
+            boxedSampleRenderer = renderer
+            decodeFailObservers.append(
+                nc.addObserver(
+                    forName: AVSampleBufferVideoRenderer.didFailToDecodeNotification,
+                    object: renderer,
+                    queue: nil
+                ) { [weak self] _ in
+                    self?.handleIsolatedCanvasDecodeFailure()
+                }
+            )
         }
         layer.addSublayer(videoLayer)
 
@@ -755,6 +1057,20 @@ final class DesktopCanvasUIView: UIView {
         syncContentsScale()
     }
 
+    private func handleIsolatedCanvasDecodeFailure() {
+        renderStateLock.lock()
+        isActivelyPlayingLive = false
+        needsLiveKeyframe = true
+        previewedStreamEpoch = 0
+        previewedFormatVersion = 0
+        renderStateLock.unlock()
+
+        flushVideoLayerAndRenderer(removeImage: false)
+        DispatchQueue.main.async { [weak self] in
+            self?.onDecoderFailedNeedKeyframe?()
+        }
+    }
+
     private func syncContentsScale() {
         let scale = window?.screen.nativeScale ?? UIScreen.main.nativeScale
         layer.contentsScale = scale
@@ -768,6 +1084,12 @@ final class DesktopCanvasUIView: UIView {
         super.didMoveToWindow()
         syncContentsScale()
         updateLayerFrames()
+        if enableHIDInput && bounds.width > 1 && bounds.height > 1 {
+            onBoundsChanged?(bounds.size)
+        }
+        if window != nil && showImage && !phoneBackgroundPaused && SharedVoiceDesktopHub.shared.video.hasFirstFrame {
+            SharedVoiceDesktopHub.shared.recoverSingleCanvas(self, forceFlush: false)
+        }
     }
 
     override func layoutSubviews() {
@@ -775,76 +1097,150 @@ final class DesktopCanvasUIView: UIView {
         super.layoutSubviews()
         syncContentsScale()
         updateLayerFrames()
-        if wasEmpty && bounds.width > 1 && bounds.height > 1 && hasVideoFrame && showImage {
-            if let cachedKf = SharedVoiceDesktopHub.shared.video.currentCachedKeyframe() {
-                enqueueVideoSampleBuffer(
-                    cachedKf,
-                    isKeyframe: true,
-                    logicalSize: logicalSize,
-                    normCursor: normCursor,
-                    userTouching: userTouchingCursor
-                )
-            }
-            onNeedVideoKeyframe?()
+        if enableHIDInput && bounds.width > 1 && bounds.height > 1 {
+            onBoundsChanged?(bounds.size)
+        }
+        if wasEmpty && bounds.width > 1 && bounds.height > 1 && showImage && SharedVoiceDesktopHub.shared.video.hasFirstFrame {
+            SharedVoiceDesktopHub.shared.recoverSingleCanvas(self, forceFlush: false)
         }
     }
 
     func setPhoneBackgroundSuspended(_ suspended: Bool) {
         renderStateLock.lock()
+        guard phoneBackgroundPaused != suspended else {
+            renderStateLock.unlock()
+            return
+        }
         phoneBackgroundPaused = suspended
-        let canOffMain = showImage && hasVideoFrame && !suspended
-        offMainRenderAllowed = canOffMain
         if suspended {
+            offMainRenderAllowed = false
             primedForOffMain = false
+            mainBootstrapPending = false
+            isActivelyPlayingLive = false
+            needsLiveKeyframe = true
+            previewedStreamEpoch = 0
+            previewedFormatVersion = 0
             renderEpoch &+= 1
+        } else {
+            let canOffMain = showImage && hasVideoFrame
+            offMainRenderAllowed = canOffMain
+            primedForOffMain = canOffMain
+            mainBootstrapPending = false
+            isActivelyPlayingLive = false
+            needsLiveKeyframe = true
         }
         renderStateLock.unlock()
-        if !suspended && showImage && hasVideoFrame {
+
+        if suspended {
             flushVideoLayerAndRenderer(removeImage: false)
-            if let cachedKf = SharedVoiceDesktopHub.shared.video.currentCachedKeyframe() {
-                enqueueVideoSampleBuffer(
-                    cachedKf,
-                    isKeyframe: true,
-                    logicalSize: logicalSize,
-                    normCursor: normCursor,
-                    userTouching: userTouchingCursor
-                )
-            }
-            onNeedVideoKeyframe?()
+        } else if showImage && SharedVoiceDesktopHub.shared.video.hasFirstFrame {
+            SharedVoiceDesktopHub.shared.recoverSingleCanvas(self, forceFlush: true)
         }
     }
 
-    /// Per-canvas main-thread initializer: ensures newly attached AR glasses or toggled canvases NEVER stay behind `offMainRenderAllowed == false`!
-    func activateForExistingVideoStream(
-        logicalSize: CGSize,
-        normCursor: CGPoint,
+    func onVideoFormatChanged(streamEpoch newEpoch: UInt64, formatVersion newFormatVer: UInt64, logicalSize newSize: CGSize) {
+        renderStateLock.lock()
+        if streamEpoch != newEpoch || formatVersion != newFormatVer {
+            streamEpoch = newEpoch
+            formatVersion = newFormatVer
+            isActivelyPlayingLive = false
+            needsLiveKeyframe = true
+            previewedStreamEpoch = 0
+            previewedFormatVersion = 0
+        }
+        renderStateLock.unlock()
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if logicalSize != newSize {
+            logicalSize = newSize
+            applyGeometryNoTransaction()
+        }
+        CATransaction.commit()
+    }
+
+    /// Unified per-canvas recovery gate across mount, reappear, zero-to-nonzero bounds layout, foreground resume,
+    /// decode failure, and SPS/PPS format change.
+    /// - NEVER re-injects `cachedKeyframe` when the canvas is already actively playing `(streamEpoch, formatVersion)`!
+    /// - Uses `cachedKeyframe` strictly as a static initial preview (`isStaticPreview = true`), keeping
+    ///   `needsLiveKeyframe = true` and requesting a live IDR so P-frames never decode against a stale cached IDR!
+    func recoverVideoPresentationIfNeeded(
+        streamEpoch targetEpoch: UInt64,
+        formatVersion targetFormatVer: UInt64,
+        logicalSize newLogicalSize: CGSize,
+        normCursor newNormCursor: CGPoint,
         userTouching: Bool,
-        cachedKeyframe: CMSampleBuffer?
+        cachedKeyframe: CMSampleBuffer?,
+        cachedEpoch: UInt64,
+        cachedFormatVer: UInt64,
+        forceFlush: Bool
     ) {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        self.logicalSize = logicalSize
-        self.normCursor = normCursor
+        let sizeChanged = (self.logicalSize != newLogicalSize)
+        let becameVisible = !self.hasVideoFrame
+        self.logicalSize = newLogicalSize
+        self.normCursor = newNormCursor
         self.userTouchingCursor = userTouching
         self.hasVideoFrame = true
-        applyGeometryNoTransaction()
+        if sizeChanged || becameVisible || videoLayer.frame.isEmpty || imageLayer.frame.isEmpty {
+            applyGeometryNoTransaction()
+        } else {
+            applyCursorPositionNoTransaction()
+        }
         updateLayerVisibilityNoTransaction()
         CATransaction.commit()
 
         renderStateLock.lock()
+        if !forceFlush &&
+           showImage &&
+           !phoneBackgroundPaused &&
+           isActivelyPlayingLive &&
+           !needsLiveKeyframe &&
+           self.streamEpoch == targetEpoch &&
+           self.formatVersion == targetFormatVer &&
+           targetEpoch != 0 {
+            primedForOffMain = true
+            offMainRenderAllowed = true
+            mainBootstrapPending = false
+            renderStateLock.unlock()
+            return
+        }
+
         let canOffMain = showImage && !phoneBackgroundPaused
-        primedForOffMain = canOffMain
-        offMainRenderAllowed = canOffMain
-        mainBootstrapPending = false
+        self.streamEpoch = targetEpoch
+        self.formatVersion = targetFormatVer
+        self.isActivelyPlayingLive = false
+        self.needsLiveKeyframe = true
+        self.primedForOffMain = canOffMain
+        self.offMainRenderAllowed = canOffMain
+        self.mainBootstrapPending = false
+
+        let canUsePreview = canOffMain &&
+            cachedKeyframe != nil &&
+            cachedEpoch == targetEpoch &&
+            cachedFormatVer == targetFormatVer &&
+            (forceFlush || self.previewedStreamEpoch != cachedEpoch || self.previewedFormatVersion != cachedFormatVer)
+        if canUsePreview {
+            self.previewedStreamEpoch = cachedEpoch
+            self.previewedFormatVersion = cachedFormatVer
+        }
         renderStateLock.unlock()
 
-        if let kf = cachedKeyframe, showImage, !phoneBackgroundPaused {
-            if #available(iOS 17.0, *) {
-                enqueueVideoSampleOffMain(kf, isKeyframe: true)
-            } else {
-                if videoLayer.status == .failed { videoLayer.flush() }
-                videoLayer.enqueue(kf)
-            }
+        if forceFlush {
+            flushVideoLayerAndRenderer(removeImage: false)
+        }
+        if canUsePreview, let kf = cachedKeyframe {
+            enqueueSampleToDecoder(
+                kf,
+                isKeyframe: true,
+                isStaticPreview: true,
+                sampleStreamEpoch: cachedEpoch,
+                sampleFormatVersion: cachedFormatVer
+            )
+        }
+        if canOffMain {
+            onNeedVideoKeyframe?()
         }
     }
 
@@ -858,22 +1254,189 @@ final class DesktopCanvasUIView: UIView {
                 }
             }
         } else {
-            if removeImage {
-                videoLayer.flushAndRemoveImage()
+            if Thread.isMainThread {
+                if removeImage {
+                    videoLayer.flushAndRemoveImage()
+                } else {
+                    videoLayer.flush()
+                }
             } else {
-                videoLayer.flush()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    if removeImage {
+                        self.videoLayer.flushAndRemoveImage()
+                    } else {
+                        self.videoLayer.flush()
+                    }
+                }
             }
         }
     }
 
+    private func enqueueSampleToDecoder(
+        _ sbuf: CMSampleBuffer,
+        isKeyframe: Bool,
+        isStaticPreview: Bool,
+        sampleStreamEpoch: UInt64,
+        sampleFormatVersion: UInt64
+    ) {
+        renderStateLock.lock()
+        let epoch = renderEpoch
+        let allowedNow = showImage && !phoneBackgroundPaused
+        renderStateLock.unlock()
+        guard allowedNow else { return }
+
+        if #available(iOS 17.0, *), let renderer = boxedSampleRenderer as? AVSampleBufferVideoRenderer {
+            videoRenderQueue.async { [weak self] in
+                guard let self = self else { return }
+                self.renderStateLock.lock()
+                guard self.offMainRenderAllowed && !self.phoneBackgroundPaused && self.renderEpoch == epoch else {
+                    self.renderStateLock.unlock()
+                    return
+                }
+                if !isStaticPreview {
+                    if self.streamEpoch != sampleStreamEpoch || self.formatVersion != sampleFormatVersion {
+                        self.streamEpoch = sampleStreamEpoch
+                        self.formatVersion = sampleFormatVersion
+                        self.isActivelyPlayingLive = false
+                        self.needsLiveKeyframe = true
+                    }
+                    if !isKeyframe && self.needsLiveKeyframe {
+                        self.renderStateLock.unlock()
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onNeedVideoKeyframe?()
+                        }
+                        return
+                    }
+                }
+                self.renderStateLock.unlock()
+
+                if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+                    renderer.flush()
+                    self.renderStateLock.lock()
+                    self.isActivelyPlayingLive = false
+                    self.needsLiveKeyframe = true
+                    self.renderStateLock.unlock()
+                    if !isKeyframe || isStaticPreview {
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onDecoderFailedNeedKeyframe?()
+                        }
+                        return
+                    }
+                }
+
+                guard renderer.isReadyForMoreMediaData else {
+                    if !isStaticPreview {
+                        self.renderStateLock.lock()
+                        self.isActivelyPlayingLive = false
+                        self.needsLiveKeyframe = true
+                        self.renderStateLock.unlock()
+                        DispatchQueue.main.async { [weak self] in
+                            self?.onNeedVideoKeyframe?()
+                        }
+                    }
+                    return
+                }
+
+                renderer.enqueue(sbuf)
+                if !isStaticPreview && isKeyframe {
+                    self.renderStateLock.lock()
+                    if self.renderEpoch == epoch && !self.phoneBackgroundPaused {
+                        self.streamEpoch = sampleStreamEpoch
+                        self.formatVersion = sampleFormatVersion
+                        self.needsLiveKeyframe = false
+                        self.isActivelyPlayingLive = true
+                    }
+                    self.renderStateLock.unlock()
+                }
+                if !isStaticPreview {
+                    let pts = CMSampleBufferGetPresentationTimeStamp(sbuf)
+                    self.onVideoFrameEnqueuedForDisplay?(pts)
+                }
+            }
+            return
+        }
+
+        let performLegacyEnqueue = { [weak self] in
+            guard let self = self else { return }
+            self.renderStateLock.lock()
+            guard self.showImage && !self.phoneBackgroundPaused && self.renderEpoch == epoch else {
+                self.renderStateLock.unlock()
+                return
+            }
+            if !isStaticPreview {
+                if self.streamEpoch != sampleStreamEpoch || self.formatVersion != sampleFormatVersion {
+                    self.streamEpoch = sampleStreamEpoch
+                    self.formatVersion = sampleFormatVersion
+                    self.isActivelyPlayingLive = false
+                    self.needsLiveKeyframe = true
+                }
+                if !isKeyframe && self.needsLiveKeyframe {
+                    self.renderStateLock.unlock()
+                    self.onNeedVideoKeyframe?()
+                    return
+                }
+            }
+            self.renderStateLock.unlock()
+
+            if self.videoLayer.status == .failed {
+                self.videoLayer.flush()
+                self.renderStateLock.lock()
+                self.isActivelyPlayingLive = false
+                self.needsLiveKeyframe = true
+                self.renderStateLock.unlock()
+                if !isKeyframe || isStaticPreview {
+                    self.onDecoderFailedNeedKeyframe?()
+                    return
+                }
+            }
+
+            guard self.videoLayer.isReadyForMoreMediaData else {
+                if !isStaticPreview {
+                    self.renderStateLock.lock()
+                    self.isActivelyPlayingLive = false
+                    self.needsLiveKeyframe = true
+                    self.renderStateLock.unlock()
+                    self.onNeedVideoKeyframe?()
+                }
+                return
+            }
+
+            self.videoLayer.enqueue(sbuf)
+            if !isStaticPreview && isKeyframe {
+                self.renderStateLock.lock()
+                if self.renderEpoch == epoch && !self.phoneBackgroundPaused {
+                    self.streamEpoch = sampleStreamEpoch
+                    self.formatVersion = sampleFormatVersion
+                    self.needsLiveKeyframe = false
+                    self.isActivelyPlayingLive = true
+                }
+                self.renderStateLock.unlock()
+            }
+            if !isStaticPreview {
+                let pts = CMSampleBufferGetPresentationTimeStamp(sbuf)
+                self.onVideoFrameEnqueuedForDisplay?(pts)
+            }
+        }
+
+        if Thread.isMainThread {
+            performLegacyEnqueue()
+        } else {
+            DispatchQueue.main.async(execute: performLegacyEnqueue)
+        }
+    }
+
     @available(iOS 17.0, *)
-    func enqueueVideoSampleOffMain(_ sbuf: CMSampleBuffer, isKeyframe: Bool) {
-        guard let renderer = boxedSampleRenderer as? AVSampleBufferVideoRenderer else { return }
+    func enqueueVideoSampleOffMain(
+        _ sbuf: CMSampleBuffer,
+        isKeyframe: Bool,
+        streamEpoch sampleStreamEpoch: UInt64,
+        formatVersion sampleFormatVersion: UInt64
+    ) {
         renderStateLock.lock()
         let allowed = offMainRenderAllowed
-        let epoch = renderEpoch
         var needMainBootstrap = false
-        if !allowed && !primedForOffMain && !mainBootstrapPending && !phoneBackgroundPaused {
+        if !allowed && !primedForOffMain && !mainBootstrapPending && !phoneBackgroundPaused && showImage {
             mainBootstrapPending = true
             needMainBootstrap = true
         }
@@ -889,46 +1452,37 @@ final class DesktopCanvasUIView: UIView {
                     self.renderStateLock.unlock()
                     return
                 }
-                let sampleToUse = isKeyframe ? sbuf : (hub.video.currentCachedKeyframe() ?? sbuf)
-                let useKf = isKeyframe || (hub.video.currentCachedKeyframe() != nil)
-                self.enqueueVideoSampleBuffer(
-                    sampleToUse,
-                    isKeyframe: useKf,
-                    logicalSize: hub.activeLogicalSize,
-                    normCursor: hub.normCursor,
-                    userTouching: hub.userTouchingCursor
-                )
-                if !isKeyframe {
-                    self.onNeedVideoKeyframe?()
+                if isKeyframe {
+                    self.enqueueVideoSampleBuffer(
+                        sbuf,
+                        isKeyframe: true,
+                        streamEpoch: sampleStreamEpoch,
+                        formatVersion: sampleFormatVersion,
+                        logicalSize: hub.activeLogicalSize,
+                        normCursor: hub.normCursor,
+                        userTouching: hub.userTouchingCursor
+                    )
+                } else {
+                    hub.recoverSingleCanvas(self, forceFlush: false)
                 }
             }
             return
         }
         guard allowed else { return }
-
-        videoRenderQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.renderStateLock.lock()
-            let stillAllowed = self.offMainRenderAllowed && (self.renderEpoch == epoch)
-            self.renderStateLock.unlock()
-            guard stillAllowed else { return }
-
-            if renderer.status == .failed {
-                renderer.flush()
-                if !isKeyframe {
-                    DispatchQueue.main.async { [weak self] in
-                        self?.onDecoderFailedNeedKeyframe?()
-                    }
-                    return
-                }
-            }
-            renderer.enqueue(sbuf)
-        }
+        enqueueSampleToDecoder(
+            sbuf,
+            isKeyframe: isKeyframe,
+            isStaticPreview: false,
+            sampleStreamEpoch: sampleStreamEpoch,
+            sampleFormatVersion: sampleFormatVersion
+        )
     }
 
     func enqueueVideoSampleBuffer(
         _ sbuf: CMSampleBuffer,
         isKeyframe: Bool = false,
+        streamEpoch sampleStreamEpoch: UInt64,
+        formatVersion sampleFormatVersion: UInt64,
         logicalSize: CGSize,
         normCursor: CGPoint,
         userTouching: Bool
@@ -941,7 +1495,7 @@ final class DesktopCanvasUIView: UIView {
         self.normCursor = normCursor
         self.userTouchingCursor = userTouching
         self.hasVideoFrame = true
-        if sizeChanged || becameVisible || videoLayer.frame != bounds || imageLayer.frame.isEmpty {
+        if sizeChanged || becameVisible || videoLayer.frame.isEmpty || imageLayer.frame.isEmpty {
             applyGeometryNoTransaction()
         } else {
             applyCursorPositionNoTransaction()
@@ -957,18 +1511,13 @@ final class DesktopCanvasUIView: UIView {
         renderStateLock.unlock()
 
         guard showImage && !phoneBackgroundPaused else { return }
-        if #available(iOS 17.0, *) {
-            enqueueVideoSampleOffMain(sbuf, isKeyframe: isKeyframe)
-            return
-        }
-        if videoLayer.status == .failed {
-            videoLayer.flush()
-            if !isKeyframe {
-                onDecoderFailedNeedKeyframe?()
-                return
-            }
-        }
-        videoLayer.enqueue(sbuf)
+        enqueueSampleToDecoder(
+            sbuf,
+            isKeyframe: isKeyframe,
+            isStaticPreview: false,
+            sampleStreamEpoch: sampleStreamEpoch,
+            sampleFormatVersion: sampleFormatVersion
+        )
     }
 
     func renderVncFrame(
@@ -1015,6 +1564,12 @@ final class DesktopCanvasUIView: UIView {
         offMainRenderAllowed = false
         primedForOffMain = false
         mainBootstrapPending = false
+        isActivelyPlayingLive = false
+        needsLiveKeyframe = true
+        streamEpoch = 0
+        formatVersion = 0
+        previewedStreamEpoch = 0
+        previewedFormatVersion = 0
         renderEpoch &+= 1
         renderStateLock.unlock()
 
@@ -1215,9 +1770,11 @@ final class MultiTouchTrackpadUIView: UIView {
     private var maxMoveDist: CGFloat = 0
     private var longPressTimer: Timer?
     private var doubleTapDragTimer: Timer?
+    private var inertialScrollWorkItems: [DispatchWorkItem] = []
     private var didFireLongPressRightClick = false
     private var potentialDoubleTapDrag = false
     private var isLeftDragActive = false
+    private var gestureInvalidatedUntilAllLift = false
     private var lastSingleTapEndTime: CFAbsoluteTime = 0
     private var lastSingleTapEndPos: CGPoint = .zero
 
@@ -1236,10 +1793,20 @@ final class MultiTouchTrackpadUIView: UIView {
         backgroundColor = .clear
         isOpaque = false
         isMultipleTouchEnabled = true
+        SharedVoiceDesktopHub.shared.registerTrackpadSurface(self)
     }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil {
+            cancelAllPendingInteraction(endActiveDrag: true)
+        } else {
+            SharedVoiceDesktopHub.shared.registerTrackpadSurface(self)
+        }
     }
 
     private func cancelTimers() {
@@ -1247,6 +1814,27 @@ final class MultiTouchTrackpadUIView: UIView {
         longPressTimer = nil
         doubleTapDragTimer?.invalidate()
         doubleTapDragTimer = nil
+    }
+
+    private func cancelInertialScrollOnly() {
+        for item in inertialScrollWorkItems {
+            item.cancel()
+        }
+        inertialScrollWorkItems.removeAll()
+    }
+
+    func cancelAllPendingInteraction(endActiveDrag: Bool = true) {
+        cancelTimers()
+        cancelInertialScrollOnly()
+        potentialDoubleTapDrag = false
+        twoFingerMode = .undecided
+        lastScrollVelocityY = 0
+        lastSinglePos = nil
+        onGlidePointChanged?(nil)
+        if endActiveDrag && isLeftDragActive {
+            isLeftDragActive = false
+            SharedVoiceDesktopHub.shared.routeMouseDragEnd()
+        }
     }
 
     private func liveTouches(from touches: Set<UITouch>, event: UIEvent?) -> [UITouch] {
@@ -1258,10 +1846,19 @@ final class MultiTouchTrackpadUIView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        cancelInertialScrollOnly()
         let active = liveTouches(from: touches, event: event)
+        if active.count <= touches.count {
+            gestureInvalidatedUntilAllLift = false
+        }
         activeTouchesCount = active.count
         maxSimultaneousTouches = max(maxSimultaneousTouches, activeTouchesCount)
         let now = CFAbsoluteTimeGetCurrent()
+
+        if gestureInvalidatedUntilAllLift {
+            cancelTimers()
+            return
+        }
 
         if activeTouchesCount >= 2 {
             cancelTimers()
@@ -1303,6 +1900,7 @@ final class MultiTouchTrackpadUIView: UIView {
             potentialDoubleTapDrag = true
             doubleTapDragTimer = Timer.scheduledTimer(withTimeInterval: 0.22, repeats: false) { [weak self] _ in
                 guard let self = self,
+                      !self.gestureInvalidatedUntilAllLift,
                       self.activeTouchesCount == 1,
                       self.maxSimultaneousTouches == 1,
                       self.potentialDoubleTapDrag,
@@ -1319,6 +1917,7 @@ final class MultiTouchTrackpadUIView: UIView {
         potentialDoubleTapDrag = false
         longPressTimer = Timer.scheduledTimer(withTimeInterval: 0.50, repeats: false) { [weak self] _ in
             guard let self = self,
+                  !self.gestureInvalidatedUntilAllLift,
                   self.activeTouchesCount == 1,
                   self.maxSimultaneousTouches == 1,
                   !self.isLeftDragActive,
@@ -1333,6 +1932,13 @@ final class MultiTouchTrackpadUIView: UIView {
         activeTouchesCount = active.count
         maxSimultaneousTouches = max(maxSimultaneousTouches, activeTouchesCount)
         let now = CFAbsoluteTimeGetCurrent()
+
+        if gestureInvalidatedUntilAllLift {
+            cancelTimers()
+            lastSinglePos = nil
+            onGlidePointChanged?(nil)
+            return
+        }
 
         if activeTouchesCount >= 2 {
             cancelTimers()
@@ -1429,6 +2035,15 @@ final class MultiTouchTrackpadUIView: UIView {
         lastSinglePos = nil
         SharedVoiceDesktopHub.shared.onFingerGestureEnded()
 
+        if gestureInvalidatedUntilAllLift {
+            gestureInvalidatedUntilAllLift = false
+            potentialDoubleTapDrag = false
+            twoFingerMode = .undecided
+            maxSimultaneousTouches = 0
+            didFireLongPressRightClick = false
+            return
+        }
+
         if isLeftDragActive {
             isLeftDragActive = false
             potentialDoubleTapDrag = false
@@ -1444,12 +2059,20 @@ final class MultiTouchTrackpadUIView: UIView {
             } else if twoFingerMode == .scroll && abs(lastScrollVelocityY) > 380 && (now - lastScrollMoveTime) < 0.08 {
                 let flickStep = Int16(clamping: Int((lastScrollVelocityY * 0.048).rounded()))
                 if flickStep != 0 {
+                    cancelInertialScrollOnly()
                     for i in 1...5 {
                         let decayed = Int16(Double(flickStep) * pow(0.68, Double(i)))
                         if decayed == 0 { break }
-                        DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.026) {
+                        weak var weakItem: DispatchWorkItem?
+                        let item = DispatchWorkItem { [weak self] in
                             SharedVoiceDesktopHub.shared.routePixelScroll(dyPx: decayed, dxPx: 0)
+                            if let ref = weakItem {
+                                self?.inertialScrollWorkItems.removeAll(where: { $0 === ref })
+                            }
                         }
+                        weakItem = item
+                        inertialScrollWorkItems.append(item)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + Double(i) * 0.026, execute: item)
                     }
                 }
             }
@@ -1466,13 +2089,17 @@ final class MultiTouchTrackpadUIView: UIView {
                 lastSingleTapEndTime = now
                 lastSingleTapEndPos = loc
                 if !isBlackoutMode && hasDesktopFrame {
-                    // On direct desktop screen view, check if user tapped directly on a Floating Corner Keyboard key or desktop pixel!
                     if bounds.width > 1 && bounds.height > 1 {
                         let viewNorm = CGPoint(x: loc.x / bounds.width, y: loc.y / bounds.height)
-                        if SharedVoiceDesktopHub.shared.handleHudOverlayClickIfHit(atNorm: viewNorm) {
+                        if SharedVoiceDesktopHub.shared.handleDirectPhoneOverlayTap(atOverlayNorm: viewNorm) {
                             maxSimultaneousTouches = 0
                             return
                         }
+                    }
+                    if SharedVoiceDesktopHub.shared.isKeyboardHoldingCursorFocus {
+                        SharedVoiceDesktopHub.shared.routeMouseClick(rightButton: false)
+                        maxSimultaneousTouches = 0
+                        return
                     }
                     let cr = SharedVoiceDesktopHub.shared.phoneDisplayedContentRect(fallbackBounds: bounds.size)
                     if cr.width > 1 && cr.height > 1 && loc.x >= cr.minX && loc.x <= cr.maxX && loc.y >= cr.minY && loc.y <= cr.maxY {
@@ -1494,8 +2121,9 @@ final class MultiTouchTrackpadUIView: UIView {
 
     override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
         cancelTimers()
-        activeTouchesCount = 0
-        maxSimultaneousTouches = 0
+        cancelInertialScrollOnly()
+        let remaining = liveTouches(from: touches, event: event).count
+        activeTouchesCount = remaining
         potentialDoubleTapDrag = false
         twoFingerMode = .undecided
         lastSinglePos = nil
@@ -1504,7 +2132,16 @@ final class MultiTouchTrackpadUIView: UIView {
             isLeftDragActive = false
             SharedVoiceDesktopHub.shared.routeMouseDragEnd()
         }
-        SharedVoiceDesktopHub.shared.onFingerGestureEnded()
+        if remaining > 0 {
+            // Partial touch cancellation while other finger(s) remain down: poison this gesture so lifting remaining finger never misfires a click!
+            gestureInvalidatedUntilAllLift = true
+            maxSimultaneousTouches = max(maxSimultaneousTouches, 2)
+        } else {
+            gestureInvalidatedUntilAllLift = false
+            maxSimultaneousTouches = 0
+            didFireLongPressRightClick = false
+            SharedVoiceDesktopHub.shared.onFingerGestureEnded()
+        }
     }
 }
 
@@ -1529,9 +2166,7 @@ struct TrackpadGestureOverlayRepresentable: UIViewRepresentable {
 }
 
 struct DesktopCanvasRepresentable: UIViewRepresentable {
-    @ObservedObject var hub: SharedVoiceDesktopHub
-    @ObservedObject var video: IOSHardwareVideoEngine
-    @ObservedObject var vnc: IOSBuiltinVncEngine
+    let hub: SharedVoiceDesktopHub
     var fillFullScreen: Bool
     var showImage: Bool
     var enableHIDInput: Bool
@@ -1720,6 +2355,8 @@ final class IOSHardwareVideoEngine: ObservableObject {
     }
     @Published var connecting = false
     @Published var hasFirstFrame = false
+    @Published var hadSessionFrameOnce = false
+    @Published var decoderStalled = false
     @Published var permissionNeeded = false
     @Published var axPermissionNeeded = false
     @Published var logicalSize = CGSize(width: 1440, height: 900)
@@ -1728,16 +2365,58 @@ final class IOSHardwareVideoEngine: ObservableObject {
     private let videoSessionLock = NSLock()
     private var lockedConnected = false
     private var lockedAttempt: UInt64 = 0
-    private weak var lockedConn: NWConnection?
+    private var lockedLogicalEpoch: UInt64 = 0
+    private var _connection: NWConnection?
+    private var lastInboundPacketTime: CFAbsoluteTime = 0
+    private var connectedEstablishedAt: CFAbsoluteTime = 0
 
-    private var connection: NWConnection? {
-        didSet {
-            videoSessionLock.lock()
-            lockedConn = connection
-            videoSessionLock.unlock()
-        }
+    private func currentLockedVideoConn() -> NWConnection? {
+        videoSessionLock.lock()
+        let c = _connection
+        videoSessionLock.unlock()
+        return c
     }
+
+    private func setLockedVideoConn(_ conn: NWConnection?) {
+        videoSessionLock.lock()
+        _connection = conn
+        videoSessionLock.unlock()
+    }
+
+    @discardableResult
+    private func takeLockedVideoConn() -> NWConnection? {
+        videoSessionLock.lock()
+        let old = _connection
+        _connection = nil
+        videoSessionLock.unlock()
+        return old
+    }
+
+    private func recordInboundVideoPacket() {
+        let now = CFAbsoluteTimeGetCurrent()
+        videoSessionLock.lock()
+        lastInboundPacketTime = now
+        videoSessionLock.unlock()
+    }
+
+    private func currentLastInboundPacketTime() -> CFAbsoluteTime {
+        videoSessionLock.lock()
+        let ts = lastInboundPacketTime
+        videoSessionLock.unlock()
+        return ts
+    }
+
     private var candidateConnections: [NWConnection] = []
+    private var standbyReadyCandidates: [NWConnection] = []
+    private var handshakeInFlightConn: NWConnection?
+    private var handshakeWatchdogWorkItem: DispatchWorkItem?
+    private var connectWatchdogWorkItem: DispatchWorkItem?
+    private var settledCandidates: Set<ObjectIdentifier> = []
+    private var settledFailureCount: Int = 0
+    private var totalCandidateCount: Int = 0
+    private var rapidCleanEofCount: Int = 0
+    private var healthTimer: Timer?
+
     private var attemptId: UInt64 = 0 {
         didSet {
             videoSessionLock.lock()
@@ -1745,24 +2424,40 @@ final class IOSHardwareVideoEngine: ObservableObject {
             videoSessionLock.unlock()
         }
     }
+    private var boundLogicalEpoch: UInt64 = 0 {
+        didSet {
+            videoSessionLock.lock()
+            lockedLogicalEpoch = boundLogicalEpoch
+            videoSessionLock.unlock()
+        }
+    }
 
-    private func isCurrentActiveVideoConn(_ conn: NWConnection, attempt: UInt64) -> Bool {
+    private func isCurrentActiveVideoConn(_ conn: NWConnection, attempt: UInt64, logicalEpoch: UInt64) -> Bool {
         videoSessionLock.lock()
-        let ok = lockedConnected && (lockedAttempt == attempt) && (lockedConn === conn)
+        let ok = lockedConnected && (lockedAttempt == attempt) && (lockedLogicalEpoch == logicalEpoch) && (_connection === conn)
         videoSessionLock.unlock()
         return ok
     }
-    private var failedCount: Int = 0
+
     private var sessionDesired = false
     private var savedHosts: [String] = []
     private var savedPort: UInt16 = 48021
     private var savedAuthHex: String = ""
     private var reconnectWorkItem: DispatchWorkItem?
 
-    private let rxQueue = DispatchQueue(label: "com.pockethud.voice.video.rx", qos: .userInteractive)
+    private let rxQueue = DispatchQueue(
+        label: "com.pockethud.voice.video.rx",
+        qos: .userInteractive,
+        attributes: [],
+        autoreleaseFrequency: .workItem
+    )
     private let decoderLock = NSLock()
     private var currentFormatDesc: CMFormatDescription?
     private var latestKeyframeSample: CMSampleBuffer?
+    private var latestKeyframeStreamEpoch: UInt64 = 0
+    private var latestKeyframeFormatVersion: UInt64 = 0
+    private var streamEpoch: UInt64 = 0
+    private var formatVersion: UInt64 = 0
     private var waitingForKeyframe = true
     private var ptsTick: Int64 = 0
     private var rxStreamBuf = Data()
@@ -1775,50 +2470,64 @@ final class IOSHardwareVideoEngine: ObservableObject {
     private var moveInFlight = false
     private var pendingMoveNorm: (CGFloat, CGFloat)?
 
-    func start(hosts: [String], port: UInt16, secret: String) {
-        let cleanHosts = hosts
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !cleanHosts.isEmpty else { return }
+    func start(hosts: [String], port: UInt16, secret: String, logicalEpoch: UInt64) {
+        let cleanHosts = IOSVoiceCodeParser.sanitizeHostList(hosts, maxCount: 6)
+        guard !cleanHosts.isEmpty, port > 0, port < 65535 else { return }
 
-        stop()
+        stop(notifyHub: false)
+        boundLogicalEpoch = logicalEpoch
         sessionDesired = true
+        hadSessionFrameOnce = false
+        decoderStalled = false
+        rapidCleanEofCount = 0
         savedHosts = cleanHosts
         savedPort = port
         savedAuthHex = IOSVoiceCodeParser.authHex(secret: secret)
         beginConnectAttempt()
     }
 
-    func addDiscoveredHosts(_ extraHosts: [String]) {
-        guard sessionDesired else { return }
-        var addedNew = false
-        for raw in extraHosts {
-            let h = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !h.isEmpty && !savedHosts.contains(h) {
-                savedHosts.append(h)
-                addedNew = true
-            }
-        }
+    func clearSavedEndpointMemory() {
+        savedHosts = []
+        savedAuthHex = ""
+        savedPort = 48021
+    }
+
+    func addDiscoveredHosts(_ extraHosts: [String], logicalEpoch: UInt64) {
+        guard sessionDesired, boundLogicalEpoch == logicalEpoch,
+              SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else { return }
+        let cleanExtra = IOSVoiceCodeParser.sanitizeHostList(extraHosts, maxCount: 6)
+        guard !cleanExtra.isEmpty else { return }
+        let merged = IOSVoiceCodeParser.sanitizeHostList(cleanExtra + savedHosts, maxCount: 6)
+        let addedNew = (merged != savedHosts)
+        savedHosts = merged
         if addedNew && !connected && !connecting {
             beginConnectAttempt()
         }
     }
 
     private func beginConnectAttempt() {
-        guard sessionDesired, !savedHosts.isEmpty else { return }
+        let myEpoch = boundLogicalEpoch
+        guard sessionDesired, !savedHosts.isEmpty,
+              SharedVoiceDesktopHub.shared.isEpochActive(myEpoch) else { return }
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
         cancelActiveConnectionsOnly()
 
         attemptId &+= 1
         let myAttempt = attemptId
-        failedCount = 0
+        settledCandidates.removeAll()
+        standbyReadyCandidates.removeAll()
+        handshakeInFlightConn = nil
+        settledFailureCount = 0
         connecting = true
         connected = false
+        decoderStalled = false
 
         decoderLock.lock()
         currentFormatDesc = nil
         latestKeyframeSample = nil
+        latestKeyframeStreamEpoch = 0
+        latestKeyframeFormatVersion = 0
         waitingForKeyframe = true
         rxDeliveredFirstFrame = false
         trailingKeyframeWorkItem?.cancel()
@@ -1829,22 +2538,45 @@ final class IOSHardwareVideoEngine: ObservableObject {
         }
 
         let hostsSnap = savedHosts
+        totalCandidateCount = hostsSnap.count
         let portSnap = savedPort
         let authSnap = savedAuthHex
+
+        // Hard 4.5s connect-attempt watchdog so `.waiting` or handshake stalls NEVER wedge `connecting = true`!
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.attemptId == myAttempt,
+                  self.boundLogicalEpoch == myEpoch,
+                  self.connecting,
+                  !self.connected else {
+                return
+            }
+            self.cancelActiveConnectionsOnly()
+            self.connecting = false
+            self.scheduleRetryIfNeeded(attempt: myAttempt, logicalEpoch: myEpoch)
+        }
+        connectWatchdogWorkItem = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.5, execute: watchdog)
 
         for (idx, host) in hostsSnap.enumerated() {
             let delay = Double(idx) * 0.12
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self = self,
                       self.sessionDesired,
+                      self.boundLogicalEpoch == myEpoch,
                       self.attemptId == myAttempt,
                       self.connecting,
-                      !self.connected else {
+                      !self.connected,
+                      SharedVoiceDesktopHub.shared.isEpochActive(myEpoch) else {
                     return
                 }
                 let tcpOpts = NWProtocolTCP.Options()
                 tcpOpts.noDelay = true
                 tcpOpts.connectionTimeout = 4
+                tcpOpts.enableKeepalive = true
+                tcpOpts.keepaliveIdle = 5
+                tcpOpts.keepaliveInterval = 2
+                tcpOpts.keepaliveCount = 3
                 let params = NWParameters(tls: nil, tcp: tcpOpts)
                 guard let nwPort = NWEndpoint.Port(rawValue: portSnap) else { return }
                 let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
@@ -1852,24 +2584,24 @@ final class IOSHardwareVideoEngine: ObservableObject {
 
                 conn.stateUpdateHandler = { [weak self] state in
                     DispatchQueue.main.async {
-                        guard let self = self, self.attemptId == myAttempt else { return }
+                        guard let self = self,
+                              self.attemptId == myAttempt,
+                              self.boundLogicalEpoch == myEpoch else { return }
                         switch state {
                         case .ready:
-                            if !self.connected {
-                                self.performHandshake(conn: conn, attempt: myAttempt, authHex: authSnap)
-                            }
+                            self.handleCandidateReady(conn: conn, attempt: myAttempt, logicalEpoch: myEpoch, authHex: authSnap)
                         case .failed:
-                            if self.connection === conn {
-                                self.handleStreamDisconnected(attempt: myAttempt)
-                            } else if !self.connected {
-                                self.failedCount += 1
-                                if self.failedCount >= hostsSnap.count {
-                                    self.connecting = false
-                                    self.scheduleRetryIfNeeded(attempt: myAttempt)
-                                }
+                            if self.currentLockedVideoConn() === conn {
+                                self.handleStreamDisconnected(attempt: myAttempt, logicalEpoch: myEpoch, cleanServerEOF: false)
+                            } else {
+                                self.settleCandidateFailure(conn: conn, attempt: myAttempt, logicalEpoch: myEpoch, authHex: authSnap)
                             }
                         case .cancelled:
-                            break
+                            if self.currentLockedVideoConn() === conn {
+                                self.handleStreamDisconnected(attempt: myAttempt, logicalEpoch: myEpoch, cleanServerEOF: false)
+                            } else if !self.connected {
+                                self.settleCandidateFailure(conn: conn, attempt: myAttempt, logicalEpoch: myEpoch, authHex: authSnap)
+                            }
                         default:
                             break
                         }
@@ -1880,23 +2612,106 @@ final class IOSHardwareVideoEngine: ObservableObject {
         }
     }
 
-    private func performHandshake(conn: NWConnection, attempt: UInt64, authHex: String) {
+    private func handleCandidateReady(conn: NWConnection, attempt: UInt64, logicalEpoch: UInt64, authHex: String) {
+        guard sessionDesired, !connected, connecting,
+              attemptId == attempt, boundLogicalEpoch == logicalEpoch,
+              !settledCandidates.contains(ObjectIdentifier(conn)) else {
+            return
+        }
+        if handshakeInFlightConn == nil {
+            startSingleFlightHandshake(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch, authHex: authHex)
+        } else if !standbyReadyCandidates.contains(where: { $0 === conn }) {
+            standbyReadyCandidates.append(conn)
+        }
+    }
+
+    private func startSingleFlightHandshake(conn: NWConnection, attempt: UInt64, logicalEpoch: UInt64, authHex: String) {
+        handshakeInFlightConn = conn
+        handshakeWatchdogWorkItem?.cancel()
+        let hsWatchdog = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.attemptId == attempt,
+                  self.boundLogicalEpoch == logicalEpoch,
+                  self.handshakeInFlightConn === conn,
+                  !self.connected else {
+                return
+            }
+            self.settleCandidateFailure(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch, authHex: authHex)
+        }
+        handshakeWatchdogWorkItem = hsWatchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: hsWatchdog)
+        performHandshake(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch, authHex: authHex)
+    }
+
+    private func settleCandidateFailure(conn: NWConnection, attempt: UInt64, logicalEpoch: UInt64, authHex: String) {
+        guard attemptId == attempt, boundLogicalEpoch == logicalEpoch else { return }
+        if connected {
+            if currentLockedVideoConn() !== conn { conn.cancel() }
+            return
+        }
+        let oid = ObjectIdentifier(conn)
+        guard !settledCandidates.contains(oid) else { return }
+        settledCandidates.insert(oid)
+        standbyReadyCandidates.removeAll(where: { $0 === conn })
+        conn.cancel()
+        settledFailureCount += 1
+
+        if handshakeInFlightConn === conn {
+            handshakeInFlightConn = nil
+            handshakeWatchdogWorkItem?.cancel()
+            handshakeWatchdogWorkItem = nil
+            while !standbyReadyCandidates.isEmpty {
+                let nextConn = standbyReadyCandidates.removeFirst()
+                if !settledCandidates.contains(ObjectIdentifier(nextConn)) {
+                    startSingleFlightHandshake(conn: nextConn, attempt: attempt, logicalEpoch: logicalEpoch, authHex: authHex)
+                    return
+                }
+            }
+        }
+
+        if handshakeInFlightConn == nil && standbyReadyCandidates.isEmpty && settledFailureCount >= totalCandidateCount {
+            connectWatchdogWorkItem?.cancel()
+            connectWatchdogWorkItem = nil
+            connecting = false
+            scheduleRetryIfNeeded(attempt: attempt, logicalEpoch: logicalEpoch)
+        }
+    }
+
+    private func performHandshake(conn: NWConnection, attempt: UInt64, logicalEpoch: UInt64, authHex: String) {
         let hello = Data("HELLO PHDV2\n".utf8)
         conn.send(content: hello, completion: .contentProcessed { [weak self] err in
             if err != nil {
-                conn.cancel()
+                DispatchQueue.main.async {
+                    self?.settleCandidateFailure(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch, authHex: authHex)
+                }
                 return
             }
-            self?.readHandshakeLine(conn: conn, attempt: attempt, authHex: authHex, awaitingChallenge: true, lineBuf: Data())
+            self?.readHandshakeLine(
+                conn: conn,
+                attempt: attempt,
+                logicalEpoch: logicalEpoch,
+                authHex: authHex,
+                awaitingChallenge: true,
+                lineBuf: Data()
+            )
         })
     }
 
     /// Challenge-response PHDV2 handshake ("CHALLENGE <nonce>" -> "AUTH2 <hmac>" -> "OK PHDV1") while preserving coalesced binary PHDV bytes!
-    private func readHandshakeLine(conn: NWConnection, attempt: UInt64, authHex: String, awaitingChallenge: Bool, lineBuf: Data) {
+    private func readHandshakeLine(
+        conn: NWConnection,
+        attempt: UInt64,
+        logicalEpoch: UInt64,
+        authHex: String,
+        awaitingChallenge: Bool,
+        lineBuf: Data
+    ) {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] chunk, _, isComplete, rxErr in
             guard let self = self else { return }
             if rxErr != nil || ((chunk == nil || chunk!.isEmpty) && isComplete) {
-                conn.cancel()
+                DispatchQueue.main.async {
+                    self.settleCandidateFailure(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch, authHex: authHex)
+                }
                 return
             }
             var accum = lineBuf
@@ -1913,55 +2728,141 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     let auth2 = Data("AUTH2 \(hmacHex)\n".utf8)
                     conn.send(content: auth2, completion: .contentProcessed { [weak self] sendErr in
                         if sendErr != nil {
-                            conn.cancel()
+                            DispatchQueue.main.async {
+                                self?.settleCandidateFailure(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch, authHex: authHex)
+                            }
                             return
                         }
-                        self?.readHandshakeLine(conn: conn, attempt: attempt, authHex: authHex, awaitingChallenge: false, lineBuf: remainder)
+                        self?.readHandshakeLine(
+                            conn: conn,
+                            attempt: attempt,
+                            logicalEpoch: logicalEpoch,
+                            authHex: authHex,
+                            awaitingChallenge: false,
+                            lineBuf: remainder
+                        )
                     })
                     return
                 }
                 guard resp.hasPrefix("OK PHDV1") else {
-                    conn.cancel()
+                    DispatchQueue.main.async {
+                        self.settleCandidateFailure(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch, authHex: authHex)
+                    }
                     return
                 }
                 let capturedRemainder = remainder
                 DispatchQueue.main.async { [weak self] in
-                    guard let self = self, self.sessionDesired, self.attemptId == attempt else {
+                    guard let self = self,
+                          self.sessionDesired,
+                          self.attemptId == attempt,
+                          self.boundLogicalEpoch == logicalEpoch,
+                          SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else {
                         conn.cancel()
                         return
                     }
                     if self.connected {
-                        if self.connection !== conn { conn.cancel() }
+                        if self.currentLockedVideoConn() !== conn { conn.cancel() }
                         return
                     }
+                    self.connectWatchdogWorkItem?.cancel()
+                    self.connectWatchdogWorkItem = nil
+                    self.handshakeWatchdogWorkItem?.cancel()
+                    self.handshakeWatchdogWorkItem = nil
+                    self.handshakeInFlightConn = nil
+                    self.standbyReadyCandidates.removeAll()
                     for other in self.candidateConnections where other !== conn {
+                        self.settledCandidates.insert(ObjectIdentifier(other))
                         other.cancel()
                     }
                     self.candidateConnections.removeAll()
-                    self.connection = conn
+
+                    self.decoderLock.lock()
+                    self.streamEpoch &+= 1
+                    self.formatVersion = 0
+                    self.currentFormatDesc = nil
+                    self.latestKeyframeSample = nil
+                    self.latestKeyframeStreamEpoch = 0
+                    self.latestKeyframeFormatVersion = 0
+                    self.waitingForKeyframe = true
+                    self.rxDeliveredFirstFrame = false
+                    self.decoderLock.unlock()
+
+                    let now = CFAbsoluteTimeGetCurrent()
+                    self.videoSessionLock.lock()
+                    self._connection = conn
+                    self.lastInboundPacketTime = now
+                    self.connectedEstablishedAt = now
+                    self.videoSessionLock.unlock()
+
                     self.connecting = false
                     self.connected = true
+                    self.decoderStalled = false
+                    self.startVideoHealthTimer(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
 
                     self.sendTouchActive(SharedVoiceDesktopHub.shared.userTouchingCursor)
                     self.requestImmediateKeyframe()
                     self.rxQueue.async { [weak self] in
                         guard let self = self else { return }
                         self.rxStreamBuf = capturedRemainder
-                        self.drainAndReceiveVideoStream(conn: conn, attempt: attempt)
+                        self.drainAndReceiveVideoStream(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
                     }
                 }
                 return
             }
             if accum.count > 256 || isComplete {
-                conn.cancel()
+                DispatchQueue.main.async {
+                    self.settleCandidateFailure(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch, authHex: authHex)
+                }
                 return
             }
-            self.readHandshakeLine(conn: conn, attempt: attempt, authHex: authHex, awaitingChallenge: awaitingChallenge, lineBuf: accum)
+            self.readHandshakeLine(
+                conn: conn,
+                attempt: attempt,
+                logicalEpoch: logicalEpoch,
+                authHex: authHex,
+                awaitingChallenge: awaitingChallenge,
+                lineBuf: accum
+            )
         }
     }
 
-    private func drainAndReceiveVideoStream(conn: NWConnection, attempt: UInt64) {
-        guard isCurrentActiveVideoConn(conn, attempt: attempt) else { return }
+    private func startVideoHealthTimer(conn: NWConnection, attempt: UInt64, logicalEpoch: UInt64) {
+        healthTimer?.invalidate()
+        healthTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self = self,
+                  self.connected,
+                  self.attemptId == attempt,
+                  self.boundLogicalEpoch == logicalEpoch,
+                  self.currentLockedVideoConn() === conn,
+                  SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else {
+                return
+            }
+            let hub = SharedVoiceDesktopHub.shared
+            hub.tickVideoHealthAndFps()
+
+            let anyCanvasNeedsIdr = hub.anyVisibleCanvasNeedsLiveKeyframe()
+            let waitingInitial = !self.hasFirstFrame && !self.permissionNeeded && !hub.macReportedLocked
+            let idleSec = CFAbsoluteTimeGetCurrent() - self.currentLastInboundPacketTime()
+
+            if anyCanvasNeedsIdr || (waitingInitial && idleSec > 0.85) {
+                self.requestImmediateKeyframe()
+            }
+
+            if (anyCanvasNeedsIdr || waitingInitial) && idleSec > 6.5 {
+                if !self.decoderStalled {
+                    self.decoderStalled = true
+                }
+                if idleSec > 9.5 {
+                    self.handleStreamDisconnected(attempt: attempt, logicalEpoch: logicalEpoch, cleanServerEOF: false)
+                }
+            } else if self.decoderStalled && !anyCanvasNeedsIdr {
+                self.decoderStalled = false
+            }
+        }
+    }
+
+    private func drainAndReceiveVideoStream(conn: NWConnection, attempt: UInt64, logicalEpoch: UInt64) {
+        guard isCurrentActiveVideoConn(conn, attempt: attempt, logicalEpoch: logicalEpoch) else { return }
 
         while rxStreamBuf.count >= 10 {
             let base = rxStreamBuf.startIndex
@@ -1971,7 +2872,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
                   rxStreamBuf[base + 3] == 0x56 else {
                 rxStreamBuf.removeAll(keepingCapacity: false)
                 DispatchQueue.main.async { [weak self] in
-                    self?.handleStreamDisconnected(attempt: attempt)
+                    self?.handleStreamDisconnected(attempt: attempt, logicalEpoch: logicalEpoch, cleanServerEOF: false)
                 }
                 return
             }
@@ -1984,7 +2885,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
             guard plen >= 0, plen <= 8 * 1024 * 1024 else {
                 rxStreamBuf.removeAll(keepingCapacity: false)
                 DispatchQueue.main.async { [weak self] in
-                    self?.handleStreamDisconnected(attempt: attempt)
+                    self?.handleStreamDisconnected(attempt: attempt, logicalEpoch: logicalEpoch, cleanServerEOF: false)
                 }
                 return
             }
@@ -1992,23 +2893,34 @@ final class IOSHardwareVideoEngine: ObservableObject {
             guard rxStreamBuf.count >= totalNeeded else {
                 break
             }
+            recordInboundVideoPacket()
             if plen == 0 {
                 rxStreamBuf.removeFirst(10)
-                if ptype == 0x04 {
+                if ptype == 0x16 {
+                    DispatchQueue.main.async {
+                        SharedVoiceDesktopHub.shared.onLogicalSessionSuperseded(
+                            epoch: logicalEpoch,
+                            message: "已在另一台设备接管桌面，本机已自动释放"
+                        )
+                    }
+                    return
+                } else if ptype == 0x04 {
                     DispatchQueue.main.async { [weak self] in
-                        self?.permissionNeeded = true
-                        SharedVoiceDesktopHub.shared.onVideoPermissionNeeded()
+                        guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                        self.permissionNeeded = true
+                        SharedVoiceDesktopHub.shared.onVideoPermissionNeeded(epoch: logicalEpoch)
                     }
                 } else if ptype == 0x05 {
                     let scNeed = (pflags & 0x01) != 0
                     let axNeed = (pflags & 0x02) != 0
                     let macLocked = (pflags & 0x04) != 0
                     DispatchQueue.main.async { [weak self] in
-                        self?.permissionNeeded = scNeed
-                        self?.axPermissionNeeded = axNeed
-                        SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(macLocked)
+                        guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                        self.permissionNeeded = scNeed
+                        self.axPermissionNeeded = axNeed
+                        SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(macLocked, epoch: logicalEpoch)
                         if scNeed {
-                            SharedVoiceDesktopHub.shared.onVideoPermissionNeeded()
+                            SharedVoiceDesktopHub.shared.onVideoPermissionNeeded(epoch: logicalEpoch)
                         }
                     }
                 }
@@ -2020,39 +2932,48 @@ final class IOSHardwareVideoEngine: ObservableObject {
                 } else if rxStreamBuf.startIndex > 65536 {
                     rxStreamBuf = Data(rxStreamBuf)
                 }
-                processDownstreamPacket(type: ptype, flags: pflags, payload: payload)
+                if ptype == 0x16 && payload.count <= 64 {
+                    DispatchQueue.main.async {
+                        SharedVoiceDesktopHub.shared.onLogicalSessionSuperseded(
+                            epoch: logicalEpoch,
+                            message: "已在另一台设备接管桌面，本机已自动释放"
+                        )
+                    }
+                    return
+                }
+                processDownstreamPacket(type: ptype, flags: pflags, payload: payload, attempt: attempt, logicalEpoch: logicalEpoch)
             }
         }
 
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262144) { [weak self] chunk, _, isComplete, err in
-            guard let self = self, self.isCurrentActiveVideoConn(conn, attempt: attempt) else { return }
+            guard let self = self, self.isCurrentActiveVideoConn(conn, attempt: attempt, logicalEpoch: logicalEpoch) else { return }
             if err != nil {
                 DispatchQueue.main.async {
-                    self.handleStreamDisconnected(attempt: attempt)
+                    self.handleStreamDisconnected(attempt: attempt, logicalEpoch: logicalEpoch, cleanServerEOF: false)
                 }
                 return
             }
             if let c = chunk, !c.isEmpty {
                 self.rxStreamBuf.append(c)
-                self.drainAndReceiveVideoStream(conn: conn, attempt: attempt)
+                self.drainAndReceiveVideoStream(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
                 return
             }
             if isComplete {
                 DispatchQueue.main.async {
-                    self.handleStreamDisconnected(attempt: attempt)
+                    self.handleStreamDisconnected(attempt: attempt, logicalEpoch: logicalEpoch, cleanServerEOF: true)
                 }
                 return
             }
-            self.drainAndReceiveVideoStream(conn: conn, attempt: attempt)
+            self.drainAndReceiveVideoStream(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
         }
     }
 
-    private func processDownstreamPacket(type: UInt8, flags: UInt8, payload: Data) {
+    private func processDownstreamPacket(type: UInt8, flags: UInt8, payload: Data, attempt: UInt64, logicalEpoch: UInt64) {
         switch type {
         case 0x02: // VIDEO_CONFIG
-            handleVideoConfigPayload(payload)
+            handleVideoConfigPayload(payload, attempt: attempt, logicalEpoch: logicalEpoch)
         case 0x01: // VIDEO_AU
-            handleVideoAuPayload(payload, isKeyframe: (flags & 0x01) != 0)
+            handleVideoAuPayload(payload, isKeyframe: (flags & 0x01) != 0, attempt: attempt, logicalEpoch: logicalEpoch)
         case 0x03: // CURSOR_SYNC (4 bytes: normX_u16_be + normY_u16_be)
             guard payload.count >= 4 else { return }
             let bytes = [UInt8](payload)
@@ -2061,19 +2982,29 @@ final class IOSHardwareVideoEngine: ObservableObject {
             let nx = CGFloat(ux) / 65535.0
             let ny = CGFloat(uy) / 65535.0
             DispatchQueue.main.async {
-                SharedVoiceDesktopHub.shared.onServerNormalizedCursor(normX: nx, normY: ny)
+                SharedVoiceDesktopHub.shared.onServerNormalizedCursor(normX: nx, normY: ny, epoch: logicalEpoch)
             }
         case 0x04: // PERM_NEEDED
             DispatchQueue.main.async { [weak self] in
-                self?.permissionNeeded = true
-                SharedVoiceDesktopHub.shared.onVideoPermissionNeeded()
+                guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                self.permissionNeeded = true
+                SharedVoiceDesktopHub.shared.onVideoPermissionNeeded(epoch: logicalEpoch)
+            }
+        case 0x16: // SUPERSEDED
+            if payload.count <= 64 {
+                DispatchQueue.main.async {
+                    SharedVoiceDesktopHub.shared.onLogicalSessionSuperseded(
+                        epoch: logicalEpoch,
+                        message: "已在另一台设备接管桌面，本机已自动释放"
+                    )
+                }
             }
         default:
             break
         }
     }
 
-    private func handleVideoConfigPayload(_ payload: Data) {
+    private func handleVideoConfigPayload(_ payload: Data, attempt: UInt64, logicalEpoch: UInt64) {
         let bytes = [UInt8](payload)
         guard bytes.count >= 12 else { return }
         let encW = (Int(bytes[0]) << 8) | Int(bytes[1])
@@ -2111,43 +3042,66 @@ final class IOSHardwareVideoEngine: ObservableObject {
         guard st == noErr, let desc = fmtOut else { return }
 
         decoderLock.lock()
-        currentFormatDesc = desc
+        let prevDesc = currentFormatDesc
+        let formatChanged = (prevDesc == nil) || !CMFormatDescriptionEqual(prevDesc, otherFormatDescription: desc)
+        let hadPreviousDesc = (prevDesc != nil)
+        if formatChanged {
+            currentFormatDesc = desc
+            formatVersion &+= 1
+            latestKeyframeSample = nil
+            latestKeyframeStreamEpoch = 0
+            latestKeyframeFormatVersion = 0
+            waitingForKeyframe = true
+        }
+        let curStreamEpoch = streamEpoch
+        let curFormatVer = formatVersion
         decoderLock.unlock()
+
+        if formatChanged && hadPreviousDesc {
+            requestImmediateKeyframe()
+        }
 
         let newEnc = CGSize(width: CGFloat(max(2, encW)), height: CGFloat(max(2, encH)))
         let newLog = CGSize(width: CGFloat(max(2, logW)), height: CGFloat(max(2, logH)))
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
             if self.encodedSize != newEnc { self.encodedSize = newEnc }
             if self.logicalSize != newLog {
                 self.logicalSize = newLog
                 SharedVoiceDesktopHub.shared.onVideoLogicalSizeChanged(newLog)
             }
+            if formatChanged {
+                SharedVoiceDesktopHub.shared.onVideoFormatChanged(
+                    streamEpoch: curStreamEpoch,
+                    formatVersion: curFormatVer,
+                    logicalSize: newLog
+                )
+            }
             if self.permissionNeeded { self.permissionNeeded = false }
         }
     }
 
-    func currentCachedKeyframe() -> CMSampleBuffer? {
+    func currentCachedKeyframeSnapshot() -> (sample: CMSampleBuffer?, streamEpoch: UInt64, formatVersion: UInt64) {
         decoderLock.lock()
-        let kf = latestKeyframeSample
+        let snap = (latestKeyframeSample, latestKeyframeStreamEpoch, latestKeyframeFormatVersion)
         decoderLock.unlock()
-        return kf
+        return snap
     }
 
+    /// Per-canvas decode failure isolation: requests an immediate live IDR from Mac WITHOUT halting delivery to other healthy canvases!
     func onCanvasDecoderFailedNeedKeyframe() {
-        decoderLock.lock()
-        waitingForKeyframe = true
-        decoderLock.unlock()
         requestImmediateKeyframe()
     }
 
-    private func handleVideoAuPayload(_ payload: Data, isKeyframe: Bool) {
+    private func handleVideoAuPayload(_ payload: Data, isKeyframe: Bool, attempt: UInt64, logicalEpoch: UInt64) {
         let auLen = payload.count
         guard auLen > 4 else { return }
 
         decoderLock.lock()
         let fmtDesc = currentFormatDesc
-        if isKeyframe {
+        let curStreamEpoch = streamEpoch
+        let curFormatVer = formatVersion
+        if isKeyframe && fmtDesc != nil {
             waitingForKeyframe = false
         }
         let stillWaiting = waitingForKeyframe
@@ -2217,8 +3171,14 @@ final class IOSHardwareVideoEngine: ObservableObject {
         }
 
         decoderLock.lock()
+        guard streamEpoch == curStreamEpoch && formatVersion == curFormatVer else {
+            decoderLock.unlock()
+            return
+        }
         if isKeyframe {
             latestKeyframeSample = sbuf
+            latestKeyframeStreamEpoch = curStreamEpoch
+            latestKeyframeFormatVersion = curFormatVer
         }
         let firstRxFrame = !rxDeliveredFirstFrame
         if firstRxFrame {
@@ -2226,23 +3186,35 @@ final class IOSHardwareVideoEngine: ObservableObject {
         }
         decoderLock.unlock()
 
-        // iOS 17+ zero-main-thread fast path: steady-state 60fps frames enqueue directly onto AVSampleBufferVideoRenderer
-        // without contending with 120Hz DragGesture finger tracking on DispatchQueue.main!
+        // iOS 17+ zero-main-thread fast path: steady-state frames enqueue directly onto AVSampleBufferVideoRenderer
+        // without contending with 120Hz finger tracking on DispatchQueue.main!
         if !firstRxFrame, #available(iOS 17.0, *) {
-            SharedVoiceDesktopHub.shared.fastDeliverHardwareVideoSampleOffMain(sbuf, isKeyframe: isKeyframe)
+            SharedVoiceDesktopHub.shared.fastDeliverHardwareVideoSampleOffMain(
+                sbuf,
+                isKeyframe: isKeyframe,
+                streamEpoch: curStreamEpoch,
+                formatVersion: curFormatVer
+            )
             return
         }
 
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.connected else { return }
+            guard let self = self,
+                  self.connected,
+                  self.attemptId == attempt,
+                  self.boundLogicalEpoch == logicalEpoch else { return }
             if self.permissionNeeded { self.permissionNeeded = false }
+            if self.decoderStalled { self.decoderStalled = false }
             let firstNow = !self.hasFirstFrame
             if firstNow {
                 self.hasFirstFrame = true
+                self.hadSessionFrameOnce = true
             }
             SharedVoiceDesktopHub.shared.deliverHardwareVideoSampleBuffer(
                 sbuf,
                 isKeyframe: isKeyframe,
+                streamEpoch: curStreamEpoch,
+                formatVersion: curFormatVer,
                 logicalSize: self.logicalSize,
                 isFirstFrame: firstNow
             )
@@ -2250,7 +3222,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
     }
 
     func requestImmediateKeyframe() {
-        guard let conn = connection else { return }
+        guard let conn = currentLockedVideoConn() else { return }
         let now = CFAbsoluteTimeGetCurrent()
         decoderLock.lock()
         let elapsed = now - lastKeyframeReqTime
@@ -2280,13 +3252,13 @@ final class IOSHardwareVideoEngine: ObservableObject {
     }
 
     func sendTouchActive(_ active: Bool) {
-        guard let conn = connection else { return }
+        guard let conn = currentLockedVideoConn() else { return }
         let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x11, 0x00, 0x00, 0x00, 0x00, 0x01, active ? 1 : 0])
         conn.send(content: pkt, completion: .contentProcessed { _ in })
     }
 
     func sendPointerOp(op: UInt8, arg: UInt8, normX: CGFloat, normY: CGFloat) {
-        guard let conn = connection else { return }
+        guard let conn = currentLockedVideoConn() else { return }
         let cx = max(0.0, min(1.0, normX))
         let cy = max(0.0, min(1.0, normY))
 
@@ -2324,7 +3296,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
             if let next = self.pendingMoveNorm {
                 self.pendingMoveNorm = nil
                 self.moveLock.unlock()
-                if let activeConn = self.connection, activeConn === conn {
+                if let activeConn = self.currentLockedVideoConn(), activeConn === conn {
                     self.sendMovePacket(conn: activeConn, normX: next.0, normY: next.1)
                 } else {
                     self.moveLock.lock()
@@ -2352,7 +3324,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
     }
 
     func sendPixelScroll(dyPx: Int16, dxPx: Int16) {
-        guard let conn = connection else { return }
+        guard let conn = currentLockedVideoConn() else { return }
         let uy = UInt16(bitPattern: dyPx)
         let ux = UInt16(bitPattern: dxPx)
         let pkt = Data([
@@ -2367,7 +3339,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
     }
 
     func sendKeyCommand(_ cmd: String) {
-        guard let conn = connection else { return }
+        guard let conn = currentLockedVideoConn() else { return }
         let body = Array(cmd.utf8)
         guard !body.isEmpty, body.count <= 2048 else { return }
         let n = UInt32(body.count)
@@ -2381,30 +3353,74 @@ final class IOSHardwareVideoEngine: ObservableObject {
         conn.send(content: pkt, completion: .contentProcessed { _ in })
     }
 
-    private func handleStreamDisconnected(attempt: UInt64) {
-        guard attemptId == attempt else { return }
+    private func handleStreamDisconnected(attempt: UInt64, logicalEpoch: UInt64, cleanServerEOF: Bool) {
+        guard attemptId == attempt, boundLogicalEpoch == logicalEpoch else { return }
+        videoSessionLock.lock()
+        let livedSec = CFAbsoluteTimeGetCurrent() - connectedEstablishedAt
+        videoSessionLock.unlock()
+
         cancelActiveConnectionsOnly()
         decoderLock.lock()
         currentFormatDesc = nil
         latestKeyframeSample = nil
+        latestKeyframeStreamEpoch = 0
+        latestKeyframeFormatVersion = 0
         waitingForKeyframe = true
         rxDeliveredFirstFrame = false
         trailingKeyframeWorkItem?.cancel()
         trailingKeyframeWorkItem = nil
         decoderLock.unlock()
+
         connected = false
         connecting = false
         hasFirstFrame = false
+        decoderStalled = false
         SharedVoiceDesktopHub.shared.onHardwareVideoStopped()
-        scheduleRetryIfNeeded(attempt: attempt)
+
+        guard SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else {
+            sessionDesired = false
+            return
+        }
+
+        // Backward compatibility with legacy Macs that close `:48021` on peer takeover without sending `0x16 SUPERSEDED`:
+        // - If video-only (no `:48020` voice desired for this logical epoch) and server closed cleanly, stop instead of kicking Phone B!
+        // - If server closed cleanly within < 8s twice in a row while voice stayed connected, stop `:48021` retry loop!
+        if cleanServerEOF {
+            if !SharedVoiceDesktopHub.shared.voice.isVoiceDesired(forEpoch: logicalEpoch) {
+                sessionDesired = false
+                SharedVoiceDesktopHub.shared.onLogicalSessionSuperseded(
+                    epoch: logicalEpoch,
+                    message: "桌面连接已由远端释放（可能已在其他设备接管）"
+                )
+                return
+            }
+            if livedSec < 8.0 {
+                rapidCleanEofCount += 1
+                if rapidCleanEofCount >= 2 {
+                    sessionDesired = false
+                    return
+                }
+            } else {
+                rapidCleanEofCount = 0
+            }
+        } else {
+            rapidCleanEofCount = 0
+        }
+
+        scheduleRetryIfNeeded(attempt: attempt, logicalEpoch: logicalEpoch)
     }
 
-    private func scheduleRetryIfNeeded(attempt: UInt64) {
-        guard sessionDesired, attemptId == attempt else { return }
+    private func scheduleRetryIfNeeded(attempt: UInt64, logicalEpoch: UInt64) {
+        guard sessionDesired,
+              attemptId == attempt,
+              boundLogicalEpoch == logicalEpoch,
+              SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else { return }
         reconnectWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self,
                   self.sessionDesired,
+                  self.boundLogicalEpoch == logicalEpoch,
+                  SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch),
                   !self.connected,
                   !self.connecting else {
                 return
@@ -2416,12 +3432,22 @@ final class IOSHardwareVideoEngine: ObservableObject {
     }
 
     private func cancelActiveConnectionsOnly() {
+        healthTimer?.invalidate()
+        healthTimer = nil
+        connectWatchdogWorkItem?.cancel()
+        connectWatchdogWorkItem = nil
+        handshakeWatchdogWorkItem?.cancel()
+        handshakeWatchdogWorkItem = nil
+        handshakeInFlightConn = nil
+        standbyReadyCandidates.removeAll()
         for c in candidateConnections {
+            settledCandidates.insert(ObjectIdentifier(c))
             c.cancel()
         }
         candidateConnections.removeAll()
-        connection?.cancel()
-        connection = nil
+        if let active = takeLockedVideoConn() {
+            active.cancel()
+        }
         moveLock.lock()
         moveInFlight = false
         pendingMoveNorm = nil
@@ -2429,13 +3455,13 @@ final class IOSHardwareVideoEngine: ObservableObject {
     }
 
     func sendWakeAi() {
-        guard let conn = connection else { return }
+        guard let conn = currentLockedVideoConn() else { return }
         let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x14, 0x00, 0x00, 0x00, 0x00, 0x00])
         conn.send(content: pkt, completion: .contentProcessed { _ in })
     }
 
     func sendStopAi() {
-        guard let conn = connection else { return }
+        guard let conn = currentLockedVideoConn() else { return }
         let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x15, 0x00, 0x00, 0x00, 0x00, 0x00])
         conn.send(content: pkt, completion: .contentProcessed { _ in })
     }
@@ -2445,15 +3471,42 @@ final class IOSHardwareVideoEngine: ObservableObject {
         attemptId &+= 1
         reconnectWorkItem?.cancel()
         reconnectWorkItem = nil
-        let activeConn = connection
-        connection = nil
+        healthTimer?.invalidate()
+        healthTimer = nil
+        connectWatchdogWorkItem?.cancel()
+        connectWatchdogWorkItem = nil
+        handshakeWatchdogWorkItem?.cancel()
+        handshakeWatchdogWorkItem = nil
+        handshakeInFlightConn = nil
+        standbyReadyCandidates.removeAll()
+
+        let activeConn = takeLockedVideoConn()
         for c in candidateConnections where c !== activeConn {
+            settledCandidates.insert(ObjectIdentifier(c))
             c.cancel()
         }
         candidateConnections.removeAll()
+        moveLock.lock()
+        moveInFlight = false
+        pendingMoveNorm = nil
+        moveLock.unlock()
+
+        decoderLock.lock()
+        currentFormatDesc = nil
+        latestKeyframeSample = nil
+        latestKeyframeStreamEpoch = 0
+        latestKeyframeFormatVersion = 0
+        waitingForKeyframe = true
+        rxDeliveredFirstFrame = false
+        trailingKeyframeWorkItem?.cancel()
+        trailingKeyframeWorkItem = nil
+        decoderLock.unlock()
+
         connected = false
         connecting = false
         hasFirstFrame = false
+        hadSessionFrameOnce = false
+        decoderStalled = false
         permissionNeeded = false
         axPermissionNeeded = false
         SharedVoiceDesktopHub.shared.onHardwareVideoStopped()
@@ -2468,7 +3521,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
         }
     }
 
-    func stop() {
+    func stop(notifyHub: Bool = true) {
         sessionDesired = false
         attemptId &+= 1
         reconnectWorkItem?.cancel()
@@ -2477,6 +3530,8 @@ final class IOSHardwareVideoEngine: ObservableObject {
         decoderLock.lock()
         currentFormatDesc = nil
         latestKeyframeSample = nil
+        latestKeyframeStreamEpoch = 0
+        latestKeyframeFormatVersion = 0
         waitingForKeyframe = true
         rxDeliveredFirstFrame = false
         trailingKeyframeWorkItem?.cancel()
@@ -2488,15 +3543,75 @@ final class IOSHardwareVideoEngine: ObservableObject {
         connected = false
         connecting = false
         hasFirstFrame = false
+        hadSessionFrameOnce = false
+        decoderStalled = false
         permissionNeeded = false
         axPermissionNeeded = false
-        SharedVoiceDesktopHub.shared.onHardwareVideoStopped()
+        if notifyHub {
+            SharedVoiceDesktopHub.shared.onHardwareVideoStopped()
+        }
     }
 }
 
 // MARK: - Built-in C11 Apple ARD Type-30 VNC Engine Wrapper (Auto 16-bit Turbo Unlock & Fallback + PointerPos -232)
 
 final class IOSBuiltinVncEngine: ObservableObject {
+    private final class VncSessionHandle {
+        let cli: OpaquePointer
+        let attemptId: UInt64
+        let logicalEpoch: UInt64
+        private let lock = NSLock()
+        private var activeOps: Int = 1 // Initial 1 owned by `runStreamLoop`
+        private var closing: Bool = false
+        private var destroyed: Bool = false
+
+        init(cli: OpaquePointer, attemptId: UInt64, logicalEpoch: UInt64) {
+            self.cli = cli
+            self.attemptId = attemptId
+            self.logicalEpoch = logicalEpoch
+        }
+
+        func acquireLease() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !closing && !destroyed && activeOps > 0 else { return false }
+            activeOps += 1
+            return true
+        }
+
+        func releaseLease() {
+            var shouldDestroy = false
+            lock.lock()
+            if activeOps > 0 {
+                activeOps -= 1
+            }
+            if activeOps == 0 && !destroyed {
+                destroyed = true
+                shouldDestroy = true
+            }
+            lock.unlock()
+            if shouldDestroy {
+                let rawCli = cli
+                DispatchQueue.global(qos: .utility).async {
+                    phud_rfb_destroy(rawCli)
+                }
+            }
+        }
+
+        func beginClose() {
+            var doShutdown = false
+            lock.lock()
+            if !closing {
+                closing = true
+                doShutdown = true
+            }
+            lock.unlock()
+            if doShutdown {
+                phud_rfb_close(cli)
+            }
+        }
+    }
+
     @Published var connected = false
     @Published var connecting = false
     @Published var hasFirstFrame = false
@@ -2506,35 +3621,48 @@ final class IOSBuiltinVncEngine: ObservableObject {
     private(set) var cursorPos = CGPoint(x: 640, y: 400)
     private(set) var latestDesktopImage: CGImage?
 
-    private var rfbPtr: OpaquePointer?
+    private var activeHandle: VncSessionHandle?
     private let ptrLock = NSLock()
     private var running = false
     private var connectAttemptId: UInt64 = 0
+    private var boundLogicalEpoch: UInt64 = 0
 
     private let frameLock = NSLock()
     private var pendingImage: CGImage?
     private var pendingLogicalSize = CGSize(width: 1280, height: 800)
+    private var pendingFrameAttemptId: UInt64 = 0
     private var framePushScheduled = false
 
-    private let inputQueue = DispatchQueue(label: "com.pockethud.voice.vnc.input", qos: .userInteractive)
+    private let inputQueue = DispatchQueue(
+        label: "com.pockethud.voice.vnc.input",
+        qos: .userInteractive,
+        attributes: [],
+        autoreleaseFrequency: .workItem
+    )
     private let pointerLock = NSLock()
     private var pendingPointerXY: (UInt16, UInt16)?
+    private var heldButtonMask: UInt8 = 0
     private var pointerDrainScheduled = false
 
-    func start(host: String, username: String, password: String) {
-        start(hosts: [host], username: username, password: password)
+    private func currentActiveHandle() -> VncSessionHandle? {
+        ptrLock.lock()
+        let h = running ? activeHandle : nil
+        ptrLock.unlock()
+        return h
     }
 
-    func start(hosts: [String], username: String, password: String) {
-        stop()
-        let cleanHosts = hosts
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        guard !cleanHosts.isEmpty else { return }
+    func start(host: String, username: String, password: String, logicalEpoch: UInt64) {
+        start(hosts: [host], username: username, password: password, logicalEpoch: logicalEpoch)
+    }
+
+    func start(hosts: [String], username: String, password: String, logicalEpoch: UInt64) {
+        stop(notifyHub: false)
+        let cleanHosts = IOSVoiceCodeParser.sanitizeHostList(hosts, maxCount: 6)
+        guard !cleanHosts.isEmpty,
+              SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else { return }
         let cleanUser = username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? "bytedance"
             : username.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Automatically use 16-bit RGB555 turbo pixel format for fastest initial lock-screen unlock & VNC fallback!
         let use16Bit: Int32 = 1
 
         connecting = true
@@ -2545,10 +3673,16 @@ final class IOSBuiltinVncEngine: ObservableObject {
         ptrLock.lock()
         connectAttemptId &+= 1
         let myAttempt = connectAttemptId
+        boundLogicalEpoch = logicalEpoch
         running = true
         ptrLock.unlock()
 
-        // Happy-Eyeballs parallel race across candidate hosts (120ms stagger, 2200ms connect timeout)
+        pointerLock.lock()
+        heldButtonMask = 0
+        pendingPointerXY = nil
+        pointerDrainScheduled = false
+        pointerLock.unlock()
+
         let raceLock = NSLock()
         var won = false
         var finishedCount = 0
@@ -2559,16 +3693,26 @@ final class IOSBuiltinVncEngine: ObservableObject {
             DispatchQueue.global(qos: .userInteractive).asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self = self else { return }
                 self.ptrLock.lock()
-                let stillActive = self.running && (self.connectAttemptId == myAttempt)
+                let stillActive = self.running && (self.connectAttemptId == myAttempt) && (self.boundLogicalEpoch == logicalEpoch)
                 self.ptrLock.unlock()
-                if !stillActive { return }
+                if !stillActive || !SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) {
+                    raceLock.lock()
+                    finishedCount += 1
+                    raceLock.unlock()
+                    return
+                }
 
                 raceLock.lock()
                 let alreadyWon = won
                 raceLock.unlock()
                 if alreadyWon { return }
 
-                guard let cli = phud_rfb_create() else { return }
+                guard let cli = phud_rfb_create() else {
+                    raceLock.lock()
+                    finishedCount += 1
+                    raceLock.unlock()
+                    return
+                }
                 var errBuf = [CChar](repeating: 0, count: 256)
                 let rc = hCandidate.withCString { hPtr in
                     cleanUser.withCString { uPtr in
@@ -2588,16 +3732,23 @@ final class IOSBuiltinVncEngine: ObservableObject {
                     raceLock.unlock()
 
                     self.ptrLock.lock()
-                    if takeWinner && self.running && self.connectAttemptId == myAttempt {
-                        self.rfbPtr = cli
+                    if takeWinner &&
+                       self.running &&
+                       self.connectAttemptId == myAttempt &&
+                       self.boundLogicalEpoch == logicalEpoch &&
+                       SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) {
+                        let handle = VncSessionHandle(cli: cli, attemptId: myAttempt, logicalEpoch: logicalEpoch)
+                        self.activeHandle = handle
                         self.ptrLock.unlock()
-                        self.runStreamLoop(cli: cli, attemptId: myAttempt)
+                        self.runStreamLoop(handle: handle)
                     } else {
                         self.ptrLock.unlock()
+                        phud_rfb_close(cli)
                         phud_rfb_destroy(cli)
                     }
                 } else {
                     let msg = String(cString: errBuf)
+                    phud_rfb_close(cli)
                     phud_rfb_destroy(cli)
                     var shouldReportFail = false
                     raceLock.lock()
@@ -2610,15 +3761,17 @@ final class IOSBuiltinVncEngine: ObservableObject {
                     }
                     raceLock.unlock()
 
-                        if shouldReportFail {
+                    if shouldReportFail {
                         let finalMsg = lastErr
                         let wrongPass = (rc == -2)
                         DispatchQueue.main.async { [weak self] in
                             guard let self = self else { return }
                             self.ptrLock.lock()
-                            let match = self.running && (self.connectAttemptId == myAttempt)
+                            let match = self.running &&
+                                (self.connectAttemptId == myAttempt) &&
+                                (self.boundLogicalEpoch == logicalEpoch)
                             self.ptrLock.unlock()
-                            if match {
+                            if match && SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) {
                                 self.connecting = false
                                 self.connected = false
                                 if wrongPass && !SharedVoiceDesktopHub.shared.video.hasFirstFrame {
@@ -2633,17 +3786,28 @@ final class IOSBuiltinVncEngine: ObservableObject {
         }
     }
 
-    private func runStreamLoop(cli: OpaquePointer, attemptId: UInt64) {
+    private func runStreamLoop(handle: VncSessionHandle) {
+        let cli = handle.cli
+        let attemptId = handle.attemptId
+        let logicalEpoch = handle.logicalEpoch
+        defer {
+            handle.beginClose()
+            handle.releaseLease()
+        }
+
         var w: Int32 = 1280
         var h: Int32 = 800
         _ = phud_rfb_get_dimensions(cli, &w, &h)
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
+            self.ptrLock.lock()
+            let match = self.running && (self.activeHandle === handle) && (self.connectAttemptId == attemptId)
+            self.ptrLock.unlock()
+            guard match, SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else { return }
             self.fbSize = CGSize(width: CGFloat(w), height: CGFloat(h))
             self.cursorPos = CGPoint(x: CGFloat(w) * 0.5, y: CGFloat(h) * 0.5)
             self.connecting = false
             self.connected = true
-            // If 60fps VideoToolbox stream already arrived while ARD was completing loginwindow unlock, release :5900!
             if SharedVoiceDesktopHub.shared.video.hasFirstFrame {
                 self.stop()
             }
@@ -2657,119 +3821,147 @@ final class IOSBuiltinVncEngine: ObservableObject {
         var lastServerCursorSeq: UInt64 = 0
 
         while true {
-            ptrLock.lock()
-            let isRun = running && (rfbPtr == cli) && (connectAttemptId == attemptId)
-            ptrLock.unlock()
-            if !isRun { break }
-
-            let stepRc = phud_rfb_step(cli)
-            if stepRc < 0 { break }
-            if stepRc > 0 {
-                var sawPixelUpdate = (stepRc == 1)
-                let burstDeadline = CFAbsoluteTimeGetCurrent() + 0.006
-                var coalesced = 0
-                while coalesced < 4 && CFAbsoluteTimeGetCurrent() < burstDeadline && phud_rfb_has_pending_data(cli) == 1 {
-                    let nextRc = phud_rfb_step(cli)
-                    if nextRc < 0 { break }
-                    if nextRc == 1 { sawPixelUpdate = true }
-                    coalesced += 1
+            var shouldBreak = false
+            autoreleasepool {
+                ptrLock.lock()
+                let isRun = running && (activeHandle === handle) && (connectAttemptId == attemptId)
+                ptrLock.unlock()
+                if !isRun || !SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) {
+                    shouldBreak = true
+                    return
                 }
 
-                var lw: Int32 = 0
-                var lh: Int32 = 0
-                _ = phud_rfb_get_dimensions(cli, &lw, &lh)
-
-                var scx: Int32 = 0
-                var scy: Int32 = 0
-                var scSeq: UInt64 = 0
-                if phud_rfb_get_server_cursor(cli, &scx, &scy, &scSeq) == 1, scSeq > lastServerCursorSeq {
-                    lastServerCursorSeq = scSeq
-                    let curLw = CGFloat(max(1, lw))
-                    let curLh = CGFloat(max(1, lh))
-                    let cxPt = CGFloat(scx)
-                    let cyPt = CGFloat(scy)
-                    DispatchQueue.main.async {
-                        SharedVoiceDesktopHub.shared.onVncServerCursor(
-                            x: cxPt,
-                            y: cyPt,
-                            fbSize: CGSize(width: curLw, height: curLh)
-                        )
-                    }
+                let stepRc = phud_rfb_step(cli)
+                if stepRc < 0 {
+                    shouldBreak = true
+                    return
                 }
-
-                if sawPixelUpdate {
-                    var sw: Int32 = 0
-                    var sh: Int32 = 0
-                    let minNeed = phud_rfb_copy_bgra_scaled(cli, nil, 0, 0, 2560, &sw, &sh)
-                    if minNeed > 0 && sw > 0 && sh > 0 && lw > 0 && lh > 0 {
-                        if bmpCtx == nil || ctxW != sw || ctxH != sh {
-                            bmpCtx = CGContext(
-                                data: nil,
-                                width: Int(sw),
-                                height: Int(sh),
-                                bitsPerComponent: 8,
-                                bytesPerRow: 0,
-                                space: colorSpace,
-                                bitmapInfo: bitmapInfo
-                            )
-                            ctxW = sw
-                            ctxH = sh
+                if stepRc > 0 {
+                    var sawPixelUpdate = (stepRc == 1)
+                    let burstDeadline = CFAbsoluteTimeGetCurrent() + 0.006
+                    var coalesced = 0
+                    while coalesced < 4 && CFAbsoluteTimeGetCurrent() < burstDeadline && phud_rfb_has_pending_data(cli) == 1 {
+                        let nextRc = phud_rfb_step(cli)
+                        if nextRc < 0 {
+                            shouldBreak = true
+                            break
                         }
-                        if let ctx = bmpCtx, let rawData = ctx.data {
-                            let stride = ctx.bytesPerRow
-                            let cap = stride * Int(sh)
-                            let ptr = rawData.assumingMemoryBound(to: UInt8.self)
-                            _ = phud_rfb_copy_bgra_scaled(cli, ptr, cap, stride, 2560, &sw, &sh)
-                            if let cgImg = ctx.makeImage() {
-                                scheduleFramePush(
-                                    cgImg,
-                                    logicalSize: CGSize(width: CGFloat(lw), height: CGFloat(lh))
+                        if nextRc == 1 { sawPixelUpdate = true }
+                        coalesced += 1
+                    }
+                    if shouldBreak { return }
+
+                    var lw: Int32 = 0
+                    var lh: Int32 = 0
+                    _ = phud_rfb_get_dimensions(cli, &lw, &lh)
+
+                    var scx: Int32 = 0
+                    var scy: Int32 = 0
+                    var scSeq: UInt64 = 0
+                    if phud_rfb_get_server_cursor(cli, &scx, &scy, &scSeq) == 1, scSeq > lastServerCursorSeq {
+                        lastServerCursorSeq = scSeq
+                        let curLw = CGFloat(max(1, lw))
+                        let curLh = CGFloat(max(1, lh))
+                        let cxPt = CGFloat(scx)
+                        let cyPt = CGFloat(scy)
+                        DispatchQueue.main.async {
+                            SharedVoiceDesktopHub.shared.onVncServerCursor(
+                                x: cxPt,
+                                y: cyPt,
+                                fbSize: CGSize(width: curLw, height: curLh),
+                                epoch: logicalEpoch
+                            )
+                        }
+                    }
+
+                    if sawPixelUpdate {
+                        var sw: Int32 = 0
+                        var sh: Int32 = 0
+                        let minNeed = phud_rfb_copy_bgra_scaled(cli, nil, 0, 0, 2560, &sw, &sh)
+                        if minNeed > 0 && sw > 0 && sh > 0 && lw > 0 && lh > 0 {
+                            if bmpCtx == nil || ctxW != sw || ctxH != sh {
+                                bmpCtx = CGContext(
+                                    data: nil,
+                                    width: Int(sw),
+                                    height: Int(sh),
+                                    bitsPerComponent: 8,
+                                    bytesPerRow: 0,
+                                    space: colorSpace,
+                                    bitmapInfo: bitmapInfo
                                 )
+                                ctxW = sw
+                                ctxH = sh
+                            }
+                            if let ctx = bmpCtx, let rawData = ctx.data {
+                                let stride = ctx.bytesPerRow
+                                let cap = stride * Int(sh)
+                                let ptr = rawData.assumingMemoryBound(to: UInt8.self)
+                                _ = phud_rfb_copy_bgra_scaled(cli, ptr, cap, stride, 2560, &sw, &sh)
+                                if let cgImg = ctx.makeImage() {
+                                    scheduleFramePush(
+                                        cgImg,
+                                        logicalSize: CGSize(width: CGFloat(lw), height: CGFloat(lh)),
+                                        attemptId: attemptId,
+                                        logicalEpoch: logicalEpoch
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
+            if shouldBreak { break }
         }
 
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
             self.ptrLock.lock()
-            let match = self.running && (self.connectAttemptId == attemptId)
+            let match = self.running && (self.activeHandle === handle) && (self.connectAttemptId == attemptId)
+            if match {
+                self.running = false
+                self.activeHandle = nil
+            }
             self.ptrLock.unlock()
             if match {
                 self.connected = false
                 self.connecting = false
                 self.hasFirstFrame = false
+                self.latestDesktopImage = nil
                 SharedVoiceDesktopHub.shared.onVncStopped()
             }
         }
     }
 
-    private func scheduleFramePush(_ cgImg: CGImage, logicalSize: CGSize) {
+    private func scheduleFramePush(_ cgImg: CGImage, logicalSize: CGSize, attemptId: UInt64, logicalEpoch: UInt64) {
         frameLock.lock()
         pendingImage = cgImg
         pendingLogicalSize = logicalSize
+        pendingFrameAttemptId = attemptId
         let needSchedule = !framePushScheduled
         framePushScheduled = true
         frameLock.unlock()
 
         if needSchedule {
             DispatchQueue.main.async { [weak self] in
-                self?.flushPendingFrameOnMain()
+                self?.flushPendingFrameOnMain(expectedEpoch: logicalEpoch)
             }
         }
     }
 
-    private func flushPendingFrameOnMain() {
+    private func flushPendingFrameOnMain(expectedEpoch: UInt64) {
         frameLock.lock()
         let img = pendingImage
         let sz = pendingLogicalSize
+        let frameAttempt = pendingFrameAttemptId
         pendingImage = nil
         framePushScheduled = false
         frameLock.unlock()
 
-        guard let cgImg = img, connected else { return }
+        ptrLock.lock()
+        let stillMatching = running && (connectAttemptId == frameAttempt) && (boundLogicalEpoch == expectedEpoch)
+        ptrLock.unlock()
+        guard stillMatching, let cgImg = img, connected,
+              SharedVoiceDesktopHub.shared.isEpochActive(expectedEpoch) else { return }
         if SharedVoiceDesktopHub.shared.video.hasFirstFrame {
             stop()
             return
@@ -2784,12 +3976,12 @@ final class IOSBuiltinVncEngine: ObservableObject {
         SharedVoiceDesktopHub.shared.deliverVncFrame(cgImg, logicalSize: sz)
     }
 
-    func stop() {
+    func stop(notifyHub: Bool = true) {
         ptrLock.lock()
         running = false
         connectAttemptId &+= 1
-        let old = rfbPtr
-        rfbPtr = nil
+        let oldHandle = activeHandle
+        activeHandle = nil
         ptrLock.unlock()
 
         frameLock.lock()
@@ -2798,21 +3990,21 @@ final class IOSBuiltinVncEngine: ObservableObject {
         frameLock.unlock()
 
         pointerLock.lock()
+        heldButtonMask = 0
         pendingPointerXY = nil
         pointerDrainScheduled = false
         pointerLock.unlock()
 
-        if let p = old {
-            phud_rfb_close(p)
-            DispatchQueue.global(qos: .utility).async {
-                phud_rfb_destroy(p)
-            }
-        }
+        // Signal non-blocking shutdown (`phud_rfb_close`); `phud_rfb_destroy` runs once `runStreamLoop` AND all queued `inputQueue` ops exit!
+        oldHandle?.beginClose()
+
         connected = false
         connecting = false
         hasFirstFrame = false
         latestDesktopImage = nil
-        SharedVoiceDesktopHub.shared.onVncStopped()
+        if notifyHub {
+            SharedVoiceDesktopHub.shared.onVncStopped()
+        }
     }
 
     func syncCursorFromNormalized(_ normPoint: CGPoint) {
@@ -2822,14 +4014,14 @@ final class IOSBuiltinVncEngine: ObservableObject {
     }
 
     func moveNormalized(nx: CGFloat, ny: CGFloat) {
-        guard connected else { return }
+        guard connected, let handle = currentActiveHandle() else { return }
         let px = max(0, min(fbSize.width - 1, nx * fbSize.width))
         let py = max(0, min(fbSize.height - 1, ny * fbSize.height))
         cursorPos = CGPoint(x: px, y: py)
-        enqueueCoalescedPointer(ux: UInt16(px), uy: UInt16(py))
+        enqueueCoalescedPointer(ux: UInt16(px), uy: UInt16(py), handle: handle)
     }
 
-    private func enqueueCoalescedPointer(ux: UInt16, uy: UInt16) {
+    private func enqueueCoalescedPointer(ux: UInt16, uy: UInt16, handle: VncSessionHandle) {
         pointerLock.lock()
         pendingPointerXY = (ux, uy)
         let needDrain = !pointerDrainScheduled
@@ -2838,12 +4030,12 @@ final class IOSBuiltinVncEngine: ObservableObject {
 
         if needDrain {
             inputQueue.async { [weak self] in
-                self?.drainPointerOnInputQueue()
+                self?.drainPointerOnInputQueue(for: handle)
             }
         }
     }
 
-    private func drainPointerOnInputQueue() {
+    private func drainPointerOnInputQueue(for handle: VncSessionHandle) {
         while true {
             pointerLock.lock()
             guard let xy = pendingPointerXY else {
@@ -2851,20 +4043,41 @@ final class IOSBuiltinVncEngine: ObservableObject {
                 pointerLock.unlock()
                 return
             }
+            let mask = heldButtonMask
             pendingPointerXY = nil
             pointerLock.unlock()
 
-            ptrLock.lock()
-            let p = rfbPtr
-            ptrLock.unlock()
-            if let cli = p {
-                _ = phud_rfb_send_pointer(cli, 0, xy.0, xy.1)
+            guard handle.acquireLease() else {
+                pointerLock.lock()
+                pendingPointerXY = nil
+                pointerDrainScheduled = false
+                pointerLock.unlock()
+                return
             }
+            _ = phud_rfb_send_pointer(handle.cli, mask, xy.0, xy.1)
+            handle.releaseLease()
+        }
+    }
+
+    func setLeftDragActive(_ active: Bool) {
+        guard connected, let handle = currentActiveHandle() else { return }
+        let mask: UInt8 = active ? 1 : 0
+        pointerLock.lock()
+        heldButtonMask = mask
+        pointerLock.unlock()
+        let ux = UInt16(cursorPos.x)
+        let uy = UInt16(cursorPos.y)
+        inputQueue.async { [weak self] in
+            self?.drainPointerOnInputQueue(for: handle)
+            guard handle.acquireLease() else { return }
+            defer { handle.releaseLease() }
+            _ = phud_rfb_send_pointer(handle.cli, mask, ux, uy)
+            _ = phud_rfb_request_update(handle.cli, 1)
         }
     }
 
     func click(buttonMask: UInt8 = 1, at normPoint: CGPoint? = nil) {
-        guard connected else { return }
+        guard connected, let handle = currentActiveHandle() else { return }
         if let np = normPoint {
             syncCursorFromNormalized(np)
         }
@@ -2872,17 +4085,20 @@ final class IOSBuiltinVncEngine: ObservableObject {
         let ux = UInt16(cursorPos.x)
         let uy = UInt16(cursorPos.y)
         inputQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.drainPointerOnInputQueue()
-            self.ptrLock.lock()
-            let p = self.rfbPtr
-            self.ptrLock.unlock()
-            if let cli = p {
-                _ = phud_rfb_send_pointer(cli, buttonMask, ux, uy)
-                usleep(8_000)
-                _ = phud_rfb_send_pointer(cli, 0, ux, uy)
-                _ = phud_rfb_request_update(cli, 1)
-            }
+            self?.drainPointerOnInputQueue(for: handle)
+            guard handle.acquireLease() else { return }
+            defer { handle.releaseLease() }
+            _ = phud_rfb_send_pointer(handle.cli, buttonMask, ux, uy)
+            usleep(8_000)
+            let releaseMask: UInt8 = {
+                guard let self = self else { return 0 }
+                self.pointerLock.lock()
+                let m = self.heldButtonMask
+                self.pointerLock.unlock()
+                return m
+            }()
+            _ = phud_rfb_send_pointer(handle.cli, releaseMask, ux, uy)
+            _ = phud_rfb_request_update(handle.cli, 1)
         }
     }
 
@@ -2891,35 +4107,28 @@ final class IOSBuiltinVncEngine: ObservableObject {
     }
 
     func sendText(_ text: String) {
-        guard !text.isEmpty else { return }
-        inputQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.ptrLock.lock()
-            let p = self.rfbPtr
-            self.ptrLock.unlock()
-            if let cli = p {
-                text.withCString { cStr in
-                    _ = phud_rfb_send_ascii_text(cli, cStr)
-                }
-                _ = phud_rfb_request_update(cli, 1)
+        guard !text.isEmpty, let handle = currentActiveHandle() else { return }
+        inputQueue.async {
+            guard handle.acquireLease() else { return }
+            defer { handle.releaseLease() }
+            text.withCString { cStr in
+                _ = phud_rfb_send_ascii_text(handle.cli, cStr)
             }
+            _ = phud_rfb_request_update(handle.cli, 1)
         }
     }
 
     func sendKeysym(_ keysym: UInt32, withShift: Bool = false) {
-        inputQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.ptrLock.lock()
-            let p = self.rfbPtr
-            self.ptrLock.unlock()
-            if let cli = p {
-                if withShift { _ = phud_rfb_send_key(cli, 1, 0xFFE1) }
-                _ = phud_rfb_send_key(cli, 1, keysym)
-                usleep(10_000)
-                _ = phud_rfb_send_key(cli, 0, keysym)
-                if withShift { _ = phud_rfb_send_key(cli, 0, 0xFFE1) }
-                _ = phud_rfb_request_update(cli, 1)
-            }
+        guard let handle = currentActiveHandle() else { return }
+        inputQueue.async {
+            guard handle.acquireLease() else { return }
+            defer { handle.releaseLease() }
+            if withShift { _ = phud_rfb_send_key(handle.cli, 1, 0xFFE1) }
+            _ = phud_rfb_send_key(handle.cli, 1, keysym)
+            usleep(10_000)
+            _ = phud_rfb_send_key(handle.cli, 0, keysym)
+            if withShift { _ = phud_rfb_send_key(handle.cli, 0, 0xFFE1) }
+            _ = phud_rfb_request_update(handle.cli, 1)
         }
     }
 
@@ -2936,22 +4145,18 @@ final class IOSBuiltinVncEngine: ObservableObject {
             "CTRL_SPACE": (0xFFE3, false, 0x0020),
             "CTRL_C": (0xFFE3, false, 0x0063)
         ]
-        guard let spec = map[combo] else { return }
-        inputQueue.async { [weak self] in
-            guard let self = self else { return }
-            self.ptrLock.lock()
-            let p = self.rfbPtr
-            self.ptrLock.unlock()
-            if let cli = p {
-                _ = phud_rfb_send_key(cli, 1, spec.mod)
-                if spec.shift { _ = phud_rfb_send_key(cli, 1, 0xFFE1) }
-                _ = phud_rfb_send_key(cli, 1, spec.key)
-                usleep(12_000)
-                _ = phud_rfb_send_key(cli, 0, spec.key)
-                if spec.shift { _ = phud_rfb_send_key(cli, 0, 0xFFE1) }
-                _ = phud_rfb_send_key(cli, 0, spec.mod)
-                _ = phud_rfb_request_update(cli, 1)
-            }
+        guard let spec = map[combo], let handle = currentActiveHandle() else { return }
+        inputQueue.async {
+            guard handle.acquireLease() else { return }
+            defer { handle.releaseLease() }
+            _ = phud_rfb_send_key(handle.cli, 1, spec.mod)
+            if spec.shift { _ = phud_rfb_send_key(handle.cli, 1, 0xFFE1) }
+            _ = phud_rfb_send_key(handle.cli, 1, spec.key)
+            usleep(12_000)
+            _ = phud_rfb_send_key(handle.cli, 0, spec.key)
+            if spec.shift { _ = phud_rfb_send_key(handle.cli, 0, 0xFFE1) }
+            _ = phud_rfb_send_key(handle.cli, 0, spec.mod)
+            _ = phud_rfb_request_update(handle.cli, 1)
         }
     }
 }
@@ -2977,18 +4182,52 @@ struct CornerVirtualKey: Identifiable {
 }
 
 enum DesktopCornerKeyboardSpec {
-    static let miniToggleRectRight = CGRect(x: 0.938, y: 0.932, width: 0.050, height: 0.054)
-
-    static func panelNormRect(rightAligned: Bool) -> CGRect {
-        let w: CGFloat = 0.54
-        let h: CGFloat = 0.42
-        let x: CGFloat = rightAligned ? (0.988 - w) : 0.012
-        let y: CGFloat = 0.982 - h
-        return CGRect(x: x, y: y, width: w, height: h)
+    enum LayoutMode: Equatable {
+        case fullScreenHUD
+        case phoneAboveDock(isPortrait: Bool)
     }
 
-    static func buildKeys(rightAligned: Bool, shifted: Bool) -> [CornerVirtualKey] {
-        let box = panelNormRect(rightAligned: rightAligned)
+    static func miniToggleRectRight(layout: LayoutMode = .fullScreenHUD) -> CGRect {
+        switch layout {
+        case .fullScreenHUD:
+            return CGRect(x: 0.938, y: 0.932, width: 0.050, height: 0.054)
+        case .phoneAboveDock(let isPortrait):
+            if isPortrait {
+                // Cleanly above the bottom 5-tile Spatial Dock (`y ~ 0.855..1.0`), never occluded under `揣兜`!
+                return CGRect(x: 0.872, y: 0.778, width: 0.098, height: 0.048)
+            } else {
+                return CGRect(x: 0.924, y: 0.742, width: 0.058, height: 0.054)
+            }
+        }
+    }
+
+    static func panelNormRect(rightAligned: Bool, layout: LayoutMode = .fullScreenHUD) -> CGRect {
+        switch layout {
+        case .fullScreenHUD:
+            let w: CGFloat = 0.54
+            let h: CGFloat = 0.42
+            let x: CGFloat = rightAligned ? (0.988 - w) : 0.012
+            let y: CGFloat = 0.982 - h
+            return CGRect(x: x, y: y, width: w, height: h)
+        case .phoneAboveDock(let isPortrait):
+            if isPortrait {
+                let w: CGFloat = 0.952
+                let h: CGFloat = 0.335
+                let x: CGFloat = 0.024
+                let y: CGFloat = 0.832 - h
+                return CGRect(x: x, y: y, width: w, height: h)
+            } else {
+                let w: CGFloat = 0.62
+                let h: CGFloat = 0.43
+                let x: CGFloat = rightAligned ? (0.984 - w) : 0.016
+                let y: CGFloat = 0.802 - h
+                return CGRect(x: x, y: y, width: w, height: h)
+            }
+        }
+    }
+
+    static func buildKeys(rightAligned: Bool, shifted: Bool, layout: LayoutMode = .fullScreenHUD) -> [CornerVirtualKey] {
+        let box = panelNormRect(rightAligned: rightAligned, layout: layout)
         let padX: CGFloat = 0.006
         let padY: CGFloat = 0.008
         let inner = box.insetBy(dx: padX, dy: padY)
@@ -3104,11 +4343,16 @@ struct DesktopCornerKeyboardOverlay: View {
         GeometryReader { geo in
             let W = max(1.0, geo.size.width)
             let H = max(1.0, geo.size.height)
+            let layout = hub.activeKeyboardLayoutMode
             let cur = hub.hudCursorNorm
 
             if hub.desktopKeyboardVisible {
-                let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: hub.keyboardRightAligned)
-                let keys = DesktopCornerKeyboardSpec.buildKeys(rightAligned: hub.keyboardRightAligned, shifted: hub.keyboardShifted)
+                let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: hub.keyboardRightAligned, layout: layout)
+                let keys = DesktopCornerKeyboardSpec.buildKeys(
+                    rightAligned: hub.keyboardRightAligned,
+                    shifted: hub.keyboardShifted,
+                    layout: layout
+                )
 
                 ZStack(alignment: .topLeading) {
                     RoundedRectangle(cornerRadius: 14, style: .continuous)
@@ -3122,7 +4366,7 @@ struct DesktopCornerKeyboardOverlay: View {
                         .position(x: panel.midX * W, y: panel.midY * H)
 
                     ForEach(keys) { key in
-                        let hovered = key.normRect.contains(cur)
+                        let hovered = hub.keyboardHasFocus && key.normRect.contains(cur)
                         let kw = max(8.0, key.normRect.width * W - 3.0)
                         let kh = max(8.0, key.normRect.height * H - 3.0)
                         let fSize = min(14.0, max(9.5, kh * 0.33))
@@ -3164,8 +4408,8 @@ struct DesktopCornerKeyboardOverlay: View {
                         .position(x: key.normRect.midX * W, y: key.normRect.midY * H)
                     }
 
-                    // Crisp glowing cursor dot when cursor glides inside the floating keyboard!
-                    if panel.contains(cur) {
+                    // Crisp glowing cursor dot bound to the exact same `hudCursorNorm` coordinate used for hit-testing!
+                    if hub.keyboardHasFocus && panel.contains(cur) {
                         Circle()
                             .fill(Color.white)
                             .frame(width: 9, height: 9)
@@ -3175,8 +4419,7 @@ struct DesktopCornerKeyboardOverlay: View {
                     }
                 }
             } else {
-                // Subtle corner keyboard launcher pill in bottom-right of desktop (can be clicked by cursor OR toggled via phone keyboard button!)
-                let pill = DesktopCornerKeyboardSpec.miniToggleRectRight
+                let pill = DesktopCornerKeyboardSpec.miniToggleRectRight(layout: layout)
                 let hovered = pill.contains(cur)
                 Button(action: {
                     hub.toggleDesktopKeyboard()
@@ -3204,6 +4447,14 @@ struct DesktopCornerKeyboardOverlay: View {
 // MARK: - Shared Session Coordinator + Skydive Dynamic Cursor Handoff + iOS 16+ Dual-WindowScene AR Glasses Engine
 
 final class SharedVoiceDesktopHub: ObservableObject {
+    enum LogicalSessionState {
+        case idle
+        case active
+        case userStopped
+        case superseded
+        case cleared
+    }
+
     static let shared = SharedVoiceDesktopHub()
 
     let voice = IOSDuplexAudioEngine()
@@ -3216,7 +4467,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
     @Published var desktopKeyboardVisible: Bool = false
     @Published var keyboardRightAligned: Bool = true
     @Published var keyboardShifted: Bool = false
+    @Published var keyboardHasFocus: Bool = false
     @Published var hudCursorNorm: CGPoint = CGPoint(x: 0.5, y: 0.5)
+    @Published var measuredRenderFps: Int = 0
     @Published var phonePocketLocked: Bool = false
     @Published var phoneManualBlackout: Bool = false
     @Published var hidePhoneSystemBars: Bool = false
@@ -3228,8 +4481,26 @@ final class SharedVoiceDesktopHub: ObservableObject {
         weak var view: DesktopCanvasUIView?
     }
 
+    private struct WeakTrackpadRef {
+        weak var view: MultiTouchTrackpadUIView?
+    }
+
+    private let sessionStateLock = NSLock()
+    private var logicalSessionEpoch: UInt64 = 0
+    private var configGeneration: UInt64 = 1
+    private var logicalSessionState: LogicalSessionState = .idle
+
+    private let fpsLock = NSLock()
+    private var lastCountedRenderedPts: CMTime = .invalid
+    private var renderedFramesInWindow: Int = 0
+    private var fpsWindowStartTime: CFAbsoluteTime = 0
+    private var lastRenderedFrameAt: CFAbsoluteTime = 0
+
     private(set) var normCursor = CGPoint(x: 0.5, y: 0.5)
+    private var phoneCanvasBounds: CGSize = .zero
+    private var lastSilentAudioPolicyKey: String = ""
     private let canvases = NSHashTable<DesktopCanvasUIView>.weakObjects()
+    private let trackpads = NSHashTable<MultiTouchTrackpadUIView>.weakObjects()
     private let canvasSnapLock = NSLock()
     private var offMainCanvasRefs: [WeakCanvasRef] = []
     private var touchReleaseWorkItem: DispatchWorkItem?
@@ -3242,9 +4513,128 @@ final class SharedVoiceDesktopHub: ObservableObject {
 
     weak var phoneScreen: UIScreen?
     weak var phoneHostingController: UIViewController?
+    weak var activeUpdater: IOSGitHubUpdater?
     private var pendingUnplugWorkItem: DispatchWorkItem?
 
     private init() {}
+
+    func currentLogicalSessionEpoch() -> UInt64 {
+        sessionStateLock.lock()
+        let ep = logicalSessionEpoch
+        sessionStateLock.unlock()
+        return ep
+    }
+
+    func currentConfigGeneration() -> UInt64 {
+        sessionStateLock.lock()
+        let gen = configGeneration
+        sessionStateLock.unlock()
+        return gen
+    }
+
+    @discardableResult
+    func bumpConfigGeneration() -> UInt64 {
+        sessionStateLock.lock()
+        configGeneration &+= 1
+        let gen = configGeneration
+        sessionStateLock.unlock()
+        return gen
+    }
+
+    func beginNewLogicalSession(bumpConfigGen: Bool = false) -> (epoch: UInt64, configGen: UInt64) {
+        sessionStateLock.lock()
+        logicalSessionEpoch &+= 1
+        if bumpConfigGen {
+            configGeneration &+= 1
+        }
+        logicalSessionState = .active
+        let ep = logicalSessionEpoch
+        let gen = configGeneration
+        sessionStateLock.unlock()
+        resetMeasuredFps()
+        cancelAllTrackpadInteractions(endActiveDrag: false)
+        return (ep, gen)
+    }
+
+    func markLogicalSessionUserStopped() {
+        sessionStateLock.lock()
+        logicalSessionEpoch &+= 1
+        logicalSessionState = .userStopped
+        sessionStateLock.unlock()
+        resetMeasuredFps()
+        cancelAllTrackpadInteractions(endActiveDrag: false)
+    }
+
+    func isEpochActive(_ epoch: UInt64) -> Bool {
+        sessionStateLock.lock()
+        let ok = (epoch != 0) && (logicalSessionEpoch == epoch) && (logicalSessionState == .active)
+        sessionStateLock.unlock()
+        return ok
+    }
+
+    func onLogicalSessionSuperseded(epoch: UInt64, message: String) {
+        sessionStateLock.lock()
+        guard epoch != 0, logicalSessionEpoch == epoch, logicalSessionState == .active else {
+            sessionStateLock.unlock()
+            return
+        }
+        logicalSessionState = .superseded
+        logicalSessionEpoch &+= 1
+        sessionStateLock.unlock()
+
+        cancelAllTrackpadInteractions(endActiveDrag: false)
+        closeFloatingKeyboardAndReleaseFocus()
+        phonePocketLocked = false
+        phoneManualBlackout = false
+        stopAllDesktopStreams(explicitEnd: false)
+        voice.stopUponLogicalSuperseded(message: message)
+        reapplyPhonePowerAndBrightnessPolicy()
+    }
+
+    func purgeSavedRecordsAndResetRuntime(disconnectIfNeeded: Bool = true) {
+        sessionStateLock.lock()
+        configGeneration &+= 1
+        logicalSessionEpoch &+= 1
+        logicalSessionState = .cleared
+        sessionStateLock.unlock()
+
+        cancelAllTrackpadInteractions(endActiveDrag: true)
+        closeFloatingKeyboardAndReleaseFocus()
+        phonePocketLocked = false
+        phoneManualBlackout = false
+        resetMeasuredFps()
+
+        if disconnectIfNeeded && isAnySessionActive {
+            stopAllDesktopStreams(explicitEnd: true)
+            voice.sendEndAndTeardownForPurge()
+        } else {
+            stopAllDesktopStreams(explicitEnd: false)
+            voice.teardownForPurgeOnly()
+        }
+
+        lastKnownHosts = []
+        lastMacUser = "bytedance"
+        lastMacPassword = ""
+        voice.clearRuntimePairingMemory()
+        video.clearSavedEndpointMemory()
+        vnc.errorMessage = ""
+        IOSMacPasswordVault.clear()
+        activeUpdater?.invalidatePairedMacCache()
+        reapplyPhonePowerAndBrightnessPolicy()
+    }
+
+    func resetRuntimeTargetOnSecretSwitch() {
+        _ = bumpConfigGeneration()
+        if isAnySessionActive {
+            voice.userDisconnect()
+        }
+        lastKnownHosts = []
+        lastMacPassword = ""
+        voice.clearSensitiveTargetMemoryOnSwitch()
+        video.clearSavedEndpointMemory()
+        vnc.errorMessage = ""
+        activeUpdater?.invalidatePairedMacCache()
+    }
 
     var isAnySessionActive: Bool {
         voice.connected || video.connected || vnc.connected || voice.connecting || video.connecting || vnc.connecting
@@ -3252,6 +4642,25 @@ final class SharedVoiceDesktopHub: ObservableObject {
 
     var shouldDimPhoneScreen: Bool {
         (voice.connected || video.connected || vnc.connected) && (externalGlassesConnected || phonePocketLocked || phoneManualBlackout)
+    }
+
+    var isOverlayDesktopVisible: Bool {
+        externalGlassesConnected || (!phoneManualBlackout && !phonePocketLocked)
+    }
+
+    var isKeyboardHoldingCursorFocus: Bool {
+        desktopKeyboardVisible && keyboardHasFocus && isOverlayDesktopVisible
+    }
+
+    var activeKeyboardLayoutMode: DesktopCornerKeyboardSpec.LayoutMode {
+        if externalGlassesConnected {
+            return .fullScreenHUD
+        }
+        let refSize = (phoneCanvasBounds.width > 1 && phoneCanvasBounds.height > 1)
+            ? phoneCanvasBounds
+            : (phoneScreen?.bounds.size ?? UIScreen.main.bounds.size)
+        let isPortrait = refSize.height >= refSize.width
+        return .phoneAboveDock(isPortrait: isPortrait)
     }
 
     var activeLogicalSize: CGSize {
@@ -3262,6 +4671,74 @@ final class SharedVoiceDesktopHub: ObservableObject {
             return vnc.fbSize
         }
         return video.logicalSize
+    }
+
+    func registerTrackpadSurface(_ view: MultiTouchTrackpadUIView) {
+        if !trackpads.contains(view) {
+            trackpads.add(view)
+        }
+    }
+
+    func cancelAllTrackpadInteractions(endActiveDrag: Bool = true) {
+        for pad in trackpads.allObjects {
+            pad.cancelAllPendingInteraction(endActiveDrag: endActiveDrag)
+        }
+    }
+
+    private func recordRenderedVideoFramePts(_ pts: CMTime) {
+        let now = CFAbsoluteTimeGetCurrent()
+        fpsLock.lock()
+        if fpsWindowStartTime <= 0 {
+            fpsWindowStartTime = now
+        }
+        if !lastCountedRenderedPts.isValid || CMTimeCompare(pts, lastCountedRenderedPts) != 0 {
+            lastCountedRenderedPts = pts
+            renderedFramesInWindow += 1
+            lastRenderedFrameAt = now
+        }
+        fpsLock.unlock()
+    }
+
+    func tickVideoHealthAndFps() {
+        let now = CFAbsoluteTimeGetCurrent()
+        fpsLock.lock()
+        let count = renderedFramesInWindow
+        let elapsed = max(0.001, now - fpsWindowStartTime)
+        let sinceLast = now - lastRenderedFrameAt
+        renderedFramesInWindow = 0
+        fpsWindowStartTime = now
+        fpsLock.unlock()
+
+        let nextFps: Int
+        if count >= 2 && sinceLast <= 1.35 {
+            nextFps = min(120, max(1, Int((Double(count) / elapsed).rounded())))
+        } else if count == 1 && sinceLast <= 1.1 {
+            nextFps = 1
+        } else {
+            nextFps = 0
+        }
+        if measuredRenderFps != nextFps {
+            measuredRenderFps = nextFps
+        }
+    }
+
+    private func resetMeasuredFps() {
+        fpsLock.lock()
+        lastCountedRenderedPts = .invalid
+        renderedFramesInWindow = 0
+        fpsWindowStartTime = 0
+        lastRenderedFrameAt = 0
+        fpsLock.unlock()
+        if measuredRenderFps != 0 {
+            measuredRenderFps = 0
+        }
+    }
+
+    func anyVisibleCanvasNeedsLiveKeyframe() -> Bool {
+        for canvas in canvases.allObjects where canvas.requiresLiveKeyframe {
+            return true
+        }
+        return false
     }
 
     private func syncOffMainCanvasSnapshot() {
@@ -3281,6 +4758,22 @@ final class SharedVoiceDesktopHub: ObservableObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.8, execute: work)
     }
 
+    func recoverSingleCanvas(_ view: DesktopCanvasUIView, forceFlush: Bool) {
+        guard video.hasFirstFrame else { return }
+        let snap = video.currentCachedKeyframeSnapshot()
+        view.recoverVideoPresentationIfNeeded(
+            streamEpoch: snap.streamEpoch,
+            formatVersion: snap.formatVersion,
+            logicalSize: video.logicalSize,
+            normCursor: normCursor,
+            userTouching: userTouchingCursor || isKeyboardHoldingCursorFocus,
+            cachedKeyframe: snap.sample,
+            cachedEpoch: snap.streamEpoch,
+            cachedFormatVer: snap.formatVersion,
+            forceFlush: forceFlush
+        )
+    }
+
     func registerCanvas(_ view: DesktopCanvasUIView) {
         let isNew = !canvases.contains(view)
         if isNew {
@@ -3290,47 +4783,82 @@ final class SharedVoiceDesktopHub: ObservableObject {
             view.onDecoderFailedNeedKeyframe = { [weak self] in
                 self?.video.onCanvasDecoderFailedNeedKeyframe()
             }
+            view.onVideoFrameEnqueuedForDisplay = { [weak self] pts in
+                self?.recordRenderedVideoFramePts(pts)
+            }
+            view.onBoundsChanged = { [weak self] sz in
+                guard let self = self, sz.width > 1, sz.height > 1 else { return }
+                if abs(self.phoneCanvasBounds.width - sz.width) > 0.5 || abs(self.phoneCanvasBounds.height - sz.height) > 0.5 {
+                    self.phoneCanvasBounds = sz
+                    if self.desktopKeyboardVisible {
+                        self.syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: false)
+                    }
+                }
+            }
             canvases.add(view)
             syncOffMainCanvasSnapshot()
         }
         if video.hasFirstFrame {
-            view.activateForExistingVideoStream(
-                logicalSize: video.logicalSize,
-                normCursor: normCursor,
-                userTouching: userTouchingCursor,
-                cachedKeyframe: video.currentCachedKeyframe()
-            )
-            if isNew && view.showImage {
-                video.requestImmediateKeyframe()
-            }
+            recoverSingleCanvas(view, forceFlush: false)
         } else if let img = vnc.latestDesktopImage {
-            view.renderVncFrame(img, logicalSize: vnc.fbSize, normCursor: normCursor, userTouching: userTouchingCursor)
+            view.renderVncFrame(
+                img,
+                logicalSize: vnc.fbSize,
+                normCursor: normCursor,
+                userTouching: userTouchingCursor || isKeyboardHoldingCursorFocus
+            )
         }
     }
 
     func onVideoLogicalSizeChanged(_ newSize: CGSize) {
         for canvas in canvases.allObjects {
-            canvas.updateCursorState(normCursor: normCursor, logicalSize: newSize, userTouching: userTouchingCursor)
+            canvas.updateCursorState(
+                normCursor: normCursor,
+                logicalSize: newSize,
+                userTouching: userTouchingCursor || isKeyboardHoldingCursorFocus
+            )
+        }
+        if desktopKeyboardVisible {
+            syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: false)
         }
     }
 
-    private func scheduleDelayedVncFallback(hosts: [String], username: String, password: String) {
+    func onVideoFormatChanged(streamEpoch: UInt64, formatVersion: UInt64, logicalSize: CGSize) {
+        for canvas in canvases.allObjects {
+            canvas.onVideoFormatChanged(streamEpoch: streamEpoch, formatVersion: formatVersion, logicalSize: logicalSize)
+        }
+    }
+
+    private func scheduleDelayedVncFallback(hosts: [String], username: String, password: String, logicalEpoch: UInt64) {
         pendingVncFallbackWorkItem?.cancel()
         pendingVncFallbackWorkItem = nil
-        guard !password.isEmpty, !hosts.isEmpty else { return }
-        // Give Mac's local 127.0.0.1:5900 unlock worker 1.45s exclusive access so phone VNC NEVER collides with lock-screen password entry!
+        let cleanHosts = IOSVoiceCodeParser.sanitizeHostList(hosts, maxCount: 6)
+        guard !password.isEmpty, !cleanHosts.isEmpty, isEpochActive(logicalEpoch) else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.pendingVncFallbackWorkItem = nil
-            guard !self.video.hasFirstFrame, !self.vnc.connected, !self.vnc.connecting, self.isAnySessionActive else { return }
-            self.vnc.start(hosts: hosts, username: username, password: password)
+            guard self.isEpochActive(logicalEpoch),
+                  !self.video.hasFirstFrame,
+                  !self.vnc.connected,
+                  !self.vnc.connecting,
+                  self.isAnySessionActive else { return }
+            self.vnc.start(hosts: cleanHosts, username: username, password: password, logicalEpoch: logicalEpoch)
         }
         pendingVncFallbackWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.45, execute: work)
     }
 
-    func startDesktopStreams(hosts: [String], voicePort: UInt16, secret: String, username: String, password: String) {
-        lastKnownHosts = hosts
+    func startDesktopStreams(
+        hosts: [String],
+        voicePort: UInt16,
+        secret: String,
+        username: String,
+        password: String,
+        logicalEpoch: UInt64
+    ) {
+        guard isEpochActive(logicalEpoch) else { return }
+        let cleanHosts = IOSVoiceCodeParser.sanitizeHostList(hosts, maxCount: 6)
+        lastKnownHosts = cleanHosts
         lastMacUser = username
         lastMacPassword = password
         vnc.errorMessage = ""
@@ -3339,30 +4867,46 @@ final class SharedVoiceDesktopHub: ObservableObject {
         pendingVncFallbackWorkItem?.cancel()
         pendingVncFallbackWorkItem = nil
         userTouchingCursor = false
+        closeFloatingKeyboardAndReleaseFocus()
 
-        video.start(hosts: hosts, port: voicePort &+ 1, secret: secret)
+        let videoPortInt = Int(voicePort) + 1
+        if (1...65534).contains(videoPortInt) {
+            video.start(hosts: cleanHosts, port: UInt16(videoPortInt), secret: secret, logicalEpoch: logicalEpoch)
+        }
         if !password.isEmpty {
-            scheduleDelayedVncFallback(hosts: hosts, username: username, password: password)
+            scheduleDelayedVncFallback(hosts: cleanHosts, username: username, password: password, logicalEpoch: logicalEpoch)
         }
     }
 
-    func onVoiceHandshakeSucceeded(host: String, voicePort: UInt16, macUser: String, macPass: String) {
-        if !lastKnownHosts.contains(host) {
-            lastKnownHosts.insert(host, at: 0)
-        }
+    func onVoiceHandshakeSucceeded(
+        host: String,
+        voicePort: UInt16,
+        macUser: String,
+        macPass: String,
+        logicalEpoch: UInt64,
+        configGen: UInt64
+    ) {
+        guard isEpochActive(logicalEpoch), currentConfigGeneration() == configGen else { return }
+        let cleanList = IOSVoiceCodeParser.sanitizeHostList([host] + lastKnownHosts, maxCount: 6)
+        lastKnownHosts = cleanList
         lastMacUser = macUser
         lastMacPassword = macPass
-        video.addDiscoveredHosts([host])
-        if !macPass.isEmpty && !video.hasFirstFrame && !vnc.connected && !vnc.connecting {
-            scheduleDelayedVncFallback(hosts: [host], username: macUser, password: macPass)
+        if let cleanHost = IOSVoiceCodeParser.sanitizeHostIp(host) {
+            video.addDiscoveredHosts([cleanHost], logicalEpoch: logicalEpoch)
+            if !macPass.isEmpty && !video.hasFirstFrame && !vnc.connected && !vnc.connecting {
+                scheduleDelayedVncFallback(hosts: [cleanHost], username: macUser, password: macPass, logicalEpoch: logicalEpoch)
+            }
         }
     }
 
-    func updateDiscoveredMacIps(_ ips: [String]) {
-        for ip in ips where !ip.isEmpty && !lastKnownHosts.contains(ip) {
-            lastKnownHosts.append(ip)
+    func updateDiscoveredMacIps(_ ips: [String], logicalEpoch: UInt64, configGen: UInt64) {
+        guard currentConfigGeneration() == configGen else { return }
+        let cleanIps = IOSVoiceCodeParser.sanitizeHostList(ips, maxCount: 6)
+        guard !cleanIps.isEmpty else { return }
+        lastKnownHosts = IOSVoiceCodeParser.sanitizeHostList(cleanIps + lastKnownHosts, maxCount: 6)
+        if isEpochActive(logicalEpoch) {
+            video.addDiscoveredHosts(cleanIps, logicalEpoch: logicalEpoch)
         }
-        video.addDiscoveredHosts(ips)
     }
 
     func stopAllDesktopStreams(explicitEnd: Bool = false) {
@@ -3371,6 +4915,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
         pendingVncFallbackWorkItem?.cancel()
         pendingVncFallbackWorkItem = nil
         userTouchingCursor = false
+        cancelAllTrackpadInteractions(endActiveDrag: false)
+        closeFloatingKeyboardAndReleaseFocus()
+        resetMeasuredFps()
         if explicitEnd {
             video.sendEndSessionAndStop()
         } else {
@@ -3380,16 +4927,33 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     @available(iOS 17.0, *)
-    func fastDeliverHardwareVideoSampleOffMain(_ sbuf: CMSampleBuffer, isKeyframe: Bool) {
+    func fastDeliverHardwareVideoSampleOffMain(
+        _ sbuf: CMSampleBuffer,
+        isKeyframe: Bool,
+        streamEpoch: UInt64,
+        formatVersion: UInt64
+    ) {
         canvasSnapLock.lock()
         let refs = offMainCanvasRefs
         canvasSnapLock.unlock()
         for ref in refs {
-            ref.view?.enqueueVideoSampleOffMain(sbuf, isKeyframe: isKeyframe)
+            ref.view?.enqueueVideoSampleOffMain(
+                sbuf,
+                isKeyframe: isKeyframe,
+                streamEpoch: streamEpoch,
+                formatVersion: formatVersion
+            )
         }
     }
 
-    func deliverHardwareVideoSampleBuffer(_ sbuf: CMSampleBuffer, isKeyframe: Bool, logicalSize: CGSize, isFirstFrame: Bool) {
+    func deliverHardwareVideoSampleBuffer(
+        _ sbuf: CMSampleBuffer,
+        isKeyframe: Bool,
+        streamEpoch: UInt64,
+        formatVersion: UInt64,
+        logicalSize: CGSize,
+        isFirstFrame: Bool
+    ) {
         if isFirstFrame {
             pendingVncFallbackWorkItem?.cancel()
             pendingVncFallbackWorkItem = nil
@@ -3399,13 +4963,16 @@ final class SharedVoiceDesktopHub: ObservableObject {
                 vnc.stop()
             }
         }
+        let localActive = userTouchingCursor || isKeyboardHoldingCursorFocus
         for canvas in canvases.allObjects {
             canvas.enqueueVideoSampleBuffer(
                 sbuf,
                 isKeyframe: isKeyframe,
+                streamEpoch: streamEpoch,
+                formatVersion: formatVersion,
                 logicalSize: logicalSize,
                 normCursor: normCursor,
-                userTouching: userTouchingCursor
+                userTouching: localActive
             )
         }
     }
@@ -3418,26 +4985,31 @@ final class SharedVoiceDesktopHub: ObservableObject {
                 canvas.setPhoneBackgroundSuspended(backgrounded)
             }
         }
-        if !backgrounded && video.connected {
+        if backgrounded {
+            cancelAllTrackpadInteractions(endActiveDrag: true)
+        } else if video.connected {
             video.requestImmediateKeyframe()
         }
     }
 
     func onHardwareVideoStopped() {
+        resetMeasuredFps()
         for canvas in canvases.allObjects {
             canvas.clearVideoFrame()
         }
     }
 
-    func onVideoPermissionNeeded() {
+    func onVideoPermissionNeeded(epoch: UInt64) {
+        guard isEpochActive(epoch) else { return }
         if !lastMacPassword.isEmpty && !vnc.connected && !vnc.connecting && !lastKnownHosts.isEmpty {
-            vnc.start(hosts: lastKnownHosts, username: lastMacUser, password: lastMacPassword)
+            vnc.start(hosts: lastKnownHosts, username: lastMacUser, password: lastMacPassword, logicalEpoch: epoch)
         }
     }
 
     @Published var macReportedLocked: Bool = false
 
-    func onVideoReportedMacLockState(_ locked: Bool) {
+    func onVideoReportedMacLockState(_ locked: Bool, epoch: UInt64) {
+        guard isEpochActive(epoch) else { return }
         if macReportedLocked != locked {
             macReportedLocked = locked
         }
@@ -3445,19 +5017,20 @@ final class SharedVoiceDesktopHub: ObservableObject {
             if voice.connected {
                 voice.triggerEncryptedUnlock()
             } else if !lastMacPassword.isEmpty && !vnc.connected && !vnc.connecting && !lastKnownHosts.isEmpty {
-                scheduleDelayedVncFallback(hosts: lastKnownHosts, username: lastMacUser, password: lastMacPassword)
+                scheduleDelayedVncFallback(hosts: lastKnownHosts, username: lastMacUser, password: lastMacPassword, logicalEpoch: epoch)
             }
         }
     }
 
     func deliverVncFrame(_ cgImg: CGImage, logicalSize: CGSize) {
         guard !video.hasFirstFrame else { return }
+        let localActive = userTouchingCursor || isKeyboardHoldingCursorFocus
         for canvas in canvases.allObjects {
             canvas.renderVncFrame(
                 cgImg,
                 logicalSize: logicalSize,
                 normCursor: normCursor,
-                userTouching: userTouchingCursor
+                userTouching: localActive
             )
         }
     }
@@ -3468,22 +5041,93 @@ final class SharedVoiceDesktopHub: ObservableObject {
         }
     }
 
-    func onServerNormalizedCursor(normX: CGFloat, normY: CGFloat) {
-        guard !userTouchingCursor else { return }
+    private func computeOverlayNorm(forDesktopNorm desktopPt: CGPoint) -> CGPoint {
+        let nx = max(0.0, min(1.0, desktopPt.x))
+        let ny = max(0.0, min(1.0, desktopPt.y))
+        if externalGlassesConnected {
+            let z = max(1.0, min(3.5, desktopZoomScale))
+            if z > 1.001 {
+                let ox = min(0.0, max(1.0 - z, 0.5 - nx * z))
+                let oy = min(0.0, max(1.0 - z, 0.5 - ny * z))
+                return CGPoint(x: max(0.0, min(1.0, ox + nx * z)), y: max(0.0, min(1.0, oy + ny * z)))
+            }
+            return CGPoint(x: nx, y: ny)
+        }
+        let b = (phoneCanvasBounds.width > 1 && phoneCanvasBounds.height > 1)
+            ? phoneCanvasBounds
+            : (phoneScreen?.bounds.size ?? UIScreen.main.bounds.size)
+        let cr = phoneDisplayedContentRect(fallbackBounds: b)
+        guard b.width > 1, b.height > 1, cr.width > 1, cr.height > 1 else {
+            return CGPoint(x: nx, y: ny)
+        }
+        let vx = (cr.minX + nx * cr.width) / b.width
+        let vy = (cr.minY + ny * cr.height) / b.height
+        return CGPoint(x: max(0.0, min(1.0, vx)), y: max(0.0, min(1.0, vy)))
+    }
+
+    private func syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: Bool) {
+        guard isOverlayDesktopVisible else {
+            if keyboardHasFocus { keyboardHasFocus = false }
+            return
+        }
+        let ovPt = computeOverlayNorm(forDesktopNorm: normCursor)
+        let layout = activeKeyboardLayoutMode
+        if desktopKeyboardVisible {
+            if hudCursorNorm != ovPt {
+                hudCursorNorm = ovPt
+            }
+            let inPanel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned, layout: layout).contains(ovPt)
+            if inPanel {
+                if allowAcquiringFocus && !keyboardHasFocus {
+                    keyboardHasFocus = true
+                }
+            } else if keyboardHasFocus {
+                keyboardHasFocus = false
+            }
+        } else {
+            if keyboardHasFocus {
+                keyboardHasFocus = false
+            }
+            let pill = DesktopCornerKeyboardSpec.miniToggleRectRight(layout: layout)
+            let wasHover = pill.contains(hudCursorNorm)
+            let nowHover = pill.contains(ovPt)
+            if wasHover != nowHover {
+                hudCursorNorm = ovPt
+            }
+        }
+    }
+
+    func closeFloatingKeyboardAndReleaseFocus() {
+        let wasOpenOrFocused = desktopKeyboardVisible || keyboardHasFocus || keyboardShifted
+        if desktopKeyboardVisible { desktopKeyboardVisible = false }
+        if keyboardHasFocus { keyboardHasFocus = false }
+        if keyboardShifted { keyboardShifted = false }
+        if wasOpenOrFocused {
+            let sz = activeLogicalSize
+            for canvas in canvases.allObjects {
+                canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: userTouchingCursor)
+            }
+        }
+    }
+
+    func onServerNormalizedCursor(normX: CGFloat, normY: CGFloat, epoch: UInt64) {
+        guard isEpochActive(epoch), !userTouchingCursor, !isKeyboardHoldingCursorFocus else { return }
         normCursor = CGPoint(x: max(0.0, min(1.0, normX)), y: max(0.0, min(1.0, normY)))
         vnc.syncCursorFromNormalized(normCursor)
+        syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: false)
         let sz = activeLogicalSize
         for canvas in canvases.allObjects {
             canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: false)
         }
     }
 
-    func onVncServerCursor(x: CGFloat, y: CGFloat, fbSize: CGSize) {
-        guard !video.hasFirstFrame, !userTouchingCursor else { return }
+    func onVncServerCursor(x: CGFloat, y: CGFloat, fbSize: CGSize, epoch: UInt64) {
+        guard isEpochActive(epoch), !video.hasFirstFrame, !userTouchingCursor, !isKeyboardHoldingCursorFocus else { return }
         let nx = max(0.0, min(1.0, x / max(1.0, fbSize.width)))
         let ny = max(0.0, min(1.0, y / max(1.0, fbSize.height)))
         normCursor = CGPoint(x: nx, y: ny)
         vnc.syncCursorFromNormalized(normCursor)
+        syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: false)
         for canvas in canvases.allObjects {
             canvas.updateCursorState(normCursor: normCursor, logicalSize: fbSize, userTouching: false)
         }
@@ -3509,13 +5153,17 @@ final class SharedVoiceDesktopHub: ObservableObject {
 
     private func scheduleCursorTouchReleaseDebounce() {
         touchReleaseWorkItem?.cancel()
+        let myEpoch = currentLogicalSessionEpoch()
         let work = DispatchWorkItem { [weak self] in
-            guard let self = self, self.userTouchingCursor else { return }
+            guard let self = self,
+                  self.userTouchingCursor,
+                  self.currentLogicalSessionEpoch() == myEpoch else { return }
             self.userTouchingCursor = false
             self.video.sendTouchActive(false)
+            let keepLocalCursor = self.isKeyboardHoldingCursorFocus
             let sz = self.activeLogicalSize
             for canvas in self.canvases.allObjects {
-                canvas.updateCursorState(normCursor: self.normCursor, logicalSize: sz, userTouching: false)
+                canvas.updateCursorState(normCursor: self.normCursor, logicalSize: sz, userTouching: keepLocalCursor)
             }
         }
         touchReleaseWorkItem = work
@@ -3537,6 +5185,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
         } else {
             UIApplication.shared.isIdleTimerDisabled = false
         }
+        if !isOverlayDesktopVisible && desktopKeyboardVisible {
+            closeFloatingKeyboardAndReleaseFocus()
+        }
         if shouldDimPhoneScreen {
             voice.dimPhoneScreenBrightness()
         } else {
@@ -3544,6 +5195,12 @@ final class SharedVoiceDesktopHub: ObservableObject {
         }
         let hideBars = (voice.connected || video.connected || vnc.connected) && (phonePocketLocked || externalGlassesConnected || phoneManualBlackout)
         setPhoneSystemBarsHidden(hideBars)
+
+        let audioPolicyKey = "\(phonePocketLocked)|\(phoneManualBlackout)|\(externalGlassesConnected)"
+        if audioPolicyKey != lastSilentAudioPolicyKey {
+            lastSilentAudioPolicyKey = audioPolicyKey
+            voice.onSilentOrDisplayModeChanged()
+        }
     }
 
     func markExternalGlassesAttached(screen: UIScreen) {
@@ -3555,6 +5212,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
         externalResolutionLabel = (nw > 0 && nh > 0) ? "\(nw)×\(nh)" : ""
         if !externalGlassesConnected {
             externalGlassesConnected = true
+        }
+        if desktopKeyboardVisible {
+            syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: false)
         }
         video.requestImmediateKeyframe()
         reapplyPhonePowerAndBrightnessPolicy()
@@ -3582,10 +5242,11 @@ final class SharedVoiceDesktopHub: ObservableObject {
     func handleGlassesUnplugged() {
         externalGlassesConnected = false
         externalResolutionLabel = ""
-        if voice.connected || video.connected || vnc.connected {
+        if isAnySessionActive {
             phonePocketLocked = false
             phoneManualBlackout = false
-            stopAllDesktopStreams()
+            // CRITICAL: Call `voice.userDisconnect` directly (DO NOT call `stopAllDesktopStreams()` first!)
+            // so `:48021` sends `0x13 END_SESSION` before tearing down its socket!
             voice.userDisconnect(reason: "检测到头显拔出，已自动断开并把电脑重新锁屏")
         }
         reapplyPhonePowerAndBrightnessPolicy()
@@ -3609,13 +5270,14 @@ final class SharedVoiceDesktopHub: ObservableObject {
         let nx = max(0.0, min(1.0, normCursor.x + dx / fw))
         let ny = max(0.0, min(1.0, normCursor.y + dy / fh))
         normCursor = CGPoint(x: nx, y: ny)
-        hudCursorNorm = normCursor
+        syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: true)
+
         for canvas in canvases.allObjects {
             canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: true)
         }
 
-        // While hovering over the open Floating Desktop Corner Keyboard, keep Mac window underneath undisturbed!
-        if desktopKeyboardVisible && DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned).contains(normCursor) {
+        // While the Floating Desktop Corner Keyboard holds focus, keep Mac window underneath undisturbed!
+        if isKeyboardHoldingCursorFocus {
             return
         }
 
@@ -3640,6 +5302,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
         for canvas in canvases.allObjects {
             canvas.setViewportZoom(scale: clamped)
         }
+        if desktopKeyboardVisible || isOverlayDesktopVisible {
+            syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: false)
+        }
     }
 
     func phoneDisplayedContentRect(fallbackBounds: CGSize) -> CGRect {
@@ -3662,9 +5327,16 @@ final class SharedVoiceDesktopHub: ObservableObject {
 
     func toggleDesktopKeyboard() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        desktopKeyboardVisible.toggle()
-        if !desktopKeyboardVisible {
-            keyboardShifted = false
+        cancelAllTrackpadInteractions(endActiveDrag: true)
+        if desktopKeyboardVisible {
+            closeFloatingKeyboardAndReleaseFocus()
+        } else {
+            guard isOverlayDesktopVisible else { return }
+            desktopKeyboardVisible = true
+            let ovPt = computeOverlayNorm(forDesktopNorm: normCursor)
+            hudCursorNorm = ovPt
+            let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned, layout: activeKeyboardLayoutMode)
+            keyboardHasFocus = panel.contains(ovPt)
         }
     }
 
@@ -3685,19 +5357,60 @@ final class SharedVoiceDesktopHub: ObservableObject {
             keyboardShifted.toggle()
         case .switchCorner:
             keyboardRightAligned.toggle()
+            let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned, layout: activeKeyboardLayoutMode)
+            keyboardHasFocus = panel.contains(hudCursorNorm)
         case .closeKeyboard:
-            desktopKeyboardVisible = false
-            keyboardShifted = false
+            cancelAllTrackpadInteractions(endActiveDrag: true)
+            closeFloatingKeyboardAndReleaseFocus()
         }
     }
 
     @discardableResult
-    func handleHudOverlayClickIfHit(atNorm pt: CGPoint) -> Bool {
-        guard video.hasFirstFrame || vnc.hasFirstFrame else { return false }
+    func handleDirectPhoneOverlayTap(atOverlayNorm tapOverlayPt: CGPoint) -> Bool {
+        guard isOverlayDesktopVisible, (video.hasFirstFrame || vnc.hasFirstFrame) else { return false }
+        let layout = activeKeyboardLayoutMode
         if desktopKeyboardVisible {
-            let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned)
-            if panel.contains(pt) {
-                let keys = DesktopCornerKeyboardSpec.buildKeys(rightAligned: keyboardRightAligned, shifted: keyboardShifted)
+            let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned, layout: layout)
+            if panel.contains(tapOverlayPt) {
+                hudCursorNorm = tapOverlayPt
+                keyboardHasFocus = true
+                let keys = DesktopCornerKeyboardSpec.buildKeys(
+                    rightAligned: keyboardRightAligned,
+                    shifted: keyboardShifted,
+                    layout: layout
+                )
+                if let hit = keys.first(where: { $0.normRect.contains(tapOverlayPt) }) {
+                    executeCornerVirtualKey(hit)
+                }
+                return true
+            }
+            return false
+        } else {
+            let pill = DesktopCornerKeyboardSpec.miniToggleRectRight(layout: layout)
+            if pill.contains(tapOverlayPt) {
+                hudCursorNorm = tapOverlayPt
+                toggleDesktopKeyboard()
+                return true
+            }
+            return false
+        }
+    }
+
+    @discardableResult
+    func handleHudOverlayClickIfHit() -> Bool {
+        // NEVER swallow `(0.95, 0.95)` Mac clicks when in blackout trackpad mode without AR glasses!
+        guard isOverlayDesktopVisible, (video.hasFirstFrame || vnc.hasFirstFrame) else { return false }
+        let layout = activeKeyboardLayoutMode
+        if desktopKeyboardVisible {
+            // Single authoritative coordinate (`hudCursorNorm`) shared 1:1 with `DesktopCornerKeyboardOverlay` rendering!
+            let pt = hudCursorNorm
+            let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned, layout: layout)
+            if keyboardHasFocus && panel.contains(pt) {
+                let keys = DesktopCornerKeyboardSpec.buildKeys(
+                    rightAligned: keyboardRightAligned,
+                    shifted: keyboardShifted,
+                    layout: layout
+                )
                 if let hit = keys.first(where: { $0.normRect.contains(pt) }) {
                     executeCornerVirtualKey(hit)
                 }
@@ -3705,7 +5418,10 @@ final class SharedVoiceDesktopHub: ObservableObject {
             }
             return false
         } else {
-            if DesktopCornerKeyboardSpec.miniToggleRectRight.contains(pt) {
+            let liveOvPt = computeOverlayNorm(forDesktopNorm: normCursor)
+            let pill = DesktopCornerKeyboardSpec.miniToggleRectRight(layout: layout)
+            if pill.contains(liveOvPt) {
+                hudCursorNorm = liveOvPt
                 toggleDesktopKeyboard()
                 return true
             }
@@ -3716,14 +5432,18 @@ final class SharedVoiceDesktopHub: ObservableObject {
     func routeMouseClick(rightButton: Bool, atNormPoint: CGPoint? = nil) {
         if let np = atNormPoint {
             normCursor = CGPoint(x: max(0.0, min(1.0, np.x)), y: max(0.0, min(1.0, np.y)))
-            hudCursorNorm = normCursor
+            syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: true)
             let sz = activeLogicalSize
             for canvas in canvases.allObjects {
-                canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: userTouchingCursor)
+                canvas.updateCursorState(
+                    normCursor: normCursor,
+                    logicalSize: sz,
+                    userTouching: userTouchingCursor || isKeyboardHoldingCursorFocus
+                )
             }
         }
-        // Intercept left-clicks on the Floating Desktop Corner Keyboard (or its corner launcher pill)!
-        if !rightButton && handleHudOverlayClickIfHit(atNorm: normCursor) {
+        // Intercept left-clicks on the Floating Desktop Corner Keyboard (or its visible corner launcher pill)!
+        if !rightButton && handleHudOverlayClickIfHit() {
             return
         }
         if video.connected {
@@ -3738,6 +5458,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func routeScroll(up: Bool) {
+        guard !isKeyboardHoldingCursorFocus else { return }
         if video.connected {
             video.sendPointerOp(op: 2, arg: up ? 1 : 2, normX: normCursor.x, normY: normCursor.y)
         } else if vnc.connected {
@@ -3748,19 +5469,25 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func routeMouseDragBegin() {
+        guard !isKeyboardHoldingCursorFocus else { return }
         markUserCursorTouchActive()
         if video.connected {
             video.sendPointerOp(op: 3, arg: 1, normX: normCursor.x, normY: normCursor.y)
+        } else if vnc.connected {
+            vnc.setLeftDragActive(true)
         }
     }
 
     func routeMouseDragEnd() {
         if video.connected {
             video.sendPointerOp(op: 4, arg: 1, normX: normCursor.x, normY: normCursor.y)
+        } else if vnc.connected {
+            vnc.setLeftDragActive(false)
         }
     }
 
     func routePixelScroll(dyPx: Int16, dxPx: Int16) {
+        guard !isKeyboardHoldingCursorFocus else { return }
         if video.connected {
             video.sendPixelScroll(dyPx: dyPx, dxPx: dxPx)
         } else {
@@ -3840,11 +5567,8 @@ struct ExternalGlassesDesktopView: View {
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea(.all)
-            // Keep DesktopCanvasRepresentable permanently mounted at 100% full screen so Frame 1 IDR NEVER races SwiftUI view mounting!
             DesktopCanvasRepresentable(
                 hub: hub,
-                video: video,
-                vnc: vnc,
                 fillFullScreen: true,
                 showImage: true,
                 enableHIDInput: false
@@ -3863,11 +5587,11 @@ struct ExternalGlassesDesktopView: View {
                             Image(systemName: "display")
                                 .font(.system(size: 22, weight: .semibold))
                                 .foregroundColor(.orange)
-                            Text("请在 Mac 开启「系统屏幕录制」60 帧投屏权限")
+                            Text("请在 Mac 开启「系统屏幕录制」超清投屏权限")
                                 .font(.system(size: 24, weight: .bold))
                                 .foregroundColor(.orange)
                         }
-                        Text("在电脑端 ARMux 右上角菜单选择「开启录屏与系统录音权限」后即可同网/跨网 60 帧直连")
+                        Text("在电脑端 ARMux 右上角菜单选择「开启录屏与系统录音权限」后即可同网/跨网高清直连")
                             .font(.system(size: 16))
                             .foregroundColor(Color.white.opacity(0.75))
                             .multilineTextAlignment(.center)
@@ -3887,11 +5611,25 @@ struct ExternalGlassesDesktopView: View {
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 48)
                     }
+                } else if voice.connected && (!video.connected || video.connecting || video.decoderStalled) && video.hadSessionFrameOnce {
+                    VStack(spacing: 12) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundColor(.cyan)
+                            Text("语音在线 · 桌面重连中")
+                                .font(.system(size: 26, weight: .bold))
+                                .foregroundColor(.cyan)
+                        }
+                        Text("全双工语音保持在线，正在恢复高清桌面视频传输...")
+                            .font(.system(size: 16, weight: .medium))
+                            .foregroundColor(Color.white.opacity(0.68))
+                    }
                 } else if video.connecting || vnc.connecting || voice.connecting {
                     VStack(spacing: 12) {
                         HStack(spacing: 12) {
                             ArmuxBrandIcon(size: 30)
-                            Text("ARMux 正在建立 60 帧硬件极速投屏...")
+                            Text("ARMux 正在建立硬件极速投屏...")
                                 .font(.system(size: 26, weight: .bold))
                                 .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
                         }
@@ -3907,7 +5645,7 @@ struct ExternalGlassesDesktopView: View {
                                 .font(.system(size: 26, weight: .bold))
                                 .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
                         }
-                        Text("解锁完成后将立即呈现 60 帧全屏桌面（若未填写开机密码请在手机端补充）")
+                        Text("解锁完成后将立即呈现全屏桌面（若未填写开机密码请在手机端补充）")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundColor(Color.white.opacity(0.68))
                     }
@@ -3942,14 +5680,18 @@ struct ExternalGlassesDesktopView: View {
                 }
             }
 
-            if !hub.glassesToastText.isEmpty || video.axPermissionNeeded {
+            if !hub.glassesToastText.isEmpty || video.axPermissionNeeded || (video.hasFirstFrame && video.decoderStalled) {
                 VStack {
                     HStack(spacing: 6) {
                         Image(systemName: !hub.glassesToastText.isEmpty
                               ? (hub.glassesToastText.contains("静音") ? "mic.slash" : "waveform")
                               : "exclamationmark.triangle")
                             .font(.system(size: 13.5, weight: .semibold))
-                        Text(!hub.glassesToastText.isEmpty ? hub.glassesToastText : "电脑未开启「辅助功能」权限，暂无法触控与语音唤醒")
+                        Text(!hub.glassesToastText.isEmpty
+                             ? hub.glassesToastText
+                             : (video.axPermissionNeeded
+                                ? "电脑未开启「辅助功能」权限，暂无法触控与语音唤醒"
+                                : "桌面视频恢复关键帧中..."))
                             .font(.system(size: 15, weight: .semibold))
                     }
                     .foregroundColor(!hub.glassesToastText.isEmpty ? Color(red: 0.43, green: 0.91, blue: 0.72) : .orange)
@@ -4022,7 +5764,6 @@ final class ExternalDisplayWindowRegistry {
         win.frame = extScreen.bounds
         win.backgroundColor = .black
         win.rootViewController = hostVC
-        // Show on external AR glasses WITHOUT stealing key-window touch responder from phone screen!
         win.isHidden = false
         windowsBySessionId[sid] = win
 
@@ -4097,8 +5838,14 @@ final class PhoneSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidBecomeActive(_ scene: UIScene) {
         SharedVoiceDesktopHub.shared.setPhoneAppBackgrounded(false)
+        SharedVoiceDesktopHub.shared.voice.onAppDidBecomeActive()
         ExternalDisplayWindowRegistry.shared.reconcileConnectedScenes()
         SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        // Restore phone screen brightness immediately when switching apps / pulling Control Center!
+        SharedVoiceDesktopHub.shared.voice.restorePhoneScreenBrightnessOnly()
     }
 
     func sceneWillEnterForeground(_ scene: UIScene) {
@@ -4107,6 +5854,7 @@ final class PhoneSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidEnterBackground(_ scene: UIScene) {
         SharedVoiceDesktopHub.shared.setPhoneAppBackgrounded(true)
+        SharedVoiceDesktopHub.shared.voice.restorePhoneScreenBrightnessOnly()
     }
 }
 
@@ -4158,7 +5906,18 @@ final class ExternalDisplayAppDelegate: UIResponder, UIApplicationDelegate {
         ) { _ in
             SharedVoiceDesktopHub.shared.scheduleGlassesUnplugCheck()
         }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            SharedVoiceDesktopHub.shared.voice.restorePhoneScreenBrightness()
+        }
         return true
+    }
+
+    func applicationWillTerminate(_ application: UIApplication) {
+        SharedVoiceDesktopHub.shared.voice.restorePhoneScreenBrightness()
     }
 
     func application(
@@ -4180,76 +5939,259 @@ final class ExternalDisplayAppDelegate: UIResponder, UIApplicationDelegate {
     }
 }
 
-// MARK: - Instant Zero-Stall 127.0.0.1 SideStore OTA & Multi-Source Release Checker (v1.7.3)
+// MARK: - Verified Speed-Probed SideStore OTA (`GitHub ⇄ Configured Verified Domestic Mirror` + Paired Mac HMAC Intranet Check, v1.7.4)
 
-private final class IpaDownloadSessionDelegate: NSObject, URLSessionDownloadDelegate {
-    private let onProgress: (Int) -> Void
-    private let onComplete: (Data?, Int, Error?) -> Void
+private final class BoundedRangeProbeDelegate: NSObject, URLSessionDataDelegate {
+    struct ProbeResult {
+        let ok: Bool
+        let statusCode: Int
+        let ttfbSec: Double
+        let throughputBps: Double
+        let totalObjectSize: Int64
+    }
+
+    private let expectedSize: Int64
+    private let maxProbeBytes: Int
+    private let allowHttpScheme: Bool
+    private let onFinish: (ProbeResult) -> Void
+
     private let lock = NSLock()
-    private var capturedData: Data?
-    private var capturedStatus: Int = 0
-    private var finished = false
+    private let startTime: CFAbsoluteTime
+    private var ttfbSec: Double = 0
+    private var statusCode: Int = 0
+    private var resolvedTotalSize: Int64 = 0
+    private var receivedBytes: Int = 0
+    private var headerPrefix = Data()
+    private var satisfiedEarlyCancel = false
+    private var rejected = false
+    private var completed = false
 
     init(
-        onProgress: @escaping (Int) -> Void,
-        onComplete: @escaping (Data?, Int, Error?) -> Void
+        expectedSize: Int64,
+        maxProbeBytes: Int = 65_536,
+        allowHttpScheme: Bool = false,
+        onFinish: @escaping (ProbeResult) -> Void
     ) {
-        self.onProgress = onProgress
-        self.onComplete = onComplete
+        self.expectedSize = expectedSize
+        self.maxProbeBytes = maxProbeBytes
+        self.allowHttpScheme = allowHttpScheme
+        self.onFinish = onFinish
+        self.startTime = CFAbsoluteTimeGetCurrent()
     }
 
     func urlSession(
         _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
     ) {
-        let denom = totalBytesExpectedToWrite > 400_000 ? Double(totalBytesExpectedToWrite) : 1_500_000.0
-        let pct = Int(min(99, max(1, (Double(totalBytesWritten) * 100.0 / denom).rounded())))
-        onProgress(pct)
+        guard let nextUrl = request.url, let scheme = nextUrl.scheme?.lowercased() else {
+            completionHandler(nil)
+            return
+        }
+        if scheme == "https" || (allowHttpScheme && scheme == "http") {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
     }
 
     func urlSession(
         _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
-        let d = (status == 200) ? (try? Data(contentsOf: location)) : nil
+        guard let http = response as? HTTPURLResponse else {
+            lock.lock()
+            rejected = true
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+        let now = CFAbsoluteTimeGetCurrent()
+        let code = http.statusCode
+        let contentType = (http.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        if contentType.contains("text/html") || contentType.contains("application/xhtml") {
+            lock.lock()
+            statusCode = code
+            rejected = true
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+
+        var totalLen: Int64 = 0
+        if code == 206 {
+            // Validate `Content-Range: bytes 0-<end>/<total>`
+            let cr = (http.value(forHTTPHeaderField: "Content-Range") ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard cr.lowercased().hasPrefix("bytes 0-"),
+                  let slashIdx = cr.firstIndex(of: "/") else {
+                lock.lock()
+                statusCode = code
+                rejected = true
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+            let totalPart = String(cr[cr.index(after: slashIdx)...]).trimmingCharacters(in: .whitespaces)
+            if totalPart != "*", let parsedTotal = Int64(totalPart) {
+                totalLen = parsedTotal
+            }
+            if totalLen <= 400_000 || (expectedSize > 0 && totalLen != expectedSize) {
+                lock.lock()
+                statusCode = code
+                rejected = true
+                lock.unlock()
+                completionHandler(.cancel)
+                return
+            }
+        } else if code == 200 {
+            if let clStr = http.value(forHTTPHeaderField: "Content-Length"),
+               let cl = Int64(clStr.trimmingCharacters(in: .whitespaces)) {
+                totalLen = cl
+                if cl <= 400_000 || (expectedSize > 0 && cl != expectedSize) {
+                    lock.lock()
+                    statusCode = code
+                    rejected = true
+                    lock.unlock()
+                    completionHandler(.cancel)
+                    return
+                }
+            }
+        } else {
+            lock.lock()
+            statusCode = code
+            rejected = true
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+
         lock.lock()
-        capturedStatus = status
-        capturedData = d
+        statusCode = code
+        ttfbSec = max(0.001, now - startTime)
+        resolvedTotalSize = totalLen
         lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var shouldCancelSuccess = false
+        var shouldCancelReject = false
+        lock.lock()
+        if !rejected && !completed {
+            if headerPrefix.count < 4 {
+                let needed = min(4 - headerPrefix.count, data.count)
+                headerPrefix.append(data.prefix(needed))
+                if headerPrefix.count == 4 {
+                    let magic = [UInt8](headerPrefix)
+                    if magic != [0x50, 0x4B, 0x03, 0x04] {
+                        rejected = true
+                        shouldCancelReject = true
+                    }
+                }
+            }
+            receivedBytes += data.count
+            if !rejected && receivedBytes >= maxProbeBytes {
+                satisfiedEarlyCancel = true
+                shouldCancelSuccess = true
+            }
+        }
+        lock.unlock()
+
+        if shouldCancelReject || shouldCancelSuccess {
+            dataTask.cancel()
+        }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
-        if finished {
+        if completed {
             lock.unlock()
             return
         }
-        finished = true
-        let d = capturedData
-        let st = capturedStatus != 0 ? capturedStatus : ((task.response as? HTTPURLResponse)?.statusCode ?? 0)
-        capturedData = nil
+        completed = true
+        let wasRejected = rejected
+        let wasEarlySatisfied = satisfiedEarlyCancel
+        let rxBytes = receivedBytes
+        let code = statusCode
+        let magicOk = (headerPrefix.count == 4 && [UInt8](headerPrefix) == [0x50, 0x4B, 0x03, 0x04])
+        let firstByteSec = ttfbSec
+        let totalObj = resolvedTotalSize
         lock.unlock()
+
         session.finishTasksAndInvalidate()
-        onComplete(d, st, error)
+        let elapsed = max(0.005, CFAbsoluteTimeGetCurrent() - startTime)
+        let ok = !wasRejected && magicOk && rxBytes >= min(16_384, maxProbeBytes) && (error == nil || wasEarlySatisfied)
+        let bps = ok ? (Double(rxBytes) / elapsed) : 0
+        onFinish(ProbeResult(
+            ok: ok,
+            statusCode: code,
+            ttfbSec: firstByteSec,
+            throughputBps: bps,
+            totalObjectSize: totalObj
+        ))
     }
 }
 
 final class IOSGitHubUpdater: ObservableObject {
+    struct ReleaseAssetSnapshot: Equatable {
+        let version: String
+        let buildNumber: Int
+        let expectedSize: Int64
+        let expectedSha256: String
+        let officialIpaUrl: String
+        let domesticMirrorIpaUrl: String
+        let macIntranetIpaUrl: String
+        let releasePageUrl: String
+    }
+
+    private enum RouteSourceKind: String {
+        case officialGitHub
+        case verifiedDomesticMirror
+        case pairedMacIntranet
+    }
+
+    private struct CachedRouteDecision {
+        let version: String
+        let sha256: String
+        let kind: RouteSourceKind
+        let url: String
+        let officialBps: Double
+        let mirrorBps: Double
+        let decidedAt: CFAbsoluteTime
+    }
+
+    static let fallbackVersion = "1.7.4"
+
+    /// Empty tonight per architecture contract: when unconfigured, UI honestly shows Official GitHub (`国内镜像未配置`).
+    /// Once a verified Gitee / GitCode release mirror URL base is configured, bounded `Range: bytes=0-65535` probing activates automatically.
+    static let configuredDomesticMirrorBaseUrl: String = ""
+
     static let currentVersion: String = {
+        if let disp = Bundle.main.infoDictionary?["ARMuxDisplayVersion"] as? String,
+           !disp.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return disp.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
            !v.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return v
+            return v.trimmingCharacters(in: .whitespacesAndNewlines)
         }
-        return "1.7.3"
+        return fallbackVersion
     }()
+
     static let displayVersion: String = {
         return currentVersion
     }()
+
+    static var defaultSourceStatusDescription: String {
+        let mirrorBase = configuredDomesticMirrorBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        return mirrorBase.isEmpty
+            ? "当前使用 GitHub 官方源（国内镜像未配置）"
+            : "已启用 GitHub 官方源 ⇄ 国内镜像受限测速选路"
+    }
 
     @Published var hasUpdate = false
     @Published var latestVersion = ""
@@ -4258,145 +6200,435 @@ final class IOSGitHubUpdater: ObservableObject {
     @Published var manualCheckFeedback = ""
     @Published var isDownloadingUpdate = false
     @Published var downloadProgressText = ""
-    @Published var cachedLocalIpaUrl: URL? = nil
+    @Published var sourceStatusText: String = IOSGitHubUpdater.defaultSourceStatusDescription
 
     private let updaterLock = NSLock()
-    private var expectedSha256: String = ""
-    private var discoveredMacIpaUrl: String = ""
-    private var cachedLocalIpaVersion: String = ""
-    private var localOtaListenFd: Int32 = -1
-    private var localOtaShutdownWork: DispatchWorkItem?
-    private var localOtaBgTask: UIBackgroundTaskIdentifier = .invalid
+    private var checkGeneration: UInt64 = 1
+    private var activeSnapshot: ReleaseAssetSnapshot? = nil
+    private var httpsVerifiedVersion: String = ""
+    private var httpsVerifiedSha256: String = ""
+    private var httpsVerifiedSize: Int64 = 0
+    private var cachedRouteDecision: CachedRouteDecision? = nil
 
-    private static func compareSemver(_ a: String, _ b: String) -> Int {
-        let baseA = String(a.replacingOccurrences(of: "voice-v", with: "").replacingOccurrences(of: "v", with: "").split(separator: "-").first ?? "")
-        let baseB = String(b.replacingOccurrences(of: "voice-v", with: "").replacingOccurrences(of: "v", with: "").split(separator: "-").first ?? "")
-        let pa = baseA.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-        let pb = baseB.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-        let n = max(pa.count, pb.count)
-        for i in 0..<n {
-            let va = i < pa.count ? pa[i] : 0
-            let vb = i < pb.count ? pb[i] : 0
-            if va != vb { return va > vb ? 1 : -1 }
-        }
-        return 0
+    init() {
+        SharedVoiceDesktopHub.shared.activeUpdater = self
     }
 
-    private static func extractSha256FromText(_ text: String, version: String? = nil) -> String {
-        let patterns: [String]
-        if let v = version, !v.isEmpty {
-            let esc = NSRegularExpression.escapedPattern(for: v)
-            patterns = [
-                "([0-9a-fA-F]{64})\\s+ARMux-Safe-\(esc)-ios-arm64\\.ipa",
-                "([0-9a-fA-F]{64})\\s+ARMux-Safe-[^\\s<`]+-ios-arm64\\.ipa"
-            ]
-        } else {
-            patterns = [
-                "([0-9a-fA-F]{64})\\s+ARMux-Safe-[^\\s<`]+-ios-arm64\\.ipa"
-            ]
+    func invalidatePairedMacCache() {
+        updaterLock.lock()
+        checkGeneration &+= 1
+        cachedRouteDecision = nil
+        if let snap = activeSnapshot, !snap.macIntranetIpaUrl.isEmpty {
+            activeSnapshot = ReleaseAssetSnapshot(
+                version: snap.version,
+                buildNumber: snap.buildNumber,
+                expectedSize: snap.expectedSize,
+                expectedSha256: snap.expectedSha256,
+                officialIpaUrl: snap.officialIpaUrl,
+                domesticMirrorIpaUrl: snap.domesticMirrorIpaUrl,
+                macIntranetIpaUrl: "",
+                releasePageUrl: snap.releasePageUrl
+            )
         }
+        updaterLock.unlock()
+        DispatchQueue.main.async { [weak self] in
+            self?.sourceStatusText = Self.defaultSourceStatusDescription
+        }
+    }
+
+    /// Strict semver comparator ranking `X.Y.Z > X.Y.Z-rcN > X.Y.Z-betaN > X.Y.Z-alphaN`!
+    static func compareSemver(_ a: String, _ b: String) -> Int {
+        func parseSemver(_ raw: String) -> (nums: [Int], stageRank: Int, stageNum: Int, suffix: String) {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.lowercased().hasPrefix("voice-v") {
+                s = String(s.dropFirst("voice-v".count))
+            } else if s.lowercased().hasPrefix("oice-v") {
+                s = String(s.dropFirst("oice-v".count))
+            } else if s.lowercased().hasPrefix("v"), let second = s.dropFirst().first, second.isNumber {
+                s = String(s.dropFirst())
+            }
+            let parts = s.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+            let coreStr = String(parts.first ?? "")
+            let nums = coreStr.split(separator: ".").map { Int($0) ?? 0 }
+            guard parts.count == 2 else {
+                return (nums, 4, 0, "")
+            }
+            let pre = String(parts[1]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if pre.isEmpty {
+                return (nums, 4, 0, "")
+            }
+            let digitsStr = String(pre.filter { $0.isASCII && $0.isNumber })
+            let stageNum = Int(digitsStr) ?? 0
+            if pre.hasPrefix("rc") {
+                return (nums, 3, stageNum, pre)
+            } else if pre.hasPrefix("beta") {
+                return (nums, 2, stageNum, pre)
+            } else if pre.hasPrefix("alpha") {
+                return (nums, 1, stageNum, pre)
+            }
+            return (nums, 0, stageNum, pre)
+        }
+
+        let pa = parseSemver(a)
+        let pb = parseSemver(b)
+        let n = max(pa.nums.count, pb.nums.count)
+        for i in 0..<n {
+            let va = i < pa.nums.count ? pa.nums[i] : 0
+            let vb = i < pb.nums.count ? pb.nums[i] : 0
+            if va != vb { return va > vb ? 1 : -1 }
+        }
+        if pa.stageRank != pb.stageRank {
+            return pa.stageRank > pb.stageRank ? 1 : -1
+        }
+        if pa.stageNum != pb.stageNum {
+            return pa.stageNum > pb.stageNum ? 1 : -1
+        }
+        if pa.suffix == pb.suffix { return 0 }
+        return pa.suffix > pb.suffix ? 1 : -1
+    }
+
+    private static func isStrictStableTripleVersion(_ ver: String) -> Bool {
+        let trimmed = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rx = try? NSRegularExpression(pattern: #"^\d+\.\d+\.\d+$"#) else { return false }
+        let ns = trimmed as NSString
+        return rx.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    /// Strictly extracts the 64-hex SHA-256 ONLY for `ARMux-Safe-<exactVersion>-ios-arm64.ipa`
+    /// (NEVER falls back to a wildcard version that could scrape another release's digest!).
+    private static func extractSha256FromText(_ text: String, exactVersion: String) -> String {
+        let cleanVer = exactVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanVer.isEmpty else { return "" }
+        let esc = NSRegularExpression.escapedPattern(for: cleanVer)
+        let pat = "([0-9a-fA-F]{64})\\s+ARMux-Safe-\(esc)-ios-arm64\\.ipa(?![0-9A-Za-z._-])"
         let ns = text as NSString
         let full = NSRange(location: 0, length: ns.length)
-        for pat in patterns {
-            if let rx = try? NSRegularExpression(pattern: pat),
-               let m = rx.firstMatch(in: text, options: [], range: full),
-               m.numberOfRanges >= 2 {
-                return ns.substring(with: m.range(at: 1)).lowercased()
-            }
+        if let rx = try? NSRegularExpression(pattern: pat),
+           let m = rx.firstMatch(in: text, options: [], range: full),
+           m.numberOfRanges >= 2 {
+            return ns.substring(with: m.range(at: 1)).lowercased()
         }
         return ""
     }
 
-    private static func collectCandidateMacIps() -> [String] {
-        var ips: [String] = []
-        let addIp: (String) -> Void = { raw in
-            let clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !clean.isEmpty && clean != "127.0.0.1" && !ips.contains(clean) {
-                ips.append(clean)
+    private static func buildConfiguredDomesticMirrorIpaUrl(version: String) -> String {
+        let base = configuredDomesticMirrorBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !base.isEmpty, base.lowercased().hasPrefix("https://") else { return "" }
+        let tag = "voice-v\(version)"
+        let asset = "ARMux-Safe-\(version)-ios-arm64.ipa"
+        if base.contains("{version}") || base.contains("{tag}") {
+            return base
+                .replacingOccurrences(of: "{version}", with: version)
+                .replacingOccurrences(of: "{tag}", with: tag)
+        }
+        let trimmedBase = base.hasSuffix("/") ? String(base.dropLast()) : base
+        return "\(trimmedBase)/\(tag)/\(asset)"
+    }
+
+    /// Collects strictly paired canonical Mac IPv4 endpoints + dynamic `voicePort + 1` (`1...65534`) + `authHex`.
+    private static func collectPairedMacIntranetContext() -> (ips: [String], otaPort: UInt16, authHex: String, configGen: UInt64)? {
+        let hub = SharedVoiceDesktopHub.shared
+        let cfgGen = hub.currentConfigGeneration()
+        let routeProf = IOSMacPasswordVault.loadRouteMetadataOnly()
+        let activeSec = hub.voice.currentPairedSecret
+        let resolvedSecret = !activeSec.isEmpty ? activeSec : (routeProf.rememberEnabled ? routeProf.secret : "")
+        let cleanSec = resolvedSecret.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !cleanSec.isEmpty else { return nil }
+
+        let voicePort = hub.voice.currentPairedVoicePort > 0
+            ? hub.voice.currentPairedVoicePort
+            : (routeProf.port > 0 ? routeProf.port : IOSVoiceCodeParser.savedPort(forSecret: cleanSec))
+        let otaPortInt = Int(voicePort) + 1
+        guard (1...65534).contains(otaPortInt) else { return nil }
+
+        var rawCandidates: [String] = []
+        if !hub.voice.activeHost.isEmpty {
+            rawCandidates.append(hub.voice.activeHost)
+        }
+        rawCandidates.append(contentsOf: hub.fallbackCandidateHosts)
+        if routeProf.rememberEnabled && routeProf.secret.uppercased() == cleanSec {
+            rawCandidates.append(contentsOf: routeProf.candidateIps)
+        }
+        rawCandidates.append(contentsOf: IOSVoiceCodeParser.savedIps(forSecret: cleanSec))
+
+        let canonicalIps = IOSVoiceCodeParser.sanitizeHostList(rawCandidates, maxCount: 6)
+        guard !canonicalIps.isEmpty else { return nil }
+        return (canonicalIps, UInt16(otaPortInt), IOSVoiceCodeParser.authHex(secret: cleanSec), cfgGen)
+    }
+
+    /// Lightweight HTTP/1.1 GET `/ota/latest.json` over `NWConnection` with strict header (`<= 8 KB`),
+    /// body (`<= 32 KB`), status-200, `Content-Length`, no-redirect, no-chunked, and `1.8s` timeout bounds.
+    private static func fetchMacIntranetJsonViaNWConnection(
+        canonicalIp: String,
+        otaPort: UInt16,
+        timeoutSec: TimeInterval = 1.8,
+        completion: @escaping ([String: Any]?) -> Void
+    ) {
+        guard let ipv4 = IPv4Address(canonicalIp),
+              let nwPort = NWEndpoint.Port(rawValue: otaPort) else {
+            completion(nil)
+            return
+        }
+        let tcpOpts = NWProtocolTCP.Options()
+        tcpOpts.noDelay = true
+        tcpOpts.connectionTimeout = 2
+        let params = NWParameters(tls: nil, tcp: tcpOpts)
+        let conn = NWConnection(host: .ipv4(ipv4), port: nwPort, using: params)
+        let q = DispatchQueue(label: "com.pockethud.voice.ota.macprobe", qos: .userInitiated, attributes: [], autoreleaseFrequency: .workItem)
+
+        let finishLock = NSLock()
+        var settled = false
+        let finishOnce: ([String: Any]?) -> Void = { obj in
+            finishLock.lock()
+            if settled {
+                finishLock.unlock()
+                return
+            }
+            settled = true
+            finishLock.unlock()
+            conn.cancel()
+            completion(obj)
+        }
+
+        q.asyncAfter(deadline: .now() + timeoutSec) {
+            finishOnce(nil)
+        }
+
+        var rxBuf = Data()
+        func receiveNextChunk() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 8192) { chunk, _, isComplete, err in
+                if err != nil {
+                    finishOnce(nil)
+                    return
+                }
+                if let c = chunk, !c.isEmpty {
+                    rxBuf.append(c)
+                    if rxBuf.count > 32_768 {
+                        finishOnce(nil)
+                        return
+                    }
+                    if rxBuf.range(of: Data([0x0D, 0x0A, 0x0D, 0x0A])) == nil && rxBuf.count > 8_192 {
+                        finishOnce(nil)
+                        return
+                    }
+                }
+                if isComplete {
+                    guard let sepRange = rxBuf.range(of: Data([0x0D, 0x0A, 0x0D, 0x0A])),
+                          sepRange.lowerBound <= 8_192 else {
+                        finishOnce(nil)
+                        return
+                    }
+                    let hdrData = rxBuf.subdata(in: 0..<sepRange.lowerBound)
+                    let bodyData = rxBuf.subdata(in: sepRange.upperBound..<rxBuf.count)
+                    guard let hdrStr = String(data: hdrData, encoding: .utf8) ?? String(data: hdrData, encoding: .isoLatin1) else {
+                        finishOnce(nil)
+                        return
+                    }
+                    let lines = hdrStr.components(separatedBy: "\r\n")
+                    guard let statusLine = lines.first else {
+                        finishOnce(nil)
+                        return
+                    }
+                    let statusParts = statusLine.split(separator: " ")
+                    guard statusParts.count >= 2,
+                          (statusParts[0] == "HTTP/1.1" || statusParts[0] == "HTTP/1.0"),
+                          statusParts[1] == "200" else {
+                        finishOnce(nil)
+                        return
+                    }
+                    var expectedContentLen: Int? = nil
+                    for line in lines.dropFirst() {
+                        guard let colon = line.firstIndex(of: ":") else { continue }
+                        let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                        let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                        if k == "transfer-encoding" && v.lowercased() != "identity" {
+                            finishOnce(nil)
+                            return
+                        }
+                        if k == "location" {
+                            finishOnce(nil)
+                            return
+                        }
+                        if k == "content-length" {
+                            guard let parsedCl = Int(v), parsedCl > 2, parsedCl <= 24_576 else {
+                                finishOnce(nil)
+                                return
+                            }
+                            expectedContentLen = parsedCl
+                        }
+                    }
+                    if let cl = expectedContentLen, bodyData.count != cl {
+                        finishOnce(nil)
+                        return
+                    }
+                    guard !bodyData.isEmpty,
+                          let jsonObj = try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any] else {
+                        finishOnce(nil)
+                        return
+                    }
+                    finishOnce(jsonObj)
+                    return
+                }
+                receiveNextChunk()
             }
         }
-        let activeHost = SharedVoiceDesktopHub.shared.voice.activeHost
-        if !activeHost.isEmpty { addIp(activeHost) }
-        for h in SharedVoiceDesktopHub.shared.fallbackCandidateHosts { addIp(h) }
-        let prof = IOSMacPasswordVault.loadProfile()
-        for h in prof.candidateIps { addIp(h) }
-        if !prof.secret.isEmpty {
-            for h in IOSVoiceCodeParser.savedIps(forSecret: prof.secret) { addIp(h) }
+
+        conn.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                let reqText =
+                    "GET /ota/latest.json HTTP/1.1\r\n" +
+                    "Host: \(canonicalIp):\(otaPort)\r\n" +
+                    "User-Agent: ARMux-iOS/\(Self.currentVersion)\r\n" +
+                    "Accept: application/json\r\n" +
+                    "Accept-Encoding: identity\r\n" +
+                    "Connection: close\r\n\r\n"
+                conn.send(content: Data(reqText.utf8), completion: .contentProcessed { sendErr in
+                    if sendErr != nil {
+                        finishOnce(nil)
+                        return
+                    }
+                    receiveNextChunk()
+                })
+            case .failed, .cancelled:
+                finishOnce(nil)
+            default:
+                break
+            }
         }
-        if let savedCode = UserDefaults.standard.string(forKey: "saved_voice_code"),
-           let parsed = IOSVoiceCodeParser.parse(savedCode) {
-            for h in parsed.hosts { addIp(h) }
-            for h in IOSVoiceCodeParser.savedIps(forSecret: parsed.secret) { addIp(h) }
-        }
-        return Array(ips.prefix(6))
+        conn.start(queue: q)
     }
 
-    private static func isValidIpaData(_ data: Data, expectedSha256: String, requireSha256: Bool = false) -> Bool {
-        guard data.count > 400_000 else { return false }
-        let magic = [UInt8](data.prefix(4))
-        guard magic == [0x50, 0x4B, 0x03, 0x04] else { return false }
-        let cleanSha = expectedSha256.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if requireSha256 && cleanSha.count != 64 {
-            return false
-        }
-        if cleanSha.count == 64 {
-            let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-            guard actual == cleanSha else { return false }
-        }
-        return true
-    }
-
-    private func applyDiscoveredVersion(
+    private func applyDiscoveredCandidate(
         version rawVer: String,
+        buildNumber: Int = 0,
+        expectedSize: Int64 = 0,
         officialIpa: String,
         macIpa: String = "",
         htmlPage: String,
         sha256 rawSha: String,
+        isAuthoritativeHttps: Bool,
+        expectedCheckGen: UInt64,
+        expectedConfigGen: UInt64,
         userInitiated: Bool
     ) {
-        let ver = rawVer
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "voice-v", with: "")
-            .replacingOccurrences(of: "v", with: "")
-        guard !ver.isEmpty else { return }
+        var ver = rawVer.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ver.lowercased().hasPrefix("voice-v") {
+            ver = String(ver.dropFirst("voice-v".count))
+        } else if ver.lowercased().hasPrefix("v"), let first = ver.dropFirst().first, first.isNumber {
+            ver = String(ver.dropFirst())
+        }
+        guard Self.isStrictStableTripleVersion(ver) else { return }
+        guard SharedVoiceDesktopHub.shared.currentConfigGeneration() == expectedConfigGen else { return }
+
         let cleanSha = rawSha.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let validSha = (cleanSha.count == 64 && cleanSha.allSatisfy({ $0.isHexDigit })) ? cleanSha : ""
         let resolvedOfficial = !officialIpa.isEmpty
             ? officialIpa
             : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa"
+        let resolvedMirror = Self.buildConfiguredDomesticMirrorIpaUrl(version: ver)
         let resolvedPage = !htmlPage.isEmpty
             ? htmlPage
             : "https://github.com/xinna2001/armux/releases/tag/voice-v\(ver)"
 
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            if !self.latestVersion.isEmpty {
-                let cmp = Self.compareSemver(ver, self.latestVersion)
+            guard let self = self,
+                  SharedVoiceDesktopHub.shared.currentConfigGeneration() == expectedConfigGen else { return }
+
+            self.updaterLock.lock()
+            guard self.checkGeneration == expectedCheckGen else {
+                self.updaterLock.unlock()
+                return
+            }
+
+            if isAuthoritativeHttps {
+                if self.httpsVerifiedVersion.isEmpty || Self.compareSemver(ver, self.httpsVerifiedVersion) >= 0 {
+                    self.httpsVerifiedVersion = ver
+                    if !validSha.isEmpty { self.httpsVerifiedSha256 = validSha }
+                    if expectedSize > 0 { self.httpsVerifiedSize = expectedSize }
+                }
+            }
+
+            var acceptedMacIpa = macIpa
+            if !acceptedMacIpa.isEmpty {
+                // Cross-check Mac intranet manifest against HTTPS release digest/size when available!
+                if self.httpsVerifiedVersion == ver {
+                    if (!self.httpsVerifiedSha256.isEmpty && self.httpsVerifiedSha256 != validSha) ||
+                       (self.httpsVerifiedSize > 0 && expectedSize > 0 && self.httpsVerifiedSize != expectedSize) {
+                        acceptedMacIpa = ""
+                        if !isAuthoritativeHttps {
+                            self.updaterLock.unlock()
+                            return
+                        }
+                    }
+                } else if !self.httpsVerifiedVersion.isEmpty && Self.compareSemver(ver, self.httpsVerifiedVersion) < 0 {
+                    // Mac has an older version than GitHub HTTPS; ignore older Mac OTA cleanly!
+                    self.updaterLock.unlock()
+                    return
+                }
+            }
+
+            if let cur = self.activeSnapshot {
+                let cmp = Self.compareSemver(ver, cur.version)
                 if cmp < 0 {
+                    self.updaterLock.unlock()
                     return
                 }
                 if cmp == 0 {
-                    self.updaterLock.lock()
-                    if !validSha.isEmpty { self.expectedSha256 = validSha }
-                    if !macIpa.isEmpty { self.discoveredMacIpaUrl = macIpa }
-                    let curSha = self.expectedSha256
+                    // Same version: merge metadata and cross-check any previously cached Mac intranet URL against HTTPS digest!
+                    let mergedSha: String
+                    var mergedMac = !acceptedMacIpa.isEmpty ? acceptedMacIpa : cur.macIntranetIpaUrl
+                    if isAuthoritativeHttps && !validSha.isEmpty {
+                        mergedSha = validSha
+                        if !cur.expectedSha256.isEmpty && cur.expectedSha256 != validSha {
+                            // Previously discovered Mac manifest digest conflicted with authoritative GitHub HTTPS digest!
+                            mergedMac = ""
+                        }
+                    } else {
+                        mergedSha = !cur.expectedSha256.isEmpty ? cur.expectedSha256 : validSha
+                    }
+                    let mergedSize = (isAuthoritativeHttps && expectedSize > 0)
+                        ? expectedSize
+                        : (cur.expectedSize > 0 ? cur.expectedSize : expectedSize)
+                    let mergedBuild = cur.buildNumber > 0 ? cur.buildNumber : buildNumber
+                    let updatedSnap = ReleaseAssetSnapshot(
+                        version: ver,
+                        buildNumber: mergedBuild,
+                        expectedSize: mergedSize,
+                        expectedSha256: mergedSha,
+                        officialIpaUrl: !officialIpa.isEmpty ? officialIpa : cur.officialIpaUrl,
+                        domesticMirrorIpaUrl: resolvedMirror,
+                        macIntranetIpaUrl: mergedMac,
+                        releasePageUrl: !htmlPage.isEmpty ? htmlPage : cur.releasePageUrl
+                    )
+                    self.activeSnapshot = updatedSnap
                     self.updaterLock.unlock()
-                    if !officialIpa.isEmpty { self.ipaDownloadUrl = officialIpa }
-                    if !htmlPage.isEmpty { self.releaseUrl = htmlPage }
-                    self.refreshCachedIpaOnDiskIfValid(version: ver, expectedSha: curSha)
+
+                    self.ipaDownloadUrl = updatedSnap.officialIpaUrl
+                    self.releaseUrl = updatedSnap.releasePageUrl
+                    self.updateSourceStatusDisplay(snapshot: updatedSnap)
                     if userInitiated {
                         let newer = Self.compareSemver(ver, Self.currentVersion) > 0
                         self.manualCheckFeedback = newer
-                            ? "发现新版本 v\(ver)！点击上方横幅即可用 SideStore 极速覆盖安装（免卸载）"
+                            ? "发现新版本 v\(ver)！点击上方横幅即可用 SideStore 覆盖安装（免卸载）"
                             : "当前已是最新版本 v\(Self.currentVersion)"
                     }
                     return
                 }
             }
 
-            self.updaterLock.lock()
-            self.expectedSha256 = validSha
-            self.discoveredMacIpaUrl = macIpa
+            let nextSnap = ReleaseAssetSnapshot(
+                version: ver,
+                buildNumber: buildNumber,
+                expectedSize: expectedSize,
+                expectedSha256: validSha,
+                officialIpaUrl: resolvedOfficial,
+                domesticMirrorIpaUrl: resolvedMirror,
+                macIntranetIpaUrl: acceptedMacIpa,
+                releasePageUrl: resolvedPage
+            )
+            self.activeSnapshot = nextSnap
+            self.cachedRouteDecision = nil
             self.updaterLock.unlock()
 
             let newer = Self.compareSemver(ver, Self.currentVersion) > 0
@@ -4404,23 +6636,21 @@ final class IOSGitHubUpdater: ObservableObject {
             self.latestVersion = ver
             self.ipaDownloadUrl = resolvedOfficial
             self.releaseUrl = resolvedPage
-            self.refreshCachedIpaOnDiskIfValid(version: ver, expectedSha: validSha)
+            self.updateSourceStatusDisplay(snapshot: nextSnap)
             if userInitiated {
                 self.manualCheckFeedback = newer
-                    ? "发现新版本 v\(ver)！点击上方横幅即可用 SideStore 极速覆盖安装（免卸载）"
+                    ? "发现新版本 v\(ver)！点击上方横幅即可用 SideStore 覆盖安装（免卸载）"
                     : "当前已是最新版本 v\(Self.currentVersion)"
             }
         }
     }
 
-    private func refreshCachedIpaOnDiskIfValid(version: String, expectedSha: String) {
-        let candidateFile = FileManager.default.temporaryDirectory.appendingPathComponent("ARMux-Safe-\(version)-ios-arm64.ipa")
-        if let d = try? Data(contentsOf: candidateFile),
-           Self.isValidIpaData(d, expectedSha256: expectedSha) {
-            cachedLocalIpaVersion = version
-            cachedLocalIpaUrl = candidateFile
-        } else if cachedLocalIpaVersion != version {
-            cachedLocalIpaUrl = nil
+    private func updateSourceStatusDisplay(snapshot: ReleaseAssetSnapshot?) {
+        let baseDesc = Self.defaultSourceStatusDescription
+        if let snap = snapshot, !snap.macIntranetIpaUrl.isEmpty, Self.compareSemver(snap.version, Self.currentVersion) > 0 {
+            sourceStatusText = "\(baseDesc) · 已校验配对 Mac 内网源"
+        } else {
+            sourceStatusText = baseDesc
         }
     }
 
@@ -4428,6 +6658,12 @@ final class IOSGitHubUpdater: ObservableObject {
         if userInitiated {
             manualCheckFeedback = "正在检查最新版本..."
         }
+        let cfgGen = SharedVoiceDesktopHub.shared.currentConfigGeneration()
+        updaterLock.lock()
+        checkGeneration &+= 1
+        let myCheckGen = checkGeneration
+        updaterLock.unlock()
+
         let stateLock = NSLock()
         var foundAny = false
         let markFound = {
@@ -4436,46 +6672,83 @@ final class IOSGitHubUpdater: ObservableObject {
             stateLock.unlock()
         }
 
-        // Source 1 (Fastest ~2ms offline-capable): Probe paired/saved Mac IPs at http://<ip>:48021/ota/latest.json
-        let macIps = Self.collectCandidateMacIps()
-        for ip in macIps {
-            guard let u = URL(string: "http://\(ip):48021/ota/latest.json") else { continue }
-            var mReq = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 1.8)
-            mReq.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
-            URLSession.shared.dataTask(with: mReq) { [weak self] data, resp, _ in
-                guard let self = self,
-                      (resp as? HTTPURLResponse)?.statusCode == 200,
-                      let d = data,
-                      let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                      let rawVer = obj["version"] as? String else { return }
-                let ver = rawVer
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: "voice-v", with: "")
-                    .replacingOccurrences(of: "v", with: "")
-                guard !ver.isEmpty else { return }
-                let sha = (obj["sha256"] as? String) ?? ""
-                let rawPath = (obj["ipa_path"] as? String) ?? "/ota/ARMux-Safe-\(ver)-ios-arm64.ipa"
-                let macIpa: String
-                if rawPath.hasPrefix("http://") || rawPath.hasPrefix("https://") {
-                    macIpa = rawPath
-                } else if rawPath.hasPrefix("/") {
-                    macIpa = "http://\(ip):48021\(rawPath)"
-                } else {
-                    macIpa = "http://\(ip):48021/\(rawPath)"
+        // Source 1: Paired Mac intranet auxiliary check via lightweight `NWConnection` HTTP/1.1 GET on dynamic `voicePort + 1` (`1...65534`),
+        // strictly verifying `ARMuxOTA|<ver>|<build>|<size>|<sha256>` HMAC with paired `authHex`!
+        if safeEdition, let macCtx = Self.collectPairedMacIntranetContext(), macCtx.configGen == cfgGen {
+            for ip in macCtx.ips {
+                Self.fetchMacIntranetJsonViaNWConnection(canonicalIp: ip, otaPort: macCtx.otaPort, timeoutSec: 1.8) { [weak self] obj in
+                    guard let self = self,
+                          let obj = obj,
+                          SharedVoiceDesktopHub.shared.currentConfigGeneration() == cfgGen else { return }
+                    let rawVer = ((obj["version"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    var cleanVer = rawVer
+                    if cleanVer.lowercased().hasPrefix("voice-v") {
+                        cleanVer = String(cleanVer.dropFirst("voice-v".count))
+                    } else if cleanVer.lowercased().hasPrefix("v"), let c0 = cleanVer.dropFirst().first, c0.isNumber {
+                        cleanVer = String(cleanVer.dropFirst())
+                    }
+                    guard Self.isStrictStableTripleVersion(cleanVer),
+                          Self.compareSemver(cleanVer, Self.currentVersion) > 0 else {
+                        return
+                    }
+                    let buildNum: Int = {
+                        if let b = obj["build"] as? Int { return b }
+                        if let n = obj["build"] as? NSNumber { return n.intValue }
+                        if let s = obj["build"] as? String, let b = Int(s) { return b }
+                        return 0
+                    }()
+                    let byteSize: Int64 = {
+                        if let z = obj["size"] as? Int64 { return z }
+                        if let z = obj["size"] as? Int { return Int64(z) }
+                        if let n = obj["size"] as? NSNumber { return n.int64Value }
+                        if let s = obj["size"] as? String, let z = Int64(s) { return z }
+                        return 0
+                    }()
+                    let sha = ((obj["sha256"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let hmacHex = ((obj["hmac"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    guard buildNum > 0, byteSize > 400_000,
+                          IOSVoiceCodeParser.verifyOtaManifestHmac(
+                              authHex: macCtx.authHex,
+                              version: cleanVer,
+                              build: buildNum,
+                              size: byteSize,
+                              sha256Lower: sha,
+                              providedHmacHex: hmacHex
+                          ) else {
+                        return
+                    }
+                    let expectedExactPath = "/ota/ARMux-Safe-\(cleanVer)-ios-arm64.ipa"
+                    let rawPath = ((obj["ipa_path"] as? String) ?? expectedExactPath).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let expectedFullUrl = "http://\(ip):\(macCtx.otaPort)\(expectedExactPath)"
+                    let macIpaUrl: String
+                    if rawPath == expectedExactPath {
+                        macIpaUrl = expectedFullUrl
+                    } else if rawPath == expectedFullUrl {
+                        macIpaUrl = expectedFullUrl
+                    } else {
+                        // Reject any unexpected path or external redirect!
+                        return
+                    }
+
+                    markFound()
+                    self.applyDiscoveredCandidate(
+                        version: cleanVer,
+                        buildNumber: buildNum,
+                        expectedSize: byteSize,
+                        officialIpa: "https://github.com/xinna2001/armux/releases/download/voice-v\(cleanVer)/ARMux-Safe-\(cleanVer)-ios-arm64.ipa",
+                        macIpa: macIpaUrl,
+                        htmlPage: "https://github.com/xinna2001/armux/releases/tag/voice-v\(cleanVer)",
+                        sha256: sha,
+                        isAuthoritativeHttps: false,
+                        expectedCheckGen: myCheckGen,
+                        expectedConfigGen: cfgGen,
+                        userInitiated: userInitiated
+                    )
                 }
-                markFound()
-                self.applyDiscoveredVersion(
-                    version: ver,
-                    officialIpa: "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa",
-                    macIpa: macIpa,
-                    htmlPage: "https://github.com/xinna2001/armux/releases/tag/voice-v\(ver)",
-                    sha256: sha,
-                    userInitiated: userInitiated
-                )
-            }.resume()
+            }
         }
 
-        // Source 2: Official GitHub Releases JSON API (extracts asset URL + SHA-256 from release body/digest)
+        // Source 2: Official GitHub Releases JSON API (strictly filters drafts & prereleases + anchored tag regex!)
         guard let url = URL(string: "https://api.github.com/repos/xinna2001/armux/releases?per_page=15") else { return }
         var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5.5)
         req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
@@ -4483,78 +6756,96 @@ final class IOSGitHubUpdater: ObservableObject {
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, err in
             guard let self = self else { return }
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if code != 200 || data == nil {
-                self.fallbackCheckViaJsDelivrAndWeb(
-                    safeEdition: safeEdition,
-                    userInitiated: userInitiated,
-                    fallbackError: err?.localizedDescription ?? "HTTP \(code)",
-                    hasAnyResult: { stateLock.lock(); defer { stateLock.unlock() }; return foundAny },
-                    markFound: markFound
-                )
-                return
-            }
-            guard let d = data,
+            guard code == 200,
+                  let d = data,
                   let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]] else {
                 self.fallbackCheckViaJsDelivrAndWeb(
                     safeEdition: safeEdition,
                     userInitiated: userInitiated,
-                    fallbackError: "响应解析失败",
+                    expectedCheckGen: myCheckGen,
+                    expectedConfigGen: cfgGen,
+                    fallbackError: err?.localizedDescription ?? (code != 0 ? "HTTP \(code)" : "响应解析失败"),
                     hasAnyResult: { stateLock.lock(); defer { stateLock.unlock() }; return foundAny },
                     markFound: markFound
                 )
                 return
             }
+
+            let tagPattern = safeEdition ? #"^voice-v(\d+\.\d+\.\d+)$"# : #"^v(\d+\.\d+\.\d+)$"#
+            let tagRx = try? NSRegularExpression(pattern: tagPattern)
+
             for item in arr {
                 if (item["draft"] as? Bool) == true || (item["prerelease"] as? Bool) == true { continue }
-                let tag = (item["tag_name"] as? String) ?? ""
-                var ver = ""
-                if safeEdition && tag.hasPrefix("voice-v") {
-                    ver = String(tag.dropFirst("voice-v".count))
-                } else if !safeEdition && tag.hasPrefix("v"), let first = tag.dropFirst().first, first.isNumber {
-                    ver = String(tag.dropFirst())
+                let tag = ((item["tag_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let nsTag = tag as NSString
+                guard let m = tagRx?.firstMatch(in: tag, options: [], range: NSRange(location: 0, length: nsTag.length)),
+                      m.numberOfRanges >= 2 else {
+                    continue
                 }
-                if ver.isEmpty { continue }
-                let htmlUrl = (item["html_url"] as? String) ?? "https://github.com/xinna2001/armux/releases"
+                let ver = nsTag.substring(with: m.range(at: 1))
+                let expectedAssetName = "ARMux-Safe-\(ver)-ios-arm64.ipa"
+                let htmlUrl = (item["html_url"] as? String) ?? "https://github.com/xinna2001/armux/releases/tag/\(tag)"
                 let bodyText = (item["body"] as? String) ?? ""
-                var sha = Self.extractSha256FromText(bodyText, version: ver)
+                var sha = Self.extractSha256FromText(bodyText, exactVersion: ver)
                 var foundIpa = ""
+                var foundSize: Int64 = 0
+
                 if let assets = item["assets"] as? [[String: Any]] {
                     for asset in assets {
                         let aname = (asset["name"] as? String) ?? ""
-                        if aname.hasSuffix("-ios-arm64.ipa") {
+                        if aname == expectedAssetName {
                             foundIpa = (asset["browser_download_url"] as? String) ?? ""
-                            if sha.isEmpty, let dig = asset["digest"] as? String, dig.lowercased().hasPrefix("sha256:") {
+                            if let sz = asset["size"] as? Int64 {
+                                foundSize = sz
+                            } else if let szNum = asset["size"] as? NSNumber {
+                                foundSize = szNum.int64Value
+                            }
+                            if let dig = asset["digest"] as? String, dig.lowercased().hasPrefix("sha256:") {
                                 let cand = String(dig.dropFirst("sha256:".count)).lowercased()
-                                if cand.count == 64 { sha = cand }
+                                if cand.count == 64 && cand.allSatisfy({ $0.isHexDigit }) {
+                                    sha = cand
+                                }
                             }
                             break
                         }
                     }
                 }
+
                 markFound()
-                self.applyDiscoveredVersion(
+                self.applyDiscoveredCandidate(
                     version: ver,
+                    buildNumber: 0,
+                    expectedSize: foundSize,
                     officialIpa: foundIpa,
                     htmlPage: htmlUrl,
                     sha256: sha,
+                    isAuthoritativeHttps: true,
+                    expectedCheckGen: myCheckGen,
+                    expectedConfigGen: cfgGen,
                     userInitiated: userInitiated
                 )
                 return
             }
+
             self.fallbackCheckViaJsDelivrAndWeb(
                 safeEdition: safeEdition,
                 userInitiated: userInitiated,
-                fallbackError: "未找到发布标签",
+                expectedCheckGen: myCheckGen,
+                expectedConfigGen: cfgGen,
+                fallbackError: "未找到正式发布标签",
                 hasAnyResult: { stateLock.lock(); defer { stateLock.unlock() }; return foundAny },
                 markFound: markFound
             )
         }.resume()
     }
 
-    /// Source 3: China-reachable jsDelivr CDN tag index (`oice-v...` / `voice-v...`) + GitHub Releases HTML fallback
+    /// Source 3: Strict prerelease-filtered jsDelivr CDN (`^voice-v(\d+\.\d+\.\d+)$` / `^oice-v(\d+\.\d+\.\d+)$`)
+    /// + GitHub Releases HTML (`voice-v(\d+\.\d+\.\d+)(?![0-9A-Za-z._-])`, exact-version SHA-256 only!).
     private func fallbackCheckViaJsDelivrAndWeb(
         safeEdition: Bool,
         userInitiated: Bool,
+        expectedCheckGen: UInt64,
+        expectedConfigGen: UInt64,
         fallbackError: String,
         hasAnyResult: @escaping () -> Bool,
         markFound: @escaping () -> Void
@@ -4572,8 +6863,9 @@ final class IOSGitHubUpdater: ObservableObject {
                       let d = data,
                       let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
                       let versions = obj["versions"] as? [String] else { return }
-                let rxFull = try? NSRegularExpression(pattern: #"voice-v(\d+\.\d+\.\d+)"#)
+                let rxFull = try? NSRegularExpression(pattern: #"^voice-v(\d+\.\d+\.\d+)$"#)
                 let rxStripped = try? NSRegularExpression(pattern: #"^oice-v(\d+\.\d+\.\d+)$"#)
+                let rxPlain = try? NSRegularExpression(pattern: #"^(\d+\.\d+\.\d+)$"#)
                 var bestVer = ""
                 for entry in versions {
                     let trimmed = entry.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -4586,8 +6878,8 @@ final class IOSGitHubUpdater: ObservableObject {
                         } else if let m2 = rxStripped?.firstMatch(in: trimmed, options: [], range: fullRange), m2.numberOfRanges >= 2 {
                             extracted = ns.substring(with: m2.range(at: 1))
                         }
-                    } else if let first = trimmed.first, first.isNumber {
-                        extracted = trimmed
+                    } else if let m3 = rxPlain?.firstMatch(in: trimmed, options: [], range: fullRange), m3.numberOfRanges >= 2 {
+                        extracted = ns.substring(with: m3.range(at: 1))
                     }
                     if !extracted.isEmpty && (bestVer.isEmpty || Self.compareSemver(extracted, bestVer) > 0) {
                         bestVer = extracted
@@ -4596,11 +6888,14 @@ final class IOSGitHubUpdater: ObservableObject {
                 if !bestVer.isEmpty {
                     let tag = safeEdition ? "voice-v\(bestVer)" : "v\(bestVer)"
                     markFound()
-                    self.applyDiscoveredVersion(
+                    self.applyDiscoveredCandidate(
                         version: bestVer,
                         officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/ARMux-Safe-\(bestVer)-ios-arm64.ipa",
                         htmlPage: "https://github.com/xinna2001/armux/releases/tag/\(tag)",
                         sha256: "",
+                        isAuthoritativeHttps: true,
+                        expectedCheckGen: expectedCheckGen,
+                        expectedConfigGen: expectedConfigGen,
                         userInitiated: userInitiated
                     )
                 }
@@ -4611,12 +6906,13 @@ final class IOSGitHubUpdater: ObservableObject {
             fbGroup.enter()
             var webReq = URLRequest(url: webUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 6.0)
             webReq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-            URLSession.shared.dataTask(with: webReq) { [weak self] data, _, _ in
+            URLSession.shared.dataTask(with: webReq) { [weak self] data, resp, _ in
                 defer { fbGroup.leave() }
                 guard let self = self,
+                      (resp as? HTTPURLResponse)?.statusCode == 200,
                       let d = data,
                       let html = String(data: d, encoding: .utf8),
-                      let rx = try? NSRegularExpression(pattern: #"voice-v(\d+\.\d+\.\d+)"#) else { return }
+                      let rx = try? NSRegularExpression(pattern: #"voice-v(\d+\.\d+\.\d+)(?![0-9A-Za-z._-])"#) else { return }
                 let ns = html as NSString
                 let matches = rx.matches(in: html, options: [], range: NSRange(location: 0, length: ns.length))
                 var bestVer = ""
@@ -4628,13 +6924,16 @@ final class IOSGitHubUpdater: ObservableObject {
                 }
                 if !bestVer.isEmpty {
                     let tag = "voice-v\(bestVer)"
-                    let sha = Self.extractSha256FromText(html, version: bestVer)
+                    let sha = Self.extractSha256FromText(html, exactVersion: bestVer)
                     markFound()
-                    self.applyDiscoveredVersion(
+                    self.applyDiscoveredCandidate(
                         version: bestVer,
                         officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/ARMux-Safe-\(bestVer)-ios-arm64.ipa",
                         htmlPage: "https://github.com/xinna2001/armux/releases/tag/\(tag)",
                         sha256: sha,
+                        isAuthoritativeHttps: true,
+                        expectedCheckGen: expectedCheckGen,
+                        expectedConfigGen: expectedConfigGen,
                         userInitiated: userInitiated
                     )
                 }
@@ -4649,473 +6948,337 @@ final class IOSGitHubUpdater: ObservableObject {
         }
     }
 
-    func openOneTapUpdate() {
-        guard !isDownloadingUpdate else { return }
-        let ver = latestVersion.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !ver.isEmpty else {
-            if let u = URL(string: releaseUrl) { UIApplication.shared.open(u) }
+    private func runBoundedRangeProbe(
+        urlStr: String,
+        expectedSize: Int64,
+        allowHttpScheme: Bool = false,
+        timeoutSec: TimeInterval = 3.2,
+        completion: @escaping (BoundedRangeProbeDelegate.ProbeResult) -> Void
+    ) {
+        guard let u = URL(string: urlStr),
+              let scheme = u.scheme?.lowercased(),
+              (scheme == "https" || (allowHttpScheme && scheme == "http")) else {
+            completion(.init(ok: false, statusCode: 0, ttfbSec: 0, throughputBps: 0, totalObjectSize: 0))
             return
         }
-
-        updaterLock.lock()
-        let currentSha = expectedSha256
-        let knownMacIpa = discoveredMacIpaUrl
-        updaterLock.unlock()
-
-        if let existingUrl = cachedLocalIpaUrl,
-           cachedLocalIpaVersion == ver,
-           let existingData = try? Data(contentsOf: existingUrl),
-           Self.isValidIpaData(existingData, expectedSha256: currentSha) {
-            launchSideStoreViaLocalLoopback(ipaData: existingData, version: ver, localFileUrl: existingUrl)
-            return
-        }
-
-        isDownloadingUpdate = true
-        downloadProgressText = "正在拉取 v\(ver) 更新包 0%..."
-
-        let officialUrlStr = !ipaDownloadUrl.isEmpty
-            ? ipaDownloadUrl
-            : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa"
-
-        probeFastMacIpaIfNeeded(knownMacIpa: knownMacIpa, version: ver) { [weak self] resolvedMacIpa, probedSha in
-            guard let self = self else { return }
-            if !probedSha.isEmpty {
-                self.updaterLock.lock()
-                if self.expectedSha256.isEmpty { self.expectedSha256 = probedSha }
-                self.updaterLock.unlock()
-            }
-
-            var candidates: [(url: URL, reqTimeout: TimeInterval, resTimeout: TimeInterval, isMirror: Bool)] = []
-            if !resolvedMacIpa.isEmpty, let mu = URL(string: resolvedMacIpa) {
-                candidates.append((mu, 2.5, 10.0, false))
-            }
-            if let gu = URL(string: officialUrlStr) {
-                candidates.append((gu, 12.0, 45.0, false))
-            }
-            if let m1 = URL(string: "https://gh-proxy.com/\(officialUrlStr)") {
-                candidates.append((m1, 10.0, 45.0, true))
-            }
-            if let m2 = URL(string: "https://ghproxy.net/\(officialUrlStr)") {
-                candidates.append((m2, 10.0, 45.0, true))
-            }
-
-            self.downloadFromCandidates(candidates, index: 0, version: ver)
-        }
-    }
-
-    private func probeFastMacIpaIfNeeded(knownMacIpa: String, version: String, completion: @escaping (String, String) -> Void) {
-        if !knownMacIpa.isEmpty {
-            completion(knownMacIpa, "")
-            return
-        }
-        let ips = Self.collectCandidateMacIps()
-        guard !ips.isEmpty else {
-            completion("", "")
-            return
-        }
-        let lock = NSLock()
+        let finishLock = NSLock()
         var done = false
-        var finishedCount = 0
-        let finishOnce: (String, String) -> Void = { ipa, sha in
-            lock.lock()
+        let finishOnce: (BoundedRangeProbeDelegate.ProbeResult) -> Void = { res in
+            finishLock.lock()
             if done {
-                lock.unlock()
+                finishLock.unlock()
                 return
             }
             done = true
-            lock.unlock()
-            completion(ipa, sha)
+            finishLock.unlock()
+            completion(res)
         }
 
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.95) {
-            finishOnce("", "")
-        }
+        let delegate = BoundedRangeProbeDelegate(
+            expectedSize: expectedSize,
+            maxProbeBytes: 65_536,
+            allowHttpScheme: allowHttpScheme,
+            onFinish: finishOnce
+        )
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeoutSec
+        cfg.timeoutIntervalForResource = timeoutSec + 0.4
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
 
-        for ip in ips {
-            guard let u = URL(string: "http://\(ip):48021/ota/latest.json") else {
-                lock.lock()
-                finishedCount += 1
-                let allFailed = finishedCount >= ips.count
-                lock.unlock()
-                if allFailed { finishOnce("", "") }
-                continue
-            }
-            var req = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 0.9)
-            req.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
-            URLSession.shared.dataTask(with: req) { data, resp, _ in
-                if (resp as? HTTPURLResponse)?.statusCode == 200,
-                   let d = data,
-                   let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any],
-                   let rawVer = obj["version"] as? String {
-                    let cleanV = rawVer.trimmingCharacters(in: .whitespacesAndNewlines)
-                        .replacingOccurrences(of: "voice-v", with: "")
-                        .replacingOccurrences(of: "v", with: "")
-                    if cleanV == version {
-                        let sha = ((obj["sha256"] as? String) ?? "").lowercased()
-                        let rawPath = (obj["ipa_path"] as? String) ?? "/ota/ARMux-Safe-\(version)-ios-arm64.ipa"
-                        let macIpa = rawPath.hasPrefix("http") ? rawPath : "http://\(ip):48021\(rawPath.hasPrefix("/") ? rawPath : "/\(rawPath)")"
-                        finishOnce(macIpa, sha)
-                        return
-                    }
-                }
-                lock.lock()
-                finishedCount += 1
-                let allFailed = finishedCount >= ips.count
-                lock.unlock()
-                if allFailed { finishOnce("", "") }
-            }.resume()
+        var req = URLRequest(url: u, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSec)
+        req.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
+        req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        req.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
+        let task = session.dataTask(with: req)
+        task.resume()
+
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeoutSec + 0.25) {
+            task.cancel()
+            session.invalidateAndCancel()
+            finishOnce(.init(ok: false, statusCode: 0, ttfbSec: 0, throughputBps: 0, totalObjectSize: 0))
         }
     }
 
-    private func fetchAuthenticSha256IfMissing(version: String, completion: @escaping (String) -> Void) {
-        updaterLock.lock()
-        let cur = expectedSha256
-        updaterLock.unlock()
-        if cur.count == 64 {
-            completion(cur)
+    private func fetchAuthenticSha256IfMissing(for snapshot: ReleaseAssetSnapshot, completion: @escaping (ReleaseAssetSnapshot) -> Void) {
+        if snapshot.expectedSha256.count == 64 {
+            completion(snapshot)
             return
         }
-        guard let tagUrl = URL(string: "https://github.com/xinna2001/armux/releases/tag/voice-v\(version)") else {
-            completion("")
+        guard let tagUrl = URL(string: "https://github.com/xinna2001/armux/releases/tag/voice-v\(snapshot.version)") else {
+            completion(snapshot)
             return
         }
-        var req = URLRequest(url: tagUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4.0)
+        var req = URLRequest(url: tagUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.5)
         req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
         URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
             guard (resp as? HTTPURLResponse)?.statusCode == 200,
                   let d = data,
                   let html = String(data: d, encoding: .utf8) else {
-                completion("")
+                completion(snapshot)
                 return
             }
-            let sha = Self.extractSha256FromText(html, version: version)
-            if sha.count == 64 {
-                self?.updaterLock.lock()
-                self?.expectedSha256 = sha
-                self?.updaterLock.unlock()
+            let sha = Self.extractSha256FromText(html, exactVersion: snapshot.version)
+            guard sha.count == 64 else {
+                completion(snapshot)
+                return
             }
-            completion(sha)
+            let enriched = ReleaseAssetSnapshot(
+                version: snapshot.version,
+                buildNumber: snapshot.buildNumber,
+                expectedSize: snapshot.expectedSize,
+                expectedSha256: sha,
+                officialIpaUrl: snapshot.officialIpaUrl,
+                domesticMirrorIpaUrl: snapshot.domesticMirrorIpaUrl,
+                macIntranetIpaUrl: snapshot.macIntranetIpaUrl,
+                releasePageUrl: snapshot.releasePageUrl
+            )
+            self?.updaterLock.lock()
+            if self?.activeSnapshot?.version == snapshot.version {
+                self?.activeSnapshot = enriched
+            }
+            self?.updaterLock.unlock()
+            completion(enriched)
         }.resume()
     }
 
-    private func downloadFromCandidates(
-        _ candidates: [(url: URL, reqTimeout: TimeInterval, resTimeout: TimeInterval, isMirror: Bool)],
-        index: Int,
-        version: String
-    ) {
-        guard index < candidates.count else {
-            DispatchQueue.main.async { [weak self] in
+    func openOneTapUpdate() {
+        guard !isDownloadingUpdate else { return }
+        updaterLock.lock()
+        let snapOpt = activeSnapshot
+        let cachedDec = cachedRouteDecision
+        updaterLock.unlock()
+
+        let ver = (snapOpt?.version ?? latestVersion).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ver.isEmpty else {
+            if let u = URL(string: releaseUrl) { UIApplication.shared.open(u) }
+            return
+        }
+
+        let baseSnapshot = snapOpt ?? ReleaseAssetSnapshot(
+            version: ver,
+            buildNumber: 0,
+            expectedSize: 0,
+            expectedSha256: "",
+            officialIpaUrl: !ipaDownloadUrl.isEmpty
+                ? ipaDownloadUrl
+                : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa",
+            domesticMirrorIpaUrl: Self.buildConfiguredDomesticMirrorIpaUrl(version: ver),
+            macIntranetIpaUrl: "",
+            releasePageUrl: releaseUrl
+        )
+
+        // Reuse short-lived (45s) speed-probe route cache if bound to the exact same version & SHA-256 snapshot!
+        let now = CFAbsoluteTimeGetCurrent()
+        if let cached = cachedDec,
+           cached.version == baseSnapshot.version,
+           cached.sha256 == baseSnapshot.expectedSha256,
+           (now - cached.decidedAt) < 45.0 {
+            handoffDirectUrlToSideStore(directIpaUrl: cached.url, kind: cached.kind, version: ver)
+            return
+        }
+
+        // Fast path when neither domestic mirror nor verified Mac intranet source is configured/present:
+        // hand off Official GitHub direct URL immediately to SideStore!
+        if baseSnapshot.domesticMirrorIpaUrl.isEmpty && baseSnapshot.macIntranetIpaUrl.isEmpty {
+            handoffDirectUrlToSideStore(directIpaUrl: baseSnapshot.officialIpaUrl, kind: .officialGitHub, version: ver)
+            return
+        }
+
+        isDownloadingUpdate = true
+        downloadProgressText = "正在对 v\(ver) 安装源执行 64KB 真实吞吐测速..."
+
+        fetchAuthenticSha256IfMissing(for: baseSnapshot) { [weak self] lockedSnapshot in
+            guard let self = self else { return }
+            let canProbeMirror = !lockedSnapshot.domesticMirrorIpaUrl.isEmpty && (lockedSnapshot.expectedSha256.count == 64)
+            let canProbeMac = !lockedSnapshot.macIntranetIpaUrl.isEmpty && (lockedSnapshot.expectedSha256.count == 64)
+
+            if !canProbeMirror && !canProbeMac {
+                DispatchQueue.main.async {
+                    self.isDownloadingUpdate = false
+                    self.downloadProgressText = ""
+                    self.handoffDirectUrlToSideStore(
+                        directIpaUrl: lockedSnapshot.officialIpaUrl,
+                        kind: .officialGitHub,
+                        version: lockedSnapshot.version
+                    )
+                }
+                return
+            }
+
+            let probeGroup = DispatchGroup()
+            let resLock = NSLock()
+            var ghResult = BoundedRangeProbeDelegate.ProbeResult(ok: false, statusCode: 0, ttfbSec: 0, throughputBps: 0, totalObjectSize: 0)
+            var mirrorResult = BoundedRangeProbeDelegate.ProbeResult(ok: false, statusCode: 0, ttfbSec: 0, throughputBps: 0, totalObjectSize: 0)
+            var macResult = BoundedRangeProbeDelegate.ProbeResult(ok: false, statusCode: 0, ttfbSec: 0, throughputBps: 0, totalObjectSize: 0)
+
+            probeGroup.enter()
+            self.runBoundedRangeProbe(
+                urlStr: lockedSnapshot.officialIpaUrl,
+                expectedSize: lockedSnapshot.expectedSize,
+                allowHttpScheme: false,
+                timeoutSec: 3.2
+            ) { res in
+                resLock.lock()
+                ghResult = res
+                resLock.unlock()
+                probeGroup.leave()
+            }
+
+            if canProbeMirror {
+                probeGroup.enter()
+                self.runBoundedRangeProbe(
+                    urlStr: lockedSnapshot.domesticMirrorIpaUrl,
+                    expectedSize: lockedSnapshot.expectedSize,
+                    allowHttpScheme: false,
+                    timeoutSec: 3.2
+                ) { res in
+                    resLock.lock()
+                    mirrorResult = res
+                    resLock.unlock()
+                    probeGroup.leave()
+                }
+            }
+
+            if canProbeMac {
+                probeGroup.enter()
+                self.runBoundedRangeProbe(
+                    urlStr: lockedSnapshot.macIntranetIpaUrl,
+                    expectedSize: lockedSnapshot.expectedSize,
+                    allowHttpScheme: true,
+                    timeoutSec: 1.5
+                ) { res in
+                    resLock.lock()
+                    macResult = res
+                    resLock.unlock()
+                    probeGroup.leave()
+                }
+            }
+
+            probeGroup.notify(queue: .main) { [weak self] in
                 guard let self = self else { return }
                 self.isDownloadingUpdate = false
                 self.downloadProgressText = ""
-                self.manualCheckFeedback = "当前网络未能拉取安装包，请开启代理或飞连后重试"
-                if let u = URL(string: self.releaseUrl) {
-                    UIApplication.shared.open(u)
+
+                // Ensure any size cross-check between Official and Mirror matches the exact same immutable byte object!
+                let sizesConsistent = !(ghResult.ok && mirrorResult.ok &&
+                                        ghResult.totalObjectSize > 0 && mirrorResult.totalObjectSize > 0 &&
+                                        ghResult.totalObjectSize != mirrorResult.totalObjectSize)
+
+                let chosenKind: RouteSourceKind
+                let chosenUrl: String
+                if canProbeMirror && mirrorResult.ok && sizesConsistent &&
+                   (!ghResult.ok || ghResult.throughputBps < 80_000 || (mirrorResult.throughputBps > ghResult.throughputBps * 1.35 && mirrorResult.throughputBps >= 150_000)) {
+                    chosenKind = .verifiedDomesticMirror
+                    chosenUrl = lockedSnapshot.domesticMirrorIpaUrl
+                } else if ghResult.ok {
+                    chosenKind = .officialGitHub
+                    chosenUrl = lockedSnapshot.officialIpaUrl
+                } else if canProbeMac && macResult.ok {
+                    chosenKind = .pairedMacIntranet
+                    chosenUrl = lockedSnapshot.macIntranetIpaUrl
+                } else {
+                    chosenKind = .officialGitHub
+                    chosenUrl = lockedSnapshot.officialIpaUrl
                 }
+
+                if ghResult.ok || mirrorResult.ok || macResult.ok {
+                    self.updaterLock.lock()
+                    self.cachedRouteDecision = CachedRouteDecision(
+                        version: lockedSnapshot.version,
+                        sha256: lockedSnapshot.expectedSha256,
+                        kind: chosenKind,
+                        url: chosenUrl,
+                        officialBps: ghResult.throughputBps,
+                        mirrorBps: mirrorResult.throughputBps,
+                        decidedAt: CFAbsoluteTimeGetCurrent()
+                    )
+                    self.updaterLock.unlock()
+                }
+
+                self.handoffDirectUrlToSideStore(directIpaUrl: chosenUrl, kind: chosenKind, version: lockedSnapshot.version)
             }
-            return
+        }
+    }
+
+    private func handoffDirectUrlToSideStore(directIpaUrl: String, kind: RouteSourceKind, version: String) {
+        let routeLabel: String
+        switch kind {
+        case .officialGitHub:
+            routeLabel = "GitHub 官方直连源"
+        case .verifiedDomesticMirror:
+            routeLabel = "已验证国内镜像源"
+        case .pairedMacIntranet:
+            routeLabel = "已校验配对 Mac 内网源"
         }
 
-        let cand = candidates[index]
-        let startAttempt: (String) -> Void = { [weak self] activeSha in
-            guard let self = self else { return }
-            if cand.isMirror && activeSha.count != 64 {
-                self.downloadFromCandidates(candidates, index: index + 1, version: version)
+        var comps = URLComponents()
+        comps.queryItems = [URLQueryItem(name: "url", value: directIpaUrl)]
+        if let encodedQuery = comps.percentEncodedQuery {
+            if let sideProbe = URL(string: "sidestore://"),
+               UIApplication.shared.canOpenURL(sideProbe),
+               let sideInstall = URL(string: "sidestore://install?\(encodedQuery)") {
+                manualCheckFeedback = "已优选\(routeLabel)移交 SideStore 安装 v\(version)（移交后下载网络由 SideStore 独立接管，请勿卸载旧版）"
+                UIApplication.shared.open(sideInstall)
                 return
             }
-            let delegate = IpaDownloadSessionDelegate(
-                onProgress: { [weak self] pct in
-                    DispatchQueue.main.async {
-                        self?.downloadProgressText = "正在拉取 v\(version) 更新包 \(pct)%..."
-                    }
-                },
-                onComplete: { [weak self] data, status, _ in
-                    guard let self = self else { return }
-                    self.updaterLock.lock()
-                    let latestSha = !self.expectedSha256.isEmpty ? self.expectedSha256 : activeSha
-                    self.updaterLock.unlock()
-
-                    if status == 200,
-                       let validData = data,
-                       Self.isValidIpaData(validData, expectedSha256: latestSha, requireSha256: cand.isMirror) {
-                        let dstUrl = FileManager.default.temporaryDirectory.appendingPathComponent("ARMux-Safe-\(version)-ios-arm64.ipa")
-                        do {
-                            try validData.write(to: dstUrl, options: [.atomic])
-                            DispatchQueue.main.async {
-                                self.cachedLocalIpaVersion = version
-                                self.cachedLocalIpaUrl = dstUrl
-                                self.isDownloadingUpdate = false
-                                self.downloadProgressText = ""
-                                self.launchSideStoreViaLocalLoopback(ipaData: validData, version: version, localFileUrl: dstUrl)
-                            }
-                            return
-                        } catch {
-                            // Fall through to next candidate or direct local memory loopback
-                            DispatchQueue.main.async {
-                                self.isDownloadingUpdate = false
-                                self.downloadProgressText = ""
-                                self.launchSideStoreViaLocalLoopback(ipaData: validData, version: version, localFileUrl: nil)
-                            }
-                            return
-                        }
-                    }
-                    self.downloadFromCandidates(candidates, index: index + 1, version: version)
-                }
-            )
-            let cfg = URLSessionConfiguration.ephemeral
-            cfg.timeoutIntervalForRequest = cand.reqTimeout
-            cfg.timeoutIntervalForResource = cand.resTimeout
-            cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-            let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
-            var req = URLRequest(url: cand.url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: cand.reqTimeout)
-            req.setValue("ARMux-iOS/\(Self.currentVersion)", forHTTPHeaderField: "User-Agent")
-            session.downloadTask(with: req).resume()
-        }
-
-        if cand.isMirror {
-            fetchAuthenticSha256IfMissing(version: version, completion: startAttempt)
-        } else {
-            updaterLock.lock()
-            let curSha = expectedSha256
-            updaterLock.unlock()
-            startAttempt(curSha)
-        }
-    }
-
-    private func stopLocalOtaServerLocked() {
-        localOtaShutdownWork?.cancel()
-        localOtaShutdownWork = nil
-        if localOtaListenFd >= 0 {
-            let fd = localOtaListenFd
-            localOtaListenFd = -1
-            _ = Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
-        }
-        if localOtaBgTask != .invalid {
-            let task = localOtaBgTask
-            localOtaBgTask = .invalid
-            UIApplication.shared.endBackgroundTask(task)
-        }
-    }
-
-    /// Starts a 127.0.0.1:<ephemeralPort> POSIX HTTP server inside a 28s background task so SideStore downloads the verified IPA
-    /// over pure kernel loopback at 0ms even after SideStore's WireGuard VPN kicks off external proxies/Feilian!
-    private func startLocalLoopbackHttpServer(ipaData: Data, version: String) -> UInt16? {
-        updaterLock.lock()
-        stopLocalOtaServerLocked()
-
-        let listenFd = Darwin.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
-        guard listenFd >= 0 else {
-            updaterLock.unlock()
-            return nil
-        }
-        var yes: Int32 = 1
-        _ = Darwin.setsockopt(listenFd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
-        _ = Darwin.setsockopt(listenFd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
-
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(0).bigEndian
-        addr.sin_addr = in_addr(s_addr: UInt32(0x7F000001).bigEndian)
-
-        let bindRc = withUnsafePointer(to: &addr) { aptr in
-            aptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                Darwin.bind(listenFd, saPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            if let altProbe = URL(string: "altstore://"),
+               UIApplication.shared.canOpenURL(altProbe),
+               let altInstall = URL(string: "altstore://install?\(encodedQuery)") {
+                manualCheckFeedback = "已优选\(routeLabel)移交 AltStore 安装 v\(version)（请勿卸载旧版）"
+                UIApplication.shared.open(altInstall)
+                return
             }
         }
-        guard bindRc == 0, Darwin.listen(listenFd, 8) == 0 else {
-            Darwin.close(listenFd)
-            updaterLock.unlock()
-            return nil
-        }
-
-        var boundAddr = sockaddr_in()
-        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let nameRc = withUnsafeMutablePointer(to: &boundAddr) { aptr in
-            aptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                Darwin.getsockname(listenFd, saPtr, &boundLen)
-            }
-        }
-        let actualPort = UInt16(bigEndian: boundAddr.sin_port)
-        guard nameRc == 0, actualPort > 0 else {
-            Darwin.close(listenFd)
-            updaterLock.unlock()
-            return nil
-        }
-
-        let bgId = UIApplication.shared.beginBackgroundTask(withName: "ARMuxSideStoreLocalOTA") { [weak self] in
-            guard let self = self else { return }
-            self.updaterLock.lock()
-            self.stopLocalOtaServerLocked()
-            self.updaterLock.unlock()
-        }
-        localOtaListenFd = listenFd
-        localOtaBgTask = bgId
-
-        let shutdownWork = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
-            self.updaterLock.lock()
-            if self.localOtaListenFd == listenFd {
-                self.stopLocalOtaServerLocked()
-            }
-            self.updaterLock.unlock()
-        }
-        localOtaShutdownWork = shutdownWork
-        updaterLock.unlock()
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 28.0, execute: shutdownWork)
-
-        let expectedPath = "/ARMux-Safe-\(version)-ios-arm64.ipa"
-        DispatchQueue.global(qos: .userInitiated).async {
-            while true {
-                var peer = sockaddr_in()
-                var plen = socklen_t(MemoryLayout<sockaddr_in>.size)
-                let clientFd = withUnsafeMutablePointer(to: &peer) { pptr in
-                    pptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { saPtr in
-                        Darwin.accept(listenFd, saPtr, &plen)
-                    }
-                }
-                if clientFd < 0 {
-                    if errno == EINTR { continue }
-                    break
-                }
-                DispatchQueue.global(qos: .userInteractive).async {
-                    Self.serveLocalOtaClient(clientFd: clientFd, ipaData: ipaData, expectedPath: expectedPath)
-                }
-            }
-        }
-        return actualPort
-    }
-
-    private static func serveLocalOtaClient(clientFd: Int32, ipaData: Data, expectedPath: String) {
-        defer { Darwin.close(clientFd) }
-        var noSigPipe: Int32 = 1
-        _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var rcvTv = timeval(tv_sec: 4, tv_usec: 0)
-        _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &rcvTv, socklen_t(MemoryLayout<timeval>.size))
-        var sndTv = timeval(tv_sec: 15, tv_usec: 0)
-        _ = Darwin.setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &sndTv, socklen_t(MemoryLayout<timeval>.size))
-
-        var reqData = Data()
-        var buf = [UInt8](repeating: 0, count: 4096)
-        while reqData.count < 16384 {
-            let n = buf.withUnsafeMutableBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.recv(clientFd, base, 4096, 0)
-            }
-            if n <= 0 { break }
-            reqData.append(contentsOf: buf[0..<n])
-            if reqData.range(of: Data([0x0D, 0x0A, 0x0D, 0x0A])) != nil {
-                break
-            }
-        }
-        guard !reqData.isEmpty,
-              let reqStr = String(data: reqData, encoding: .utf8) ?? String(data: reqData, encoding: .isoLatin1),
-              let firstLine = reqStr.split(whereSeparator: \.isNewline).first else {
-            return
-        }
-        let parts = firstLine.split(separator: " ")
-        guard parts.count >= 2 else { return }
-        let method = parts[0].uppercased()
-        let rawTarget = String(parts[1])
-        let cleanPath = String(rawTarget.split(separator: "?").first ?? "")
-
-        guard (method == "GET" || method == "HEAD"),
-              (cleanPath == expectedPath || cleanPath.hasSuffix(".ipa")) else {
-            let notFound = Array("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".utf8)
-            _ = Self.writeAll(fd: clientFd, bytes: notFound)
-            return
-        }
-
-        let header =
-            "HTTP/1.1 200 OK\r\n" +
-            "Content-Type: application/octet-stream\r\n" +
-            "Content-Length: \(ipaData.count)\r\n" +
-            "Connection: close\r\n\r\n"
-        guard Self.writeAll(fd: clientFd, bytes: Array(header.utf8)) else { return }
-        if method == "GET" {
-            _ = ipaData.withUnsafeBytes { raw -> Bool in
-                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return false }
-                var sent = 0
-                while sent < ipaData.count {
-                    let chunk = min(131072, ipaData.count - sent)
-                    let w = Darwin.send(clientFd, base.advanced(by: sent), chunk, 0)
-                    if w <= 0 {
-                        if w < 0 && errno == EINTR { continue }
-                        return false
-                    }
-                    sent += w
-                }
-                return true
-            }
-        }
-    }
-
-    private static func writeAll(fd: Int32, bytes: [UInt8]) -> Bool {
-        return bytes.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return true }
-            var sent = 0
-            while sent < buf.count {
-                let w = Darwin.send(fd, base.advanced(by: sent), buf.count - sent, 0)
-                if w <= 0 {
-                    if w < 0 && errno == EINTR { continue }
-                    return false
-                }
-                sent += w
-            }
-            return true
-        }
-    }
-
-    private func launchSideStoreViaLocalLoopback(ipaData: Data, version: String, localFileUrl: URL?) {
-        if let port = startLocalLoopbackHttpServer(ipaData: ipaData, version: version) {
-            let loopbackUrl = "http://127.0.0.1:\(port)/ARMux-Safe-\(version)-ios-arm64.ipa"
-            var comps = URLComponents()
-            comps.queryItems = [URLQueryItem(name: "url", value: loopbackUrl)]
-            if let encodedQuery = comps.percentEncodedQuery {
-                if let sideProbe = URL(string: "sidestore://"),
-                   UIApplication.shared.canOpenURL(sideProbe),
-                   let sideInstall = URL(string: "sidestore://install?\(encodedQuery)") {
-                    UIApplication.shared.open(sideInstall)
-                    return
-                }
-                if let altProbe = URL(string: "altstore://"),
-                   UIApplication.shared.canOpenURL(altProbe),
-                   let altInstall = URL(string: "altstore://install?\(encodedQuery)") {
-                    UIApplication.shared.open(altInstall)
-                    return
-                }
-            }
-        }
-        if let fileUrl = localFileUrl {
-            presentOfflineShareSheet(for: fileUrl)
-            return
-        }
+        manualCheckFeedback = "未检测到 SideStore，已为您打开版本发布页下载 v\(version)"
         if let u = URL(string: releaseUrl) {
             UIApplication.shared.open(u)
         }
-    }
-
-    func presentOfflineShareSheet(for localUrl: URL) {
-        guard let hostVC = SharedVoiceDesktopHub.shared.phoneHostingController else { return }
-        var topVC: UIViewController = hostVC
-        while let presented = topVC.presentedViewController {
-            topVC = presented
-        }
-        let activityVC = UIActivityViewController(activityItems: [localUrl], applicationActivities: nil)
-        if let pop = activityVC.popoverPresentationController {
-            pop.sourceView = topVC.view
-            pop.sourceRect = CGRect(x: topVC.view.bounds.midX, y: 80, width: 1, height: 1)
-            pop.permittedArrowDirections = []
-        }
-        topVC.present(activityVC, animated: true)
     }
 }
 
 // MARK: - Full-Duplex Intranet Voice Engine (:48020) — Parallel Happy-Eyeballs + Non-Blocking Bluetooth Audio
 
 final class IOSDuplexAudioEngine: ObservableObject {
+    private final class UplinkSendBudget {
+        let limit: Int
+        private let lock = NSLock()
+        private var inFlight: Int = 0
+        private var invalidated: Bool = false
+
+        init(limit: Int = 12) {
+            self.limit = limit
+        }
+
+        func tryAcquire() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            guard !invalidated, inFlight < limit else { return false }
+            inFlight += 1
+            return true
+        }
+
+        func releaseOne() {
+            lock.lock()
+            if !invalidated && inFlight > 0 {
+                inFlight -= 1
+            }
+            lock.unlock()
+        }
+
+        func invalidateAll() {
+            lock.lock()
+            invalidated = true
+            inFlight = 0
+            lock.unlock()
+        }
+    }
+
+    private struct StandbyVoiceCandidate {
+        let conn: NWConnection
+        let host: String
+    }
+
     @Published var connected = false {
         didSet {
             stateLock.lock()
@@ -5149,7 +7312,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
     private var lockedConnecting = false
     private var lockedMuted = false
     private var lockedAttemptId: UInt64 = 0
+    private var lockedLogicalEpoch: UInt64 = 0
+    private var lockedVoiceDesired = false
     private weak var lockedConnection: NWConnection?
+    private var activeUplinkBudget: UplinkSendBudget?
 
     private var connection: NWConnection? {
         didSet {
@@ -5159,6 +7325,14 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
     }
     private var candidateConnections: [NWConnection] = []
+    private var standbyReadyCandidates: [StandbyVoiceCandidate] = []
+    private var handshakeInFlightConn: NWConnection?
+    private var handshakeWatchdogWorkItem: DispatchWorkItem?
+    private var connectWatchdogWorkItem: DispatchWorkItem?
+    private var settledCandidates: Set<ObjectIdentifier> = []
+    private var settledFailureCount: Int = 0
+    private var totalCandidateCount: Int = 0
+
     private var voiceAttemptId: UInt64 = 0 {
         didSet {
             stateLock.lock()
@@ -5166,16 +7340,37 @@ final class IOSDuplexAudioEngine: ObservableObject {
             stateLock.unlock()
         }
     }
-    private var voiceFailedCount: Int = 0
-    private let netQueue = DispatchQueue(label: "com.pockethud.voice.net", qos: .userInteractive)
-    private let audioQueue = DispatchQueue(label: "com.pockethud.voice.audio", qos: .userInitiated)
+    private var boundLogicalEpoch: UInt64 = 0 {
+        didSet {
+            stateLock.lock()
+            lockedLogicalEpoch = boundLogicalEpoch
+            stateLock.unlock()
+        }
+    }
+    private var boundConfigGen: UInt64 = 0
+
+    private let netQueue = DispatchQueue(
+        label: "com.pockethud.voice.net",
+        qos: .userInteractive,
+        attributes: [],
+        autoreleaseFrequency: .workItem
+    )
+    private let audioQueue = DispatchQueue(
+        label: "com.pockethud.voice.audio",
+        qos: .userInitiated,
+        attributes: [],
+        autoreleaseFrequency: .workItem
+    )
     private var voiceRxBuf = Data()
     private var audioEngine = AVAudioEngine()
     private var playerNode = AVAudioPlayerNode()
     private var audioObservers: [NSObjectProtocol] = []
     private var routeRecoveryWorkItem: DispatchWorkItem?
+    private var interruptionRetryWorkItem: DispatchWorkItem?
     private var pendingReactivateSession = false
     private var isAudioInterrupted = false
+    private var audioPlaybackReady = false
+    private var speakerMutedForSilentSafety = false
     private var sessionEstablishedOnce = false
     private var engineConfigDirty = true
     private var initialAudioSetupDone = false
@@ -5187,6 +7382,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
     private var lastPreferredInputUid: String = ""
     private var preferredInputRetryCount: Int = 0
     private var invalidInputRetryCount: Int = 0
+    private var engineExceptionRetryCount: Int = 0
+    private var silentSpeakerRecheckCount: Int = 0
     private var engineGeneration: UInt64 = 0
     private var inFlightDownlinkBuffers: Int = 0
     private var pendingStartupBuffers: [AVAudioPCMBuffer] = []
@@ -5206,6 +7403,21 @@ final class IOSDuplexAudioEngine: ObservableObject {
             NotificationCenter.default.removeObserver(obs)
         }
         audioObservers.removeAll()
+    }
+
+    var currentPairedSecret: String {
+        return currentSecret
+    }
+
+    var currentPairedVoicePort: UInt16 {
+        return savedVoicePort
+    }
+
+    func isVoiceDesired(forEpoch epoch: UInt64) -> Bool {
+        stateLock.lock()
+        let ok = lockedVoiceDesired && (lockedLogicalEpoch == epoch)
+        stateLock.unlock()
+        return ok
     }
 
     private func recordInboundActivity(isPong: Bool = false) {
@@ -5235,15 +7447,22 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 let reasonRaw = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
                 let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw)
                 let deviceHotSwapped = (reason == .newDeviceAvailable || reason == .oldDeviceUnavailable)
-                if deviceHotSwapped {
-                    // Immediately pause playback when taking off Bluetooth earbuds / unplugging AR glasses so sound never blares out of phone speaker!
-                    self.audioQueue.async { [weak self] in
-                        self?.playerNode.pause()
-                        self?.preferredInputRetryCount = 0
-                    }
-                }
                 let forceCheck = (deviceHotSwapped || reason == .noSuitableRouteForCategory || reason == .routeConfigurationChange || reason == .wakeFromSleep)
-                self.scheduleAudioRecovery(delay: 0.14, markConfigDirty: forceCheck, reactivateSession: deviceHotSwapped)
+                self.audioQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    if deviceHotSwapped {
+                        // Gate `audioPlaybackReady = false` BEFORE pausing so incoming downlink packets during the 140ms hotplug settle NEVER call `play()`!
+                        self.audioPlaybackReady = false
+                        self.engineConfigDirty = true
+                        self.playerNode.pause()
+                        self.preferredInputRetryCount = 0
+                        self.silentSpeakerRecheckCount = 0
+                    } else if forceCheck {
+                        self.audioPlaybackReady = false
+                        self.engineConfigDirty = true
+                    }
+                    self.scheduleAudioRecoveryOnQueue(delay: 0.14, markConfigDirty: forceCheck, reactivateSession: deviceHotSwapped)
+                }
             }
         )
 
@@ -5252,17 +7471,21 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 guard let self = self else { return }
                 let typeRaw = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue ?? 0
                 guard let intType = AVAudioSession.InterruptionType(rawValue: typeRaw) else { return }
-                if intType == .began {
-                    self.audioQueue.async { [weak self] in
-                        self?.isAudioInterrupted = true
-                        self?.playerNode.pause()
-                        self?.engineConfigDirty = true
+                self.audioQueue.async { [weak self] in
+                    guard let self = self else { return }
+                    if intType == .began {
+                        self.interruptionRetryWorkItem?.cancel()
+                        self.interruptionRetryWorkItem = nil
+                        self.isAudioInterrupted = true
+                        self.audioPlaybackReady = false
+                        self.engineConfigDirty = true
+                        self.playerNode.pause()
+                        if self.audioEngine.isRunning {
+                            self.audioEngine.pause()
+                        }
+                    } else if intType == .ended {
+                        self.attemptResumeFromInterruptionOnQueue(retriesRemaining: 3, initialDelay: 0.18)
                     }
-                } else if intType == .ended {
-                    self.audioQueue.async { [weak self] in
-                        self?.isAudioInterrupted = false
-                    }
-                    self.scheduleAudioRecovery(delay: 0.18, markConfigDirty: true, reactivateSession: true)
                 }
             }
         )
@@ -5272,40 +7495,123 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 guard let self = self else { return }
                 self.audioQueue.async { [weak self] in
                     guard let self = self else { return }
-                    // Recreate AVAudioEngine & AVAudioPlayerNode cleanly after media daemon reset
+                    self.interruptionRetryWorkItem?.cancel()
+                    self.interruptionRetryWorkItem = nil
+                    self.audioPlaybackReady = false
+                    self.engineConfigDirty = true
                     self.audioEngine = AVAudioEngine()
                     self.playerNode = AVAudioPlayerNode()
                     self.appliedCategoryMode = nil
                     self.appliedCategoryOptsRaw = 0
                     self.installedRouteSignature = ""
                     self.preferredInputRetryCount = 0
+                    self.engineExceptionRetryCount = 0
+                    if self.isAudioInterrupted {
+                        self.attemptResumeFromInterruptionOnQueue(retriesRemaining: 3, initialDelay: 0.25)
+                    } else {
+                        self.scheduleAudioRecoveryOnQueue(delay: 0.25, markConfigDirty: true, reactivateSession: true)
+                    }
                 }
-                self.scheduleAudioRecovery(delay: 0.25, markConfigDirty: true, reactivateSession: true)
             }
         )
 
         audioObservers.append(
             nc.addObserver(forName: Notification.Name.AVAudioEngineConfigurationChange, object: nil, queue: nil) { [weak self] note in
                 guard let self = self else { return }
-                if let src = note.object as? AVAudioEngine, src === self.audioEngine {
-                    self.scheduleAudioRecovery(delay: 0.12, markConfigDirty: true)
+                let srcId = (note.object as? AVAudioEngine).map(ObjectIdentifier.init)
+                // Dispatch onto `audioQueue` BEFORE reading `self.audioEngine`!
+                self.audioQueue.async { [weak self] in
+                    guard let self = self, let srcId = srcId else { return }
+                    if ObjectIdentifier(self.audioEngine) == srcId {
+                        self.audioPlaybackReady = false
+                        self.engineConfigDirty = true
+                        self.scheduleAudioRecoveryOnQueue(delay: 0.12, markConfigDirty: true, reactivateSession: false)
+                    }
                 }
             }
         )
     }
 
-    private func currentLockedSession() -> (connected: Bool, connecting: Bool, muted: Bool, attempt: UInt64, conn: NWConnection?) {
+    /// Called on `sceneDidBecomeActive`: NEVER blindly clears `isAudioInterrupted` if a phone/VoIP call is still holding audio;
+    /// instead attempts `AVAudioSession.setActive(true)` on `audioQueue` with bounded retries in case `.ended` was missed!
+    func onAppDidBecomeActive() {
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            let snap = self.currentLockedSession()
+            guard snap.connected else { return }
+            if self.isAudioInterrupted {
+                self.attemptResumeFromInterruptionOnQueue(retriesRemaining: 3, initialDelay: 0.12)
+            } else if !self.audioEngine.isRunning || !self.audioPlaybackReady {
+                self.scheduleAudioRecoveryOnQueue(delay: 0.10, markConfigDirty: true, reactivateSession: true)
+            }
+        }
+    }
+
+    /// Called immediately when `揣兜` (`phonePocketLocked`), `触控板` (`phoneManualBlackout`), or `externalGlassesConnected` changes
+    /// so `.defaultToSpeaker` NEVER leaks audio in the office!
+    func onSilentOrDisplayModeChanged() {
+        let hub = SharedVoiceDesktopHub.shared
+        let silentNow = (hub.phonePocketLocked || hub.phoneManualBlackout) && !hub.externalGlassesConnected
+        audioQueue.async { [weak self] in
+            guard let self = self else { return }
+            let snap = self.currentLockedSession()
+            guard snap.connected, let conn = snap.conn else { return }
+            self.silentSpeakerRecheckCount = 0
+            if silentNow {
+                let session = AVAudioSession.sharedInstance()
+                if session.currentRoute.outputs.contains(where: { $0.portType == .builtInSpeaker }) {
+                    self.audioPlaybackReady = false
+                    self.playerNode.pause()
+                }
+            }
+            self.reconcileAudioEngineOnQueue(conn: conn, attempt: snap.attempt, forceRebuild: false, reactivateSession: true)
+        }
+    }
+
+    private func attemptResumeFromInterruptionOnQueue(retriesRemaining: Int, initialDelay: TimeInterval) {
+        interruptionRetryWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.interruptionRetryWorkItem = nil
+            let snap = self.currentLockedSession()
+            guard snap.connected, let conn = snap.conn else { return }
+            let session = AVAudioSession.sharedInstance()
+            do {
+                try session.setActive(true)
+                self.isAudioInterrupted = false
+                self.engineConfigDirty = true
+                self.audioPlaybackReady = false
+                self.reconcileAudioEngineOnQueue(conn: conn, attempt: snap.attempt, forceRebuild: true, reactivateSession: true)
+            } catch {
+                // Another phone/VoIP call still holds audio focus: keep `isAudioInterrupted = true` and retry boundedly.
+                self.isAudioInterrupted = true
+                self.audioPlaybackReady = false
+                if retriesRemaining > 0 {
+                    self.attemptResumeFromInterruptionOnQueue(retriesRemaining: retriesRemaining - 1, initialDelay: 0.65)
+                }
+            }
+        }
+        interruptionRetryWorkItem = work
+        if initialDelay <= 0 {
+            audioQueue.async(execute: work)
+        } else {
+            audioQueue.asyncAfter(deadline: .now() + initialDelay, execute: work)
+        }
+    }
+
+    private func currentLockedSession() -> (connected: Bool, connecting: Bool, muted: Bool, attempt: UInt64, epoch: UInt64, conn: NWConnection?) {
         stateLock.lock()
-        let snap = (lockedConnected, lockedConnecting, lockedMuted, lockedAttemptId, lockedConnection)
+        let snap = (lockedConnected, lockedConnecting, lockedMuted, lockedAttemptId, lockedLogicalEpoch, lockedConnection)
         stateLock.unlock()
         return snap
     }
 
-    /// Smart 3-Tier Audio Routing:
-    /// 1) Bluetooth Headset connected -> .voiceChat + [.allowBluetooth] + prefer .bluetoothHFP mic (zero speaker leak)
-    /// 2) Bare USB-C AR Glasses attached (no BT earbuds) -> .default + [.allowBluetooth] (NO .defaultToSpeaker!) so audio outputs to AR glasses .usbAudio temple speakers while mic uses .usbAudio or .builtInMic
-    /// 3) Standalone iPhone (neither BT earbuds nor AR glasses) -> .voiceChat + [.allowBluetooth, .defaultToSpeaker]
-    private func configureAudioSessionAndRoute(_ session: AVAudioSession, forceReactivate: Bool) throws -> (switched: Bool, routeSig: String) {
+    /// Smart 3-Tier Audio Routing + Actual `currentRoute.outputs` Verification:
+    /// 1) Bluetooth Headset connected -> `.voiceChat` + `[.allowBluetooth]` + prefer `.bluetoothHFP` mic (zero speaker leak)
+    /// 2) Bare USB-C AR Glasses attached (no BT earbuds) -> `.default` + `[.allowBluetooth]` (NO `.defaultToSpeaker`!)
+    /// 3) Pocket-lock / Blackout Trackpad mode -> `.voiceChat` + `[.allowBluetooth]` + `overrideOutputAudioPort(.none)` + verify `.builtInSpeaker` is NOT active!
+    /// 4) Normal standalone iPhone -> `.voiceChat` + `[.allowBluetooth, .defaultToSpeaker]`
+    private func configureAudioSessionAndRoute(_ session: AVAudioSession, forceReactivate: Bool) throws -> (switched: Bool, routeSig: String, unsafeSpeakerActive: Bool) {
         let initialInputs = session.availableInputs ?? []
         let curOutTypes = session.currentRoute.outputs.map { $0.portType }
         let hasBtInput = initialInputs.contains(where: { $0.portType == .bluetoothHFP || $0.portType == .bluetoothLE })
@@ -5313,25 +7619,29 @@ final class IOSDuplexAudioEngine: ObservableObject {
         let hasUsbOrHdmiOut = curOutTypes.contains(where: { $0 == .usbAudio || $0 == .HDMI || $0 == .displayPort })
         let hasUsbInput = initialInputs.contains(where: { $0.portType == .usbAudio })
         let hasWiredHeadset = curOutTypes.contains(where: { $0 == .headphones || $0 == .headsetMic })
-        let glassesConnected = SharedVoiceDesktopHub.shared.externalGlassesConnected
-        let silentPocketMode = SharedVoiceDesktopHub.shared.phonePocketLocked || SharedVoiceDesktopHub.shared.phoneManualBlackout
+        let hub = SharedVoiceDesktopHub.shared
+        let glassesConnected = hub.externalGlassesConnected
+        let silentPocketMode = (hub.phonePocketLocked || hub.phoneManualBlackout) && !glassesConnected
 
         let targetMode: AVAudioSession.Mode
         let targetOpts: AVAudioSession.CategoryOptions
+        let forbidPhoneLoudspeaker: Bool
         if hasBtInput || hasBtOutput {
             targetMode = .voiceChat
             targetOpts = [.allowBluetooth]
+            forbidPhoneLoudspeaker = true
         } else if hasUsbOrHdmiOut || hasUsbInput || glassesConnected {
-            // Preserve .usbAudio / .HDMI stereo output on XREAL/Rokid/VITURE/RayNeo AR glasses temples without .defaultToSpeaker hijacking to iPhone speaker!
             targetMode = .default
             targetOpts = [.allowBluetooth]
+            forbidPhoneLoudspeaker = false
         } else if hasWiredHeadset || silentPocketMode {
-            // Never blare out of phone loudspeaker when user took off earbuds while phone is pocket-locked or in pure-black office mode!
             targetMode = .voiceChat
             targetOpts = [.allowBluetooth]
+            forbidPhoneLoudspeaker = silentPocketMode
         } else {
             targetMode = .voiceChat
             targetOpts = [.allowBluetooth, .defaultToSpeaker]
+            forbidPhoneLoudspeaker = false
         }
 
         let needCategoryUpdate = forceReactivate || (appliedCategoryMode != targetMode) || (appliedCategoryOptsRaw != targetOpts.rawValue)
@@ -5342,6 +7652,9 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
         if forceReactivate || needCategoryUpdate {
             try session.setActive(true)
+        }
+        if forbidPhoneLoudspeaker {
+            try? session.overrideOutputAudioPort(.none)
         }
 
         let liveInputs = session.availableInputs ?? []
@@ -5365,7 +7678,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         try session.setPreferredInput(targetIn)
                         didSwitchRoute = true
                     } catch {
-                        // Do NOT report switched on error (prevents infinite 240ms retry loop!)
+                        // Do NOT report switched on error (prevents retry loop)
                     }
                 }
             }
@@ -5377,40 +7690,52 @@ final class IOSDuplexAudioEngine: ObservableObject {
             }
         }
 
+        let postOutTypes = session.currentRoute.outputs.map { $0.portType }
+        let unsafeSpeaker = silentPocketMode && postOutTypes.contains(.builtInSpeaker)
         let inSummary = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.uid)" }.joined(separator: ",")
         let outSummary = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.uid)" }.joined(separator: ",")
-        let sig = "\(inSummary)->\(outSummary)|sr=\(Int(session.sampleRate))"
-        return (didSwitchRoute, sig)
+        let sig = "\(inSummary)->\(outSummary)|sr=\(Int(session.sampleRate))|silent=\(silentPocketMode ? 1 : 0)"
+        return (didSwitchRoute, sig, unsafeSpeaker)
     }
 
     private func scheduleAudioRecovery(delay: TimeInterval = 0.14, markConfigDirty: Bool = false, reactivateSession: Bool = false) {
         audioQueue.async { [weak self] in
-            guard let self = self else { return }
-            if markConfigDirty {
-                self.engineConfigDirty = true
-            }
-            if reactivateSession {
-                self.pendingReactivateSession = true
-            }
-            let snap = self.currentLockedSession()
-            guard snap.connected, let conn = snap.conn else { return }
-
-            self.routeRecoveryWorkItem?.cancel()
-            let attempt = snap.attempt
-            let work = DispatchWorkItem { [weak self] in
-                guard let self = self else { return }
-                self.routeRecoveryWorkItem = nil
-                let reactivate = self.pendingReactivateSession
-                self.pendingReactivateSession = false
-                self.reconcileAudioEngineOnQueue(conn: conn, attempt: attempt, forceRebuild: false, reactivateSession: reactivate)
-            }
-            self.routeRecoveryWorkItem = work
-            self.audioQueue.asyncAfter(deadline: .now() + delay, execute: work)
+            self?.scheduleAudioRecoveryOnQueue(delay: delay, markConfigDirty: markConfigDirty, reactivateSession: reactivateSession)
         }
     }
 
+    private func scheduleAudioRecoveryOnQueue(delay: TimeInterval = 0.14, markConfigDirty: Bool = false, reactivateSession: Bool = false) {
+        if markConfigDirty {
+            engineConfigDirty = true
+            audioPlaybackReady = false
+        }
+        if reactivateSession {
+            pendingReactivateSession = true
+        }
+        let snap = currentLockedSession()
+        guard snap.connected, let conn = snap.conn else { return }
+
+        routeRecoveryWorkItem?.cancel()
+        let attempt = snap.attempt
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.routeRecoveryWorkItem = nil
+            let reactivate = self.pendingReactivateSession
+            self.pendingReactivateSession = false
+            self.reconcileAudioEngineOnQueue(conn: conn, attempt: attempt, forceRebuild: false, reactivateSession: reactivate)
+        }
+        routeRecoveryWorkItem = work
+        audioQueue.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
     private var currentSecret: String = ""
-    private var voiceSessionDesired: Bool = false
+    private var voiceSessionDesired: Bool = false {
+        didSet {
+            stateLock.lock()
+            lockedVoiceDesired = voiceSessionDesired
+            stateLock.unlock()
+        }
+    }
     private var savedVoiceHosts: [String] = []
     private var savedVoicePort: UInt16 = 48020
     private var savedVoiceUser: String = "bytedance"
@@ -5428,15 +7753,84 @@ final class IOSDuplexAudioEngine: ObservableObject {
         return !IOSMacPasswordVault.load().password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    /// Triggers X25519 ECDH encrypted unlock -> Mac 127.0.0.1:5900 ARD loopback unlock whenever Mac is locked (initial connect, network reconnect, or mid-session re-lock)!
+    func clearSensitiveTargetMemoryOnSwitch() {
+        savedVoicePass = ""
+        activeAuthHex = ""
+        activeSrvNonceHex = ""
+        activeSrvEphPubHex = ""
+    }
+
+    func clearRuntimePairingMemory() {
+        voiceSessionDesired = false
+        sessionEstablishedOnce = false
+        voiceReconnectWorkItem?.cancel()
+        voiceReconnectWorkItem = nil
+        activeHost = ""
+        currentSecret = ""
+        savedVoiceHosts = []
+        savedVoicePort = 48020
+        savedVoiceUser = "bytedance"
+        savedVoicePass = ""
+        macVncUser = "bytedance"
+        activeAuthHex = ""
+        activeSrvNonceHex = ""
+        activeSrvEphPubHex = ""
+        discoveredCodeUpdate = ""
+        statusMessage = ""
+        feishuStatusMessage = ""
+        macScreenLocked = false
+    }
+
+    func sendEndAndTeardownForPurge() {
+        voiceSessionDesired = false
+        sessionEstablishedOnce = false
+        voiceReconnectWorkItem?.cancel()
+        voiceReconnectWorkItem = nil
+        let activeConn = connection
+        connection = nil
+        if let conn = activeConn {
+            let body = Array("END_SESSION".utf8)
+            var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(body.count)])
+            frame.append(contentsOf: body)
+            conn.send(content: frame, completion: .contentProcessed { _ in
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.18) {
+                    conn.cancel()
+                }
+            })
+        }
+        disconnect(message: "")
+    }
+
+    func teardownForPurgeOnly() {
+        voiceSessionDesired = false
+        sessionEstablishedOnce = false
+        voiceReconnectWorkItem?.cancel()
+        voiceReconnectWorkItem = nil
+        disconnect(message: "")
+    }
+
+    func stopUponLogicalSuperseded(message: String) {
+        voiceSessionDesired = false
+        sessionEstablishedOnce = false
+        voiceReconnectWorkItem?.cancel()
+        voiceReconnectWorkItem = nil
+        disconnect(message: message)
+    }
+
+    /// Triggers X25519 ECDH encrypted unlock -> Mac 127.0.0.1:5900 ARD loopback unlock whenever Mac is locked!
     func triggerEncryptedUnlock(overridePassword: String? = nil, force: Bool = false) {
+        let ep = boundLogicalEpoch
+        let cfgGen = boundConfigGen
+        guard SharedVoiceDesktopHub.shared.isEpochActive(ep) else { return }
         if let ov = overridePassword?.trimmingCharacters(in: .whitespacesAndNewlines), !ov.isEmpty {
             savedVoicePass = ov
             SharedVoiceDesktopHub.shared.onVoiceHandshakeSucceeded(
                 host: activeHost.isEmpty ? (savedVoiceHosts.first ?? "") : activeHost,
                 voicePort: savedVoicePort,
                 macUser: savedVoiceUser,
-                macPass: ov
+                macPass: ov,
+                logicalEpoch: ep,
+                configGen: cfgGen
             )
         }
         let candidatePass = !savedVoicePass.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -5470,14 +7864,23 @@ final class IOSDuplexAudioEngine: ObservableObject {
             return
         }
         let cleanCode = IOSVoiceCodeParser.cleanShortCode(rawInput)
-        let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? macVncUser : macUser.trimmingCharacters(in: .whitespacesAndNewlines)
-        currentSecret = parsed.secret.uppercased()
+        let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? macVncUser
+            : macUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nextSecret = parsed.secret.uppercased()
+        let secretChanged = !currentSecret.isEmpty && currentSecret != nextSecret
 
-        var allHosts = parsed.hosts
-        for cachedIp in IOSVoiceCodeParser.savedIps(forSecret: currentSecret) where !allHosts.contains(cachedIp) {
-            allHosts.append(cachedIp)
+        let (myEpoch, myCfgGen) = SharedVoiceDesktopHub.shared.beginNewLogicalSession(bumpConfigGen: secretChanged)
+        boundLogicalEpoch = myEpoch
+        boundConfigGen = myCfgGen
+        currentSecret = nextSecret
+
+        let cachedForSec = IOSVoiceCodeParser.savedIps(forSecret: currentSecret)
+        let allHosts = IOSVoiceCodeParser.sanitizeHostList(parsed.hosts + cachedForSec, maxCount: 6)
+        guard !allHosts.isEmpty else {
+            statusMessage = "未解析到有效电脑地址"
+            return
         }
-        allHosts = Array(allHosts.prefix(6))
 
         IOSMacPasswordVault.savePairing(
             shortCode: cleanCode,
@@ -5500,49 +7903,80 @@ final class IOSDuplexAudioEngine: ObservableObject {
         voiceReconnectWorkItem?.cancel()
         voiceReconnectWorkItem = nil
 
-        // Parallel 1-packet UDP LAN discovery in case Mac's DHCP IP changed overnight!
-        IOSVoiceCodeParser.discoverMacViaUdpBroadcast(secret: currentSecret, port: parsed.port) { [weak self] foundIp in
-            guard let self = self, let ip = foundIp, self.voiceSessionDesired else { return }
-            IOSVoiceCodeParser.mergeSavedIps(secret: self.currentSecret, ips: [ip])
-            if !self.savedVoiceHosts.contains(ip) {
-                self.savedVoiceHosts.insert(ip, at: 0)
+        let capturedSec = currentSecret
+        // Parallel 1-packet UDP LAN discovery bound to `(myEpoch, myCfgGen)` so cleared/switched targets NEVER write back stale IPs!
+        IOSVoiceCodeParser.discoverMacViaUdpBroadcast(secret: capturedSec, port: parsed.port) { [weak self] foundIp in
+            guard let self = self,
+                  let ip = foundIp,
+                  self.voiceSessionDesired,
+                  self.boundLogicalEpoch == myEpoch,
+                  self.boundConfigGen == myCfgGen,
+                  SharedVoiceDesktopHub.shared.currentConfigGeneration() == myCfgGen,
+                  SharedVoiceDesktopHub.shared.isEpochActive(myEpoch),
+                  self.currentSecret == capturedSec else {
+                return
             }
-            SharedVoiceDesktopHub.shared.updateDiscoveredMacIps([ip])
+            IOSVoiceCodeParser.mergeSavedIps(secret: capturedSec, ips: [ip])
+            self.savedVoiceHosts = IOSVoiceCodeParser.sanitizeHostList([ip] + self.savedVoiceHosts, maxCount: 6)
+            SharedVoiceDesktopHub.shared.updateDiscoveredMacIps([ip], logicalEpoch: myEpoch, configGen: myCfgGen)
             var nextShort: String? = nil
             if let ipTok = IOSVoiceCodeParser.encodeIpv4(ip) {
-                let codeUpd = "\(ipTok)-\(self.currentSecret)"
+                let codeUpd = "\(ipTok)-\(capturedSec)"
                 nextShort = codeUpd
                 self.discoveredCodeUpdate = codeUpd
             }
-            IOSMacPasswordVault.updateDiscoveredRouteIfRemembered(secret: self.currentSecret, ips: [ip], latestShortCode: nextShort)
+            IOSMacPasswordVault.updateDiscoveredRouteIfRemembered(secret: capturedSec, ips: [ip], latestShortCode: nextShort)
             if !self.connected && !self.connecting {
-                self.raceCandidates(hosts: self.savedVoiceHosts, port: self.savedVoicePort, secret: self.currentSecret, macUser: self.savedVoiceUser, macPass: self.savedVoicePass)
+                self.raceCandidates(
+                    hosts: self.savedVoiceHosts,
+                    port: self.savedVoicePort,
+                    secret: capturedSec,
+                    macUser: self.savedVoiceUser,
+                    macPass: self.savedVoicePass,
+                    logicalEpoch: myEpoch,
+                    configGen: myCfgGen
+                )
             }
         }
 
-        // Fast-path: if mic permission is already granted, start video & voice streams IMMEDIATELY!
         if AVAudioSession.sharedInstance().recordPermission == .granted {
             SharedVoiceDesktopHub.shared.startDesktopStreams(
                 hosts: allHosts,
                 voicePort: parsed.port,
-                secret: parsed.secret,
+                secret: capturedSec,
                 username: cleanUser,
-                password: macPassword
+                password: macPassword,
+                logicalEpoch: myEpoch
             )
-            raceCandidates(hosts: allHosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
+            raceCandidates(
+                hosts: allHosts,
+                port: parsed.port,
+                secret: capturedSec,
+                macUser: cleanUser,
+                macPass: macPassword,
+                logicalEpoch: myEpoch,
+                configGen: myCfgGen
+            )
             return
         }
 
-        // First-launch: finish system Microphone authorization; guard voiceSessionDesired so cancelling during prompt aborts cleanly!
         AVAudioSession.sharedInstance().requestRecordPermission { [weak self] granted in
             DispatchQueue.main.async {
-                guard let self = self, self.voiceSessionDesired else { return }
+                guard let self = self,
+                      self.voiceSessionDesired,
+                      self.boundLogicalEpoch == myEpoch,
+                      self.boundConfigGen == myCfgGen,
+                      SharedVoiceDesktopHub.shared.currentConfigGeneration() == myCfgGen,
+                      SharedVoiceDesktopHub.shared.isEpochActive(myEpoch) else {
+                    return
+                }
                 SharedVoiceDesktopHub.shared.startDesktopStreams(
                     hosts: allHosts,
                     voicePort: parsed.port,
-                    secret: parsed.secret,
+                    secret: capturedSec,
                     username: cleanUser,
-                    password: macPassword
+                    password: macPassword,
+                    logicalEpoch: myEpoch
                 )
                 if !granted {
                     self.micPermissionDenied = true
@@ -5550,16 +7984,45 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     self.statusMessage = "未开启麦克风（桌面投屏已继续连接，点此提示可前往系统设置开启）"
                     return
                 }
-                self.raceCandidates(hosts: allHosts, port: parsed.port, secret: parsed.secret, macUser: cleanUser, macPass: macPassword)
+                self.raceCandidates(
+                    hosts: allHosts,
+                    port: parsed.port,
+                    secret: capturedSec,
+                    macUser: cleanUser,
+                    macPass: macPassword,
+                    logicalEpoch: myEpoch,
+                    configGen: myCfgGen
+                )
             }
         }
     }
 
-    private func raceCandidates(hosts: [String], port: UInt16, secret: String, macUser: String, macPass: String) {
+    private func raceCandidates(
+        hosts: [String],
+        port: UInt16,
+        secret: String,
+        macUser: String,
+        macPass: String,
+        logicalEpoch: UInt64,
+        configGen: UInt64
+    ) {
+        let cleanHosts = IOSVoiceCodeParser.sanitizeHostList(hosts, maxCount: 6)
+        guard !cleanHosts.isEmpty,
+              port > 0, port < 65535,
+              boundLogicalEpoch == logicalEpoch,
+              SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch),
+              SharedVoiceDesktopHub.shared.currentConfigGeneration() == configGen else {
+            return
+        }
+
         teardownActiveVoiceConnectionOnly()
         voiceAttemptId &+= 1
         let attempt = voiceAttemptId
-        voiceFailedCount = 0
+        settledCandidates.removeAll()
+        standbyReadyCandidates.removeAll()
+        handshakeInFlightConn = nil
+        settledFailureCount = 0
+        totalCandidateCount = cleanHosts.count
         connecting = true
         statusMessage = ""
         let authHex = IOSVoiceCodeParser.authHex(secret: secret)
@@ -5567,55 +8030,103 @@ final class IOSDuplexAudioEngine: ObservableObject {
             self?.voiceRxBuf.removeAll(keepingCapacity: true)
         }
 
-        // Hard 3.8s watchdog so NWConnection .waiting(NWError) never leaves candidates wedged; if video connected or roaming mid-session, keep reconnecting!
-        let timeoutSec = 3.8 + Double(max(0, hosts.count - 1)) * 0.15
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec) { [weak self] in
-            guard let self = self, self.voiceAttemptId == attempt, self.connecting, !self.connected else { return }
+        let timeoutSec = 3.8 + Double(max(0, cleanHosts.count - 1)) * 0.15
+        let watchdog = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.voiceAttemptId == attempt,
+                  self.boundLogicalEpoch == logicalEpoch,
+                  self.connecting,
+                  !self.connected else {
+                return
+            }
+            if !SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) {
+                self.teardownActiveVoiceConnectionOnly()
+                self.connecting = false
+                return
+            }
             if SharedVoiceDesktopHub.shared.video.connected || self.sessionEstablishedOnce {
                 self.teardownActiveVoiceConnectionOnly()
                 self.connecting = false
-                self.scheduleVoiceReconnectIfNeeded(delay: 0.55)
+                self.scheduleVoiceReconnectIfNeeded(delay: 0.55, logicalEpoch: logicalEpoch, configGen: configGen)
             } else {
+                SharedVoiceDesktopHub.shared.markLogicalSessionUserStopped()
                 SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
                 self.voiceSessionDesired = false
                 self.disconnect(message: "无法连接电脑：不同 Wi-Fi 下请确认手机已开启飞连 VPN")
             }
         }
+        connectWatchdogWorkItem = watchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec, execute: watchdog)
 
-        for (idx, host) in hosts.enumerated() {
+        for (idx, host) in cleanHosts.enumerated() {
             let delay = Double(idx) * 0.12
             DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-                guard let self = self, self.voiceAttemptId == attempt, self.connecting, !self.connected else { return }
+                guard let self = self,
+                      self.voiceAttemptId == attempt,
+                      self.boundLogicalEpoch == logicalEpoch,
+                      self.connecting,
+                      !self.connected,
+                      SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else {
+                    return
+                }
                 let tcpOpts = NWProtocolTCP.Options()
                 tcpOpts.noDelay = true
                 tcpOpts.connectionTimeout = 3
+                tcpOpts.enableKeepalive = true
+                tcpOpts.keepaliveIdle = 5
+                tcpOpts.keepaliveInterval = 2
+                tcpOpts.keepaliveCount = 3
                 let params = NWParameters(tls: nil, tcp: tcpOpts)
-                let conn = NWConnection(host: NWEndpoint.Host(host), port: NWEndpoint.Port(rawValue: port)!, using: params)
+                guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+                let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: params)
                 self.candidateConnections.append(conn)
 
                 conn.stateUpdateHandler = { [weak self] state in
                     DispatchQueue.main.async {
-                        guard let self = self, self.voiceAttemptId == attempt else { return }
+                        guard let self = self,
+                              self.voiceAttemptId == attempt,
+                              self.boundLogicalEpoch == logicalEpoch else { return }
                         switch state {
                         case .ready:
-                            if !self.connected {
-                                self.performHandshake(conn: conn, attempt: attempt, host: host, authHex: authHex, macUser: macUser, macPass: macPass)
-                            }
+                            self.handleVoiceCandidateReady(
+                                conn: conn,
+                                host: host,
+                                attempt: attempt,
+                                logicalEpoch: logicalEpoch,
+                                configGen: configGen,
+                                authHex: authHex,
+                                macUser: macUser,
+                                macPass: macPass
+                            )
                         case .failed:
                             if self.connection === conn {
-                                self.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                                self.handleVoiceSocketLost(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
+                            } else {
+                                self.settleVoiceCandidateFailure(
+                                    conn: conn,
+                                    attempt: attempt,
+                                    logicalEpoch: logicalEpoch,
+                                    configGen: configGen,
+                                    authHex: authHex,
+                                    macUser: macUser,
+                                    macPass: macPass,
+                                    unauthorized: false
+                                )
+                            }
+                        case .cancelled:
+                            if self.connection === conn {
+                                self.handleVoiceSocketLost(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
                             } else if !self.connected {
-                                self.voiceFailedCount += 1
-                                if self.voiceFailedCount >= hosts.count {
-                                    self.teardownActiveVoiceConnectionOnly()
-                                    self.connecting = false
-                                    if self.voiceSessionDesired && (SharedVoiceDesktopHub.shared.video.connected || self.sessionEstablishedOnce) {
-                                        self.scheduleVoiceReconnectIfNeeded(delay: 0.75)
-                                    } else {
-                                        self.voiceSessionDesired = false
-                                        self.disconnect(message: "连接失败：请确认已开飞连 VPN 且连接码一致")
-                                    }
-                                }
+                                self.settleVoiceCandidateFailure(
+                                    conn: conn,
+                                    attempt: attempt,
+                                    logicalEpoch: logicalEpoch,
+                                    configGen: configGen,
+                                    authHex: authHex,
+                                    macUser: macUser,
+                                    macPass: macPass,
+                                    unauthorized: false
+                                )
                             }
                         default:
                             break
@@ -5627,16 +8138,189 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
     }
 
-    private func performHandshake(conn: NWConnection, attempt: UInt64, host: String, authHex: String, macUser: String, macPass: String) {
+    private func handleVoiceCandidateReady(
+        conn: NWConnection,
+        host: String,
+        attempt: UInt64,
+        logicalEpoch: UInt64,
+        configGen: UInt64,
+        authHex: String,
+        macUser: String,
+        macPass: String
+    ) {
+        guard voiceSessionDesired, !connected, connecting,
+              voiceAttemptId == attempt, boundLogicalEpoch == logicalEpoch,
+              !settledCandidates.contains(ObjectIdentifier(conn)) else {
+            return
+        }
+        if handshakeInFlightConn == nil {
+            startSingleFlightVoiceHandshake(
+                conn: conn,
+                host: host,
+                attempt: attempt,
+                logicalEpoch: logicalEpoch,
+                configGen: configGen,
+                authHex: authHex,
+                macUser: macUser,
+                macPass: macPass
+            )
+        } else if !standbyReadyCandidates.contains(where: { $0.conn === conn }) {
+            standbyReadyCandidates.append(StandbyVoiceCandidate(conn: conn, host: host))
+        }
+    }
+
+    private func startSingleFlightVoiceHandshake(
+        conn: NWConnection,
+        host: String,
+        attempt: UInt64,
+        logicalEpoch: UInt64,
+        configGen: UInt64,
+        authHex: String,
+        macUser: String,
+        macPass: String
+    ) {
+        handshakeInFlightConn = conn
+        handshakeWatchdogWorkItem?.cancel()
+        let hsWatchdog = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.voiceAttemptId == attempt,
+                  self.boundLogicalEpoch == logicalEpoch,
+                  self.handshakeInFlightConn === conn,
+                  !self.connected else {
+                return
+            }
+            self.settleVoiceCandidateFailure(
+                conn: conn,
+                attempt: attempt,
+                logicalEpoch: logicalEpoch,
+                configGen: configGen,
+                authHex: authHex,
+                macUser: macUser,
+                macPass: macPass,
+                unauthorized: false
+            )
+        }
+        handshakeWatchdogWorkItem = hsWatchdog
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5, execute: hsWatchdog)
+        performHandshake(
+            conn: conn,
+            attempt: attempt,
+            logicalEpoch: logicalEpoch,
+            configGen: configGen,
+            host: host,
+            authHex: authHex,
+            macUser: macUser,
+            macPass: macPass
+        )
+    }
+
+    private func settleVoiceCandidateFailure(
+        conn: NWConnection,
+        attempt: UInt64,
+        logicalEpoch: UInt64,
+        configGen: UInt64,
+        authHex: String,
+        macUser: String,
+        macPass: String,
+        unauthorized: Bool
+    ) {
+        guard voiceAttemptId == attempt, boundLogicalEpoch == logicalEpoch else { return }
+        if connected {
+            if connection !== conn { conn.cancel() }
+            return
+        }
+        let oid = ObjectIdentifier(conn)
+        guard !settledCandidates.contains(oid) else { return }
+        settledCandidates.insert(oid)
+        standbyReadyCandidates.removeAll(where: { $0.conn === conn })
+        conn.cancel()
+
+        if unauthorized {
+            connectWatchdogWorkItem?.cancel()
+            connectWatchdogWorkItem = nil
+            handshakeWatchdogWorkItem?.cancel()
+            handshakeWatchdogWorkItem = nil
+            SharedVoiceDesktopHub.shared.markLogicalSessionUserStopped()
+            SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
+            voiceSessionDesired = false
+            disconnect(message: "密钥校验未通过，请核对连接码")
+            return
+        }
+
+        settledFailureCount += 1
+
+        if handshakeInFlightConn === conn {
+            handshakeInFlightConn = nil
+            handshakeWatchdogWorkItem?.cancel()
+            handshakeWatchdogWorkItem = nil
+            while !standbyReadyCandidates.isEmpty {
+                let nextItem = standbyReadyCandidates.removeFirst()
+                if !settledCandidates.contains(ObjectIdentifier(nextItem.conn)) {
+                    startSingleFlightVoiceHandshake(
+                        conn: nextItem.conn,
+                        host: nextItem.host,
+                        attempt: attempt,
+                        logicalEpoch: logicalEpoch,
+                        configGen: configGen,
+                        authHex: authHex,
+                        macUser: macUser,
+                        macPass: macPass
+                    )
+                    return
+                }
+            }
+        }
+
+        if handshakeInFlightConn == nil && standbyReadyCandidates.isEmpty && settledFailureCount >= totalCandidateCount {
+            connectWatchdogWorkItem?.cancel()
+            connectWatchdogWorkItem = nil
+            teardownActiveVoiceConnectionOnly()
+            connecting = false
+            if voiceSessionDesired &&
+               SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) &&
+               (SharedVoiceDesktopHub.shared.video.connected || sessionEstablishedOnce) {
+                scheduleVoiceReconnectIfNeeded(delay: 0.75, logicalEpoch: logicalEpoch, configGen: configGen)
+            } else {
+                SharedVoiceDesktopHub.shared.markLogicalSessionUserStopped()
+                SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
+                voiceSessionDesired = false
+                disconnect(message: "连接失败：请确认已开飞连 VPN 且连接码一致")
+            }
+        }
+    }
+
+    private func performHandshake(
+        conn: NWConnection,
+        attempt: UInt64,
+        logicalEpoch: UInt64,
+        configGen: UInt64,
+        host: String,
+        authHex: String,
+        macUser: String,
+        macPass: String
+    ) {
         let hello = Data("HELLO PHV2\n".utf8)
         conn.send(content: hello, completion: .contentProcessed { [weak self] err in
             if err != nil {
-                conn.cancel()
+                DispatchQueue.main.async {
+                    self?.settleVoiceCandidateFailure(
+                        conn: conn,
+                        attempt: attempt,
+                        logicalEpoch: logicalEpoch,
+                        configGen: configGen,
+                        authHex: authHex,
+                        macUser: macUser,
+                        macPass: macPass,
+                        unauthorized: false
+                    )
+                }
                 return
             }
             self?.readVoiceHandshakeLine(
                 conn: conn,
                 attempt: attempt,
+                logicalEpoch: logicalEpoch,
+                configGen: configGen,
                 host: host,
                 authHex: authHex,
                 awaitingChallenge: true,
@@ -5653,6 +8337,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
     private func readVoiceHandshakeLine(
         conn: NWConnection,
         attempt: UInt64,
+        logicalEpoch: UInt64,
+        configGen: UInt64,
         host: String,
         authHex: String,
         awaitingChallenge: Bool,
@@ -5665,7 +8351,18 @@ final class IOSDuplexAudioEngine: ObservableObject {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 2048) { [weak self] chunk, _, isComplete, rxErr in
             guard let self = self else { return }
             if rxErr != nil || ((chunk == nil || chunk!.isEmpty) && isComplete) {
-                conn.cancel()
+                DispatchQueue.main.async {
+                    self.settleVoiceCandidateFailure(
+                        conn: conn,
+                        attempt: attempt,
+                        logicalEpoch: logicalEpoch,
+                        configGen: configGen,
+                        authHex: authHex,
+                        macUser: macUser,
+                        macPass: macPass,
+                        unauthorized: false
+                    )
+                }
                 return
             }
             var accum = lineBuf
@@ -5680,7 +8377,18 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 if awaitingChallenge, resp.hasPrefix("CHALLENGE ") {
                     let tokens = resp.dropFirst("CHALLENGE ".count).split(separator: " ").map(String.init)
                     guard let challNonce = tokens.first, challNonce.count == 32 else {
-                        conn.cancel()
+                        DispatchQueue.main.async {
+                            self.settleVoiceCandidateFailure(
+                                conn: conn,
+                                attempt: attempt,
+                                logicalEpoch: logicalEpoch,
+                                configGen: configGen,
+                                authHex: authHex,
+                                macUser: macUser,
+                                macPass: macPass,
+                                unauthorized: false
+                            )
+                        }
                         return
                     }
                     let challPub = tokens.count >= 2 ? tokens[1] : ""
@@ -5688,12 +8396,25 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     let auth2 = Data("AUTH2 \(hmacHex)\n".utf8)
                     conn.send(content: auth2, completion: .contentProcessed { [weak self] sendErr in
                         if sendErr != nil {
-                            conn.cancel()
+                            DispatchQueue.main.async {
+                                self?.settleVoiceCandidateFailure(
+                                    conn: conn,
+                                    attempt: attempt,
+                                    logicalEpoch: logicalEpoch,
+                                    configGen: configGen,
+                                    authHex: authHex,
+                                    macUser: macUser,
+                                    macPass: macPass,
+                                    unauthorized: false
+                                )
+                            }
                             return
                         }
                         self?.readVoiceHandshakeLine(
                             conn: conn,
                             attempt: attempt,
+                            logicalEpoch: logicalEpoch,
+                            configGen: configGen,
                             host: host,
                             authHex: authHex,
                             awaitingChallenge: false,
@@ -5708,13 +8429,18 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 }
 
                 guard resp.hasPrefix("OK PHV1") else {
-                    conn.cancel()
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self = self, self.voiceAttemptId == attempt, !self.connected else { return }
-                        if resp.contains("unauthorized") {
-                            self.voiceSessionDesired = false
-                            self.disconnect(message: "密钥校验未通过，请核对连接码")
-                        }
+                    let isUnauth = resp.lowercased().contains("unauthorized")
+                    DispatchQueue.main.async {
+                        self.settleVoiceCandidateFailure(
+                            conn: conn,
+                            attempt: attempt,
+                            logicalEpoch: logicalEpoch,
+                            configGen: configGen,
+                            authHex: authHex,
+                            macUser: macUser,
+                            macPass: macPass,
+                            unauthorized: isUnauth
+                        )
                     }
                     return
                 }
@@ -5740,13 +8466,29 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     srvEphPubHex: effectivePub,
                     srvMacHex: srvMacHex
                 ) else {
-                    conn.cancel()
+                    DispatchQueue.main.async {
+                        self.settleVoiceCandidateFailure(
+                            conn: conn,
+                            attempt: attempt,
+                            logicalEpoch: logicalEpoch,
+                            configGen: configGen,
+                            authHex: authHex,
+                            macUser: macUser,
+                            macPass: macPass,
+                            unauthorized: false
+                        )
+                    }
                     return
                 }
                 let capturedRemainder = remainder
 
                 DispatchQueue.main.async { [weak self] in
-                    guard let self = self, self.voiceSessionDesired, self.voiceAttemptId == attempt else {
+                    guard let self = self,
+                          self.voiceSessionDesired,
+                          self.voiceAttemptId == attempt,
+                          self.boundLogicalEpoch == logicalEpoch,
+                          SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch),
+                          SharedVoiceDesktopHub.shared.currentConfigGeneration() == configGen else {
                         conn.cancel()
                         return
                     }
@@ -5754,10 +8496,24 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         if self.connection !== conn { conn.cancel() }
                         return
                     }
+                    self.connectWatchdogWorkItem?.cancel()
+                    self.connectWatchdogWorkItem = nil
+                    self.handshakeWatchdogWorkItem?.cancel()
+                    self.handshakeWatchdogWorkItem = nil
+                    self.handshakeInFlightConn = nil
+                    self.standbyReadyCandidates.removeAll()
                     for other in self.candidateConnections where other !== conn {
+                        self.settledCandidates.insert(ObjectIdentifier(other))
                         other.cancel()
                     }
                     self.candidateConnections.removeAll()
+
+                    let connBudget = UplinkSendBudget(limit: 12)
+                    self.stateLock.lock()
+                    self.activeUplinkBudget?.invalidateAll()
+                    self.activeUplinkBudget = connBudget
+                    self.stateLock.unlock()
+
                     self.connection = conn
                     self.connecting = false
                     self.connected = true
@@ -5773,7 +8529,6 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     self.statusMessage = ""
                     self.recordInboundActivity(isPong: true)
 
-                    // Auto-unlock locked Mac via X25519 ECDH forward-secret encrypted envelope -> Mac 127.0.0.1:5900 loopback!
                     self.triggerEncryptedUnlock(overridePassword: macPass, force: true)
                     if self.muted {
                         self.sendCommand("MUTE_AI_NOW", haptic: false)
@@ -5783,22 +8538,29 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         host: host,
                         voicePort: self.savedVoicePort,
                         macUser: resolvedUser,
-                        macPass: macPass
+                        macPass: macPass,
+                        logicalEpoch: logicalEpoch,
+                        configGen: configGen
                     )
                     SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
 
                     self.pingTimer?.invalidate()
                     self.pingTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-                        guard let self = self, self.connected, self.voiceAttemptId == attempt, let activeConn = self.connection, activeConn === conn else { return }
+                        guard let self = self,
+                              self.connected,
+                              self.voiceAttemptId == attempt,
+                              self.boundLogicalEpoch == logicalEpoch,
+                              let activeConn = self.connection,
+                              activeConn === conn else { return }
                         if CFAbsoluteTimeGetCurrent() - self.currentLastPongTime() > 9.5 {
-                            self.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                            self.handleVoiceSocketLost(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
                             return
                         }
                         let ping = Data([0x50, 0x48, 0x56, 0x31, 0x04, 0x00, 0x00, 0x00])
                         activeConn.send(content: ping, completion: .contentProcessed { [weak self] sendErr in
                             if sendErr != nil {
                                 DispatchQueue.main.async {
-                                    self?.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                                    self?.handleVoiceSocketLost(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
                                 }
                             }
                         })
@@ -5807,18 +8569,31 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     self.netQueue.async { [weak self] in
                         guard let self = self else { return }
                         self.voiceRxBuf = capturedRemainder
-                        self.drainAndReceiveVoiceStream(conn: conn, attempt: attempt)
+                        self.drainAndReceiveVoiceStream(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
                     }
                 }
                 return
             }
             if accum.count > 256 || isComplete {
-                conn.cancel()
+                DispatchQueue.main.async {
+                    self.settleVoiceCandidateFailure(
+                        conn: conn,
+                        attempt: attempt,
+                        logicalEpoch: logicalEpoch,
+                        configGen: configGen,
+                        authHex: authHex,
+                        macUser: macUser,
+                        macPass: macPass,
+                        unauthorized: false
+                    )
+                }
                 return
             }
             self.readVoiceHandshakeLine(
                 conn: conn,
                 attempt: attempt,
+                logicalEpoch: logicalEpoch,
+                configGen: configGen,
                 host: host,
                 authHex: authHex,
                 awaitingChallenge: awaitingChallenge,
@@ -5861,9 +8636,17 @@ final class IOSDuplexAudioEngine: ObservableObject {
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             self.initialAudioSetupDone = false
+            self.audioPlaybackReady = false
             self.preferredInputRetryCount = 0
             self.invalidInputRetryCount = 0
-            self.reconcileAudioEngineOnQueue(conn: conn, attempt: attempt, forceRebuild: true, reactivateSession: true)
+            self.engineExceptionRetryCount = 0
+            self.silentSpeakerRecheckCount = 0
+            if self.isAudioInterrupted {
+                // Attempt bounded reactivation first rather than blindly clearing `isAudioInterrupted` if a call is still active!
+                self.attemptResumeFromInterruptionOnQueue(retriesRemaining: 2, initialDelay: 0.0)
+            } else {
+                self.reconcileAudioEngineOnQueue(conn: conn, attempt: attempt, forceRebuild: true, reactivateSession: true)
+            }
         }
     }
 
@@ -5876,156 +8659,273 @@ final class IOSDuplexAudioEngine: ObservableObject {
         let snap = currentLockedSession()
         guard snap.connected, snap.attempt == attempt, snap.conn === conn, !isAudioInterrupted else { return }
 
+        stateLock.lock()
+        let budgetOpt = activeUplinkBudget
+        stateLock.unlock()
+
         do {
             let session = AVAudioSession.sharedInstance()
-            let (switchedRoute, routeSig) = try configureAudioSessionAndRoute(session, forceReactivate: forceRebuild || reactivateSession)
+            let (switchedRoute, routeSig, unsafeSpeaker) = try configureAudioSessionAndRoute(
+                session,
+                forceReactivate: forceRebuild || reactivateSession
+            )
+            speakerMutedForSilentSafety = unsafeSpeaker
             if switchedRoute {
-                // Allow Bluetooth A2DP -> HFP SCO or USB-C AR glasses route ~220ms to settle before attaching tap!
-                scheduleAudioRecovery(delay: 0.22, markConfigDirty: true, reactivateSession: false)
+                audioPlaybackReady = false
+                scheduleAudioRecoveryOnQueue(delay: 0.22, markConfigDirty: true, reactivateSession: false)
                 return
             }
 
             let snapAfter = currentLockedSession()
             guard snapAfter.connected, snapAfter.attempt == attempt, snapAfter.conn === conn, !isAudioInterrupted else { return }
 
-            let probeNode = audioEngine.inputNode
-            let tapFormat = probeNode.outputFormat(forBus: 0)
-            let hwInFormat = probeNode.inputFormat(forBus: 0)
-            let validInputFormat = tapFormat.sampleRate > 0 &&
-                tapFormat.channelCount > 0 &&
-                hwInFormat.sampleRate > 0 &&
-                hwInFormat.channelCount > 0 &&
-                abs(tapFormat.sampleRate - hwInFormat.sampleRate) < 1.0
+            let curTapFormat = audioEngine.inputNode.outputFormat(forBus: 0)
+            let curHwInFormat = audioEngine.inputNode.inputFormat(forBus: 0)
+            let curValidInput = curTapFormat.sampleRate > 0 &&
+                curTapFormat.channelCount > 0 &&
+                curHwInFormat.sampleRate > 0 &&
+                curHwInFormat.channelCount > 0 &&
+                abs(curTapFormat.sampleRate - curHwInFormat.sampleRate) < 1.0
 
             let routeChanged = (routeSig != installedRouteSignature)
-            let formatChanged = (abs(tapFormat.sampleRate - installedTapSampleRate) > 0.5) ||
-                                (tapFormat.channelCount != installedTapChannels)
+            let formatChanged = (abs(curTapFormat.sampleRate - installedTapSampleRate) > 0.5) ||
+                                (curTapFormat.channelCount != installedTapChannels)
             let needsRebuild = forceRebuild || engineConfigDirty || routeChanged || !audioEngine.isRunning || formatChanged
 
             if !needsRebuild {
-                playerNode.volume = 1.0
                 audioEngine.mainMixerNode.outputVolume = 1.0
-                if audioEngine.isRunning && !playerNode.isPlaying {
-                    playerNode.play()
+                if unsafeSpeaker {
+                    playerNode.volume = 0.0
+                    playerNode.pause()
+                    audioPlaybackReady = false
+                    if silentSpeakerRecheckCount < 3 {
+                        silentSpeakerRecheckCount += 1
+                        scheduleAudioRecoveryOnQueue(delay: 0.25, markConfigDirty: false, reactivateSession: true)
+                    }
+                    return
                 }
+                silentSpeakerRecheckCount = 0
+                playerNode.volume = 1.0
+                let objcEx = ObjCExceptionCatcher.catchException {
+                    if self.audioEngine.isRunning && !self.playerNode.isPlaying {
+                        self.playerNode.play()
+                    }
+                }
+                if objcEx != nil {
+                    handleAudioEngineExceptionOnQueue()
+                    return
+                }
+                audioPlaybackReady = true
                 flushPendingStartupBuffersOnQueue()
                 return
             }
 
-            if !validInputFormat && invalidInputRetryCount < 2 {
+            if !curValidInput && invalidInputRetryCount < 2 {
                 invalidInputRetryCount += 1
-                scheduleAudioRecovery(delay: 0.22, markConfigDirty: true, reactivateSession: true)
+                scheduleAudioRecoveryOnQueue(delay: 0.22, markConfigDirty: true, reactivateSession: true)
                 return
             }
 
-            probeNode.removeTap(onBus: 0)
-            if audioEngine.isRunning {
-                audioEngine.stop()
+            // Safely tear down old engine before constructing fresh instance
+            _ = ObjCExceptionCatcher.catchException {
+                self.audioEngine.inputNode.removeTap(onBus: 0)
+                if self.audioEngine.isRunning {
+                    self.audioEngine.stop()
+                }
+                self.playerNode.stop()
             }
-            playerNode.stop()
-            // Instantiate a fresh AVAudioEngine + AVAudioPlayerNode on route rebuilds so stale AUHAL formats never throw ObjC exceptions!
-            audioEngine = AVAudioEngine()
-            playerNode = AVAudioPlayerNode()
+
+            let newEngine = AVAudioEngine()
+            let newPlayer = AVAudioPlayerNode()
             engineGeneration &+= 1
             inFlightDownlinkBuffers = 0
+            audioPlaybackReady = false
 
-            audioEngine.attach(playerNode)
-            audioEngine.connect(playerNode, to: audioEngine.mainMixerNode, format: downFormat)
-            playerNode.volume = 1.0
-            audioEngine.mainMixerNode.outputVolume = 1.0
+            // CRITICAL: Re-verify hardware `sampleRate > 0 && channelCount > 0` on the NEWLY CREATED `AVAudioEngine` BEFORE `installTap`!
+            var newTapSampleRate: Double = 0
+            var newTapChannels: AVAudioChannelCount = 0
+            var swiftStartError: Error?
+            let objcExceptionMsg = ObjCExceptionCatcher.catchException {
+                newEngine.attach(newPlayer)
+                newEngine.connect(newPlayer, to: newEngine.mainMixerNode, format: self.downFormat)
+                newPlayer.volume = unsafeSpeaker ? 0.0 : 1.0
+                newEngine.mainMixerNode.outputVolume = 1.0
 
-            if validInputFormat {
-                let inputNode = audioEngine.inputNode
-                invalidInputRetryCount = 0
-                var carry: [Int16] = []
-                carry.reserveCapacity(640)
-                var pos = 0.0
+                let newInputNode = newEngine.inputNode
+                let freshTapFormat = newInputNode.outputFormat(forBus: 0)
+                let freshHwFormat = newInputNode.inputFormat(forBus: 0)
+                let freshValidInput = freshTapFormat.sampleRate > 0 &&
+                    freshTapFormat.channelCount > 0 &&
+                    freshHwFormat.sampleRate > 0 &&
+                    freshHwFormat.channelCount > 0 &&
+                    abs(freshTapFormat.sampleRate - freshHwFormat.sampleRate) < 1.0
 
-                let fallbackSr = tapFormat.sampleRate > 0 ? tapFormat.sampleRate : 48000.0
-                // Pass nil format so AVFAudio automatically matches live hardware bus format across BT HFP / USB-C AR glasses / BuiltInMic!
-                inputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
-                    guard let self = self else { return }
-                    let cur = self.currentLockedSession()
-                    guard cur.connected, !cur.muted, cur.attempt == attempt,
-                          buffer.format.channelCount > 0 else { return }
-                    let n = Int(buffer.frameLength)
-                    guard n > 0 else { return }
-                    let liveSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : fallbackSr
-                    let ratio = (liveSr > 0 ? liveSr : 48000.0) / 16000.0
-                    let chCount = Int(buffer.format.channelCount)
-                    let interleaved = buffer.format.isInterleaved
+                if freshValidInput {
+                    var carry: [Int16] = []
+                    carry.reserveCapacity(640)
+                    var pos = 0.0
+                    let fallbackSr = freshTapFormat.sampleRate
 
-                    if let fData = buffer.floatChannelData {
-                        let ch0 = fData[0]
-                        let step = interleaved ? max(1, chCount) : 1
-                        while Int(pos) < n {
-                            let i0 = Int(pos)
-                            let avg: Double
-                            if ratio >= 2.5 && (i0 + 2) < n {
-                                avg = (Double(ch0[i0 * step]) + Double(ch0[(i0 + 1) * step]) + Double(ch0[(i0 + 2) * step])) / 3.0
-                            } else {
-                                avg = Double(ch0[i0 * step])
+                    newInputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+                        guard let self = self else { return }
+                        let cur = self.currentLockedSession()
+                        guard cur.connected, !cur.muted, cur.attempt == attempt, cur.conn === conn,
+                              buffer.format.channelCount > 0, buffer.format.sampleRate > 0 else { return }
+                        let n = Int(buffer.frameLength)
+                        guard n > 0 else { return }
+                        let liveSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : fallbackSr
+                        let ratio = (liveSr > 0 ? liveSr : 48000.0) / 16000.0
+                        let chCount = Int(buffer.format.channelCount)
+                        let interleaved = buffer.format.isInterleaved
+
+                        if let fData = buffer.floatChannelData {
+                            let ch0 = fData[0]
+                            let step = interleaved ? max(1, chCount) : 1
+                            while Int(pos) < n {
+                                let i0 = Int(pos)
+                                let avg: Double
+                                if ratio >= 2.5 && (i0 + 2) < n {
+                                    avg = (Double(ch0[i0 * step]) + Double(ch0[(i0 + 1) * step]) + Double(ch0[(i0 + 2) * step])) / 3.0
+                                } else {
+                                    avg = Double(ch0[i0 * step])
+                                }
+                                let raw = avg * 1.35
+                                let s = max(-1.0, min(1.0, raw.isFinite ? raw : 0.0))
+                                carry.append(Int16(s * 32767.0))
+                                pos += ratio
+                                if carry.count == 320 {
+                                    self.sendAudioUpFrame(conn: conn, attempt: attempt, budget: budgetOpt, samples: carry)
+                                    carry.removeAll(keepingCapacity: true)
+                                }
                             }
-                            let raw = avg * 1.35
-                            let s = max(-1.0, min(1.0, raw.isFinite ? raw : 0.0))
-                            carry.append(Int16(s * 32767.0))
-                            pos += ratio
-                            if carry.count == 320 {
-                                self.sendAudioUpFrame(conn: conn, attempt: attempt, samples: carry)
-                                carry.removeAll(keepingCapacity: true)
+                        } else if let iData = buffer.int16ChannelData {
+                            let ch0 = iData[0]
+                            let step = interleaved ? max(1, chCount) : 1
+                            while Int(pos) < n {
+                                let raw = Double(ch0[Int(pos) * step]) * 1.35
+                                let s = max(-32767.0, min(32767.0, raw))
+                                carry.append(Int16(s))
+                                pos += ratio
+                                if carry.count == 320 {
+                                    self.sendAudioUpFrame(conn: conn, attempt: attempt, budget: budgetOpt, samples: carry)
+                                    carry.removeAll(keepingCapacity: true)
+                                }
                             }
+                        } else {
+                            return
                         }
-                    } else if let iData = buffer.int16ChannelData {
-                        let ch0 = iData[0]
-                        let step = interleaved ? max(1, chCount) : 1
-                        while Int(pos) < n {
-                            let raw = Double(ch0[Int(pos) * step]) * 1.35
-                            let s = max(-32767.0, min(32767.0, raw))
-                            carry.append(Int16(s))
-                            pos += ratio
-                            if carry.count == 320 {
-                                self.sendAudioUpFrame(conn: conn, attempt: attempt, samples: carry)
-                                carry.removeAll(keepingCapacity: true)
-                            }
-                        }
-                    } else {
-                        return
+                        pos -= Double(n)
+                        if pos < 0.0 { pos = 0.0 }
                     }
-                    pos -= Double(n)
-                    if pos < 0.0 { pos = 0.0 }
+                    newTapSampleRate = freshTapFormat.sampleRate
+                    newTapChannels = freshTapFormat.channelCount
                 }
-                installedTapSampleRate = tapFormat.sampleRate
-                installedTapChannels = tapFormat.channelCount
+
+                newEngine.prepare()
+                do {
+                    try newEngine.start()
+                    if !unsafeSpeaker {
+                        newPlayer.play()
+                    }
+                } catch {
+                    swiftStartError = error
+                }
+            }
+
+            if let exMsg = objcExceptionMsg {
+                _ = exMsg
+                _ = ObjCExceptionCatcher.catchException {
+                    newEngine.inputNode.removeTap(onBus: 0)
+                    if newEngine.isRunning { newEngine.stop() }
+                    newPlayer.stop()
+                }
+                handleAudioEngineExceptionOnQueue()
+                return
+            }
+            if let startErr = swiftStartError {
+                _ = ObjCExceptionCatcher.catchException {
+                    newEngine.inputNode.removeTap(onBus: 0)
+                    if newEngine.isRunning { newEngine.stop() }
+                    newPlayer.stop()
+                }
+                throw startErr
+            }
+
+            audioEngine = newEngine
+            playerNode = newPlayer
+            engineExceptionRetryCount = 0
+            if newTapSampleRate > 0 {
+                invalidInputRetryCount = 0
+                installedTapSampleRate = newTapSampleRate
+                installedTapChannels = newTapChannels
             } else {
-                // Downlink-only listen fallback: keep Douyin / system audio playing even if mic hardware is still negotiating, and re-check mic later
                 installedTapSampleRate = 0
                 installedTapChannels = 0
-                scheduleAudioRecovery(delay: 1.5, markConfigDirty: true, reactivateSession: false)
+                scheduleAudioRecoveryOnQueue(delay: 1.5, markConfigDirty: true, reactivateSession: false)
             }
 
             installedRouteSignature = routeSig
             engineConfigDirty = false
             initialAudioSetupDone = true
 
-            audioEngine.prepare()
-            try audioEngine.start()
-            playerNode.play()
-            flushPendingStartupBuffersOnQueue()
+            if unsafeSpeaker {
+                audioPlaybackReady = false
+                if silentSpeakerRecheckCount < 3 {
+                    silentSpeakerRecheckCount += 1
+                    scheduleAudioRecoveryOnQueue(delay: 0.25, markConfigDirty: false, reactivateSession: true)
+                }
+            } else {
+                silentSpeakerRecheckCount = 0
+                audioPlaybackReady = true
+                flushPendingStartupBuffersOnQueue()
+            }
         } catch {
+            audioPlaybackReady = false
             engineConfigDirty = true
-            scheduleAudioRecovery(delay: 0.35, markConfigDirty: true, reactivateSession: true)
+            scheduleAudioRecoveryOnQueue(delay: 0.35, markConfigDirty: true, reactivateSession: true)
             DispatchQueue.main.async { [weak self] in
                 self?.statusMessage = "音频路由提示: \(error.localizedDescription)"
             }
         }
     }
 
-    private func scheduleDownlinkBufferOnQueue(_ pcmBuf: AVAudioPCMBuffer) {
-        guard audioEngine.isRunning else { return }
-        if !playerNode.isPlaying {
-            playerNode.play()
+    private func handleAudioEngineExceptionOnQueue() {
+        // Discard broken engine completely and schedule bounded clean rebuild on `audioQueue`!
+        audioEngine = AVAudioEngine()
+        playerNode = AVAudioPlayerNode()
+        audioPlaybackReady = false
+        engineConfigDirty = true
+        installedRouteSignature = ""
+        installedTapSampleRate = 0
+        installedTapChannels = 0
+        engineGeneration &+= 1
+        inFlightDownlinkBuffers = 0
+
+        if engineExceptionRetryCount < 5 {
+            engineExceptionRetryCount += 1
+            let backoff = min(2.0, 0.30 * Double(engineExceptionRetryCount))
+            scheduleAudioRecoveryOnQueue(delay: backoff, markConfigDirty: true, reactivateSession: true)
         }
-        // Bound downlink playback queue to <= 10 frames (~200ms) so TCP jitter bursts never accumulate lag
+    }
+
+    private func scheduleDownlinkBufferOnQueue(_ pcmBuf: AVAudioPCMBuffer) {
+        // Strictly gate `playerNode.play()` so an incoming packet during the 140ms hotplug pause NEVER prematurely unpauses onto speaker!
+        guard audioPlaybackReady,
+              !engineConfigDirty,
+              !isAudioInterrupted,
+              !speakerMutedForSilentSafety,
+              audioEngine.isRunning else {
+            return
+        }
+        if !playerNode.isPlaying {
+            let ex = ObjCExceptionCatcher.catchException {
+                self.playerNode.play()
+            }
+            if ex != nil {
+                handleAudioEngineExceptionOnQueue()
+                return
+            }
+        }
         guard inFlightDownlinkBuffers < 10 else { return }
         inFlightDownlinkBuffers += 1
         let gen = engineGeneration
@@ -6040,7 +8940,14 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     private func flushPendingStartupBuffersOnQueue() {
-        guard audioEngine.isRunning, !pendingStartupBuffers.isEmpty else { return }
+        guard audioPlaybackReady,
+              !engineConfigDirty,
+              !isAudioInterrupted,
+              !speakerMutedForSilentSafety,
+              audioEngine.isRunning,
+              !pendingStartupBuffers.isEmpty else {
+            return
+        }
         let queued = pendingStartupBuffers
         pendingStartupBuffers.removeAll(keepingCapacity: true)
         for buf in queued {
@@ -6048,7 +8955,11 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
     }
 
-    private func sendAudioUpFrame(conn: NWConnection, attempt: UInt64, samples: [Int16]) {
+    private func sendAudioUpFrame(conn: NWConnection, attempt: UInt64, budget: UplinkSendBudget?, samples: [Int16]) {
+        if let b = budget, !b.tryAcquire() {
+            // Bounded per-connection uplink backpressure (`<= 12` in-flight packets): drop excess realtime frame rather than bloating TCP buffer!
+            return
+        }
         let phudLen = 12 + samples.count * 2
         var pkt = Data(capacity: 8 + phudLen)
         pkt.append(contentsOf: [0x50, 0x48, 0x56, 0x31, 0x01, 0x00, UInt8((phudLen >> 8) & 0xFF), UInt8(phudLen & 0xFF)])
@@ -6062,18 +8973,34 @@ final class IOSDuplexAudioEngine: ObservableObject {
             pkt.append(UInt8(u & 0xFF))
             pkt.append(UInt8((u >> 8) & 0xFF))
         }
+        let settleLock = NSLock()
+        var released = false
+        let releaseOnce = {
+            settleLock.lock()
+            let shouldRel = !released
+            released = true
+            settleLock.unlock()
+            if shouldRel {
+                budget?.releaseOne()
+            }
+        }
         conn.send(content: pkt, completion: .contentProcessed { [weak self] sendErr in
+            releaseOnce()
             if sendErr != nil {
                 DispatchQueue.main.async {
-                    self?.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                    guard let self = self else { return }
+                    let cur = self.currentLockedSession()
+                    if cur.attempt == attempt && cur.conn === conn {
+                        self.handleVoiceSocketLost(conn: conn, attempt: attempt, logicalEpoch: cur.epoch)
+                    }
                 }
             }
         })
     }
 
-    private func drainAndReceiveVoiceStream(conn: NWConnection, attempt: UInt64) {
+    private func drainAndReceiveVoiceStream(conn: NWConnection, attempt: UInt64, logicalEpoch: UInt64) {
         let snap = currentLockedSession()
-        guard snap.connected, snap.attempt == attempt, snap.conn === conn else { return }
+        guard snap.connected, snap.attempt == attempt, snap.epoch == logicalEpoch, snap.conn === conn else { return }
 
         while voiceRxBuf.count >= 8 {
             let base = voiceRxBuf.startIndex
@@ -6083,7 +9010,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                   voiceRxBuf[base + 3] == 0x31 else {
                 voiceRxBuf.removeAll(keepingCapacity: false)
                 DispatchQueue.main.async { [weak self] in
-                    self?.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                    self?.handleVoiceSocketLost(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
                 }
                 return
             }
@@ -6105,10 +9032,11 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     voiceRxBuf = Data(voiceRxBuf)
                 }
                 if ftype == 0x02 && payload.count > 12 {
-                    enqueueDownlinkPcm(payload)
+                    enqueueDownlinkPcm(payload, attempt: attempt, logicalEpoch: logicalEpoch)
                 } else if ftype == 0x06, let meta = String(data: payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) {
+                    let cfgGenSnap = boundConfigGen
                     DispatchQueue.main.async { [weak self] in
-                        self?.handleMetaMessage(meta)
+                        self?.handleMetaMessage(meta, attempt: attempt, logicalEpoch: logicalEpoch, configGen: cfgGenSnap)
                     }
                 }
             }
@@ -6117,41 +9045,51 @@ final class IOSDuplexAudioEngine: ObservableObject {
         conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { [weak self] chunk, _, isComplete, err in
             guard let self = self else { return }
             let cur = self.currentLockedSession()
-            guard cur.connected, cur.attempt == attempt, cur.conn === conn else { return }
+            guard cur.connected, cur.attempt == attempt, cur.epoch == logicalEpoch, cur.conn === conn else { return }
             if err != nil {
                 DispatchQueue.main.async {
-                    self.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                    self.handleVoiceSocketLost(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
                 }
                 return
             }
             if let c = chunk, !c.isEmpty {
                 self.voiceRxBuf.append(c)
-                self.drainAndReceiveVoiceStream(conn: conn, attempt: attempt)
+                self.drainAndReceiveVoiceStream(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
                 return
             }
-            // CRITICAL: EOF (isComplete == true with empty data) MUST trigger disconnect & reconnect!
             if isComplete {
                 DispatchQueue.main.async {
-                    self.handleVoiceSocketLost(conn: conn, attempt: attempt)
+                    self.handleVoiceSocketLost(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
                 }
                 return
             }
-            self.drainAndReceiveVoiceStream(conn: conn, attempt: attempt)
+            self.drainAndReceiveVoiceStream(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
         }
     }
 
-    private func handleVoiceSocketLost(conn: NWConnection, attempt: UInt64) {
-        guard voiceAttemptId == attempt, connection === conn || connecting else { return }
+    private func handleVoiceSocketLost(conn: NWConnection, attempt: UInt64, logicalEpoch: UInt64) {
+        guard voiceAttemptId == attempt,
+              boundLogicalEpoch == logicalEpoch,
+              (connection === conn || connecting) else {
+            return
+        }
         disconnect(message: voiceSessionDesired ? "" : "语音连接已断开")
     }
 
-    private func handleMetaMessage(_ meta: String) {
+    private func handleMetaMessage(_ meta: String, attempt: UInt64, logicalEpoch: UInt64, configGen: UInt64) {
+        // Strictly ignore late `META` (`SUPERSEDED`, `VNC_USER`, `MAC_LOCK_STATE`, `FEISHU_STATE`) from older epochs or attempts!
+        guard voiceAttemptId == attempt,
+              boundLogicalEpoch == logicalEpoch,
+              SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch),
+              SharedVoiceDesktopHub.shared.currentConfigGeneration() == configGen else {
+            return
+        }
+
         if meta == "SUPERSEDED" {
-            voiceSessionDesired = false
-            voiceReconnectWorkItem?.cancel()
-            voiceReconnectWorkItem = nil
-            SharedVoiceDesktopHub.shared.stopAllDesktopStreams()
-            disconnect(message: "已在另一台手机接管语音，本机已自动释放")
+            SharedVoiceDesktopHub.shared.onLogicalSessionSuperseded(
+                epoch: logicalEpoch,
+                message: "已在另一台手机接管语音，本机已自动释放"
+            )
         } else if meta.hasPrefix("VNC_USER:") {
             let rawRest = String(meta.dropFirst("VNC_USER:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             if let ipsRange = rawRest.range(of: "|IPS:") {
@@ -6161,13 +9099,14 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     savedVoiceUser = u
                 }
                 let ipsRaw = String(rawRest[ipsRange.upperBound...])
-                let discovered = ipsRaw.split(separator: ",").map { String($0).trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                let discovered = IOSVoiceCodeParser.sanitizeHostList(
+                    ipsRaw.split(separator: ",").map { String($0) },
+                    maxCount: 6
+                )
                 if !discovered.isEmpty {
                     IOSVoiceCodeParser.mergeSavedIps(secret: currentSecret, ips: discovered)
-                    for ip in discovered where !savedVoiceHosts.contains(ip) {
-                        savedVoiceHosts.append(ip)
-                    }
-                    SharedVoiceDesktopHub.shared.updateDiscoveredMacIps(discovered)
+                    savedVoiceHosts = IOSVoiceCodeParser.sanitizeHostList(discovered + savedVoiceHosts, maxCount: 6)
+                    SharedVoiceDesktopHub.shared.updateDiscoveredMacIps(discovered, logicalEpoch: logicalEpoch, configGen: configGen)
                     IOSMacPasswordVault.updateDiscoveredRouteIfRemembered(secret: currentSecret, ips: discovered, macUser: u)
                 }
             } else if !rawRest.isEmpty {
@@ -6214,7 +9153,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         return String(String.UnicodeScalarView(scalars))
     }
 
-    private func enqueueDownlinkPcm(_ phud: Data) {
+    private func enqueueDownlinkPcm(_ phud: Data, attempt: UInt64, logicalEpoch: UInt64) {
         let bytes = [UInt8](phud)
         guard bytes.count > 12,
               bytes[0] == 0x50, bytes[1] == 0x48, bytes[2] == 0x55, bytes[3] == 0x44 else { return }
@@ -6230,15 +9169,16 @@ final class IOSDuplexAudioEngine: ObservableObject {
             dst[i] = Float(s) / 32768.0
         }
         audioQueue.async { [weak self] in
-            guard let self = self, self.currentLockedSession().connected else { return }
-            if !self.audioEngine.isRunning {
-                // Keep a short 120ms pre-roll buffer while Bluetooth HFP / route change finishes activating, and auto-recover!
+            guard let self = self else { return }
+            let cur = self.currentLockedSession()
+            guard cur.connected, cur.attempt == attempt, cur.epoch == logicalEpoch else { return }
+            if !self.audioPlaybackReady || self.engineConfigDirty || self.isAudioInterrupted || self.speakerMutedForSilentSafety || !self.audioEngine.isRunning {
                 if self.pendingStartupBuffers.count >= 6 {
                     self.pendingStartupBuffers.removeFirst()
                 }
                 self.pendingStartupBuffers.append(pcmBuf)
-                if self.initialAudioSetupDone && self.routeRecoveryWorkItem == nil {
-                    self.scheduleAudioRecovery(delay: 0.12, markConfigDirty: true)
+                if self.initialAudioSetupDone && !self.isAudioInterrupted && !self.speakerMutedForSilentSafety && self.routeRecoveryWorkItem == nil {
+                    self.scheduleAudioRecoveryOnQueue(delay: 0.12, markConfigDirty: true, reactivateSession: false)
                 }
                 return
             }
@@ -6257,6 +9197,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func wakeAiEnsuringUnmuted() {
+        let ep = boundLogicalEpoch
+        guard SharedVoiceDesktopHub.shared.isEpochActive(ep) else { return }
         UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
         if muted {
             muted = false
@@ -6267,12 +9209,16 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func interruptAndDismissSkydive() {
+        let ep = boundLogicalEpoch
+        guard SharedVoiceDesktopHub.shared.isEpochActive(ep) else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         SharedVoiceDesktopHub.shared.video.sendStopAi()
         sendCommand("STOP_SKYDIVE", haptic: false)
     }
 
     func blindMuteAndInterrupt() {
+        let ep = boundLogicalEpoch
+        guard SharedVoiceDesktopHub.shared.isEpochActive(ep) else { return }
         muted = true
         SharedVoiceDesktopHub.shared.video.sendStopAi()
         sendCommand("MUTE_AI_NOW", haptic: false)
@@ -6284,6 +9230,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         sessionEstablishedOnce = false
         voiceReconnectWorkItem?.cancel()
         voiceReconnectWorkItem = nil
+        SharedVoiceDesktopHub.shared.markLogicalSessionUserStopped()
         SharedVoiceDesktopHub.shared.stopAllDesktopStreams(explicitEnd: true)
         let activeConn = connection
         connection = nil
@@ -6303,7 +9250,18 @@ final class IOSDuplexAudioEngine: ObservableObject {
     private func teardownActiveVoiceConnectionOnly() {
         pingTimer?.invalidate()
         pingTimer = nil
+        connectWatchdogWorkItem?.cancel()
+        connectWatchdogWorkItem = nil
+        handshakeWatchdogWorkItem?.cancel()
+        handshakeWatchdogWorkItem = nil
+        handshakeInFlightConn = nil
+        standbyReadyCandidates.removeAll()
+        stateLock.lock()
+        activeUplinkBudget?.invalidateAll()
+        activeUplinkBudget = nil
+        stateLock.unlock()
         for cand in candidateConnections {
+            settledCandidates.insert(ObjectIdentifier(cand))
             cand.cancel()
         }
         candidateConnections.removeAll()
@@ -6311,29 +9269,49 @@ final class IOSDuplexAudioEngine: ObservableObject {
         connection = nil
     }
 
-    private func scheduleVoiceReconnectIfNeeded(delay: TimeInterval = 0.85) {
-        guard voiceSessionDesired, !savedVoiceHosts.isEmpty else { return }
+    private func scheduleVoiceReconnectIfNeeded(delay: TimeInterval = 0.85, logicalEpoch: UInt64, configGen: UInt64) {
+        guard voiceSessionDesired,
+              !savedVoiceHosts.isEmpty,
+              boundLogicalEpoch == logicalEpoch,
+              SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch),
+              SharedVoiceDesktopHub.shared.currentConfigGeneration() == configGen else {
+            return
+        }
         voiceReconnectWorkItem?.cancel()
+        let capturedSec = currentSecret
         let work = DispatchWorkItem { [weak self] in
             guard let self = self,
                   self.voiceSessionDesired,
+                  self.boundLogicalEpoch == logicalEpoch,
+                  SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch),
+                  SharedVoiceDesktopHub.shared.currentConfigGeneration() == configGen,
                   !self.connected,
                   !self.connecting,
-                  !self.savedVoiceHosts.isEmpty else { return }
-            IOSVoiceCodeParser.discoverMacViaUdpBroadcast(secret: self.currentSecret, port: self.savedVoicePort) { [weak self] foundIp in
-                guard let self = self, let ip = foundIp, self.voiceSessionDesired else { return }
-                IOSVoiceCodeParser.mergeSavedIps(secret: self.currentSecret, ips: [ip])
-                if !self.savedVoiceHosts.contains(ip) {
-                    self.savedVoiceHosts.insert(ip, at: 0)
+                  !self.savedVoiceHosts.isEmpty else {
+                return
+            }
+            IOSVoiceCodeParser.discoverMacViaUdpBroadcast(secret: capturedSec, port: self.savedVoicePort) { [weak self] foundIp in
+                guard let self = self,
+                      let ip = foundIp,
+                      self.voiceSessionDesired,
+                      self.boundLogicalEpoch == logicalEpoch,
+                      SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch),
+                      SharedVoiceDesktopHub.shared.currentConfigGeneration() == configGen,
+                      self.currentSecret == capturedSec else {
+                    return
                 }
-                SharedVoiceDesktopHub.shared.updateDiscoveredMacIps([ip])
+                IOSVoiceCodeParser.mergeSavedIps(secret: capturedSec, ips: [ip])
+                self.savedVoiceHosts = IOSVoiceCodeParser.sanitizeHostList([ip] + self.savedVoiceHosts, maxCount: 6)
+                SharedVoiceDesktopHub.shared.updateDiscoveredMacIps([ip], logicalEpoch: logicalEpoch, configGen: configGen)
             }
             self.raceCandidates(
                 hosts: self.savedVoiceHosts,
                 port: self.savedVoicePort,
-                secret: self.currentSecret,
+                secret: capturedSec,
                 macUser: self.savedVoiceUser,
-                macPass: self.savedVoicePass
+                macPass: self.savedVoicePass,
+                logicalEpoch: logicalEpoch,
+                configGen: configGen
             )
         }
         voiceReconnectWorkItem = work
@@ -6341,6 +9319,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func disconnect(message: String = "") {
+        let ep = boundLogicalEpoch
+        let cfgGen = boundConfigGen
         voiceAttemptId &+= 1
         teardownActiveVoiceConnectionOnly()
         connecting = false
@@ -6353,29 +9333,39 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
         SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
         statusMessage = message
-        if voiceSessionDesired {
-            scheduleVoiceReconnectIfNeeded(delay: 0.9)
+        if voiceSessionDesired && SharedVoiceDesktopHub.shared.isEpochActive(ep) {
+            scheduleVoiceReconnectIfNeeded(delay: 0.9, logicalEpoch: ep, configGen: cfgGen)
             return
         }
+        voiceSessionDesired = false
         audioQueue.async { [weak self] in
             guard let self = self else { return }
             self.routeRecoveryWorkItem?.cancel()
             self.routeRecoveryWorkItem = nil
+            self.interruptionRetryWorkItem?.cancel()
+            self.interruptionRetryWorkItem = nil
             self.pendingReactivateSession = false
             self.pendingStartupBuffers.removeAll(keepingCapacity: false)
             self.engineGeneration &+= 1
             self.inFlightDownlinkBuffers = 0
             self.initialAudioSetupDone = false
+            self.audioPlaybackReady = false
+            self.speakerMutedForSilentSafety = false
             self.engineConfigDirty = true
             self.installedRouteSignature = ""
             self.appliedCategoryMode = nil
             self.appliedCategoryOptsRaw = 0
             self.preferredInputRetryCount = 0
-            self.playerNode.stop()
-            self.audioEngine.inputNode.removeTap(onBus: 0)
-            if self.audioEngine.isRunning { self.audioEngine.stop() }
+            self.engineExceptionRetryCount = 0
+            self.silentSpeakerRecheckCount = 0
+            _ = ObjCExceptionCatcher.catchException {
+                self.playerNode.stop()
+                self.audioEngine.inputNode.removeTap(onBus: 0)
+                if self.audioEngine.isRunning { self.audioEngine.stop() }
+            }
             let snap = self.currentLockedSession()
             if !snap.connected && !snap.connecting {
+                self.isAudioInterrupted = false
                 let session = AVAudioSession.sharedInstance()
                 try? session.setPreferredInput(nil)
                 try? session.setActive(false, options: [.notifyOthersOnDeactivation])
@@ -6760,6 +9750,14 @@ private struct SpatialCornerBracketsShape: Shape {
 }
 
 struct PocketHUDVoiceRootView: View {
+    private struct PendingDeepLinkPrompt: Identifiable {
+        let id = UUID()
+        let rawLink: String
+        let displayCode: String
+        let port: UInt16
+        let secret: String
+    }
+
     @ObservedObject private var hub = SharedVoiceDesktopHub.shared
     @ObservedObject private var voice = SharedVoiceDesktopHub.shared.voice
     @ObservedObject private var video = SharedVoiceDesktopHub.shared.video
@@ -6777,6 +9775,7 @@ struct PocketHUDVoiceRootView: View {
     @State private var showScreenPermHint = false
     @State private var pocketLocked = false
     @State private var glidePos: CGPoint?
+    @State private var pendingDeepLinkPrompt: PendingDeepLinkPrompt? = nil
 
     private var isWorkspaceActive: Bool {
         voice.connected || video.connected || vnc.connected
@@ -6790,17 +9789,44 @@ struct PocketHUDVoiceRootView: View {
         hub.externalGlassesConnected || manualBlackoutPad
     }
 
+    /// Split Status Display: strictly separates `:48020` voice state, `:48021` video transport state, and real measured frame rendering!
+    /// - Only shows `<N>fps` when frames are actively rendered in the current window (static desktop is healthy idle, never fake `"60fps"`!).
+    /// - If `:48021` disconnects/stalls while `:48020` voice stays connected, explicitly reports `"语音在线 · 桌面重连中"`!
     private var dualChannelStatusSpec: (dotColor: Color, text: String, tappableScreenHint: Bool) {
-        if video.hasFirstFrame {
-            let lbl = voice.connected ? "60fps 超清 · 语音" : "60fps 超清"
-            return (Color(red: 0.204, green: 0.827, blue: 0.600), lbl, false) // #34D399
+        let greenColor = Color(red: 0.204, green: 0.827, blue: 0.600) // #34D399
+        let amberColor = Color(red: 0.984, green: 0.749, blue: 0.141) // #FBBF24
+        let cyanColor = Color(red: 0.220, green: 0.741, blue: 0.973)  // #38BDF8
+
+        if video.connected && video.hasFirstFrame && !video.decoderStalled {
+            let fps = hub.measuredRenderFps
+            if fps > 0 {
+                let lbl = voice.connected
+                    ? "\(fps)fps 超清 · 语音"
+                    : (voice.connecting ? "\(fps)fps 超清 · 语音重连中" : "\(fps)fps 超清")
+                return (greenColor, lbl, false)
+            } else {
+                let lbl = voice.connected
+                    ? "桌面就绪 · 语音在线"
+                    : (voice.connecting ? "桌面就绪 · 语音重连中" : "桌面在线（静止待机）")
+                return (greenColor, lbl, false)
+            }
         }
-        if vnc.hasFirstFrame {
-            return (Color(red: 0.984, green: 0.749, blue: 0.141), "兼容画面（待开 Mac 录屏）", true) // #FBBF24
+
+        if vnc.connected && vnc.hasFirstFrame {
+            let lbl = voice.connected ? "语音在线 · 兼容画面（待开录屏）" : "兼容画面（待开 Mac 录屏）"
+            return (amberColor, lbl, true)
         }
+
         if voice.connected {
-            return (Color(red: 0.220, green: 0.741, blue: 0.973), "语音触控在线 · 等待画面", false) // #38BDF8
+            if video.permissionNeeded {
+                return (amberColor, "语音在线 · 待开 Mac 录屏", true)
+            }
+            if video.hadSessionFrameOnce || video.connecting || video.decoderStalled || !video.connected {
+                return (amberColor, "语音在线 · 桌面重连中", false)
+            }
+            return (cyanColor, "语音触控在线 · 等待画面", false)
         }
+
         return (Color(red: 0.580, green: 0.639, blue: 0.722), "正在连接桌面", false)
     }
 
@@ -6811,7 +9837,7 @@ struct PocketHUDVoiceRootView: View {
             if !isWorkspaceActive {
                 VStack(spacing: 13) {
                     if updater.hasUpdate {
-                        VStack(spacing: 6) {
+                        VStack(spacing: 5) {
                             Button(action: {
                                 updater.openOneTapUpdate()
                             }) {
@@ -6848,30 +9874,11 @@ struct PocketHUDVoiceRootView: View {
                             }
                             .disabled(updater.isDownloadingUpdate)
 
-                            if let localUrl = updater.cachedLocalIpaUrl {
-                                Button(action: {
-                                    updater.presentOfflineShareSheet(for: localUrl)
-                                }) {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "square.and.arrow.up")
-                                            .font(.system(size: 11, weight: .semibold))
-                                        Text("已缓存安装包 · 点此用「系统分享 -> SideStore」离线秒装")
-                                            .font(.system(size: 11.5, weight: .medium))
-                                            .lineLimit(1)
-                                            .minimumScaleFactor(0.78)
-                                    }
-                                    .foregroundColor(Color(red: 0.65, green: 0.95, blue: 0.85))
-                                    .frame(maxWidth: .infinity)
-                                    .padding(.vertical, 7)
-                                    .background(Color.white.opacity(0.055))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                                            .stroke(Color.white.opacity(0.10), lineWidth: 1)
-                                    )
-                                    .cornerRadius(9)
-                                }
-                                .buttonStyle(.plain)
-                            }
+                            Text(updater.sourceStatusText)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundColor(Color.white.opacity(0.55))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.78)
                         }
                     }
 
@@ -6918,13 +9925,15 @@ struct PocketHUDVoiceRootView: View {
                         .cornerRadius(12)
                         .foregroundColor(.white)
                         .onChange(of: codeText) { newVal in
-                            if let parsed = IOSVoiceCodeParser.parse(newVal) {
+                            if let parsed = IOSVoiceCodeParser.parse(newVal, includeCachedIps: false) {
                                 let condensed = IOSVoiceCodeParser.cleanShortCode(newVal)
                                 if condensed != newVal && newVal.lowercased().hasPrefix("phudvoice://") {
                                     codeText = condensed
                                 }
                                 if !rememberedSecret.isEmpty && parsed.secret.uppercased() != rememberedSecret.uppercased() {
                                     macPassText = ""
+                                    rememberedSecret = ""
+                                    hub.resetRuntimeTargetOnSecretSwitch()
                                 }
                             }
                         }
@@ -6934,12 +9943,17 @@ struct PocketHUDVoiceRootView: View {
                             HStack(spacing: 5) {
                                 Image(systemName: "arrow.clockwise")
                                     .font(.system(size: 11.5, weight: .semibold))
-                                Text("检查 GitHub 更新 (当前 v\(IOSGitHubUpdater.displayVersion))")
+                                Text("检查更新 (当前 v\(IOSGitHubUpdater.displayVersion))")
                                     .font(.system(size: 12.5, weight: .semibold))
                             }
                             .foregroundColor(.cyan)
                         }
                         .buttonStyle(.plain)
+
+                        Text(updater.sourceStatusText)
+                            .font(.system(size: 11))
+                            .foregroundColor(Color.white.opacity(0.55))
+                            .multilineTextAlignment(.center)
 
                         if !updater.manualCheckFeedback.isEmpty {
                             Text(updater.manualCheckFeedback)
@@ -6979,7 +9993,10 @@ struct PocketHUDVoiceRootView: View {
                         Button(action: {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             rememberMacPass.toggle()
-                            if let parsed = IOSVoiceCodeParser.parse(codeText) {
+                            if !rememberMacPass {
+                                hub.purgeSavedRecordsAndResetRuntime(disconnectIfNeeded: false)
+                                rememberedSecret = ""
+                            } else if let parsed = IOSVoiceCodeParser.parse(codeText) {
                                 IOSMacPasswordVault.savePairing(
                                     shortCode: IOSVoiceCodeParser.cleanShortCode(codeText),
                                     secret: parsed.secret,
@@ -6987,10 +10004,11 @@ struct PocketHUDVoiceRootView: View {
                                     port: parsed.port,
                                     macUser: voice.macVncUser,
                                     password: macPassText,
-                                    remember: rememberMacPass
+                                    remember: true
                                 )
+                                rememberedSecret = parsed.secret
                             } else {
-                                IOSMacPasswordVault.saveOrClear(password: macPassText, remember: rememberMacPass)
+                                IOSMacPasswordVault.saveOrClear(password: macPassText, remember: true)
                             }
                         }) {
                             HStack(spacing: 5) {
@@ -7005,15 +10023,14 @@ struct PocketHUDVoiceRootView: View {
 
                         Spacer()
 
-                        if !codeText.isEmpty || !macPassText.isEmpty {
+                        if !codeText.isEmpty || !macPassText.isEmpty || !rememberedSecret.isEmpty {
                             Button(action: {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 codeText = ""
                                 macPassText = ""
                                 rememberedSecret = ""
-                                voice.statusMessage = ""
-                                vnc.errorMessage = ""
-                                IOSMacPasswordVault.clear()
+                                rememberMacPass = false
+                                hub.purgeSavedRecordsAndResetRuntime(disconnectIfNeeded: true)
                             }) {
                                 Text("清除记录")
                                     .font(.system(size: 12, weight: .medium))
@@ -7086,21 +10103,16 @@ struct PocketHUDVoiceRootView: View {
                 .cornerRadius(22)
                 .padding(.horizontal, 18)
             } else {
-                // Active Full-Screen 60fps Hardware H.264 / VNC Desktop OR Spatial Obsidian Pure-Black OLED Trackpad
+                // Active Full-Screen Hardware H.264 / VNC Desktop OR Spatial Obsidian Pure-Black OLED Trackpad
                 ZStack {
-                    // Underlying UIView handles zero-copy 60fps AVSampleBufferDisplayLayer + VNC CALayer + Dynamic Cursor Handoff + HID Air-Pointer!
-                    // CRITICAL FIX [C1]: showImage depends ONLY on !useBlackoutTrackpad so Frame 1 IDR NEVER races SwiftUI's hasDesktopFrame update!
                     DesktopCanvasRepresentable(
                         hub: hub,
-                        video: video,
-                        vnc: vnc,
                         fillFullScreen: false,
                         showImage: !useBlackoutTrackpad,
                         enableHIDInput: true
                     )
                     .ignoresSafeArea()
 
-                    // Native UIKit Multi-Touch Trackpad: 1-finger move/tap, double-tap-hold drag, 2-finger smooth scroll + flick, 2-finger / long-press right-click!
                     TrackpadGestureOverlayRepresentable(
                         isBlackoutMode: useBlackoutTrackpad,
                         hasDesktopFrame: hasDesktopFrame,
@@ -7124,7 +10136,7 @@ struct PocketHUDVoiceRootView: View {
                                 .tracking(1.6)
                                 .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
                             Text(hub.externalGlassesConnected
-                                 ? "眼镜 60 帧满屏桌面 · 手机盲操触控板\n单指移鼠/双击 · 双指滚轮/捏合缩放 · 点下方「键盘」开悬浮键盘"
+                                 ? "眼镜满屏桌面 · 手机盲操触控板\n单指移鼠/双击 · 双指滚轮/捏合缩放 · 点下方「键盘」开悬浮键盘"
                                  : "纯黑无背光触控板 · 单指移鼠/双击 · 双指滚轮/捏合缩放\n轻点左键 · 双指点/长按右键 · 连点按住拖拽")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.19))
@@ -7146,6 +10158,7 @@ struct PocketHUDVoiceRootView: View {
                         if !dismissStatusCard {
                             VStack(spacing: 12) {
                                 let macLockedNoPass = (voice.macScreenLocked || hub.macReportedLocked) && !voice.hasEffectiveUnlockPassword
+                                let videoReconnectingWhileVoiceUp = voice.connected && (!video.connected || video.connecting || video.decoderStalled) && video.hadSessionFrameOnce
                                 HStack(spacing: 7) {
                                     if macLockedNoPass {
                                         SpatialGlyph(kind: .padlockClosed, size: 16, color: .orange)
@@ -7153,6 +10166,10 @@ struct PocketHUDVoiceRootView: View {
                                         Image(systemName: "display")
                                             .font(.system(size: 14, weight: .semibold))
                                             .foregroundColor(.orange)
+                                    } else if videoReconnectingWhileVoiceUp {
+                                        Image(systemName: "arrow.triangle.2.circlepath")
+                                            .font(.system(size: 13.5, weight: .semibold))
+                                            .foregroundColor(.cyan)
                                     } else {
                                         Circle()
                                             .fill(Color(red: 0.204, green: 0.827, blue: 0.600))
@@ -7160,7 +10177,9 @@ struct PocketHUDVoiceRootView: View {
                                     }
                                     Text(macLockedNoPass
                                          ? "网络重连后电脑已安全自动锁屏"
-                                         : (video.permissionNeeded ? "待开启 Mac 60 帧极速投屏权限" : "全双工 AI 语音与纯黑触控已接通"))
+                                         : (video.permissionNeeded
+                                            ? "待开启 Mac 超清投屏权限"
+                                            : (videoReconnectingWhileVoiceUp ? "语音在线 · 桌面重连中" : "全双工 AI 语音与纯黑触控已接通")))
                                         .font(.system(size: 15.5, weight: .bold))
                                         .foregroundColor((video.permissionNeeded || macLockedNoPass) ? .orange : Color(red: 0.43, green: 0.91, blue: 0.72))
                                 }
@@ -7169,8 +10188,10 @@ struct PocketHUDVoiceRootView: View {
                                      : (macLockedNoPass
                                         ? "输入电脑开机密码即可走本机 127.0.0.1:5900 秒速解锁并继续保持电脑纯黑防窥"
                                         : (video.permissionNeeded
-                                           ? "请在 Mac 端 ARMux 点右上角菜单 ->「开启录屏与系统录音权限」，授权后即可直连 60 帧原生桌面"
-                                           : "正在自动解锁工位 Mac 桌面或等待画面首帧...\n本页黑色背景已作为远程多指触控板实时生效")))
+                                           ? "请在 Mac 端 ARMux 点右上角菜单 ->「开启录屏与系统录音权限」，授权后即可直连原生桌面"
+                                           : (videoReconnectingWhileVoiceUp
+                                              ? "全双工语音保持在线，正在重连高清桌面传输通道...\n本页黑色背景仍可作为远程触控板使用"
+                                              : "正在自动解锁工位 Mac 桌面或等待画面首帧...\n本页黑色背景已作为远程多指触控板实时生效"))))
                                     .font(.system(size: 12))
                                     .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
                                     .multilineTextAlignment(.center)
@@ -7193,8 +10214,9 @@ struct PocketHUDVoiceRootView: View {
                                             } else if !hub.isAnySessionActive {
                                                 voice.connectAllInOne(rawInput: codeText, macUser: voice.macVncUser, macPassword: macPassText, rememberPassword: rememberMacPass)
                                             } else {
+                                                let ep = hub.currentLogicalSessionEpoch()
                                                 let cands = !voice.activeHost.isEmpty ? [voice.activeHost] : hub.fallbackCandidateHosts
-                                                vnc.start(hosts: cands, username: voice.macVncUser, password: macPassText)
+                                                vnc.start(hosts: cands, username: voice.macVncUser, password: macPassText, logicalEpoch: ep)
                                             }
                                         }) {
                                             HStack(spacing: 4) {
@@ -7214,6 +10236,7 @@ struct PocketHUDVoiceRootView: View {
                                 Button(action: {
                                     dismissStatusCard = true
                                     manualBlackoutPad = true
+                                    hub.cancelAllTrackpadInteractions(endActiveDrag: true)
                                     hub.phoneManualBlackout = true
                                     hub.reapplyPhonePowerAndBrightnessPolicy()
                                 }) {
@@ -7343,6 +10366,7 @@ struct PocketHUDVoiceRootView: View {
                                     danger: false
                                 ) {
                                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                    hub.cancelAllTrackpadInteractions(endActiveDrag: true)
                                     manualBlackoutPad.toggle()
                                     hub.phoneManualBlackout = manualBlackoutPad
                                     hub.reapplyPhonePowerAndBrightnessPolicy()
@@ -7353,7 +10377,7 @@ struct PocketHUDVoiceRootView: View {
                                 manualBlackoutPad = false
                                 pocketLocked = false
                                 showScreenPermHint = false
-                                hub.desktopKeyboardVisible = false
+                                hub.closeFloatingKeyboardAndReleaseFocus()
                                 hub.setDesktopZoom(scale: 1.0)
                                 hub.phoneManualBlackout = false
                                 hub.phonePocketLocked = false
@@ -7365,14 +10389,14 @@ struct PocketHUDVoiceRootView: View {
                         .padding(.horizontal, 14)
                         .padding(.top, 6)
 
-                        if showScreenPermHint && vnc.hasFirstFrame && !video.hasFirstFrame {
+                        if showScreenPermHint && (video.permissionNeeded || (vnc.hasFirstFrame && !video.hasFirstFrame)) {
                             Button(action: {
                                 showScreenPermHint = false
                             }) {
                                 HStack(spacing: 5) {
                                     Image(systemName: "display")
                                         .font(.system(size: 11, weight: .semibold))
-                                    Text("请在 Mac 端 ARMux 菜单开启或重置「系统屏幕录制」权限，授权后自动切换 60fps 超清")
+                                    Text("请在 Mac 端 ARMux 菜单开启或重置「系统屏幕录制」权限，授权后自动切换超清硬件投屏")
                                         .font(.system(size: 11, weight: .medium))
                                         .lineLimit(2)
                                         .multilineTextAlignment(.leading)
@@ -7476,6 +10500,11 @@ struct PocketHUDVoiceRootView: View {
                                 bg: hub.desktopKeyboardVisible ? litMintBg : idleTileBg,
                                 border: Color.clear
                             ) {
+                                if !hub.externalGlassesConnected && manualBlackoutPad {
+                                    manualBlackoutPad = false
+                                    hub.phoneManualBlackout = false
+                                    hub.reapplyPhonePowerAndBrightnessPolicy()
+                                }
                                 hub.toggleDesktopKeyboard()
                             }
 
@@ -7483,10 +10512,8 @@ struct PocketHUDVoiceRootView: View {
                             Button(action: {
                                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 glidePos = nil
-                                if hub.desktopKeyboardVisible {
-                                    hub.desktopKeyboardVisible = false
-                                    hub.keyboardShifted = false
-                                }
+                                hub.cancelAllTrackpadInteractions(endActiveDrag: true)
+                                hub.closeFloatingKeyboardAndReleaseFocus()
                                 pocketLocked = true
                                 hub.phonePocketLocked = true
                                 hub.reapplyPhonePowerAndBrightnessPolicy()
@@ -7548,7 +10575,6 @@ struct PocketHUDVoiceRootView: View {
 
             if pocketLocked {
                 ZStack {
-                    // Pure #000000 OLED absorber: blocks all stray pocket finger touches while STILL allowing external Bluetooth HID ring/air-mouse!
                     PocketLockAbsorberRepresentable()
                         .ignoresSafeArea()
 
@@ -7617,7 +10643,21 @@ struct PocketHUDVoiceRootView: View {
             }
         }
         .preferredColorScheme(.dark)
+        .alert(item: $pendingDeepLinkPrompt) { prompt in
+            Alert(
+                title: Text("确认外部连接请求"),
+                message: Text("外部链接请求连接新目标（\(prompt.displayCode)，端口 \(prompt.port)）。为保护您的电脑密码安全，已清空旧密码，不会自动发送旧凭据。"),
+                primaryButton: .default(Text("填入新连接码")) {
+                    hub.resetRuntimeTargetOnSecretSwitch()
+                    macPassText = ""
+                    rememberedSecret = ""
+                    codeText = prompt.displayCode
+                },
+                secondaryButton: .cancel(Text("取消"))
+            )
+        }
         .onAppear {
+            hub.activeUpdater = updater
             if !loadedVaultOnce {
                 loadedVaultOnce = true
                 let prof = IOSMacPasswordVault.loadProfile()
@@ -7646,17 +10686,7 @@ struct PocketHUDVoiceRootView: View {
             if !hub.incomingDeepLink.isEmpty {
                 let link = hub.incomingDeepLink
                 hub.incomingDeepLink = ""
-                let cleaned = IOSVoiceCodeParser.cleanShortCode(link)
-                if let parsed = IOSVoiceCodeParser.parse(link), !rememberedSecret.isEmpty, parsed.secret.uppercased() != rememberedSecret.uppercased() {
-                    macPassText = ""
-                }
-                codeText = cleaned
-                voice.connectAllInOne(
-                    rawInput: link,
-                    macUser: voice.macVncUser,
-                    macPassword: macPassText,
-                    rememberPassword: rememberMacPass
-                )
+                handleIncomingExternalDeepLink(link)
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
@@ -7668,7 +10698,10 @@ struct PocketHUDVoiceRootView: View {
             }
         }
         .onChange(of: voice.discoveredCodeUpdate) { updated in
-            if !updated.isEmpty && updated != codeText {
+            guard !updated.isEmpty, updated != codeText else { return }
+            if let parsed = IOSVoiceCodeParser.parse(updated, includeCachedIps: false),
+               !rememberedSecret.isEmpty,
+               parsed.secret.uppercased() == rememberedSecret.uppercased() {
                 codeText = updated
                 if rememberMacPass {
                     UserDefaults.standard.set(updated, forKey: "saved_voice_code")
@@ -7689,7 +10722,7 @@ struct PocketHUDVoiceRootView: View {
                 pocketLocked = false
                 manualBlackoutPad = false
                 showScreenPermHint = false
-                hub.desktopKeyboardVisible = false
+                hub.closeFloatingKeyboardAndReleaseFocus()
                 hub.setDesktopZoom(scale: 1.0)
                 hub.phonePocketLocked = false
                 hub.phoneManualBlackout = false
@@ -7700,21 +10733,53 @@ struct PocketHUDVoiceRootView: View {
         .onChange(of: hub.incomingDeepLink) { link in
             guard !link.isEmpty else { return }
             hub.incomingDeepLink = ""
-            if let parsed = IOSVoiceCodeParser.parse(link), !rememberedSecret.isEmpty, parsed.secret.uppercased() != rememberedSecret.uppercased() {
-                macPassText = ""
-            }
-            codeText = IOSVoiceCodeParser.cleanShortCode(link)
+            handleIncomingExternalDeepLink(link)
+        }
+    }
+
+    private func handleIncomingExternalDeepLink(_ rawLink: String) {
+        guard let parsed = IOSVoiceCodeParser.parse(rawLink, includeCachedIps: false),
+              !parsed.hosts.isEmpty else {
+            return
+        }
+        let cleaned = IOSVoiceCodeParser.cleanShortCode(rawLink)
+        let savedRoute = IOSMacPasswordVault.loadRouteMetadataOnly()
+        let trustedIps = Set(
+            savedRoute.candidateIps +
+            (savedRoute.secret.isEmpty ? [] : IOSVoiceCodeParser.savedIps(forSecret: savedRoute.secret))
+        )
+        let matchesSavedTrustedProfile =
+            savedRoute.rememberEnabled &&
+            !savedRoute.secret.isEmpty &&
+            parsed.secret.uppercased() == savedRoute.secret.uppercased() &&
+            parsed.port == savedRoute.port &&
+            parsed.hosts.allSatisfy({ trustedIps.contains($0) })
+
+        if matchesSavedTrustedProfile {
+            codeText = cleaned
+            rememberedSecret = parsed.secret
             voice.connectAllInOne(
-                rawInput: link,
+                rawInput: rawLink,
                 macUser: voice.macVncUser,
                 macPassword: macPassText,
                 rememberPassword: rememberMacPass
+            )
+        } else {
+            // Target IP/port or secret differs from saved profile: NEVER auto-connect or reuse saved Mac password!
+            macPassText = ""
+            voice.clearSensitiveTargetMemoryOnSwitch()
+            pendingDeepLinkPrompt = PendingDeepLinkPrompt(
+                rawLink: rawLink,
+                displayCode: cleaned,
+                port: parsed.port,
+                secret: parsed.secret
             )
         }
     }
 
     private func unlockPocketMode() {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        hub.cancelAllTrackpadInteractions(endActiveDrag: true)
         pocketLocked = false
         hub.phonePocketLocked = false
         hub.reapplyPhonePowerAndBrightnessPolicy()

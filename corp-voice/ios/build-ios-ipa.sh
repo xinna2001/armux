@@ -1,14 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Native iOS ARM64 builder for ARMux-Safe v1.7.3 (60fps Hardware H.264 + Dual-Screen AR HUD + Full-Duplex Voice + Instant Local SideStore OTA)
+# Native iOS ARM64 builder for ARMux-Safe v1.7.4 (Hardware H.264 + Dual-Screen AR HUD + Full-Duplex Voice + Verified Speed-Probed SideStore OTA)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 COMMON_DIR="${SCRIPT_DIR}/../common"
-VERSION="${POCKETHUD_VOICE_VERSION:-1.7.3}"
-BUILD_NUM="$(printf '%s' "${VERSION}" | tr -cd '0-9')"
-[[ -z "${BUILD_NUM}" ]] && BUILD_NUM="173"
-OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.7.3-ios-arm64.ipa>}"
+VERSION_TOOL="${SCRIPT_DIR}/../../scripts/compute_build_version.py"
+VERSION="${POCKETHUD_VOICE_VERSION:-1.7.4}"
+MARKETING_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field marketing_version)"
+DISPLAY_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field display_version)"
+BUILD_NUM="$(python3 "${VERSION_TOOL}" "${VERSION}" --field build_number)"
+OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.7.4-ios-arm64.ipa>}"
 
 SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
 WORK="$(mktemp -d)"
@@ -18,34 +20,46 @@ APP_DIR="${WORK}/Payload/PocketHUDVoiceiOS.app"
 mkdir -p "${APP_DIR}"
 
 cp "${SCRIPT_DIR}/PocketHUDVoiceiOS/Info.plist" "${APP_DIR}/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${VERSION}" "${APP_DIR}/Info.plist" || true
+/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString ${MARKETING_VER}" "${APP_DIR}/Info.plist" || true
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${BUILD_NUM}" "${APP_DIR}/Info.plist" || true
+/usr/libexec/PlistBuddy -c "Set :ARMuxDisplayVersion ${DISPLAY_VER}" "${APP_DIR}/Info.plist" 2>/dev/null || \
+  /usr/libexec/PlistBuddy -c "Add :ARMuxDisplayVersion string ${DISPLAY_VER}" "${APP_DIR}/Info.plist" || true
 echo -n "APPL????" > "${APP_DIR}/PkgInfo"
 swift "${SCRIPT_DIR}/../../scripts/gen_armux_icon.swift" safe ios-appdir "${APP_DIR}"
 
-echo "[1/3] Compiling C11 Apple ARD Type-30 + ZRLE/Zlib VNC engine (arm64-apple-ios16.0)..."
+echo "[1/4] Compiling C11 Apple ARD Type-30 + ZRLE/Zlib VNC engine (arm64-apple-ios16.0)..."
 xcrun --sdk iphoneos clang -O2 -std=c11 -Wall -Wextra \
   -isysroot "${SDK_PATH}" \
   -target arm64-apple-ios16.0 \
   -c "${COMMON_DIR}/phud_rfb_ard.c" \
   -o "${WORK}/phud_rfb_ard.o"
 
-echo "[2/3] Compiling native SwiftUI Dual-Screen ExternalDisplay + AVAudioEngine iOS arm64 binary..."
+echo "[2/4] Compiling Objective-C exception safety bridge (arm64-apple-ios16.0)..."
+xcrun --sdk iphoneos clang -O2 -fobjc-arc -Wall -Wextra \
+  -isysroot "${SDK_PATH}" \
+  -target arm64-apple-ios16.0 \
+  -I "${COMMON_DIR}" \
+  -I "${SCRIPT_DIR}/PocketHUDVoiceiOS" \
+  -c "${SCRIPT_DIR}/PocketHUDVoiceiOS/ObjCExceptionCatcher.m" \
+  -o "${WORK}/ObjCExceptionCatcher.o"
+
+echo "[3/4] Compiling native SwiftUI Dual-Screen ExternalDisplay + AVAudioEngine iOS arm64 binary..."
 xcrun --sdk iphoneos swiftc -O \
   -sdk "${SDK_PATH}" \
   -target arm64-apple-ios16.0 \
   -parse-as-library \
-  -import-objc-header "${COMMON_DIR}/phud_rfb_ard.h" \
+  -import-objc-header "${SCRIPT_DIR}/PocketHUDVoiceiOS/ObjCExceptionCatcher.h" \
   -framework UIKit -framework SwiftUI -framework AVFoundation -framework Network -framework CryptoKit -framework Security -framework CoreGraphics -framework CoreMedia -framework VideoToolbox -framework QuartzCore \
   "${SCRIPT_DIR}/PocketHUDVoiceiOS/AppMain.swift" \
   "${WORK}/phud_rfb_ard.o" \
+  "${WORK}/ObjCExceptionCatcher.o" \
   -lz \
   -o "${APP_DIR}/PocketHUDVoiceiOS"
 
 chmod 755 "${APP_DIR}/PocketHUDVoiceiOS"
 codesign --force --sign - "${APP_DIR}"
 
-echo "[3/3] Packaging IPA archive (${OUT_IPA})..."
+echo "[4/4] Packaging IPA archive (${OUT_IPA})..."
 mkdir -p "$(dirname "${OUT_IPA}")"
 OUT_ABS="$(cd "$(dirname "${OUT_IPA}")" && pwd)/$(basename "${OUT_IPA}")"
 pushd "${WORK}" >/dev/null

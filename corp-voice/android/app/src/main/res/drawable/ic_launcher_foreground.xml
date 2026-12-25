@@ -7,7 +7,7 @@
     android:viewportHeight="108">
 
     <!--
-      Converged ARMux v1.7.3 Brand Mark (Over-Under Interlocked "A" Arch + Cyan-Sapphire Wing)
+      Converged ARMux v1.7.4 Brand Mark (Over-Under Interlocked "A" Arch + Cyan-Sapphire Wing)
       All artwork strictly bounded inside [27..83] within the 66dp [24..84] Adaptive Icon safe zone.
     -->
 
@@ -91,9 +91,9 @@
         </aapt:attr>
     </path>
 
-    <!-- Pass 3: Right Sweeping Cyan-Sapphire Wing (drawn OVER the Right Leg of "A") -->
+    <!-- Pass 3: Right Sweeping Cyan-Sapphire Wing (drawn OVER the Right Leg of "A", exact 54dp seam) -->
     <group>
-        <clip-path android:pathData="M50.4,24h33.6v60h-33.6z" />
+        <clip-path android:pathData="M54,24h30v60h-30z" />
         <path
             android:fillColor="#4006B6D4"
             android:pathData="M29.52,66.36C39.60,56.28 59.76,51.96 79.20,54.12C82.80,54.70 82.44,60.24 77.76,61.18C59.76,63.84 42.48,65.64 32.40,72.48C28.44,74.86 27.00,69.60 29.52,66.36Z" />
