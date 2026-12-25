@@ -264,6 +264,25 @@ final class MacBacklightController {
         }
     }
 
+    /// Continuously enforces 0.0 brightness throughout an active remote session WITHOUT overwriting savedBrightness!
+    func enforceZeroDuringActiveSession() {
+        lock.lock()
+        defer { lock.unlock() }
+        if !isDimmedByApp {
+            if let cur = readCurrentBrightness(), cur > 0.02 {
+                savedBrightness = cur
+            } else if let raw = try? String(contentsOf: persistenceFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+                      let prev = Float(raw), prev > 0.02 {
+                savedBrightness = prev
+            } else if savedBrightness <= 0.02 {
+                savedBrightness = 0.65
+            }
+            try? String(format: "%.4f\n", savedBrightness).write(to: persistenceFile, atomically: true, encoding: .utf8)
+            isDimmedByApp = true
+        }
+        _ = writeHardwareBrightness(0.0)
+    }
+
     func restoreOriginal() {
         lock.lock()
         defer { lock.unlock() }
@@ -289,6 +308,103 @@ final class MacBacklightController {
             dimToZero()
             return true
         }
+    }
+}
+
+// MARK: - Hardware Brightness Key Interceptor (Swallows F1/F2 & NX_KEYTYPE_BRIGHTNESS While Remote Session Is Active)
+
+final class BrightnessKeyBlocker {
+    private let stateLock = NSLock()
+    private var enforced: Bool = false
+    fileprivate var eventTap: CFMachPort?
+    private var runLoopSource: CFRunLoopSource?
+    var onSwallowBrightnessKey: (() -> Void)?
+
+    func setEnforced(_ active: Bool) {
+        stateLock.lock()
+        enforced = active
+        stateLock.unlock()
+        if active {
+            ensureTapInstalledOnMain()
+        }
+    }
+
+    var isEnforced: Bool {
+        stateLock.lock()
+        let v = enforced
+        stateLock.unlock()
+        return v
+    }
+
+    private func ensureTapInstalledOnMain() {
+        if let tap = eventTap {
+            if !CGEvent.tapIsEnabled(tap: tap) {
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return
+        }
+        guard AXIsProcessTrusted() else { return }
+        let sysDefinedMask: CGEventMask = (1 << 14) // NSSystemDefined (media / brightness keys)
+        let keyMask: CGEventMask = (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
+        let mask = sysDefinedMask | keyMask
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cghidEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, userInfo in
+                guard let userInfo = userInfo else { return Unmanaged.passUnretained(event) }
+                let blocker = Unmanaged<BrightnessKeyBlocker>.fromOpaque(userInfo).takeUnretainedValue()
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let t = blocker.eventTap, blocker.isEnforced {
+                        CGEvent.tapEnable(tap: t, enable: true)
+                    }
+                    return Unmanaged.passUnretained(event)
+                }
+                guard blocker.isEnforced else {
+                    return Unmanaged.passUnretained(event)
+                }
+                if type.rawValue == 14 {
+                    if let nsEv = NSEvent(cgEvent: event), nsEv.subtype.rawValue == 8 {
+                        let nxKey = Int((UInt32(truncatingIfNeeded: nsEv.data1) >> 16) & 0xFFFF)
+                        // NX_KEYTYPE_BRIGHTNESS_UP = 2, NX_KEYTYPE_BRIGHTNESS_DOWN = 3
+                        if nxKey == 2 || nxKey == 3 {
+                            blocker.onSwallowBrightnessKey?()
+                            return nil
+                        }
+                    }
+                } else if type == .keyDown || type == .keyUp {
+                    let vk = event.getIntegerValueField(.keyboardEventKeycode)
+                    // Apple keyboard hardware brightness keycodes (144 = F2 Brightness Up, 145 = F1 Brightness Down)
+                    if vk == 144 || vk == 145 {
+                        blocker.onSwallowBrightnessKey?()
+                        return nil
+                    }
+                }
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: selfPtr
+        ) else {
+            return
+        }
+        let src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
+        CGEvent.tapEnable(tap: tap, enable: true)
+        eventTap = tap
+        runLoopSource = src
+    }
+
+    func stop() {
+        setEnforced(false)
+        if let tap = eventTap {
+            CGEvent.tapEnable(tap: tap, enable: false)
+        }
+        if let src = runLoopSource {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+        }
+        runLoopSource = nil
+        eventTap = nil
     }
 }
 
@@ -385,9 +501,24 @@ final class MacSessionLockController {
 final class CaffeinateSupervisor {
     private var proc: Process?
     private var displayProc: Process?
+    private var lastUserActivityPulse: CFAbsoluteTime = 0
 
     var isRunning: Bool {
         return proc?.isRunning == true
+    }
+
+    /// Periodically declares local user activity while a remote session is active so macOS idle Screen Saver / Auto-Lock NEVER locks the Mac mid-session!
+    func pulseUserActivityIfNeeded() {
+        let now = CFAbsoluteTimeGetCurrent()
+        guard now - lastUserActivityPulse >= 12.0 else { return }
+        lastUserActivityPulse = now
+        guard FileManager.default.isExecutableFile(atPath: "/usr/bin/caffeinate") else { return }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+        p.arguments = ["-u", "-t", "25"]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
     }
 
     func setEnabled(_ enabled: Bool) {
@@ -1801,11 +1932,22 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
     }
 
+    func notifyScreenLockStateChanged() {
+        captureQueue.async { [weak self] in
+            guard let self = self, self.hasActiveClient else { return }
+            self.pushPermStateIfChangedOnCaptureQueue()
+            if !MacSessionLockController.isScreenLocked() {
+                self.attemptStartCaptureOrNotifyPermOnCaptureQueue()
+            }
+        }
+    }
+
     private func pushPermStateIfChangedOnCaptureQueue() {
         guard hasActiveClient else { return }
         let scMissing = !CGPreflightScreenCaptureAccess()
         let axMissing = !AXIsProcessTrusted()
-        let bits: UInt8 = (scMissing ? 0x01 : 0x00) | (axMissing ? 0x02 : 0x00)
+        let macLocked = MacSessionLockController.isScreenLocked()
+        let bits: UInt8 = (scMissing ? 0x01 : 0x00) | (axMissing ? 0x02 : 0x00) | (macLocked ? 0x04 : 0x00)
         if bits != lastSentPermBits {
             lastSentPermBits = bits
             enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typePermState, flags: bits))
@@ -2718,6 +2860,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let supervisor = VoiceBridgeSupervisor()
     private let videoServer = IntranetH264DesktopServer()
     private lazy var backlight = MacBacklightController(persistenceFile: store.savedBrightnessFile)
+    private let brightnessBlocker = BrightnessKeyBlocker()
     private let lockController = MacSessionLockController()
     private let caffeinate = CaffeinateSupervisor()
     private let feishuAutomator = FeishuMeetingAutomator()
@@ -2769,6 +2912,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         setupMenus()
         setupMinimalWindow()
         setupTerminationSignalGuards()
+        brightnessBlocker.onSwallowBrightnessKey = { [weak self] in
+            self?.backlight.enforceZeroDuringActiveSession()
+        }
         videoServer.onExplicitEndSession = { [weak self] in
             self?.executeImmediateEndSessionLock()
         }
@@ -2804,6 +2950,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         signal(SIGINT, SIG_IGN)
         let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         termSrc.setEventHandler { [weak self] in
+            self?.brightnessBlocker.stop()
             self?.videoServer.stop()
             self?.backlight.restoreOriginal()
             self?.caffeinate.stop()
@@ -2816,6 +2963,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         intSrc.setEventHandler { [weak self] in
+            self?.brightnessBlocker.stop()
             self?.videoServer.stop()
             self?.backlight.restoreOriginal()
             self?.caffeinate.stop()
@@ -2838,6 +2986,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationWillTerminate(_ notification: Notification) {
         fastPollTimer?.invalidate()
+        brightnessBlocker.stop()
         videoServer.stop()
         backlight.restoreOriginal()
         _ = supervisor.runAudioFlag("--restore-audio")
@@ -2946,13 +3095,15 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if snapMatchesLiveBridge && snap.cmdSeq > lastHandledCmdSeq {
             lastHandledCmdSeq = snap.cmdSeq
             if snap.cmd == "TOGGLE_MAC_BLACKOUT" {
-                let nowDimmed = backlight.toggleManual()
-                manualRevealOverride = !nowDimmed
+                // Privacy hard-lock: while connected, NEVER allow un-dimming the unlocked Mac screen!
+                backlight.enforceZeroDuringActiveSession()
+                manualRevealOverride = false
             } else if snap.cmd == "LOCK_MAC_NOW" {
                 executeImmediateEndSessionLock(forceLock: true)
             } else if snap.cmd == "MAC_UNLOCKED_DIM_NOW" {
-                if config.isAutoMacBlackoutEnabled && !manualRevealOverride && !inEndingCooldown {
-                    backlight.dimToZero()
+                if !inEndingCooldown {
+                    backlight.enforceZeroDuringActiveSession()
+                    videoServer.notifyScreenLockStateChanged()
                 }
             } else if snap.cmd == "AI_AUTO_WAKE" {
                 requestAudioIsolationSerial(isolated: true)
@@ -2966,9 +3117,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 feishuAutomator.launchMeetingAndShareAsync { [weak self] in
                     guard let self = self else { return }
                     DispatchQueue.main.async {
-                        if self.config.isAutoMacBlackoutEnabled && !self.manualRevealOverride {
-                            self.backlight.dimToZero()
-                        }
+                        self.backlight.enforceZeroDuringActiveSession()
                     }
                 }
             } else if snap.cmd == "STOP_FEISHU_SHARE" {
@@ -2985,30 +3134,29 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             }
         }
 
-        // Re-clamp physical MacBook screen to 0 brightness the instant VNC password unlock wakes WindowServer!
-        if activeNow && config.isAutoMacBlackoutEnabled && !manualRevealOverride {
-            if wasScreenLocked && !lockedNow {
-                backlight.dimToZero()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-                    guard let self = self, self.wasConnected, self.config.isAutoMacBlackoutEnabled, !self.manualRevealOverride else { return }
-                    self.backlight.dimToZero()
-                }
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
-                    guard let self = self, self.wasConnected, self.config.isAutoMacBlackoutEnabled, !self.manualRevealOverride else { return }
-                    self.backlight.dimToZero()
-                }
-            }
+        // Notify video server immediately on any macOS Lock <-> Unlock transition so 60fps SCStream resumes in 0ms!
+        if wasScreenLocked != lockedNow {
+            videoServer.notifyScreenLockStateChanged()
         }
         wasScreenLocked = lockedNow
 
+        // Privacy ironclad rule: throughout the entire connected session (and during brief disconnect auto-lock grace window),
+        // intercept hardware brightness keys AND continuously clamp physical Mac brightness to 0.0 so nobody can peek at the unlocked screen!
+        let enforcePrivacyBlackout = activeNow || (pendingAutoRelockAt != nil)
+        brightnessBlocker.setEnforced(enforcePrivacyBlackout)
+        if enforcePrivacyBlackout {
+            backlight.enforceZeroDuringActiveSession()
+        }
+        if activeNow && !lockedNow {
+            caffeinate.pulseUserActivityIfNeeded()
+            backlight.enforceZeroDuringActiveSession()
+        }
+
         if activeNow && (!wasConnected || (voiceConnectedValid && snap.sessionId > 0 && snap.sessionId != lastHandledSessionId)) {
-            let wasAlreadyConnected = wasConnected
             wasConnected = true
             lockSequenceId &+= 1
             lastExplicitLockTime = 0
-            if !wasAlreadyConnected {
-                manualRevealOverride = false
-            }
+            manualRevealOverride = false
             pendingAutoRelockAt = nil
             pendingBrightnessRestoreAt = nil
             if voiceConnectedValid && snap.sessionId > 0 {
@@ -3016,10 +3164,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 ignoredVoiceSessionId = 0
             }
             caffeinate.setSessionDisplayAwake(true)
-            requestAudioIsolationSerial(isolated: true)
-            if config.isAutoMacBlackoutEnabled && !manualRevealOverride {
-                backlight.dimToZero()
+            if !lockedNow {
+                caffeinate.pulseUserActivityIfNeeded()
             }
+            requestAudioIsolationSerial(isolated: true)
+            backlight.enforceZeroDuringActiveSession()
             refreshFullUiStatus()
             return
         } else if !activeNow && wasConnected {
@@ -3030,18 +3179,23 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 manualRevealOverride = false
                 caffeinate.setSessionDisplayAwake(false)
                 skydiveController.sleepVoice()
-                // Debounce unexpected brief network/socket jitter by 3.0s so Mac screen & audio never flicker on transient reconnect!
-                pendingBrightnessRestoreAt = Date().addingTimeInterval(3.0)
+                // CRITICAL PRIVACY FIX: NEVER restore brightness before locking!
+                // Keep screen at 0.0 during 6.0s network-jitter window; if still disconnected at 6.0s, lock FIRST while 0.0, then illuminate Lock Screen!
                 if config.isAutoLockOnDisconnectEnabled {
-                    pendingAutoRelockAt = Date().addingTimeInterval(8.0)
+                    pendingBrightnessRestoreAt = nil
+                    pendingAutoRelockAt = Date().addingTimeInterval(6.0)
+                } else {
+                    pendingAutoRelockAt = nil
+                    pendingBrightnessRestoreAt = Date().addingTimeInterval(4.0)
                 }
             }
             refreshFullUiStatus()
             return
         }
 
-        if !activeNow, let restoreAt = pendingBrightnessRestoreAt, Date() >= restoreAt {
+        if !activeNow, pendingAutoRelockAt == nil, let restoreAt = pendingBrightnessRestoreAt, Date() >= restoreAt {
             pendingBrightnessRestoreAt = nil
+            brightnessBlocker.setEnforced(false)
             requestAudioIsolationSerial(isolated: false)
             backlight.restoreOriginal()
             refreshFullUiStatus()
@@ -3052,6 +3206,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             let vnc = MacSessionLockController.queryVncPortState()
             if !vnc.remoteEstablished {
                 pendingAutoRelockAt = nil
+                brightnessBlocker.setEnforced(false)
+                requestAudioIsolationSerial(isolated: false)
                 if config.isAutoLockOnDisconnectEnabled {
                     lockAndIlluminateLockScreen()
                 } else {
@@ -3085,6 +3241,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         manualRevealOverride = false
         pendingBrightnessRestoreAt = nil
         pendingAutoRelockAt = nil
+        brightnessBlocker.setEnforced(false)
         caffeinate.setSessionDisplayAwake(false)
         requestAudioIsolationSerial(isolated: false)
 
@@ -3297,7 +3454,15 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             DispatchQueue.main.async {
                 self.codeLabel.stringValue = cfgSnap.displayCode(primaryIp: ips.primary)
                 self.hintLabel.stringValue = "复制连接码到手机即可一键直连"
-                self.autoBlackoutItem.state = cfgSnap.isAutoMacBlackoutEnabled ? .on : .off
+                if connected {
+                    self.autoBlackoutItem.title = "🔒 连接期间强制纯黑防窥（不可调亮）"
+                    self.autoBlackoutItem.state = .on
+                    self.autoBlackoutItem.isEnabled = false
+                } else {
+                    self.autoBlackoutItem.title = "连接时电脑强制纯黑防窥"
+                    self.autoBlackoutItem.state = .on
+                    self.autoBlackoutItem.isEnabled = false
+                }
                 self.autoRelockItem.state = cfgSnap.isAutoLockOnDisconnectEnabled ? .on : .off
                 self.refreshDynamicMenuVisibility()
 
@@ -3369,12 +3534,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func toggleAutoBlackout() {
-        config.autoMacBlackout = !config.isAutoMacBlackoutEnabled
+        // Always enforce 0-brightness privacy blackout while connected so unlocked Mac screen cannot be viewed locally
+        config.autoMacBlackout = true
         store.save(config)
-        if !config.isAutoMacBlackoutEnabled {
-            backlight.restoreOriginal()
-        } else if wasConnected {
-            backlight.dimToZero()
+        if wasConnected || videoServer.hasActiveClient {
+            backlight.enforceZeroDuringActiveSession()
         }
         refreshFullUiStatus()
     }
@@ -3494,6 +3658,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func quitAndRestore() {
+        brightnessBlocker.stop()
         videoServer.stop()
         backlight.restoreOriginal()
         caffeinate.stop()
@@ -3569,7 +3734,7 @@ if CommandLine.arguments.contains("--self-test") {
 
 if CommandLine.arguments.contains("--restore-backlight") {
     let store = VoiceConfigStore()
-    let bl = MacBacklightController(crashRecoveryFile: store.savedBrightnessFile)
+    let bl = MacBacklightController(persistenceFile: store.savedBrightnessFile)
     bl.restoreOriginal()
     exit(0)
 }

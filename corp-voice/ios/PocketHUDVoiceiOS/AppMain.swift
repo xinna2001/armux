@@ -1655,9 +1655,11 @@ final class IOSHardwareVideoEngine: ObservableObject {
                 } else if ptype == 0x05 {
                     let scNeed = (pflags & 0x01) != 0
                     let axNeed = (pflags & 0x02) != 0
+                    let macLocked = (pflags & 0x04) != 0
                     DispatchQueue.main.async { [weak self] in
                         self?.permissionNeeded = scNeed
                         self?.axPermissionNeeded = axNeed
+                        SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(macLocked)
                         if scNeed {
                             SharedVoiceDesktopHub.shared.onVideoPermissionNeeded()
                         }
@@ -2807,6 +2809,21 @@ final class SharedVoiceDesktopHub: ObservableObject {
         }
     }
 
+    @Published var macReportedLocked: Bool = false
+
+    func onVideoReportedMacLockState(_ locked: Bool) {
+        if macReportedLocked != locked {
+            macReportedLocked = locked
+        }
+        if locked {
+            if voice.connected {
+                voice.triggerEncryptedUnlock()
+            } else if !lastMacPassword.isEmpty && !vnc.connected && !vnc.connecting && !lastKnownHosts.isEmpty {
+                scheduleDelayedVncFallback(hosts: lastKnownHosts, username: lastMacUser, password: lastMacPassword)
+            }
+        }
+    }
+
     func deliverVncFrame(_ cgImg: CGImage, logicalSize: CGSize) {
         guard !video.hasFirstFrame else { return }
         for canvas in canvases.allObjects {
@@ -3823,7 +3840,54 @@ final class IOSDuplexAudioEngine: ObservableObject {
     private var savedVoicePort: UInt16 = 48020
     private var savedVoiceUser: String = "bytedance"
     private var savedVoicePass: String = ""
+    private var activeAuthHex: String = ""
+    private var activeSrvNonceHex: String = ""
+    private var activeSrvEphPubHex: String = ""
+    private var lastAutoUnlockSentTime: CFAbsoluteTime = 0
+    @Published var macScreenLocked: Bool = false
     private var voiceReconnectWorkItem: DispatchWorkItem?
+
+    var hasEffectiveUnlockPassword: Bool {
+        let mem = savedVoicePass.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !mem.isEmpty { return true }
+        return !IOSMacPasswordVault.loadSaved().password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Triggers X25519 ECDH encrypted unlock -> Mac 127.0.0.1:5900 ARD loopback unlock whenever Mac is locked (initial connect, network reconnect, or mid-session re-lock)!
+    func triggerEncryptedUnlock(overridePassword: String? = nil, force: Bool = false) {
+        if let ov = overridePassword?.trimmingCharacters(in: .whitespacesAndNewlines), !ov.isEmpty {
+            savedVoicePass = ov
+            SharedVoiceDesktopHub.shared.onVoiceHandshakeSucceeded(
+                host: activeHost.isEmpty ? (savedVoiceHosts.first ?? "") : activeHost,
+                voicePort: savedVoicePort,
+                macUser: savedVoiceUser,
+                macPass: ov
+            )
+        }
+        let candidatePass = !savedVoicePass.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? savedVoicePass.trimmingCharacters(in: .whitespacesAndNewlines)
+            : IOSMacPasswordVault.loadSaved().password.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidatePass.isEmpty else { return }
+
+        let now = CFAbsoluteTimeGetCurrent()
+        if !force && (now - lastAutoUnlockSentTime) < 3.2 {
+            return
+        }
+        guard connected, !activeAuthHex.isEmpty, !activeSrvNonceHex.isEmpty, !activeSrvEphPubHex.isEmpty else {
+            return
+        }
+        if let sealedCmd = IOSVoiceCodeParser.sealUnlockEnvelope(
+            authHex: activeAuthHex,
+            srvNonceHex: activeSrvNonceHex,
+            srvEphPubHex: activeSrvEphPubHex,
+            macUser: savedVoiceUser.isEmpty ? macVncUser : savedVoiceUser,
+            macPass: candidatePass
+        ) {
+            lastAutoUnlockSentTime = now
+            feishuStatusMessage = "🔐 网络已恢复，正在通过本机 127.0.0.1:5900 自动解锁电脑..."
+            sendCommand(sealedCmd, haptic: false)
+        }
+    }
 
     func connectAllInOne(rawInput: String, macUser: String, macPassword: String, rememberPassword: Bool = false) {
         guard let parsed = IOSVoiceCodeParser.parse(rawInput), !parsed.hosts.isEmpty else {
@@ -4113,22 +4177,15 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     self.connected = true
                     self.sessionEstablishedOnce = true
                     self.activeHost = host
+                    self.activeAuthHex = authHex
+                    self.activeSrvNonceHex = effectiveNonce
+                    self.activeSrvEphPubHex = effectivePub
                     self.aiVoiceState = self.muted ? "MUTED" : "SLEEP"
                     self.statusMessage = ""
                     self.recordInboundActivity(isPong: true)
 
-                    // Auto-unlock locked Mac via X25519 ECDH forward-secret encrypted envelope (NEVER sends cleartext password!)
-                    let cleanPass = macPass.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !cleanPass.isEmpty,
-                       let sealedCmd = IOSVoiceCodeParser.sealUnlockEnvelope(
-                           authHex: authHex,
-                           srvNonceHex: effectiveNonce,
-                           srvEphPubHex: effectivePub,
-                           macUser: macUser,
-                           macPass: cleanPass
-                       ) {
-                        self.sendCommand(sealedCmd, haptic: false)
-                    }
+                    // Auto-unlock locked Mac via X25519 ECDH forward-secret encrypted envelope -> Mac 127.0.0.1:5900 loopback!
+                    self.triggerEncryptedUnlock(overridePassword: macPass, force: true)
                     if self.muted {
                         self.sendCommand("MUTE_AI_NOW", haptic: false)
                     }
@@ -4530,6 +4587,16 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 feishuStatusMessage = "✅ Mac 飞书会议已开启共享桌面，正在自动跳入飞书..."
                 UIApplication.shared.open(u)
             }
+        } else if meta.hasPrefix("MAC_LOCK_STATE:") {
+            let st = String(meta.dropFirst("MAC_LOCK_STATE:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            let isLocked = (st == "LOCKED")
+            macScreenLocked = isLocked
+            SharedVoiceDesktopHub.shared.macReportedLocked = isLocked
+            if isLocked {
+                triggerEncryptedUnlock(force: false)
+            } else {
+                feishuStatusMessage = ""
+            }
         } else if meta.hasPrefix("AI_STATE:") {
             let st = String(meta.dropFirst("AI_STATE:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
             if !st.isEmpty {
@@ -4679,6 +4746,12 @@ final class IOSDuplexAudioEngine: ObservableObject {
         teardownActiveVoiceConnectionOnly()
         connecting = false
         connected = false
+        activeSrvNonceHex = ""
+        activeSrvEphPubHex = ""
+        if !voiceSessionDesired {
+            macScreenLocked = false
+            SharedVoiceDesktopHub.shared.macReportedLocked = false
+        }
         SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
         statusMessage = message
         if voiceSessionDesired {
@@ -5016,18 +5089,55 @@ struct PocketHUDVoiceRootView: View {
 
                         if !dismissFeishuCard {
                             VStack(spacing: 12) {
-                                Text(video.permissionNeeded ? "🖥️ 待开启 Mac 60 帧极速投屏权限" : "🟢 全双工 AI 语音与纯黑触控已接通")
+                                let macLockedNoPass = (voice.macScreenLocked || hub.macReportedLocked) && !voice.hasEffectiveUnlockPassword
+                                Text(macLockedNoPass
+                                     ? "🔒 网络重连后电脑已安全自动锁屏"
+                                     : (video.permissionNeeded ? "🖥️ 待开启 Mac 60 帧极速投屏权限" : "🟢 全双工 AI 语音与纯黑触控已接通"))
                                     .font(.system(size: 15.5, weight: .bold))
-                                    .foregroundColor(video.permissionNeeded ? .orange : Color(red: 0.43, green: 0.91, blue: 0.72))
+                                    .foregroundColor((video.permissionNeeded || macLockedNoPass) ? .orange : Color(red: 0.43, green: 0.91, blue: 0.72))
                                 Text(!voice.feishuStatusMessage.isEmpty
                                      ? voice.feishuStatusMessage
-                                     : (video.permissionNeeded
-                                        ? "请在 Mac 端 ARMux 点右上角 ⚙️ ->「开启录屏与系统录音权限」，授权后同网与跨飞连均可直连 60 帧原生桌面（或临时拉起飞书投屏）"
-                                        : "正在自动解锁工位 Mac 桌面或等待画面首帧...\n本页黑色背景已作为远程多指触控板实时生效"))
+                                     : (macLockedNoPass
+                                        ? "输入电脑开机密码即可走本机 127.0.0.1:5900 秒速解锁并继续保持电脑纯黑防窥"
+                                        : (video.permissionNeeded
+                                           ? "请在 Mac 端 ARMux 点右上角 ⚙️ ->「开启录屏与系统录音权限」，授权后同网与跨飞连均可直连 60 帧原生桌面（或临时拉起飞书投屏）"
+                                           : "正在自动解锁工位 Mac 桌面或等待画面首帧...\n本页黑色背景已作为远程多指触控板实时生效")))
                                     .font(.system(size: 12))
                                     .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
                                     .multilineTextAlignment(.center)
                                     .lineSpacing(2)
+                                if macLockedNoPass || voice.feishuStatusMessage.contains("密码") || voice.feishuStatusMessage.contains("锁屏") {
+                                    HStack(spacing: 8) {
+                                        SecureField("输入电脑开机密码", text: $macPassText)
+                                            .font(.system(size: 13.5, design: .monospaced))
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 9)
+                                            .background(Color.black.opacity(0.55))
+                                            .cornerRadius(10)
+                                            .foregroundColor(.white)
+                                        Button(action: {
+                                            let trimmed = macPassText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                            guard !trimmed.isEmpty else { return }
+                                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                            IOSMacPasswordVault.saveOrClear(password: trimmed, remember: rememberMacPass)
+                                            if voice.connected {
+                                                voice.triggerEncryptedUnlock(overridePassword: trimmed, force: true)
+                                            } else if !hub.isAnySessionActive {
+                                                voice.connectAllInOne(rawInput: codeText, macUser: macUserText, macPassword: trimmed, rememberPassword: rememberMacPass)
+                                            } else {
+                                                vnc.start(hosts: [voice.activeHost].filter { !$0.isEmpty }, username: macUserText, password: trimmed)
+                                            }
+                                        }) {
+                                            Text("🔑 解锁")
+                                                .font(.system(size: 13, weight: .bold))
+                                                .foregroundColor(.white)
+                                                .padding(.horizontal, 14)
+                                                .padding(.vertical, 9)
+                                                .background(Color.green.opacity(0.88))
+                                                .cornerRadius(10)
+                                        }
+                                    }
+                                }
                                 HStack(spacing: 8) {
                                     Button(action: {
                                         if !voice.lastMeetingUrl.isEmpty, let u = URL(string: voice.lastMeetingUrl) {

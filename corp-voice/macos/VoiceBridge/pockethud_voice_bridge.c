@@ -1464,7 +1464,8 @@ typedef struct voice_session {
     char srv_nonce_hex[33];
     uint8_t srv_eph_priv[32];
     char srv_eph_pub_hex[65];
-    bool unlock_nonce_consumed;
+    char seen_unlock_cpubs[8][65];
+    uint8_t seen_unlock_count;
     char status_file[256];
     char meta_file[256];
     char last_sent_meta[512];
@@ -1792,10 +1793,20 @@ static void *downlink_sender_thread(void *arg) {
     double last_cx = 0.0, last_cy = 0.0;
     bool cursor_init = false;
     bool sent_initial_ai_state = false;
+    int last_reported_lock_state = 0;
 
     while (g_running && sess->alive) {
         if ((poll_ticks++ % 12u) == 0u) {
             maybe_push_meta_file(sess);
+            if (((poll_ticks - 1u) % 24u) == 0u) {
+                int cur_locked = is_mac_screen_locked_c() ? 1 : 0;
+                if (cur_locked != last_reported_lock_state) {
+                    const char *lock_meta = cur_locked ? "MAC_LOCK_STATE:LOCKED" : "MAC_LOCK_STATE:UNLOCKED";
+                    if (send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)lock_meta, (uint16_t)strlen(lock_meta))) {
+                        last_reported_lock_state = cur_locked;
+                    }
+                }
+            }
             if (!sent_initial_ai_state && sess->power_save_enabled) {
                 const char *init_st = "AI_STATE:SLEEP";
                 if (send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)init_st, (uint16_t)strlen(init_st))) {
@@ -1964,7 +1975,8 @@ static void run_voice_session(voice_session_t *sess) {
     setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &tv_auth, sizeof(tv_auth));
 
     generate_session_ephemeral_secrets(sess);
-    sess->unlock_nonce_consumed = false;
+    sess->seen_unlock_count = 0u;
+    memset(sess->seen_unlock_cpubs, 0, sizeof(sess->seen_unlock_cpubs));
 
     char auth_line[160];
     if (!recv_line_trimmed(cfd, auth_line, sizeof(auth_line))) {
@@ -2209,11 +2221,30 @@ static void run_voice_session(voice_session_t *sess) {
                 uint8_t dec_pt[228];
                 size_t dec_len = 0u;
                 memset(dec_pt, 0, sizeof(dec_pt));
-                if (!sess->unlock_nonce_consumed &&
+                const char *after_pfx = cmd_str + 15;
+                char cur_cpub[65] = {0};
+                bool replay_seen = false;
+                if (strlen(after_pfx) > 66u && after_pfx[64] == ':') {
+                    for (size_t i = 0; i < 64u; i++) {
+                        char c = after_pfx[i];
+                        cur_cpub[i] = (c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : c;
+                    }
+                    cur_cpub[64] = '\0';
+                    uint8_t lim = sess->seen_unlock_count < 8u ? sess->seen_unlock_count : 8u;
+                    for (uint8_t k = 0u; k < lim; k++) {
+                        if (strcmp(sess->seen_unlock_cpubs[k], cur_cpub) == 0) {
+                            replay_seen = true;
+                            break;
+                        }
+                    }
+                } else {
+                    replay_seen = true;
+                }
+                if (!replay_seen &&
                     sess->srv_nonce_hex[0] != '\0' &&
-                    phud_unlock_open(sess->auth_hex, sess->srv_nonce_hex, sess->srv_eph_priv, cmd_str + 15, dec_pt, sizeof(dec_pt), &dec_len)) {
-                    sess->unlock_nonce_consumed = true;
-                    memset(sess->srv_eph_priv, 0, sizeof(sess->srv_eph_priv));
+                    phud_unlock_open(sess->auth_hex, sess->srv_nonce_hex, sess->srv_eph_priv, after_pfx, dec_pt, sizeof(dec_pt), &dec_len)) {
+                    memcpy(sess->seen_unlock_cpubs[sess->seen_unlock_count % 8u], cur_cpub, 65u);
+                    sess->seen_unlock_count++;
                     const char *body = (const char *)dec_pt;
                     const char *tab = strchr(body, '\t');
                     if (tab && tab[1] != '\0') {
@@ -2327,6 +2358,7 @@ static void run_voice_session(voice_session_t *sess) {
 static void *detached_session_entry(void *arg) {
     voice_session_t *sess = (voice_session_t *)arg;
     run_voice_session(sess);
+    memset(sess->srv_eph_priv, 0, sizeof(sess->srv_eph_priv));
     pthread_mutex_destroy(&sess->preroll_mu);
     pthread_mutex_destroy(&sess->write_mu);
     close(sess->fd);

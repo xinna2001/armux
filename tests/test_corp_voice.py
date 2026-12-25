@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -214,6 +215,17 @@ class CorpVoiceEditionTest(unittest.TestCase):
                 "-o",
                 str(out_bin),
             ]
+            if sys.platform == "darwin":
+                cmd += [
+                    "-framework",
+                    "CoreAudio",
+                    "-framework",
+                    "AudioToolbox",
+                    "-framework",
+                    "CoreFoundation",
+                    "-framework",
+                    "ApplicationServices",
+                ]
             res = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"Compile failed:\n{res.stderr}")
 

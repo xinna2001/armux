@@ -548,9 +548,10 @@ public class VoiceDuplexService extends Service {
             final String srvNonce = activeServerNonceHex;
             final String srvPub = activeServerEphPubHex;
             VoiceCodeConfig liveCfg = VoiceCodeConfig.load(VoiceDuplexService.this);
-            if (!liveCfg.macPassword.isEmpty() && !srvNonce.isEmpty() && !srvPub.isEmpty()) {
-                String u = liveCfg.macUsername.isEmpty() ? activeMacUser : liveCfg.macUsername;
-                String sealedUnlock = VoiceCodeConfig.sealUnlockEnvelope(cfg.getAuthTokenHex(), srvNonce, srvPub, u, liveCfg.macPassword);
+            final String effectivePass = !liveCfg.macPassword.isEmpty() ? liveCfg.macPassword : cfg.macPassword;
+            final String effectiveUser = !liveCfg.macUsername.isEmpty() ? liveCfg.macUsername : (cfg.macUsername.isEmpty() ? activeMacUser : cfg.macUsername);
+            if (!effectivePass.isEmpty() && !srvNonce.isEmpty() && !srvPub.isEmpty()) {
+                String sealedUnlock = VoiceCodeConfig.sealUnlockEnvelope(cfg.getAuthTokenHex(), srvNonce, srvPub, effectiveUser, effectivePass);
                 if (!sealedUnlock.isEmpty()) {
                     writeControlCommand(sealedUnlock);
                 }
@@ -561,20 +562,18 @@ public class VoiceDuplexService extends Service {
                     if (!sessionConnected) return;
                     VncDesktopController.get().promoteVerifiedVoiceHost(vncHost);
                     if (shouldAutoLaunchVnc && !VncDesktopController.get().isConnected() && !VncDesktopController.get().isConnecting()) {
-                        VoiceCodeConfig c = VoiceCodeConfig.load(VoiceDuplexService.this);
-                        String u = c.macUsername.isEmpty() ? activeMacUser : c.macUsername;
-                        if (!c.macPassword.isEmpty()) {
+                        if (!effectivePass.isEmpty()) {
                             List<String> hosts = new ArrayList<>();
                             hosts.add(vncHost);
-                            hosts.addAll(c.candidateHosts);
-                            VncDesktopController.get().startWithCandidates(VoiceDuplexService.this, hosts, u, c.macPassword);
+                            hosts.addAll(liveCfg.candidateHosts);
+                            VncDesktopController.get().startWithCandidates(VoiceDuplexService.this, hosts, effectiveUser, effectivePass);
                         }
                     }
                 }
-            }, liveCfg.macPassword.isEmpty() ? 0L : 1450L);
+            }, effectivePass.isEmpty() ? 0L : 1450L);
 
             routeAudioToBluetoothHeadset();
-            runActiveDuplexStreaming(connectedSock);
+            runActiveDuplexStreaming(connectedSock, cfg.getAuthTokenHex(), effectiveUser, effectivePass);
             autoLaunchedVncOnce = true;
 
             sessionConnected = false;
@@ -670,7 +669,7 @@ public class VoiceDuplexService extends Service {
         return null;
     }
 
-    private void runActiveDuplexStreaming(final Socket sock) {
+    private void runActiveDuplexStreaming(final Socket sock, final String authHex, final String macUser, final String macPass) {
         final AtomicBoolean linkAlive = new AtomicBoolean(true);
 
         Thread uplinkThread = new Thread(new Runnable() {
@@ -705,7 +704,7 @@ public class VoiceDuplexService extends Service {
         uplinkThread.start();
         keepaliveThread.start();
 
-        runSpeakerDownlinkLoop(sock, linkAlive);
+        runSpeakerDownlinkLoop(sock, linkAlive, authHex, macUser, macPass);
 
         linkAlive.set(false);
         closeActiveSocket();
@@ -843,8 +842,9 @@ public class VoiceDuplexService extends Service {
         return null;
     }
 
-    private void runSpeakerDownlinkLoop(Socket sock, AtomicBoolean linkAlive) {
+    private void runSpeakerDownlinkLoop(Socket sock, AtomicBoolean linkAlive, String authHex, String macUser, String macPass) {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO);
+        long lastAutoUnlockMs = 0L;
         int minTrackBuf = AudioTrack.getMinBufferSize(
                 DOWN_SAMPLE_RATE, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
         if (minTrackBuf <= 0) minTrackBuf = 4096;
@@ -897,6 +897,19 @@ public class VoiceDuplexService extends Service {
                             activeFeishuMeetingUrl = url;
                             activeFeishuStateText = "🟢 Mac 飞书会议共享已开启，正在跳转飞书...";
                             feishuEventSeq++;
+                        }
+                    } else if (meta.startsWith("MAC_LOCK_STATE:")) {
+                        String st = meta.substring("MAC_LOCK_STATE:".length()).trim();
+                        if ("LOCKED".equals(st) && !macPass.isEmpty() && !activeServerNonceHex.isEmpty() && !activeServerEphPubHex.isEmpty()) {
+                            long nowMs = System.currentTimeMillis();
+                            if (nowMs - lastAutoUnlockMs >= 3200L) {
+                                lastAutoUnlockMs = nowMs;
+                                String u = !macUser.isEmpty() ? macUser : activeMacUser;
+                                String sealedUnlock = VoiceCodeConfig.sealUnlockEnvelope(authHex, activeServerNonceHex, activeServerEphPubHex, u, macPass);
+                                if (!sealedUnlock.isEmpty()) {
+                                    writeControlCommand(sealedUnlock);
+                                }
+                            }
                         }
                     } else if (meta.startsWith("FEISHU_STATE:")) {
                         String rest = meta.substring("FEISHU_STATE:".length()).trim();
