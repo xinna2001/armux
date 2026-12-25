@@ -311,6 +311,46 @@ final class MacBacklightController {
     }
 }
 
+struct ConnectedPrivacyPolicy {
+    static func shouldKeepBlack(_ active: Bool) -> Bool { active }
+    static func acceptsSessionCommand(origin: UUID, current: UUID?) -> Bool { current == origin }
+}
+
+final class LocalPrivacyShield {
+    private var windows: [NSWindow] = []
+    private var screenFrames: [NSRect] = []
+
+    func setEnabled(_ enabled: Bool) {
+        guard enabled else {
+            windows.forEach { $0.orderOut(nil) }
+            return
+        }
+        let frames = NSScreen.screens.map(\.frame)
+        if frames != screenFrames {
+            windows.forEach { $0.orderOut(nil) }
+            windows = NSScreen.screens.map { screen in
+                let window = NSWindow(
+                    contentRect: screen.frame,
+                    styleMask: .borderless,
+                    backing: .buffered,
+                    defer: false
+                )
+                window.backgroundColor = .black
+                window.isOpaque = true
+                window.hasShadow = false
+                window.ignoresMouseEvents = true
+                window.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)))
+                window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+                window.sharingType = .none
+                window.isReleasedWhenClosed = false
+                return window
+            }
+            screenFrames = frames
+        }
+        windows.forEach { $0.orderFrontRegardless() }
+    }
+}
+
 // MARK: - Hardware Brightness Key Interceptor (Swallows F1/F2 & NX_KEYTYPE_BRIGHTNESS While Remote Session Is Active)
 
 final class BrightnessKeyBlocker {
@@ -1132,6 +1172,7 @@ enum PhdvWireCodec {
 }
 
 private final class VideoClientConn {
+    let identity = UUID()
     private let lock = NSLock()
     private var fd: Int32
     private var closed = false
@@ -1552,7 +1593,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             stateLock.unlock()
             guard isCurrent else { break }
 
-            handleUpstreamPacket(type: ptype, payload: payload)
+            handleUpstreamPacket(type: ptype, payload: payload, origin: client.identity)
         }
 
         client.shutdownSocket()
@@ -1606,7 +1647,14 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         return phoneTouchActive
     }
 
-    private func handleUpstreamPacket(type: UInt8, payload: [UInt8]) {
+    private func isCurrentClient(_ origin: UUID) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return activeClient?.isAlive == true &&
+            ConnectedPrivacyPolicy.acceptsSessionCommand(origin: origin, current: activeClient?.identity)
+    }
+
+    private func handleUpstreamPacket(type: UInt8, payload: [UInt8], origin: UUID) {
         switch type {
         case PhdvWireCodec.typeReqIdr:
             captureQueue.async { [weak self] in
@@ -1619,15 +1667,18 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             }
         case PhdvWireCodec.typeEndSession:
             DispatchQueue.main.async { [weak self] in
-                self?.onExplicitEndSession?()
+                guard let self = self, self.isCurrentClient(origin) else { return }
+                self.onExplicitEndSession?()
             }
         case PhdvWireCodec.typeWakeAi:
             DispatchQueue.main.async { [weak self] in
-                self?.onWakeAiRequested?()
+                guard let self = self, self.isCurrentClient(origin) else { return }
+                self.onWakeAiRequested?()
             }
         case PhdvWireCodec.typeStopAi:
             DispatchQueue.main.async { [weak self] in
-                self?.onStopAiRequested?()
+                guard let self = self, self.isCurrentClient(origin) else { return }
+                self.onStopAiRequested?()
             }
         case PhdvWireCodec.typeTouchActive:
             guard let first = payload.first else { return }
@@ -1993,7 +2044,8 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                     guard !shareable.displays.isEmpty else { return }
                     let mainId = CGMainDisplayID()
                     let disp = shareable.displays.first(where: { $0.displayID == mainId }) ?? shareable.displays[0]
-                    self.configureAndStartStreamOnCaptureQueue(display: disp)
+                    let ownApps = shareable.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+                    self.configureAndStartStreamOnCaptureQueue(display: disp, excludingApplications: ownApps)
                 }
             } catch {
                 guard let self = self else { return }
@@ -2018,7 +2070,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         return MacSessionLockController.isScreenLocked()
     }
 
-    private func configureAndStartStreamOnCaptureQueue(display disp: SCDisplay) {
+    private func configureAndStartStreamOnCaptureQueue(display disp: SCDisplay, excludingApplications ownApps: [SCRunningApplication]) {
         stateLock.lock()
         currentDisplayId = disp.displayID
         stateLock.unlock()
@@ -2050,7 +2102,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             return
         }
 
-        let filter = SCContentFilter(display: disp, excludingWindows: [])
+        let filter = SCContentFilter(display: disp, excludingApplications: ownApps, exceptingWindows: [])
         let cfg = SCStreamConfiguration()
         cfg.width = targetW
         cfg.height = targetH
@@ -2860,6 +2912,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private let supervisor = VoiceBridgeSupervisor()
     private let videoServer = IntranetH264DesktopServer()
     private lazy var backlight = MacBacklightController(persistenceFile: store.savedBrightnessFile)
+    private let privacyShield = LocalPrivacyShield()
     private let brightnessBlocker = BrightnessKeyBlocker()
     private let lockController = MacSessionLockController()
     private let caffeinate = CaffeinateSupervisor()
@@ -2950,6 +3003,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         signal(SIGINT, SIG_IGN)
         let termSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         termSrc.setEventHandler { [weak self] in
+            self?.privacyShield.setEnabled(false)
             self?.brightnessBlocker.stop()
             self?.videoServer.stop()
             self?.backlight.restoreOriginal()
@@ -2963,6 +3017,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         let intSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
         intSrc.setEventHandler { [weak self] in
+            self?.privacyShield.setEnabled(false)
             self?.brightnessBlocker.stop()
             self?.videoServer.stop()
             self?.backlight.restoreOriginal()
@@ -2986,6 +3041,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     func applicationWillTerminate(_ notification: Notification) {
         fastPollTimer?.invalidate()
+        privacyShield.setEnabled(false)
         brightnessBlocker.stop()
         videoServer.stop()
         backlight.restoreOriginal()
@@ -3042,6 +3098,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         guard seq == lockSequenceId, !wasConnected else { return }
         if MacSessionLockController.isScreenLocked() {
             lockController.wakeDisplayForLockScreenConfirmation()
+            privacyShield.setEnabled(false)
             backlight.restoreOriginal()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
                 guard let self = self, self.lockSequenceId == seq, !self.wasConnected else { return }
@@ -3055,6 +3112,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if attempt >= 22 {
             // Never strand user on a 0.0-brightness screen even if SACLockScreenImmediate timed out!
             lockController.wakeDisplayForLockScreenConfirmation()
+            privacyShield.setEnabled(false)
             backlight.restoreOriginal()
             return
         }
@@ -3128,9 +3186,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     self.supervisor.writeVncUserMeta(allIps: ips.all)
                 }
             } else if snap.cmd == "END_SESSION" {
-                explicitEndRequested = true
-                executeImmediateEndSessionLock()
-                return
+                if !(activeNow && snap.sessionId != lastHandledSessionId) {
+                    explicitEndRequested = true
+                    executeImmediateEndSessionLock()
+                    return
+                }
             }
         }
 
@@ -3141,10 +3201,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         wasScreenLocked = lockedNow
 
         // Privacy ironclad rule: throughout the entire connected session (and during brief disconnect auto-lock grace window),
-        // intercept hardware brightness keys AND continuously clamp physical Mac brightness to 0.0 so nobody can peek at the unlocked screen!
+        // intercept hardware brightness keys, show pure-black shield (excluded from SCK), AND continuously clamp physical Mac brightness to 0.0!
         let enforcePrivacyBlackout = activeNow || (pendingAutoRelockAt != nil)
         brightnessBlocker.setEnforced(enforcePrivacyBlackout)
         if enforcePrivacyBlackout {
+            privacyShield.setEnabled(true)
             backlight.enforceZeroDuringActiveSession()
         }
         if activeNow && !lockedNow {
@@ -3168,6 +3229,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 caffeinate.pulseUserActivityIfNeeded()
             }
             requestAudioIsolationSerial(isolated: true)
+            privacyShield.setEnabled(true)
             backlight.enforceZeroDuringActiveSession()
             refreshFullUiStatus()
             return
@@ -3195,6 +3257,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         if !activeNow, pendingAutoRelockAt == nil, let restoreAt = pendingBrightnessRestoreAt, Date() >= restoreAt {
             pendingBrightnessRestoreAt = nil
+            privacyShield.setEnabled(false)
             brightnessBlocker.setEnforced(false)
             requestAudioIsolationSerial(isolated: false)
             backlight.restoreOriginal()
@@ -3211,6 +3274,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 if config.isAutoLockOnDisconnectEnabled {
                     lockAndIlluminateLockScreen()
                 } else {
+                    privacyShield.setEnabled(false)
                     backlight.restoreOriginal()
                 }
             }
@@ -3251,6 +3315,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if forceLock || config.isAutoLockOnDisconnectEnabled {
             lockAndIlluminateLockScreen()
         } else {
+            privacyShield.setEnabled(false)
             backlight.restoreOriginal()
         }
 
@@ -3649,6 +3714,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
     @objc private func restartService() {
         if !wasConnected {
+            privacyShield.setEnabled(false)
             backlight.restoreOriginal()
             _ = supervisor.runAudioFlag("--restore-audio")
         }
@@ -3658,6 +3724,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     @objc private func quitAndRestore() {
+        privacyShield.setEnabled(false)
         brightnessBlocker.stop()
         videoServer.stop()
         backlight.restoreOriginal()
