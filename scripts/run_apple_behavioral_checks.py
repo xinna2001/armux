@@ -18,6 +18,7 @@ Covers all 6 reviewer counterexamples directly against the real repository sourc
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import platform
@@ -141,14 +142,15 @@ def build_handoff_and_mkcases_swift(mac_src: str, ipa_path: Path | None, expecte
         raise ValueError("Could not find OTA IPA candidates list in main.swift")
     prefix = prefix.replace(old_candidates, "        let candidates: [URL] = armuxTestIpaCandidates", 1)
 
-    ipa_literal = str(ipa_path.resolve()) if ipa_path else ""
+    ipa_literal = json.dumps(str(ipa_path.resolve()) if ipa_path else "")
+    ver_literal = json.dumps(expected_ver)
     return (
         prefix
         + f"""
 
 var armuxTestWriteHook: (() -> Void)? = nil
-let armuxTestIpaPath = {ipa_literal!r}
-let armuxTestExpectedVer = {expected_ver!r}
+let armuxTestIpaPath = {ipa_literal}
+let armuxTestExpectedVer = {ver_literal}
 let armuxTestIpaCandidates: [URL] = armuxTestIpaPath.isEmpty ? [] : [URL(fileURLWithPath: armuxTestIpaPath)]
 
 extension IntranetH264DesktopServer {{
@@ -385,9 +387,8 @@ def build_pair_swift(ios_src: str) -> str:
 
     return f"""import Foundation
 import Darwin
+import Security
 import CryptoKit
-
-typealias OSStatus = Int32
 
 final class MemoryDefaults {{
     static let standard = MemoryDefaults()
