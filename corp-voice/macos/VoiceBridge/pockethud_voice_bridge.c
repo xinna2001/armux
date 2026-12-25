@@ -33,7 +33,7 @@
 
 #define PHUD_SCK_AUDIO_SOCK_PATH "/tmp/pockethud-sck-audio.sock"
 
-static volatile sig_atomic_t g_running = 1;
+static atomic_int g_running = 1;
 static int g_sig_pipe[2] = { -1, -1 };
 static pid_t g_launch_ppid = -1;
 static atomic_int g_active_client_fd = -1;
@@ -58,10 +58,10 @@ static bool set_fd_nonblocking(int fd) {
 }
 
 static bool bridge_should_exit(void) {
-    if (!g_running) return true;
+    if (atomic_load_explicit(&g_running, memory_order_acquire) == 0) return true;
 #ifdef __APPLE__
     if (g_launch_ppid > 1 && getppid() != g_launch_ppid) {
-        g_running = 0;
+        atomic_store_explicit(&g_running, 0, memory_order_release);
         wake_signal_pipe();
         return true;
     }
@@ -72,7 +72,7 @@ static bool bridge_should_exit(void) {
 #ifdef __APPLE__
 static void on_sig(int sig) {
     (void)sig;
-    g_running = 0;
+    atomic_store_explicit(&g_running, 0, memory_order_release);
     wake_signal_pipe();
 }
 #endif
@@ -331,6 +331,7 @@ typedef struct {
     phud_resampler_state_t uplink_resampler;
     phud_downlink_ring_t downlink_ring;
     pthread_mutex_t downlink_push_mu;
+    pthread_mutex_t downlink_pop_mu;
     double out_dev_sr;
     double in_dev_sr;
     uint32_t in_dev_channels;
@@ -1187,7 +1188,7 @@ static void *coreaudio_async_setup_worker(void *arg) {
 }
 
 static void trigger_async_duplex_setup(duplex_ctx_t *ctx, bool force_rebuild) {
-    if (!ctx || !g_running) return;
+    if (!ctx || atomic_load_explicit(&g_running, memory_order_acquire) == 0) return;
     if (force_rebuild) {
         atomic_store_explicit(&ctx->duplex_force_rebuild, true, memory_order_release);
     }
@@ -1468,7 +1469,7 @@ typedef struct voice_session {
     unsigned long session_id;
     pthread_mutex_t write_mu;
     pthread_mutex_t preroll_mu;
-    volatile int alive;
+    atomic_int alive;
     bool warned_missing_bh;
     bool explicit_end_requested;
     bool power_save_enabled;
@@ -1797,14 +1798,16 @@ static void *local_unlock_worker_thread(void *arg) {
                 }
                 if (!is_mac_screen_locked_c()) {
                     pthread_mutex_lock(&g_active_mu);
-                    if (g_active_session != NULL && g_active_session->session_id == ua->session_id && g_active_session->alive) {
+                    if (g_active_session != NULL && g_active_session->session_id == ua->session_id &&
+                        atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0) {
                         write_status_json_locked(ua->status_file, true, ua->session_id, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
                     }
                     pthread_mutex_unlock(&g_active_mu);
                 } else {
                     const char *still_err = "FEISHU_STATE:UNLOCK_ERR:⚠️ 自动输密后仍处于锁屏态，请核对开机密码或大小写";
                     pthread_mutex_lock(&g_active_mu);
-                    if (g_active_session != NULL && g_active_session->session_id == ua->session_id && g_active_session->alive) {
+                    if (g_active_session != NULL && g_active_session->session_id == ua->session_id &&
+                        atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0) {
                         (void)send_phv1_frame_locked(g_active_session, PHV1_TYPE_META, (const uint8_t *)still_err, (uint16_t)strlen(still_err));
                     }
                     pthread_mutex_unlock(&g_active_mu);
@@ -1812,14 +1815,16 @@ static void *local_unlock_worker_thread(void *arg) {
             } else if (rc == -2) {
                 const char *pw_err = "FEISHU_STATE:UNLOCK_ERR:⚠️ 电脑开机密码错误，请核对后重连";
                 pthread_mutex_lock(&g_active_mu);
-                if (g_active_session != NULL && g_active_session->session_id == ua->session_id && g_active_session->alive) {
+                if (g_active_session != NULL && g_active_session->session_id == ua->session_id &&
+                    atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0) {
                     (void)send_phv1_frame_locked(g_active_session, PHV1_TYPE_META, (const uint8_t *)pw_err, (uint16_t)strlen(pw_err));
                 }
                 pthread_mutex_unlock(&g_active_mu);
             } else {
                 const char *port_err = "FEISHU_STATE:UNLOCK_ERR:⚠️ 电脑未开启「屏幕共享」，无法远程自动输密解锁（请在 Mac 系统设置->通用->共享 开启屏幕共享）";
                 pthread_mutex_lock(&g_active_mu);
-                if (g_active_session != NULL && g_active_session->session_id == ua->session_id && g_active_session->alive) {
+                if (g_active_session != NULL && g_active_session->session_id == ua->session_id &&
+                    atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0) {
                     (void)send_phv1_frame_locked(g_active_session, PHV1_TYPE_META, (const uint8_t *)port_err, (uint16_t)strlen(port_err));
                 }
                 pthread_mutex_unlock(&g_active_mu);
@@ -1848,10 +1853,11 @@ static void *downlink_sender_thread(void *arg) {
     bool sent_initial_ai_state = false;
     int last_reported_lock_state = 0;
 
-    while (g_running && sess->alive) {
+    while (atomic_load_explicit(&g_running, memory_order_acquire) != 0 &&
+           atomic_load_explicit(&sess->alive, memory_order_acquire) != 0) {
         if ((poll_ticks++ % 12u) == 0u) {
             maybe_push_meta_file(sess);
-            if (((poll_ticks - 1u) % 24u) == 0u) {
+            if (ctx->manage_system_audio && ((poll_ticks - 1u) % 24u) == 0u) {
                 int cur_locked = is_mac_screen_locked_c() ? 1 : 0;
                 if (cur_locked != last_reported_lock_state) {
                     const char *lock_meta = cur_locked ? "MAC_LOCK_STATE:LOCKED" : "MAC_LOCK_STATE:UNLOCKED";
@@ -1886,7 +1892,7 @@ static void *downlink_sender_thread(void *arg) {
                             pthread_mutex_unlock(&sess->preroll_mu);
 
                             pthread_mutex_lock(&g_active_mu);
-                            if (g_active_session == sess && sess->alive) {
+                            if (g_active_session == sess && atomic_load_explicit(&sess->alive, memory_order_acquire) != 0) {
                                 write_status_json_locked(sess->status_file, true, sess->session_id, "AI_AUTO_SLEEP", ++g_cmd_counter);
                             }
                             pthread_mutex_unlock(&g_active_mu);
@@ -1902,7 +1908,7 @@ static void *downlink_sender_thread(void *arg) {
                 last_route_check_ms = now_ms;
                 bool is_active_sess = false;
                 pthread_mutex_lock(&g_active_mu);
-                is_active_sess = (g_active_session == sess && sess->alive != 0);
+                is_active_sess = (g_active_session == sess && atomic_load_explicit(&sess->alive, memory_order_acquire) != 0);
                 pthread_mutex_unlock(&g_active_mu);
                 if (is_active_sess) {
                     /* Offload CoreAudio HAL inspection to async worker so downlink_sender_thread NEVER blocks on TCC/HAL! */
@@ -1917,7 +1923,15 @@ static void *downlink_sender_thread(void *arg) {
             }
         }
 
-        if (phud_downlink_pop_frame(&ctx->downlink_ring, pcm_buf, samples_20ms)) {
+        bool popped_down = false;
+        pthread_mutex_lock(&ctx->downlink_pop_mu);
+        if (atomic_load_explicit(&g_active_client_fd, memory_order_acquire) == sess->fd &&
+            atomic_load_explicit(&sess->alive, memory_order_acquire) != 0) {
+            popped_down = phud_downlink_pop_frame(&ctx->downlink_ring, pcm_buf, samples_20ms);
+        }
+        pthread_mutex_unlock(&ctx->downlink_pop_mu);
+
+        if (popped_down) {
             if (sess->power_save_enabled) {
                 double sq_sum = 0.0;
                 for (size_t i = 0; i < samples_20ms; i++) {
@@ -1942,7 +1956,7 @@ static void *downlink_sender_thread(void *arg) {
             bool ok = send_all_bytes(sess->fd, wire_buf, PHV1_FRAME_HEADER_BYTES + phud_len);
             pthread_mutex_unlock(&sess->write_mu);
             if (!ok) {
-                sess->alive = 0;
+                atomic_store_explicit(&sess->alive, 0, memory_order_release);
                 break;
             }
             atomic_fetch_add_explicit(&g_total_down_pkts, 1ULL, memory_order_relaxed);
@@ -2103,11 +2117,11 @@ static void run_voice_session(voice_session_t *sess) {
     if (prev != NULL && prev != sess) {
         const char *sup = "SUPERSEDED";
         send_phv1_frame_locked(prev, PHV1_TYPE_META, (const uint8_t *)sup, (uint16_t)strlen(sup));
-        prev->alive = 0;
+        atomic_store_explicit(&prev->alive, 0, memory_order_release);
         shutdown(prev->fd, SHUT_RDWR);
     }
     sess->session_id = ++g_session_counter;
-    sess->alive = 1;
+    atomic_store_explicit(&sess->alive, 1, memory_order_release);
     g_active_session = sess;
     atomic_store_explicit(&g_active_client_fd, cfd, memory_order_release);
     atomic_store_explicit(&g_last_client_epoch, (unsigned long)time(NULL), memory_order_release);
@@ -2124,10 +2138,12 @@ static void run_voice_session(voice_session_t *sess) {
         }
     }
 
+    pthread_mutex_lock(&ctx->downlink_pop_mu);
     atomic_store_explicit(
         &ctx->downlink_ring.read_idx,
         atomic_load_explicit(&ctx->downlink_ring.write_idx, memory_order_acquire),
         memory_order_release);
+    pthread_mutex_unlock(&ctx->downlink_pop_mu);
 
     pthread_t sender_tid;
     bool sender_started = (pthread_create(&sender_tid, NULL, downlink_sender_thread, sess) == 0);
@@ -2135,7 +2151,8 @@ static void run_voice_session(voice_session_t *sess) {
     uint8_t hdr[PHV1_FRAME_HEADER_BYTES];
     uint8_t payload[PHV1_MAX_PAYLOAD_BYTES + 1];
 
-    while (g_running && sess->alive) {
+    while (atomic_load_explicit(&g_running, memory_order_acquire) != 0 &&
+           atomic_load_explicit(&sess->alive, memory_order_acquire) != 0) {
         if (!recv_all_bytes(cfd, hdr, PHV1_FRAME_HEADER_BYTES)) {
             break;
         }
@@ -2199,7 +2216,7 @@ static void run_voice_session(voice_session_t *sess) {
                                 atomic_store_explicit(&sess->ai_state, PHUD_AI_WAKING, memory_order_release);
 
                                 pthread_mutex_lock(&g_active_mu);
-                                if (g_active_session == sess && sess->alive) {
+                                if (g_active_session == sess && atomic_load_explicit(&sess->alive, memory_order_acquire) != 0) {
                                     write_status_json_locked(sess->status_file, true, sess->session_id, "AI_AUTO_WAKE", ++g_cmd_counter);
                                 }
                                 pthread_mutex_unlock(&g_active_mu);
@@ -2356,7 +2373,7 @@ static void run_voice_session(voice_session_t *sess) {
                             ++g_cmd_counter);
                     }
                     pthread_mutex_unlock(&g_active_mu);
-                    sess->alive = 0;
+                    atomic_store_explicit(&sess->alive, 0, memory_order_release);
                     break;
                 }
                 pthread_mutex_lock(&g_active_mu);
@@ -2377,7 +2394,7 @@ static void run_voice_session(voice_session_t *sess) {
         }
     }
 
-    sess->alive = 0;
+    atomic_store_explicit(&sess->alive, 0, memory_order_release);
     memset(sess->srv_eph_priv, 0, sizeof(sess->srv_eph_priv));
     shutdown(cfd, SHUT_RDWR);
     if (sender_started) {
@@ -2750,6 +2767,7 @@ static int run_self_test(void) {
     phud_resampler_state_init(&ctx->uplink_resampler);
     phud_downlink_ring_init(&ctx->downlink_ring);
     pthread_mutex_init(&ctx->downlink_push_mu, NULL);
+    pthread_mutex_init(&ctx->downlink_pop_mu, NULL);
     atomic_init(&ctx->duplex_ready, false);
     atomic_init(&ctx->uplink_ready, false);
     atomic_init(&ctx->downlink_ready, false);
@@ -2834,6 +2852,9 @@ static int run_self_test(void) {
         return 1;
     }
 
+    struct timeval tv_selftest = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(cfd_a, SOL_SOCKET, SO_RCVTIMEO, &tv_selftest, sizeof(tv_selftest));
+
     uint8_t hdr[PHV1_FRAME_HEADER_BYTES];
     uint8_t payload[2048];
     if (!recv_all_bytes(cfd_a, hdr, sizeof(hdr))) {
@@ -2866,6 +2887,7 @@ static int run_self_test(void) {
         close(cfd_a); close(lfd); unlink(meta_tmp); free(ctx);
         return 1;
     }
+    setsockopt(cfd_b, SOL_SOCKET, SO_RCVTIMEO, &tv_selftest, sizeof(tv_selftest));
 
     if (!recv_all_bytes(cfd_a, hdr, sizeof(hdr)) ||
         !phv1_parse_header(hdr, &mtype, NULL, &mlen) ||
@@ -2926,7 +2948,7 @@ static int run_self_test(void) {
     uint16_t dlen = 0;
     bool got_audio = false;
     bool got_pong = false;
-    for (int f = 0; f < 2; f++) {
+    for (int f = 0; f < 6 && (!got_audio || !got_pong); f++) {
         if (!recv_all_bytes(cfd_b, hdr, sizeof(hdr)) ||
             !phv1_parse_header(hdr, &dtype, NULL, &dlen)) {
             fprintf(stderr, "[FAIL] Phone B failed receiving frame %d\n", f);
@@ -2941,6 +2963,11 @@ static int run_self_test(void) {
                 return 1;
             }
             got_audio = true;
+        } else if (dtype == PHV1_TYPE_META) {
+            if (dlen > 0 && !recv_all_bytes(cfd_b, payload, dlen)) {
+                close(cfd_b); close(lfd); unlink(meta_tmp); free(ctx);
+                return 1;
+            }
         } else {
             fprintf(stderr, "[FAIL] Unexpected Phone B frame type=%u len=%u\n", dtype, dlen);
             close(cfd_b); close(lfd); unlink(meta_tmp); free(ctx);
@@ -2956,8 +2983,14 @@ static int run_self_test(void) {
     close(cfd_b);
     pthread_join(stid, NULL);
 
+    /* Wait for Phone A & Phone B detached session workers to finish before toggling g_running */
+    for (int w = 0; w < 200 && atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0; w++) {
+        struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 5000000L };
+        nanosleep(&wait_ts, NULL);
+    }
+
     /* Regression test: once g_running == 0, spawn_session_worker MUST reject incoming connections without OK PHV1! */
-    g_running = 0;
+    atomic_store_explicit(&g_running, 0, memory_order_release);
     int sps[2] = { -1, -1 };
     if (socketpair(AF_UNIX, SOCK_STREAM, 0, sps) == 0) {
         spawn_session_worker(ctx, sps[1], test_auth, NULL, NULL);
@@ -2972,14 +3005,14 @@ static int run_self_test(void) {
             return 1;
         }
     }
-    g_running = 1;
+    atomic_store_explicit(&g_running, 1, memory_order_release);
 
     close(lfd);
     unlink(meta_tmp);
 
     /* Wait briefly for detached worker cleanup */
-    for (int w = 0; w < 30 && atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0; w++) {
-        struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 10000000L };
+    for (int w = 0; w < 200 && atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0; w++) {
+        struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 5000000L };
         nanosleep(&wait_ts, NULL);
     }
 
@@ -2987,6 +3020,8 @@ static int run_self_test(void) {
     phud_resampler_render(&ctx->uplink_resampler, &ctx->uplink_ring, 48000.0, rendered_48k, 960u);
     double energy = 0.0;
     for (int i = 0; i < 960; i++) energy += (double)rendered_48k[i] * (double)rendered_48k[i];
+    pthread_mutex_destroy(&ctx->downlink_pop_mu);
+    pthread_mutex_destroy(&ctx->downlink_push_mu);
     free(ctx);
 
     if (energy < 1.0) {
@@ -3056,6 +3091,7 @@ int main(int argc, char **argv) {
     phud_resampler_state_init(&ctx->uplink_resampler);
     phud_downlink_ring_init(&ctx->downlink_ring);
     pthread_mutex_init(&ctx->downlink_push_mu, NULL);
+    pthread_mutex_init(&ctx->downlink_pop_mu, NULL);
     atomic_init(&ctx->duplex_ready, false);
     atomic_init(&ctx->uplink_ready, false);
     atomic_init(&ctx->downlink_ready, false);
@@ -3194,7 +3230,7 @@ int main(int argc, char **argv) {
         bridge_on_idle_tick(ctx);
     }
 
-    g_running = 0;
+    atomic_store_explicit(&g_running, 0, memory_order_release);
     wake_signal_pipe();
 
     /* Close listen socket IMMEDIATELY so TCP :48020 is released before draining workers or CoreAudio! */
@@ -3202,7 +3238,7 @@ int main(int argc, char **argv) {
 
     pthread_mutex_lock(&g_active_mu);
     if (g_active_session != NULL) {
-        g_active_session->alive = 0;
+        atomic_store_explicit(&g_active_session->alive, 0, memory_order_release);
         shutdown(g_active_session->fd, SHUT_RDWR);
     }
     pthread_mutex_unlock(&g_active_mu);

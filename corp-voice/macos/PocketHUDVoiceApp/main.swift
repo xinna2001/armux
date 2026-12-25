@@ -8,7 +8,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import Network
-import ScreenCaptureKit
+@preconcurrency import ScreenCaptureKit
 import Security
 import VideoToolbox
 
@@ -979,7 +979,7 @@ private let phdvCompressionCallback: VTCompressionOutputCallback = { outputCallb
     server.handleEncodedSampleBuffer(sbuf)
 }
 
-final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegate {
+final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     var onExplicitEndSession: (() -> Void)?
     var onWakeAiRequested: (() -> Void)?
     var onStopAiRequested: (() -> Void)?
