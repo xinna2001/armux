@@ -79,17 +79,47 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
             (UNIFIED_ANDROID_DIR / "overlay/app/src/main/java/com/limelight/pockethud/PocketHudDisplayGuard.java").exists()
         )
 
+        import json
         import plistlib
-        for plist_rel in (
-            "unified/macos/PocketHUDApp/Info.plist",
-            "unified/ios/PocketHUDiOS/Info.plist",
-            "corp-voice/macos/PocketHUDVoiceApp/Info.plist",
-            "corp-voice/ios/PocketHUDVoiceiOS/Info.plist",
+
+        ver_meta = json.loads(
+            subprocess.check_output(
+                [sys.executable, str(REPO_ROOT / "scripts/compute_build_version.py"), "1.8.1"],
+                text=True,
+            )
+        )
+        exp_display_ver = ver_meta["display_version"]
+        exp_marketing_ver = ver_meta["marketing_version"]
+        exp_build_num = str(ver_meta["build_number"])
+        self.assertEqual(exp_display_ver, "1.8.1")
+        self.assertEqual(exp_build_num, "10801900")
+
+        for plist_rel, exp_ver, exp_bnum in (
+            ("unified/macos/PocketHUDApp/Info.plist", "1.6.3", None),
+            ("unified/ios/PocketHUDiOS/Info.plist", "1.6.3", None),
+            ("corp-voice/macos/PocketHUDVoiceApp/Info.plist", exp_marketing_ver, exp_build_num),
+            ("corp-voice/ios/PocketHUDVoiceiOS/Info.plist", exp_marketing_ver, exp_build_num),
         ):
             with (REPO_ROOT / plist_rel).open("rb") as pf:
                 pdata = plistlib.load(pf)
-                self.assertEqual(pdata["CFBundleShortVersionString"], "1.6.3", plist_rel)
+                self.assertEqual(pdata["CFBundleShortVersionString"], exp_ver, plist_rel)
+                if exp_bnum is not None:
+                    self.assertEqual(str(pdata["CFBundleVersion"]), exp_bnum, plist_rel)
                 self.assertEqual(pdata["CFBundleDisplayName"], "ARMux", plist_rel)
+
+        and_gradle = (REPO_ROOT / "corp-voice/android/app/build.gradle").read_text(encoding="utf-8")
+        and_upd = (
+            REPO_ROOT / "corp-voice/android/app/src/main/java/com/pockethud/voice/AppUpdateManager.java"
+        ).read_text(encoding="utf-8")
+        and_svc = (
+            REPO_ROOT / "corp-voice/android/app/src/main/java/com/pockethud/voice/VoiceDuplexService.java"
+        ).read_text(encoding="utf-8")
+        wf_yml = (REPO_ROOT / ".github/workflows/build-voice-release.yml").read_text(encoding="utf-8")
+        self.assertIn(f'"{exp_display_ver}"', and_gradle)
+        self.assertIn(f'"{exp_build_num}"', and_gradle)
+        self.assertIn(f'CURRENT_VERSION = "{exp_display_ver}"', and_upd)
+        self.assertIn(f"ARMux 全双工语音与远程触控 v{exp_display_ver}", and_svc)
+        self.assertIn(f"default: '{exp_display_ver}'", wf_yml)
 
     def test_native_c_mic_bridge_self_test_and_ring_buffer_ffi(self) -> None:
         cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")

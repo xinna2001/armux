@@ -1,38 +1,224 @@
 #!/bin/bash
 set -e
 
-CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
-CONSOLE_UID=""
-if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -d "/Users/$CONSOLE_USER" ]]; then
-  CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || echo "")"
+CURRENT_EUID="$(/usr/bin/id -u 2>/dev/null || id -u)"
+PYTHON3_BIN="/usr/bin/python3"
+if [[ ! -x "${PYTHON3_BIN}" ]]; then
+  PYTHON3_BIN="$(command -v python3 2>/dev/null || echo "/usr/bin/python3")"
 fi
 
-/usr/bin/pkill -9 -x "ARMuxSafe" >/dev/null 2>&1 || true
-/usr/bin/pkill -9 -x "PocketHUDVoice" >/dev/null 2>&1 || true
-/usr/bin/pkill -9 -x "pockethud-voice-bridge" >/dev/null 2>&1 || true
-rm -rf "/Applications/PocketHUD-Voice.app" >/dev/null 2>&1 || true
+APP_BUNDLE="/Applications/ARMux-Safe.app"
+LEGACY_BUNDLE="/Applications/PocketHUD-Voice.app"
+BH_SIG_DIR="/private/var/run/armux-installer"
+if [[ "${CURRENT_EUID}" -ne 0 ]]; then
+  if [[ -n "${ARMUX_SAFE_APP_PATH_OVERRIDE:-}" ]]; then
+    APP_BUNDLE="${ARMUX_SAFE_APP_PATH_OVERRIDE}"
+  fi
+  if [[ -n "${ARMUX_LEGACY_APP_PATH_OVERRIDE:-}" ]]; then
+    LEGACY_BUNDLE="${ARMUX_LEGACY_APP_PATH_OVERRIDE}"
+  fi
+  if [[ -n "${ARMUX_BH_SIG_DIR_OVERRIDE:-}" ]]; then
+    BH_SIG_DIR="${ARMUX_BH_SIG_DIR_OVERRIDE}"
+  fi
+fi
+
+APP_EXEC="${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
+APP_PLIST="${APP_BUNDLE}/Contents/Info.plist"
+BRIDGE_EXEC="${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
+LEGACY_EXEC="${LEGACY_BUNDLE}/Contents/MacOS/PocketHUDVoice"
+
+if [[ -L "${APP_BUNDLE}" || -L "${LEGACY_BUNDLE}" || -L "${APP_BUNDLE}/Contents" || -L "${APP_PLIST}" || -L "${APP_EXEC}" || -L "${BRIDGE_EXEC}" ]]; then
+  echo "[ARMux Installer] Refusing postinstall: target application bundle or binary is a symlink." >&2
+  exit 1
+fi
+
+verify_postinstall_bundle_meta() {
+  "${PYTHON3_BIN}" - "${APP_PLIST}" <<'PY' 2>/dev/null || echo "INVALID"
+import os, plistlib, sys
+
+plist_path = sys.argv[1]
+if not os.path.isfile(plist_path) or os.path.islink(plist_path):
+    print("INVALID")
+    sys.exit(0)
+try:
+    with open(plist_path, "rb") as f:
+        pl = plistlib.load(f)
+except Exception:
+    print("INVALID")
+    sys.exit(0)
+
+bid = str(pl.get("CFBundleIdentifier", "")).strip()
+allowed = {
+    "com.pockethud.voice.macos",
+    "com.pockethud.voice",
+    "com.pockethud.voice.mac",
+}
+print("OK" if bid in allowed else f"REJECT:{bid}")
+PY
+}
+
+if [[ -e "${APP_BUNDLE}" ]]; then
+  POST_BUNDLE_META="$(verify_postinstall_bundle_meta)"
+  if [[ "${POST_BUNDLE_META}" != "OK" ]]; then
+    echo "[ARMux Installer] Refusing postinstall: unexpected bundle metadata (${POST_BUNDLE_META}) at ${APP_BUNDLE}." >&2
+    exit 1
+  fi
+fi
+
+CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
+CONSOLE_UID=""
+CONSOLE_HOME=""
+USER_RUN_DIR=""
+
+if [[ "${CURRENT_EUID}" -ne 0 && -n "${ARMUX_CONSOLE_USER_OVERRIDE:-}" ]]; then
+  CONSOLE_USER="${ARMUX_CONSOLE_USER_OVERRIDE}"
+fi
+
+if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" && "${CONSOLE_USER}" != "_mbsetupuser" ]]; then
+  if [[ "${CURRENT_EUID}" -ne 0 && -n "${ARMUX_CONSOLE_UID_OVERRIDE:-}" ]]; then
+    CONSOLE_UID="${ARMUX_CONSOLE_UID_OVERRIDE}"
+  else
+    CONSOLE_UID="$(id -u "${CONSOLE_USER}" 2>/dev/null || echo "")"
+  fi
+
+  if [[ "${CURRENT_EUID}" -ne 0 && -n "${ARMUX_CONSOLE_HOME_OVERRIDE:-}" ]]; then
+    CONSOLE_HOME="${ARMUX_CONSOLE_HOME_OVERRIDE}"
+  elif [[ -d "/Users/${CONSOLE_USER}" ]]; then
+    CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/${CONSOLE_USER}" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || echo "")"
+    if [[ -z "${CONSOLE_HOME}" || ! -d "${CONSOLE_HOME}" ]]; then
+      CONSOLE_HOME="/Users/${CONSOLE_USER}"
+    fi
+  fi
+
+  if [[ -n "${CONSOLE_UID}" ]]; then
+    if [[ "${CURRENT_EUID}" -ne 0 && -n "${ARMUX_IPC_RUN_DIR_OVERRIDE:-}" ]]; then
+      USER_RUN_DIR="${ARMUX_IPC_RUN_DIR_OVERRIDE}"
+    elif [[ -n "${CONSOLE_HOME}" && -d "${CONSOLE_HOME}" ]]; then
+      PREF_RUN_DIR="${CONSOLE_HOME}/.pockethud-voice/run"
+      SOCK_CAND="${PREF_RUN_DIR}/sck-audio.sock"
+      SOCK_LEN="$(printf '%s' "${SOCK_CAND}" | wc -c | tr -d ' ')"
+      if [[ -n "${SOCK_LEN}" && "${SOCK_LEN}" -le 100 ]]; then
+        USER_RUN_DIR="${PREF_RUN_DIR}"
+      elif [[ -d "/private/tmp" ]]; then
+        USER_RUN_DIR="/private/tmp/phud-${CONSOLE_UID}"
+      else
+        USER_RUN_DIR="/tmp/phud-${CONSOLE_UID}"
+      fi
+    fi
+  fi
+fi
+
+run_as_console_user() {
+  if [[ "${CURRENT_EUID}" -eq 0 ]]; then
+    /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/sudo -H -u "${CONSOLE_USER}" "$@"
+  else
+    "$@"
+  fi
+}
+
+list_verified_pids_for_exec() {
+  local target_uid="${1}"
+  local target_exec="${2}"
+  [[ -n "${target_uid}" && -n "${target_exec}" ]] || return 0
+  (/bin/ps -axo pid=,uid=,args= 2>/dev/null || ps -eo pid=,uid=,args= 2>/dev/null || true) | awk -v want_uid="${target_uid}" -v want_bin="${target_exec}" '
+    {
+      pid = $1; uid = $2;
+      if (uid != want_uid || pid <= 1) next;
+      sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", $0);
+      if ($0 ~ /--(status-json|restore-audio|restore-backlight|configure-audio|self-test)/) next;
+      if ($0 == want_bin || index($0, want_bin " ") == 1) {
+        print pid;
+      }
+    }
+  '
+}
+
+signal_verified_pids() {
+  local sig="${1}"
+  local target_uid="${2}"
+  shift 2
+  local bin_path pid
+  for bin_path in "$@"; do
+    while IFS= read -r pid; do
+      if [[ -n "${pid}" ]]; then
+        kill "-${sig}" "${pid}" >/dev/null 2>&1 || true
+      fi
+    done < <(list_verified_pids_for_exec "${target_uid}" "${bin_path}")
+  done
+}
+
+has_any_verified_pids() {
+  local target_uid="${1}"
+  shift
+  local bin_path found
+  for bin_path in "$@"; do
+    found="$(list_verified_pids_for_exec "${target_uid}" "${bin_path}" | head -n 1)"
+    if [[ -n "${found}" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Stop only verified console-user bundle processes via controlled SIGTERM (never force-terminate ARMuxSafe!)
+if [[ -n "${CONSOLE_UID}" ]]; then
+  if has_any_verified_pids "${CONSOLE_UID}" "${APP_EXEC}" "${LEGACY_EXEC}" "${BRIDGE_EXEC}"; then
+    signal_verified_pids TERM "${CONSOLE_UID}" "${APP_EXEC}" "${LEGACY_EXEC}" "${BRIDGE_EXEC}"
+    for ((i = 0; i < 24; i++)); do
+      if ! has_any_verified_pids "${CONSOLE_UID}" "${APP_EXEC}" "${LEGACY_EXEC}" "${BRIDGE_EXEC}"; then
+        break
+      fi
+      sleep 0.25
+    done
+  fi
+fi
+
+if [[ ! -L "${LEGACY_BUNDLE}" ]]; then
+  rm -rf "${LEGACY_BUNDLE}" >/dev/null 2>&1 || true
+fi
+
+# Ensure console user's private 0700 runtime directory exists with strict ownership if pre-created
+if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && -n "${CONSOLE_UID}" && -n "${USER_RUN_DIR}" ]]; then
+  run_as_console_user /bin/mkdir -p -m 0700 "${USER_RUN_DIR}" >/dev/null 2>&1 || true
+fi
 
 # Remove quarantine flags from ARMux-Safe.app & Apple-notarized BlackHole drivers
 for target in \
-  "/Applications/ARMux-Safe.app" \
+  "${APP_BUNDLE}" \
   "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver" \
   "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver"; do
-  if [[ -e "$target" ]]; then
-    /usr/bin/xattr -dr com.apple.quarantine "$target" >/dev/null 2>&1 || true
+  if [[ -e "${target}" && ! -L "${target}" && -x "/usr/bin/xattr" ]]; then
+    /usr/bin/xattr -dr com.apple.quarantine "${target}" >/dev/null 2>&1 || true
   fi
 done
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-if [[ -x "$LSREGISTER" ]]; then
-  "$LSREGISTER" -f "/Applications/ARMux-Safe.app" >/dev/null 2>&1 || true
+if [[ -x "${LSREGISTER}" && ! -L "${APP_BUNDLE}" ]]; then
+  "${LSREGISTER}" -f "${APP_BUNDLE}" >/dev/null 2>&1 || true
 fi
 
-# Reload CoreAudio HAL so BlackHole 2ch & BlackHole 16ch appear immediately without reboot
-/bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall coreaudiod >/dev/null 2>&1 || true
+# Only reload CoreAudio HAL when BlackHole 2ch/16ch drivers were newly installed or changed
+BH_SIG_FILE="${BH_SIG_DIR}/preinstall-bh.sha256"
+NEED_AUDIO_RELOAD=1
+if [[ -d "${BH_SIG_DIR}" && ! -L "${BH_SIG_DIR}" && -O "${BH_SIG_DIR}" && \
+      -f "${BH_SIG_FILE}" && ! -L "${BH_SIG_FILE}" && -O "${BH_SIG_FILE}" ]] && \
+   /usr/bin/shasum -a 256 -c "${BH_SIG_FILE}" >/dev/null 2>&1; then
+  NEED_AUDIO_RELOAD=0
+fi
+if [[ -d "${BH_SIG_DIR}" && ! -L "${BH_SIG_DIR}" && -O "${BH_SIG_DIR}" ]]; then
+  rm -f "${BH_SIG_FILE}" >/dev/null 2>&1 || true
+  rmdir "${BH_SIG_DIR}" >/dev/null 2>&1 || true
+fi
 
-# Auto-launch ARMux-Safe.app in the active user session
-if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
-  /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -u "$CONSOLE_USER" /usr/bin/open -a "/Applications/ARMux-Safe.app" >/dev/null 2>&1 || true
+if [[ "${NEED_AUDIO_RELOAD}" -eq 1 && "${CURRENT_EUID}" -eq 0 ]]; then
+  /bin/launchctl kickstart -kp system/com.apple.audio.coreaudiod >/dev/null 2>&1 || /usr/bin/killall coreaudiod >/dev/null 2>&1 || true
+fi
+
+# Auto-launch ARMux-Safe.app in the active user session (root dropped via launchctl asuser + sudo -u)
+if [[ "${CURRENT_EUID}" -eq 0 && -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && -n "${CONSOLE_UID}" && ! -L "${APP_BUNDLE}" ]]; then
+  if ! has_any_verified_pids "${CONSOLE_UID}" "${APP_EXEC}"; then
+    /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/sudo -H -u "${CONSOLE_USER}" /usr/bin/open -a "${APP_BUNDLE}" >/dev/null 2>&1 || true
+  fi
 fi
 
 exit 0

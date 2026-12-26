@@ -1,5 +1,8 @@
 apply plugin: 'com.android.application'
 
+def voiceVersionName = (System.getenv("POCKETHUD_VOICE_VERSION") ?: "1.8.1").trim()
+def voiceVersionCode = (System.getenv("POCKETHUD_VOICE_VERSION_CODE") ?: "10801900").trim().toInteger()
+
 android {
     namespace "com.pockethud.voice"
     compileSdk 35
@@ -8,8 +11,8 @@ android {
         applicationId "com.pockethud.voice"
         minSdk 24
         targetSdk 35
-        versionCode 163
-        versionName "1.6.3"
+        versionCode voiceVersionCode
+        versionName voiceVersionName
     }
 
     signingConfigs {

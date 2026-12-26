@@ -3,13 +3,15 @@ package com.pockethud.voice;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.content.ClipData;
-import android.content.ClipboardManager;
-import android.content.Context;
 import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.Paint;
+import android.graphics.Path;
+import android.graphics.RectF;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -17,7 +19,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.view.DisplayCutout;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
 import android.view.KeyEvent;
@@ -25,49 +31,352 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class VoiceMainActivity extends Activity implements VncDesktopController.UiListener {
     private static final int REQ_PERMS = 2901;
+    public static final String DEFERRED_FGS_CONNECT_HINT = "权限已授予，请点击连接按钮启动服务";
 
+    /**
+     * Precision 24x24 optical-grid vector icon view using 1.75dp anti-aliased ROUND stroke/join.
+     * Replaces all system/color emojis across ARMux Android UI for 100% consistent Spatial Obsidian craft.
+     */
+    public static final class SpatialIconView extends View {
+        public enum Icon {
+            BRAND_A,
+            GEAR,
+            ARROW_UP,
+            ARROW_DOWN,
+            MIC,
+            MIC_OFF,
+            WAKE_STAR_WING,
+            STOP_SQUARE,
+            KEYBOARD,
+            LOCK,
+            UNLOCK,
+            TRACKPAD,
+            DISPLAY,
+            ZOOM_RESET,
+            POWER_DISCONNECT
+        }
+
+        private Icon icon;
+        private int iconColor;
+        private int accentColor;
+        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Path path = new Path();
+        private final RectF oval = new RectF();
+
+        public SpatialIconView(Activity ctx, Icon icon, int iconColor) {
+            this(ctx, icon, iconColor, 0);
+        }
+
+        public SpatialIconView(Activity ctx, Icon icon, int iconColor, int accentColor) {
+            super(ctx);
+            this.icon = icon;
+            this.iconColor = iconColor;
+            this.accentColor = accentColor;
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeJoin(Paint.Join.ROUND);
+        }
+
+        public void setIcon(Icon next) {
+            if (this.icon != next) {
+                this.icon = next;
+                invalidate();
+            }
+        }
+
+        public void setIconColor(int color) {
+            if (this.iconColor != color) {
+                this.iconColor = color;
+                invalidate();
+            }
+        }
+
+        @Override
+        protected void onDraw(Canvas canvas) {
+            super.onDraw(canvas);
+            int vw = getWidth();
+            int vh = getHeight();
+            if (vw <= 0 || vh <= 0 || icon == null) return;
+
+            float s = Math.min(vw, vh) / 24f;
+            float ox = (vw - 24f * s) * 0.5f;
+            float oy = (vh - 24f * s) * 0.5f;
+            float d = getResources().getDisplayMetrics().density;
+            float sw = (1.75f * d) / Math.max(0.01f, s);
+
+            canvas.save();
+            canvas.translate(ox, oy);
+            canvas.scale(s, s);
+
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(sw);
+            paint.setColor(iconColor);
+
+            switch (icon) {
+                case BRAND_A: {
+                    paint.setStrokeWidth(sw * 1.15f);
+                    // Left wing tail peeking from behind left leg
+                    paint.setColor(accentColor != 0 ? accentColor : iconColor);
+                    canvas.drawLine(2.6f, 16.0f, 4.3f, 15.0f, paint);
+
+                    // Interlocked "A" arch (left leg + apex + upper-right leg, then lower-right leg below wing gap)
+                    paint.setColor(iconColor);
+                    path.reset();
+                    path.moveTo(5.4f, 19.3f);
+                    path.quadTo(9.6f, 4.2f, 12.0f, 4.2f);
+                    path.quadTo(13.8f, 4.2f, 15.6f, 9.5f);
+                    canvas.drawPath(path, paint);
+                    canvas.drawLine(17.5f, 15.5f, 18.7f, 19.3f, paint);
+
+                    // Sweeping cyan-sapphire wing passing over right leg
+                    paint.setColor(accentColor != 0 ? accentColor : iconColor);
+                    path.reset();
+                    path.moveTo(10.1f, 13.6f);
+                    path.quadTo(15.4f, 11.8f, 21.3f, 12.3f);
+                    canvas.drawPath(path, paint);
+                    break;
+                }
+                case GEAR: {
+                    path.reset();
+                    int teeth = 8;
+                    float cx = 12f, cy = 12f;
+                    float rInner = 6.55f, rOuter = 8.95f;
+                    for (int i = 0; i < teeth; i++) {
+                        double base = i * (Math.PI * 2.0 / teeth);
+                        double a0 = base - 0.22;
+                        double a1 = base - 0.13;
+                        double a2 = base + 0.13;
+                        double a3 = base + 0.22;
+                        float x0 = cx + (float) (rInner * Math.cos(a0));
+                        float y0 = cy + (float) (rInner * Math.sin(a0));
+                        float x1 = cx + (float) (rOuter * Math.cos(a1));
+                        float y1 = cy + (float) (rOuter * Math.sin(a1));
+                        float x2 = cx + (float) (rOuter * Math.cos(a2));
+                        float y2 = cy + (float) (rOuter * Math.sin(a2));
+                        float x3 = cx + (float) (rInner * Math.cos(a3));
+                        float y3 = cy + (float) (rInner * Math.sin(a3));
+                        if (i == 0) path.moveTo(x0, y0);
+                        else path.lineTo(x0, y0);
+                        path.lineTo(x1, y1);
+                        path.lineTo(x2, y2);
+                        path.lineTo(x3, y3);
+                    }
+                    path.close();
+                    canvas.drawPath(path, paint);
+                    canvas.drawCircle(12f, 12f, 3.0f, paint);
+                    break;
+                }
+                case ARROW_UP: {
+                    canvas.drawLine(12f, 19.0f, 12f, 5.2f, paint);
+                    path.reset();
+                    path.moveTo(6.8f, 10.4f);
+                    path.lineTo(12f, 5.2f);
+                    path.lineTo(17.2f, 10.4f);
+                    canvas.drawPath(path, paint);
+                    break;
+                }
+                case ARROW_DOWN: {
+                    canvas.drawLine(12f, 5.0f, 12f, 18.8f, paint);
+                    path.reset();
+                    path.moveTo(6.8f, 13.6f);
+                    path.lineTo(12f, 18.8f);
+                    path.lineTo(17.2f, 13.6f);
+                    canvas.drawPath(path, paint);
+                    break;
+                }
+                case MIC: {
+                    oval.set(9.1f, 3.5f, 14.9f, 13.2f);
+                    canvas.drawRoundRect(oval, 2.9f, 2.9f, paint);
+                    oval.set(5.9f, 7.0f, 18.1f, 16.8f);
+                    canvas.drawArc(oval, 0f, 180f, false, paint);
+                    canvas.drawLine(12f, 16.8f, 12f, 20.4f, paint);
+                    canvas.drawLine(8.8f, 20.4f, 15.2f, 20.4f, paint);
+                    break;
+                }
+                case MIC_OFF: {
+                    oval.set(9.1f, 3.5f, 14.9f, 13.2f);
+                    canvas.drawRoundRect(oval, 2.9f, 2.9f, paint);
+                    oval.set(5.9f, 7.0f, 18.1f, 16.8f);
+                    canvas.drawArc(oval, 15f, 150f, false, paint);
+                    canvas.drawLine(12f, 16.8f, 12f, 20.4f, paint);
+                    canvas.drawLine(8.8f, 20.4f, 15.2f, 20.4f, paint);
+                    canvas.drawLine(4.3f, 4.3f, 19.7f, 19.7f, paint);
+                    break;
+                }
+                case WAKE_STAR_WING: {
+                    path.reset();
+                    path.moveTo(12.0f, 3.3f);
+                    path.quadTo(12.45f, 7.75f, 16.9f, 8.2f);
+                    path.quadTo(12.45f, 8.65f, 12.0f, 13.1f);
+                    path.quadTo(11.55f, 8.65f, 7.1f, 8.2f);
+                    path.quadTo(11.55f, 7.75f, 12.0f, 3.3f);
+                    path.close();
+                    canvas.drawPath(path, paint);
+
+                    path.reset();
+                    path.moveTo(4.2f, 18.8f);
+                    path.cubicTo(8.5f, 15.6f, 15.2f, 14.7f, 20.2f, 16.0f);
+                    canvas.drawPath(path, paint);
+                    break;
+                }
+                case STOP_SQUARE: {
+                    oval.set(6.2f, 6.2f, 17.8f, 17.8f);
+                    canvas.drawRoundRect(oval, 3.0f, 3.0f, paint);
+                    break;
+                }
+                case KEYBOARD: {
+                    oval.set(3.0f, 5.5f, 21.0f, 18.5f);
+                    canvas.drawRoundRect(oval, 2.8f, 2.8f, paint);
+                    float[] cols = new float[]{6.8f, 10.3f, 13.7f, 17.2f};
+                    for (float x : cols) {
+                        canvas.drawLine(x - 0.35f, 9.6f, x + 0.35f, 9.6f, paint);
+                        canvas.drawLine(x - 0.35f, 12.6f, x + 0.35f, 12.6f, paint);
+                    }
+                    canvas.drawLine(8.2f, 15.6f, 15.8f, 15.6f, paint);
+                    break;
+                }
+                case LOCK: {
+                    oval.set(5.6f, 10.8f, 18.4f, 20.2f);
+                    canvas.drawRoundRect(oval, 2.6f, 2.6f, paint);
+                    path.reset();
+                    path.moveTo(8.3f, 10.8f);
+                    path.lineTo(8.3f, 7.6f);
+                    oval.set(8.3f, 3.9f, 15.7f, 11.3f);
+                    path.arcTo(oval, 180f, 180f, false);
+                    path.lineTo(15.7f, 10.8f);
+                    canvas.drawPath(path, paint);
+                    canvas.drawLine(12.0f, 14.4f, 12.0f, 16.6f, paint);
+                    break;
+                }
+                case UNLOCK: {
+                    oval.set(5.6f, 10.8f, 18.4f, 20.2f);
+                    canvas.drawRoundRect(oval, 2.6f, 2.6f, paint);
+                    path.reset();
+                    path.moveTo(8.3f, 10.8f);
+                    path.lineTo(8.3f, 7.4f);
+                    oval.set(8.3f, 3.7f, 15.7f, 11.1f);
+                    path.arcTo(oval, 180f, 145f, false);
+                    canvas.drawPath(path, paint);
+                    canvas.drawLine(12.0f, 14.4f, 12.0f, 16.6f, paint);
+                    break;
+                }
+                case TRACKPAD: {
+                    oval.set(3.5f, 4.8f, 20.5f, 19.2f);
+                    canvas.drawRoundRect(oval, 3.0f, 3.0f, paint);
+                    canvas.drawLine(3.8f, 14.8f, 20.2f, 14.8f, paint);
+                    canvas.drawLine(12.0f, 14.8f, 12.0f, 18.9f, paint);
+                    break;
+                }
+                case DISPLAY: {
+                    oval.set(3.2f, 4.5f, 20.8f, 15.8f);
+                    canvas.drawRoundRect(oval, 2.4f, 2.4f, paint);
+                    canvas.drawLine(12.0f, 15.8f, 12.0f, 19.5f, paint);
+                    canvas.drawLine(8.2f, 19.5f, 15.8f, 19.5f, paint);
+                    break;
+                }
+                case ZOOM_RESET: {
+                    canvas.drawCircle(10.5f, 10.5f, 5.6f, paint);
+                    canvas.drawLine(14.6f, 14.6f, 19.6f, 19.6f, paint);
+                    canvas.drawLine(8.3f, 10.5f, 12.7f, 10.5f, paint);
+                    break;
+                }
+                case POWER_DISCONNECT: {
+                    oval.set(5.3f, 5.9f, 18.7f, 19.3f);
+                    canvas.drawArc(oval, -52f, 284f, false, paint);
+                    canvas.drawLine(12.0f, 4.2f, 12.0f, 11.6f, paint);
+                    break;
+                }
+            }
+
+            canvas.restore();
+        }
+    }
+
+    private ScrollView setupScrollView;
+    private LinearLayout setupCard;
     private EditText codeInput;
     private EditText macPassInput;
+    private CheckBox rememberPassCheck;
     private Button primaryConnectBtn;
-    private Button updateBannerBtn;
+    private LinearLayout updateBannerRow;
+    private SpatialIconView updateBannerIcon;
+    private TextView updateBannerText;
     private TextView statusView;
-    private LinearLayout setupCard;
 
     private FrameLayout workspaceLayer;
     private VncCanvasView vncCanvas;
+    private LinearLayout topAreaCol;
+    private LinearLayout bottomDock;
+    private View statusDot;
     private TextView hudTopBadge;
-    private LinearLayout feishuFallbackCard;
-    private TextView feishuFallbackStatus;
-    private Button feishuLaunchBtn;
-    private Button screenModeBtn;
-    private Button muteToggleBtn;
+    private LinearLayout zoomResetPill;
+    private TextView zoomResetLabel;
+    private LinearLayout screenModePill;
+    private SpatialIconView screenModeIcon;
+    private TextView screenModeLabel;
+    private TextView workspaceWarnBanner;
+
+    private LinearLayout micTile;
+    private SpatialIconView micTileIcon;
+    private TextView micTileLabel;
+
+    private LinearLayout kbdTile;
+    private SpatialIconView kbdTileIcon;
+    private TextView kbdTileLabel;
+
     private FrameLayout inAppLockOverlay;
+    private LinearLayout sameSpotUnlockTile;
 
     private boolean windowDimmed = false;
     private boolean manualPhoneBlackout = false;
-    private boolean hideFeishuCardManually = false;
-    private long lastAutoJumpedFeishuSeq = 0L;
-    private String lastAutoJumpedUrl = "";
+    private boolean keyboardDialogShowing = false;
     private AppUpdateManager.ReleaseInfo pendingReleaseInfo = null;
     private String customMacUser = "bytedance";
+    private boolean requestedOptionalPermsOnce = false;
+
+    private String pendingDeepLinkRaw = null;
+    private String pendingDeepLinkDisplayCode = null;
+    private boolean showingDeepLinkPromptBanner = false;
+    private VoiceCodeConfig autoFilledPasswordTarget = null;
+    private boolean suppressInputWatchers = false;
+    private boolean isActivityInForeground = false;
+    private long pendingPermConnectEpoch = 0L;
+    private final AtomicLong uiConfigEpoch = new AtomicLong(1L);
+
+    private Object backCallbackObj = null;
+    private boolean backCallbackRegistered = false;
 
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private Runnable inAppUnlockRunnable;
-    private long lastInAppTapMs = 0L;
+    private Runnable pendingPocketTapActionRunnable;
+    private int pocketTapCount = 0;
+    private long lastPocketTapUpMs = 0L;
+    private float lockTouchDownX = 0f;
+    private float lockTouchDownY = 0f;
+    private long lockTouchDownMs = 0L;
+    private boolean lockTouchMultiPointer = false;
+    private boolean lockTouchMovedBeyondSlop = false;
 
     private final Runnable pollUiRunnable = new Runnable() {
         @Override
@@ -82,7 +391,13 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         super.onCreate(savedInstanceState);
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                getWindow().setDecorFitsSystemWindows(false);
+            } catch (Throwable ignored) {}
+        }
         buildUi();
+        setupPredictiveBackGuardIfSupported();
         handleIntentLink(getIntent());
         checkGithubUpdateSilently(false);
     }
@@ -97,12 +412,14 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     @Override
     protected void onStart() {
         super.onStart();
+        isActivityInForeground = true;
         VncDesktopController.get().attachUi(this, this);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        isActivityInForeground = true;
         VncDesktopController.get().attachUi(this, this);
         uiHandler.post(pollUiRunnable);
     }
@@ -115,16 +432,92 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
     @Override
     protected void onStop() {
-        VncDesktopController.get().detachUi(this);
+        isActivityInForeground = false;
+        // Keep HmdPresentation lit on AR glasses when locking the phone screen for pocket mode!
+        VncDesktopController.get().onActivityStopped(this, this);
         super.onStop();
+    }
+
+    @Override
+    protected void onDestroy() {
+        isActivityInForeground = false;
+        pendingPermConnectEpoch = 0L;
+        cancelPendingUnlockLongPress();
+        cancelPendingPocketTapAction();
+        unregisterPredictiveBackGuardIfNeeded();
+        VncDesktopController.get().detachUi(this, this);
+        super.onDestroy();
+    }
+
+    private void setupPredictiveBackGuardIfSupported() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            backCallbackObj = new OnBackInvokedCallback() {
+                @Override
+                public void onBackInvoked() {
+                    handleSafeBackNavigation();
+                }
+            };
+        }
+    }
+
+    private void syncPredictiveBackRegistration(boolean interceptBack) {
+        if (Build.VERSION.SDK_INT >= 33 && backCallbackObj instanceof OnBackInvokedCallback) {
+            try {
+                OnBackInvokedDispatcher disp = getOnBackInvokedDispatcher();
+                if (disp == null) return;
+                if (interceptBack && !backCallbackRegistered) {
+                    disp.registerOnBackInvokedCallback(
+                            OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                            (OnBackInvokedCallback) backCallbackObj);
+                    backCallbackRegistered = true;
+                } else if (!interceptBack && backCallbackRegistered) {
+                    disp.unregisterOnBackInvokedCallback((OnBackInvokedCallback) backCallbackObj);
+                    backCallbackRegistered = false;
+                }
+            } catch (Throwable ignored) {}
+        }
+    }
+
+    private void unregisterPredictiveBackGuardIfNeeded() {
+        syncPredictiveBackRegistration(false);
+    }
+
+    private boolean isAnySessionActive() {
+        VncDesktopController vnc = VncDesktopController.get();
+        return vnc.isConnected()
+                || vnc.isConnecting()
+                || vnc.isReconnecting()
+                || VoiceDuplexService.isSessionConnected()
+                || VoiceDuplexService.isServiceRunning();
+    }
+
+    private void handleSafeBackNavigation() {
+        if (inAppLockOverlay != null && inAppLockOverlay.getVisibility() == View.VISIBLE) {
+            // Pocket lock engaged: swallow accidental edge-swipe Back completely so pocket touches never exit or unlock!
+            return;
+        }
+        if (isAnySessionActive()) {
+            // Move phone task to background without destroying Activity so AR glasses HmdPresentation stays lit!
+            moveTaskToBack(true);
+            return;
+        }
+        finish();
+    }
+
+    @Override
+    @SuppressWarnings("deprecation")
+    public void onBackPressed() {
+        if ((inAppLockOverlay != null && inAppLockOverlay.getVisibility() == View.VISIBLE) || isAnySessionActive()) {
+            handleSafeBackNavigation();
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
     public void onWindowFocusChanged(boolean hasFocus) {
         super.onWindowFocusChanged(hasFocus);
-        if (hasFocus && codeInput != null && codeInput.getText().toString().trim().isEmpty()) {
-            tryPasteFromClipboard();
-        }
+        // Never auto-snoop clipboard on focus change; respect user input & explicit clear.
     }
 
     @Override
@@ -150,12 +543,58 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         return id > 0 ? getResources().getDimensionPixelSize(id) : dp(28);
     }
 
+    private void engagePocketLockOverlay(boolean engage) {
+        if (inAppLockOverlay == null) return;
+        cancelPendingUnlockLongPress();
+        cancelPendingPocketTapAction();
+        inAppLockOverlay.setVisibility(engage ? View.VISIBLE : View.GONE);
+        VoiceDuplexService.setInAppPocketLockActive(engage);
+        if (engage) {
+            applyWindowBrightness(true);
+        }
+        refreshUiState();
+    }
+
+    private void cancelPendingUnlockLongPress() {
+        if (inAppUnlockRunnable != null) {
+            uiHandler.removeCallbacks(inAppUnlockRunnable);
+            inAppUnlockRunnable = null;
+        }
+    }
+
+    private void cancelPendingPocketTapAction() {
+        if (pendingPocketTapActionRunnable != null) {
+            uiHandler.removeCallbacks(pendingPocketTapActionRunnable);
+            pendingPocketTapActionRunnable = null;
+        }
+        pocketTapCount = 0;
+    }
+
     private void applyWindowBrightness(boolean dimToMinimum) {
         if (windowDimmed == dimToMinimum) return;
         windowDimmed = dimToMinimum;
         WindowManager.LayoutParams lp = getWindow().getAttributes();
         lp.screenBrightness = dimToMinimum ? 0.01f : WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
         getWindow().setAttributes(lp);
+    }
+
+    private static GradientDrawable roundedBox(int fillColor, int strokePx, int strokeColor, float radiusPx) {
+        GradientDrawable gd = new GradientDrawable();
+        gd.setColor(fillColor);
+        gd.setCornerRadius(radiusPx);
+        if (strokePx > 0 && strokeColor != 0) {
+            gd.setStroke(strokePx, strokeColor);
+        }
+        return gd;
+    }
+
+    private static GradientDrawable gradientBox(GradientDrawable.Orientation orient, int c0, int c1, int strokePx, int strokeColor, float radiusPx) {
+        GradientDrawable gd = new GradientDrawable(orient, new int[]{c0, c1});
+        gd.setCornerRadius(radiusPx);
+        if (strokePx > 0 && strokeColor != 0) {
+            gd.setStroke(strokePx, strokeColor);
+        }
+        return gd;
     }
 
     private Button styledButton(String text, int bgColor, float textSizeSp, int padVdp) {
@@ -165,11 +604,8 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         b.setTextSize(textSizeSp);
         b.setTypeface(Typeface.DEFAULT_BOLD);
         b.setTextColor(Color.WHITE);
-        b.setPadding(dp(10), dp(padVdp), dp(10), dp(padVdp));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(bgColor);
-        bg.setCornerRadius(dp(12));
-        b.setBackground(bg);
+        b.setPadding(dp(12), dp(padVdp), dp(12), dp(padVdp));
+        b.setBackground(roundedBox(bgColor, 0, 0, dp(14)));
         return b;
     }
 
@@ -177,8 +613,8 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         EditText ed = new EditText(this);
         ed.setSingleLine(true);
         ed.setHint(hint);
-        ed.setHintTextColor(0xFF475569);
-        ed.setTextColor(Color.WHITE);
+        ed.setHintTextColor(0xFF64748B);
+        ed.setTextColor(0xFFF8FAFC);
         ed.setTextSize(15.5f);
         ed.setTypeface(Typeface.MONOSPACE);
         ed.setGravity(Gravity.CENTER);
@@ -186,100 +622,245 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 ? (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD)
                 : (InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS));
         ed.setPadding(dp(14), dp(13), dp(14), dp(13));
-        GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFF071318);
-        bg.setCornerRadius(dp(12));
-        bg.setStroke(dp(1), 0xFF1E3A44);
-        ed.setBackground(bg);
+        ed.setBackground(roundedBox(0xFF060A12, dp(1), 0xFF1E293B, dp(13)));
         return ed;
+    }
+
+    private LinearLayout buildTopMiniPill(SpatialIconView iconView, TextView labelView, boolean danger) {
+        LinearLayout pill = new LinearLayout(this);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp(10), dp(6), dp(10), dp(6));
+        int fill = danger ? 0xD9241117 : 0xCC0D1522;
+        int border = danger ? 0x3DF87171 : 0x1FFFFFFF;
+        pill.setBackground(roundedBox(fill, dp(1), border, dp(999)));
+
+        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(14), dp(14));
+        icLp.rightMargin = dp(5);
+        pill.addView(iconView, icLp);
+
+        labelView.setTextSize(11f);
+        labelView.setTypeface(Typeface.DEFAULT_BOLD);
+        labelView.setTextColor(danger ? 0xFFFECACA : 0xFFE2E8F0);
+        labelView.setSingleLine(true);
+        pill.addView(labelView);
+        return pill;
+    }
+
+    private LinearLayout buildDockTile(SpatialIconView iconView, TextView labelView) {
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setGravity(Gravity.CENTER);
+        tile.setPadding(dp(4), dp(4), dp(4), dp(4));
+
+        LinearLayout.LayoutParams icLp = new LinearLayout.LayoutParams(dp(17), dp(17));
+        icLp.bottomMargin = dp(2);
+        tile.addView(iconView, icLp);
+
+        labelView.setTextSize(10.5f);
+        labelView.setTypeface(Typeface.DEFAULT_BOLD);
+        labelView.setSingleLine(true);
+        labelView.setEllipsize(TextUtils.TruncateAt.END);
+        tile.addView(labelView, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        return tile;
+    }
+
+    private void styleIdleDockTile(LinearLayout tile, SpatialIconView icon, TextView label) {
+        tile.setBackground(roundedBox(0x0AFFFFFF, 0, 0, dp(17)));
+        icon.setIconColor(0xFFCBD5E1);
+        label.setTextColor(0xFF94A3B8);
+    }
+
+    private void styleActiveMintDockTile(LinearLayout tile, SpatialIconView icon, TextView label) {
+        tile.setBackground(roundedBox(0x2210B981, dp(1), 0x4834D399, dp(17)));
+        icon.setIconColor(0xFF6EE7B7);
+        label.setTextColor(0xFF6EE7B7);
+    }
+
+    private void clearAllTransientAndSavedRecords() {
+        uiConfigEpoch.incrementAndGet();
+        pendingPermConnectEpoch = 0L;
+        pendingDeepLinkRaw = null;
+        pendingDeepLinkDisplayCode = null;
+        showingDeepLinkPromptBanner = false;
+        pendingReleaseInfo = null;
+        autoFilledPasswordTarget = null;
+        customMacUser = "bytedance";
+
+        if (isAnySessionActive()) {
+            disconnectEverything();
+        }
+        AppUpdateManager.invalidatePendingState();
+        VoiceCodeConfig.clearSavedPassword(this);
+        VncDesktopController.get().resetTransientState();
+        VoiceDuplexService.resetTransientState();
+
+        suppressInputWatchers = true;
+        try {
+            codeInput.setText("");
+            macPassInput.setText("");
+            if (rememberPassCheck != null) rememberPassCheck.setChecked(false);
+        } finally {
+            suppressInputWatchers = false;
+        }
+        if (updateBannerRow != null) {
+            updateBannerRow.setVisibility(View.GONE);
+        }
+        if (statusView != null) {
+            statusView.setOnClickListener(null);
+            statusView.setVisibility(View.GONE);
+        }
     }
 
     private void buildUi() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
-            getWindow().setStatusBarColor(Color.BLACK);
+            getWindow().setStatusBarColor(0xFF050811);
             getWindow().setNavigationBarColor(Color.BLACK);
         }
 
-        FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(0xFF071318);
+        final FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(0xFF050811);
 
         int maxW = Math.min(getResources().getDisplayMetrics().widthPixels - dp(36), dp(430));
 
-        // 1. Minimalist Setup Card (Single App: Voice + Built-in ARD VNC + Dual-Screen HMD)
+        // 1. Scrollable Spatial Obsidian Setup Card (Android 15/16 Edge-to-Edge & IME safe)
+        setupScrollView = new ScrollView(this);
+        setupScrollView.setFillViewport(true);
+        setupScrollView.setClipToPadding(false);
+        setupScrollView.setVerticalScrollBarEnabled(false);
+        setupScrollView.setPadding(dp(18), statusBarTopInset() + dp(12), dp(18), dp(18));
+
+        FrameLayout setupCenterWrap = new FrameLayout(this);
+
         setupCard = new LinearLayout(this);
         setupCard.setOrientation(LinearLayout.VERTICAL);
         setupCard.setGravity(Gravity.CENTER_HORIZONTAL);
         setupCard.setPadding(dp(22), dp(24), dp(22), dp(24));
-        GradientDrawable cardBg = new GradientDrawable();
-        cardBg.setColor(0xFF0D2129);
-        cardBg.setCornerRadius(dp(20));
-        cardBg.setStroke(dp(1), 0x5534D399);
-        setupCard.setBackground(cardBg);
+        setupCard.setBackground(gradientBox(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                0xFF10192B,
+                0xFF090E1A,
+                dp(1),
+                0x24FFFFFF,
+                dp(22)));
         FrameLayout.LayoutParams setupLp = new FrameLayout.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT);
         setupLp.gravity = Gravity.CENTER;
         setupCard.setLayoutParams(setupLp);
+        setupCenterWrap.addView(setupCard);
+        setupScrollView.addView(setupCenterWrap, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         LinearLayout headerRow = new LinearLayout(this);
         headerRow.setOrientation(LinearLayout.HORIZONTAL);
         headerRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        FrameLayout brandBadge = new FrameLayout(this);
+        brandBadge.setBackground(roundedBox(0xFF080D18, dp(1), 0x26FFFFFF, dp(10)));
+        SpatialIconView brandIcon = new SpatialIconView(this, SpatialIconView.Icon.BRAND_A, 0xFFF1F5F9, 0xFF38BDF8);
+        FrameLayout.LayoutParams biLp = new FrameLayout.LayoutParams(dp(22), dp(22));
+        biLp.gravity = Gravity.CENTER;
+        brandBadge.addView(brandIcon, biLp);
+        LinearLayout.LayoutParams bbLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        bbLp.rightMargin = dp(10);
+        headerRow.addView(brandBadge, bbLp);
+
+        LinearLayout titleCol = new LinearLayout(this);
+        titleCol.setOrientation(LinearLayout.HORIZONTAL);
+        titleCol.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(this);
-        title.setText("🕶️ ARMux 安全版 v1.6.3");
+        title.setText("ARMux");
         title.setTextSize(20.5f);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        title.setTextColor(Color.WHITE);
-        headerRow.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        title.setTextColor(0xFFF8FAFC);
+        titleCol.addView(title);
 
-        TextView gearBtn = new TextView(this);
-        gearBtn.setText("⚙️");
-        gearBtn.setTextSize(19f);
-        gearBtn.setPadding(dp(6), dp(2), dp(2), dp(2));
+        TextView verTag = new TextView(this);
+        verTag.setText("v" + AppUpdateManager.CURRENT_VERSION);
+        verTag.setTextSize(11.5f);
+        verTag.setTypeface(Typeface.MONOSPACE);
+        verTag.setTextColor(0xFF64748B);
+        LinearLayout.LayoutParams vtLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        vtLp.leftMargin = dp(7);
+        titleCol.addView(verTag, vtLp);
+        headerRow.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        FrameLayout gearBtn = new FrameLayout(this);
+        gearBtn.setBackground(roundedBox(0x0DFFFFFF, dp(1), 0x18FFFFFF, dp(10)));
+        SpatialIconView gearIcon = new SpatialIconView(this, SpatialIconView.Icon.GEAR, 0xFFCBD5E1);
+        FrameLayout.LayoutParams giLp = new FrameLayout.LayoutParams(dp(18), dp(18));
+        giLp.gravity = Gravity.CENTER;
+        gearBtn.addView(gearIcon, giLp);
         gearBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 showMacUserSettingsDialog();
             }
         });
-        headerRow.addView(gearBtn);
+        headerRow.addView(gearBtn, new LinearLayout.LayoutParams(dp(34), dp(34)));
         setupCard.addView(headerRow, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        updateBannerBtn = styledButton("⬆️ 发现新版本 · 点击一键下载更新", 0xFF0284C7, 13f, 10);
-        updateBannerBtn.setVisibility(View.GONE);
-        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        upLp.topMargin = dp(10);
-        updateBannerBtn.setOnClickListener(new View.OnClickListener() {
+        updateBannerRow = new LinearLayout(this);
+        updateBannerRow.setOrientation(LinearLayout.HORIZONTAL);
+        updateBannerRow.setGravity(Gravity.CENTER);
+        updateBannerRow.setPadding(dp(12), dp(10), dp(12), dp(10));
+        updateBannerRow.setBackground(roundedBox(0x2E0EA5E9, dp(1), 0x6638BDF8, dp(12)));
+        updateBannerRow.setVisibility(View.GONE);
+        updateBannerIcon = new SpatialIconView(this, SpatialIconView.Icon.ARROW_UP, 0xFF7DD3FC);
+        LinearLayout.LayoutParams ubiLp = new LinearLayout.LayoutParams(dp(15), dp(15));
+        ubiLp.rightMargin = dp(6);
+        updateBannerRow.addView(updateBannerIcon, ubiLp);
+        updateBannerText = new TextView(this);
+        updateBannerText.setText("发现新版本 · 点击一键下载更新");
+        updateBannerText.setTextSize(12.5f);
+        updateBannerText.setTypeface(Typeface.DEFAULT_BOLD);
+        updateBannerText.setTextColor(0xFFE0F2FE);
+        updateBannerRow.addView(updateBannerText);
+        updateBannerRow.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 startOneTapUpdate();
             }
         });
-        setupCard.addView(updateBannerBtn, upLp);
+        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        upLp.topMargin = dp(12);
+        setupCard.addView(updateBannerRow, upLp);
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("同网段内置原生 VNC 桌面 · 跨飞连自动支持飞书会议投屏回退\n插头显自动双屏（眼镜亮桌面 · 手机纯黑触控板 + OpenAI 双向语音）");
+        subtitle.setText("输入电脑连接码即可直连 · 自动记忆电脑状态\n插头显自动满屏桌面 + 手机纯黑触控板 + 全双工 AI 语音");
         subtitle.setTextSize(12f);
         subtitle.setTextColor(0xFF94A3B8);
         subtitle.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        subLp.topMargin = dp(8);
+        subLp.topMargin = dp(10);
         setupCard.addView(subtitle, subLp);
 
         VoiceCodeConfig saved = VoiceCodeConfig.load(this);
         customMacUser = saved.macUsername;
+        if (saved.valid) {
+            pendingDeepLinkRaw = saved.toCanonicalTargetSpec();
+            pendingDeepLinkDisplayCode = saved.getDisplayShortCode();
+            if (!saved.macPassword.isEmpty()) {
+                autoFilledPasswordTarget = saved;
+            }
+        }
 
         codeInput = styledInput("输入电脑 14 位连接码", false);
         if (!saved.rawInput.isEmpty()) {
-            codeInput.setText(saved.rawInput);
-            codeInput.setSelection(saved.rawInput.length());
+            String dispSaved = saved.valid ? saved.getDisplayShortCode() : saved.rawInput;
+            codeInput.setText(dispSaved);
+            codeInput.setSelection(dispSaved.length());
         }
         LinearLayout.LayoutParams inLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         inLp.topMargin = dp(18);
         setupCard.addView(codeInput, inLp);
 
-        macPassInput = styledInput("Mac 锁屏密码（账号 " + customMacUser + "，本机记住）", true);
+        macPassInput = styledInput("电脑开机密码（未锁屏可留空）", true);
         macPassInput.setImeOptions(EditorInfo.IME_ACTION_GO);
         if (!saved.macPassword.isEmpty()) {
             macPassInput.setText(saved.macPassword);
@@ -299,10 +880,111 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         passLp.topMargin = dp(10);
         setupCard.addView(macPassInput, passLp);
 
-        primaryConnectBtn = styledButton("🚀 一键连接（内置桌面 + 全双工语音）", 0xFF10B981, 15.5f, 14);
+        codeInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (suppressInputWatchers) return;
+                String cur = s != null ? s.toString().trim() : "";
+                showingDeepLinkPromptBanner = false;
+                if (VoiceCodeConfig.hasExplicitRouteMetadata(cur)) {
+                    VoiceCodeConfig pasted = VoiceCodeConfig.parseWithContext(null, cur, false);
+                    if (pasted.valid) {
+                        String disp = pasted.getDisplayShortCode();
+                        pendingDeepLinkRaw = pasted.toCanonicalTargetSpec();
+                        pendingDeepLinkDisplayCode = disp;
+                        if (!disp.equals(cur)) {
+                            suppressInputWatchers = true;
+                            try {
+                                codeInput.setText(disp);
+                                codeInput.setSelection(disp.length());
+                            } finally {
+                                suppressInputWatchers = false;
+                            }
+                        }
+                    } else {
+                        pendingDeepLinkRaw = null;
+                        pendingDeepLinkDisplayCode = null;
+                    }
+                } else if (pendingDeepLinkDisplayCode != null && !cur.equalsIgnoreCase(pendingDeepLinkDisplayCode)) {
+                    pendingDeepLinkRaw = null;
+                    pendingDeepLinkDisplayCode = null;
+                }
+                // Never carry a previously saved password over to a newly typed different target host/secret/port!
+                if (autoFilledPasswordTarget != null) {
+                    String effectiveRaw = resolveEffectiveRawCodeInput();
+                    VoiceCodeConfig typed = VoiceCodeConfig.parseWithContext(VoiceMainActivity.this, effectiveRaw, false);
+                    if (!VoiceCodeConfig.isSameTarget(autoFilledPasswordTarget, typed)) {
+                        autoFilledPasswordTarget = null;
+                        VoiceCodeConfig.clearTransientSessionState();
+                        VncDesktopController.get().resetTransientState();
+                        suppressInputWatchers = true;
+                        try {
+                            macPassInput.setText("");
+                        } finally {
+                            suppressInputWatchers = false;
+                        }
+                    }
+                }
+            }
+        });
+
+        macPassInput.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable s) {
+                if (!suppressInputWatchers) {
+                    autoFilledPasswordTarget = null;
+                }
+            }
+        });
+
+        LinearLayout passOptRow = new LinearLayout(this);
+        passOptRow.setOrientation(LinearLayout.HORIZONTAL);
+        passOptRow.setGravity(Gravity.CENTER_VERTICAL);
+        rememberPassCheck = new CheckBox(this);
+        rememberPassCheck.setText("记住连接码与密码");
+        rememberPassCheck.setTextSize(12f);
+        rememberPassCheck.setTextColor(0xFF94A3B8);
+        rememberPassCheck.setChecked(saved.rememberPassword);
+        passOptRow.addView(rememberPassCheck, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        Button clearPassBtn = styledButton("清除记录", 0xFF151E2E, 11.5f, 6);
+        clearPassBtn.setTextColor(0xFFCBD5E1);
+        clearPassBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                clearAllTransientAndSavedRecords();
+                Toast.makeText(VoiceMainActivity.this, "已清除连接码、密码与临时会话记录", Toast.LENGTH_SHORT).show();
+            }
+        });
+        passOptRow.addView(clearPassBtn);
+        LinearLayout.LayoutParams optRowLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        optRowLp.topMargin = dp(8);
+        setupCard.addView(passOptRow, optRowLp);
+
+        primaryConnectBtn = styledButton("一键连接", 0xFF0D9488, 15.5f, 14);
+        primaryConnectBtn.setBackground(gradientBox(
+                GradientDrawable.Orientation.TL_BR,
+                0xFF0EA5E9,
+                0xFF10B981,
+                dp(1),
+                0x447DD3FC,
+                dp(14)));
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        btnLp.topMargin = dp(15);
+        btnLp.topMargin = dp(16);
         primaryConnectBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -313,7 +995,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
         statusView = new TextView(this);
         statusView.setTextSize(12f);
-        statusView.setTextColor(0xFF34D399);
+        statusView.setTextColor(0xFF5EEAD4);
         statusView.setGravity(Gravity.CENTER);
         statusView.setVisibility(View.GONE);
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
@@ -321,118 +1003,176 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         stLp.topMargin = dp(12);
         setupCard.addView(statusView, stLp);
 
-        // 2. Full-Screen All-in-One Workspace (Built-in VNC Desktop OR Pure Black OLED Trackpad + Floating HUD)
+        // 2. Full-Screen Workspace (Built-in Desktop OR Pure Black Spatial OLED Trackpad)
         workspaceLayer = new FrameLayout(this);
         workspaceLayer.setBackgroundColor(Color.BLACK);
         workspaceLayer.setVisibility(View.GONE);
 
         vncCanvas = new VncCanvasView(this);
-        workspaceLayer.addView(vncCanvas, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        hudTopBadge = new TextView(this);
-        hudTopBadge.setText("🟢 在线");
-        hudTopBadge.setTextSize(11.5f);
-        hudTopBadge.setTextColor(0xCC34D399);
-        hudTopBadge.setPadding(dp(12), dp(5), dp(12), dp(5));
-        GradientDrawable badgeBg = new GradientDrawable();
-        badgeBg.setColor(0xAA061217);
-        badgeBg.setCornerRadius(dp(999));
-        hudTopBadge.setBackground(badgeBg);
-        FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        topLp.gravity = Gravity.TOP | Gravity.CENTER_HORIZONTAL;
-        topLp.topMargin = statusBarTopInset() + dp(4);
-        workspaceLayer.addView(hudTopBadge, topLp);
-
-        // 2b. Cross-Subnet Port 5900 Blocked -> One-Tap Feishu Meeting Share Fallback Card
-        feishuFallbackCard = new LinearLayout(this);
-        feishuFallbackCard.setOrientation(LinearLayout.VERTICAL);
-        feishuFallbackCard.setGravity(Gravity.CENTER_HORIZONTAL);
-        feishuFallbackCard.setPadding(dp(18), dp(16), dp(18), dp(16));
-        GradientDrawable fbBg = new GradientDrawable();
-        fbBg.setColor(0xEE0B1D26);
-        fbBg.setCornerRadius(dp(18));
-        fbBg.setStroke(dp(1), 0x6638BDF8);
-        feishuFallbackCard.setBackground(fbBg);
-        feishuFallbackCard.setVisibility(View.GONE);
-
-        TextView fbTitle = new TextView(this);
-        fbTitle.setText("📹 跨网段飞书会议投屏模式");
-        fbTitle.setTextSize(15.5f);
-        fbTitle.setTypeface(Typeface.DEFAULT_BOLD);
-        fbTitle.setTextColor(Color.WHITE);
-        feishuFallbackCard.addView(fbTitle);
-
-        feishuFallbackStatus = new TextView(this);
-        feishuFallbackStatus.setText("跨网段 :5900 画面被网关拦截，但全双工语音与远程触控板已接通！点击下方一键让 Mac 拉起飞书共享桌面：");
-        feishuFallbackStatus.setTextSize(12f);
-        feishuFallbackStatus.setTextColor(0xFFCBD5E1);
-        feishuFallbackStatus.setGravity(Gravity.CENTER);
-        LinearLayout.LayoutParams fbStLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fbStLp.topMargin = dp(8);
-        feishuFallbackCard.addView(feishuFallbackStatus, fbStLp);
-
-        feishuLaunchBtn = styledButton("📹 一键拉起 Mac 飞书会议投屏", 0xFF10B981, 14.5f, 12);
-        LinearLayout.LayoutParams fbBtnLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fbBtnLp.topMargin = dp(12);
-        feishuLaunchBtn.setOnClickListener(new View.OnClickListener() {
+        vncCanvas.setOnZoomChangedListener(new Runnable() {
             @Override
-            public void onClick(View v) {
-                triggerOrOpenFeishuMeeting();
-            }
-        });
-        feishuFallbackCard.addView(feishuLaunchBtn, fbBtnLp);
-
-        LinearLayout fbSubRow = new LinearLayout(this);
-        fbSubRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button retryVncBtn = styledButton("🔄 重试内置桌面", 0xFF1E293B, 11.5f, 8);
-        retryVncBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                VoiceCodeConfig savedCfg = VoiceCodeConfig.load(VoiceMainActivity.this);
-                List<String> hosts = new ArrayList<>();
-                if (!VoiceDuplexService.getActiveHost().isEmpty()) hosts.add(VoiceDuplexService.getActiveHost());
-                hosts.addAll(savedCfg.candidateHosts);
-                VncDesktopController.get().startWithCandidates(VoiceMainActivity.this, hosts, savedCfg.macUsername, savedCfg.macPassword);
-            }
-        });
-        Button hideCardBtn = styledButton("🕹️ 纯黑全屏触控板", 0xFF0F172A, 11.5f, 8);
-        hideCardBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                hideFeishuCardManually = true;
+            public void run() {
                 refreshUiState();
             }
         });
-        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        r2Lp.leftMargin = dp(8);
-        fbSubRow.addView(retryVncBtn, r1Lp);
-        fbSubRow.addView(hideCardBtn, r2Lp);
-        LinearLayout.LayoutParams subRowLp = new LinearLayout.LayoutParams(
+        workspaceLayer.addView(vncCanvas, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        // 2a. Top Spatial Bar: Honest Status Capsule + Right-Side Mini Pills
+        topAreaCol = new LinearLayout(this);
+        topAreaCol.setOrientation(LinearLayout.VERTICAL);
+        topAreaCol.setGravity(Gravity.CENTER_HORIZONTAL);
+
+        LinearLayout topBar = new LinearLayout(this);
+        topBar.setOrientation(LinearLayout.HORIZONTAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout statusCapsule = new LinearLayout(this);
+        statusCapsule.setOrientation(LinearLayout.HORIZONTAL);
+        statusCapsule.setGravity(Gravity.CENTER_VERTICAL);
+        statusCapsule.setPadding(dp(10), dp(6), dp(11), dp(6));
+        statusCapsule.setBackground(roundedBox(0xCC0B111C, dp(1), 0x1AFFFFFF, dp(999)));
+
+        statusDot = new View(this);
+        GradientDrawable dotBg = new GradientDrawable();
+        dotBg.setShape(GradientDrawable.OVAL);
+        dotBg.setColor(0xFF34D399);
+        statusDot.setBackground(dotBg);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+        dotLp.rightMargin = dp(7);
+        statusCapsule.addView(statusDot, dotLp);
+
+        hudTopBadge = new TextView(this);
+        hudTopBadge.setText("正在连接...");
+        hudTopBadge.setTextSize(11.5f);
+        hudTopBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        hudTopBadge.setTextColor(0xFFE2E8F0);
+        hudTopBadge.setSingleLine(true);
+        hudTopBadge.setEllipsize(TextUtils.TruncateAt.END);
+        statusCapsule.addView(hudTopBadge);
+        topBar.addView(statusCapsule, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        View topSpacer = new View(this);
+        topBar.addView(topSpacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        SpatialIconView zoomIcon = new SpatialIconView(this, SpatialIconView.Icon.ZOOM_RESET, 0xFFCBD5E1);
+        zoomResetLabel = new TextView(this);
+        zoomResetLabel.setText("1.0× 复位");
+        zoomResetPill = buildTopMiniPill(zoomIcon, zoomResetLabel, false);
+        zoomResetPill.setVisibility(View.GONE);
+        zoomResetPill.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                vncCanvas.resetZoom();
+                refreshUiState();
+            }
+        });
+        LinearLayout.LayoutParams zrLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        zrLp.rightMargin = dp(6);
+        topBar.addView(zoomResetPill, zrLp);
+
+        screenModeIcon = new SpatialIconView(this, SpatialIconView.Icon.TRACKPAD, 0xFFCBD5E1);
+        screenModeLabel = new TextView(this);
+        screenModeLabel.setText("触控板");
+        screenModePill = buildTopMiniPill(screenModeIcon, screenModeLabel, false);
+        screenModePill.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!VncDesktopController.get().isPresentationShowing()) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    manualPhoneBlackout = !manualPhoneBlackout;
+                    refreshUiState();
+                }
+            }
+        });
+        LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        smLp.rightMargin = dp(6);
+        topBar.addView(screenModePill, smLp);
+
+        SpatialIconView discIcon = new SpatialIconView(this, SpatialIconView.Icon.POWER_DISCONNECT, 0xFFFCA5A5);
+        TextView discLabel = new TextView(this);
+        discLabel.setText("断开");
+        LinearLayout disconnectPill = buildTopMiniPill(discIcon, discLabel, true);
+        disconnectPill.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                disconnectEverything();
+            }
+        });
+        topBar.addView(disconnectPill);
+        topAreaCol.addView(topBar, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        workspaceWarnBanner = new TextView(this);
+        workspaceWarnBanner.setTextSize(11f);
+        workspaceWarnBanner.setTextColor(0xFFFCD34D);
+        workspaceWarnBanner.setPadding(dp(12), dp(5), dp(12), dp(5));
+        workspaceWarnBanner.setBackground(roundedBox(0xDD1A140B, dp(1), 0x44F59E0B, dp(999)));
+        workspaceWarnBanner.setVisibility(View.GONE);
+        LinearLayout.LayoutParams wbLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wbLp.topMargin = dp(6);
+        topAreaCol.addView(workspaceWarnBanner, wbLp);
+
+        final FrameLayout.LayoutParams topLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        subRowLp.topMargin = dp(8);
-        feishuFallbackCard.addView(fbSubRow, subRowLp);
+        topLp.gravity = Gravity.TOP;
+        topLp.topMargin = statusBarTopInset() + dp(6);
+        topLp.leftMargin = dp(12);
+        topLp.rightMargin = dp(12);
+        workspaceLayer.addView(topAreaCol, topLp);
 
-        FrameLayout.LayoutParams fbCardLp = new FrameLayout.LayoutParams(maxW, ViewGroup.LayoutParams.WRAP_CONTENT);
-        fbCardLp.gravity = Gravity.CENTER;
-        workspaceLayer.addView(feishuFallbackCard, fbCardLp);
+        // 2b. Unified 5-Tile Frosted Obsidian Bottom Dock (cornerRadius=24dp, border=0x1AFFFFFF)
+        bottomDock = new LinearLayout(this);
+        bottomDock.setOrientation(LinearLayout.HORIZONTAL);
+        bottomDock.setGravity(Gravity.CENTER_VERTICAL);
+        bottomDock.setPadding(dp(8), dp(7), dp(8), dp(7));
+        bottomDock.setBackground(gradientBox(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                0xEA0F1726,
+                0xF5070B13,
+                dp(1),
+                0x1AFFFFFF,
+                dp(24)));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            bottomDock.setElevation(dp(10));
+        }
 
-        LinearLayout bottomBar = new LinearLayout(this);
-        bottomBar.setOrientation(LinearLayout.HORIZONTAL);
-        bottomBar.setGravity(Gravity.CENTER);
-        bottomBar.setPadding(dp(8), dp(7), dp(8), dp(7));
-        GradientDrawable barBg = new GradientDrawable();
-        barBg.setColor(0xCC09181F);
-        barBg.setCornerRadius(dp(16));
-        barBg.setStroke(dp(1), 0x4434D399);
-        bottomBar.setBackground(barBg);
+        // Tile 1: 开麦 / 静音
+        micTileIcon = new SpatialIconView(this, SpatialIconView.Icon.MIC, 0xFF6EE7B7);
+        micTileLabel = new TextView(this);
+        micTileLabel.setText("开麦");
+        micTile = buildDockTile(micTileIcon, micTileLabel);
+        styleActiveMintDockTile(micTile, micTileIcon, micTileLabel);
+        micTile.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                VoiceDuplexService.setMicMuted(!VoiceDuplexService.isMicMuted());
+                refreshUiState();
+            }
+        });
+        bottomDock.addView(micTile, new LinearLayout.LayoutParams(0, dp(46), 1f));
 
-        Button wakeBtn = styledButton("⌥ AI", 0xFF0EA5E9, 12.5f, 9);
-        wakeBtn.setOnClickListener(new View.OnClickListener() {
+        // Tile 2: 唤醒 AI
+        SpatialIconView wakeIcon = new SpatialIconView(this, SpatialIconView.Icon.WAKE_STAR_WING, 0xFFF0FDFA);
+        TextView wakeLabel = new TextView(this);
+        wakeLabel.setText("唤醒 AI");
+        wakeLabel.setTextColor(0xFFF0FDFA);
+        LinearLayout wakeTile = buildDockTile(wakeIcon, wakeLabel);
+        wakeTile.setBackground(gradientBox(
+                GradientDrawable.Orientation.TL_BR,
+                0x3E0EA5E9,
+                0x3810B981,
+                dp(1),
+                0x5C38BDF8,
+                dp(17)));
+        wakeTile.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
@@ -443,149 +1183,203 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 VoiceDuplexService.sendShortcutToMac("WAKE_OPTION");
             }
         });
+        LinearLayout.LayoutParams wkLp = new LinearLayout.LayoutParams(0, dp(46), 1.15f);
+        wkLp.leftMargin = dp(6);
+        bottomDock.addView(wakeTile, wkLp);
 
-        Button escBtn = styledButton("⏹ Esc", 0xFF7F1D1D, 12f, 9);
-        escBtn.setOnClickListener(new View.OnClickListener() {
+        // Tile 3: 打断
+        SpatialIconView stopIcon = new SpatialIconView(this, SpatialIconView.Icon.STOP_SQUARE, 0xFFCBD5E1);
+        TextView stopLabel = new TextView(this);
+        stopLabel.setText("打断");
+        LinearLayout stopTile = buildDockTile(stopIcon, stopLabel);
+        styleIdleDockTile(stopTile, stopIcon, stopLabel);
+        stopTile.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                VoiceDuplexService.sendShortcutToMac("DOUBLE_ESC");
+                VoiceDuplexService.sendShortcutToMac("STOP_SKYDIVE");
             }
         });
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        spLp.leftMargin = dp(6);
+        bottomDock.addView(stopTile, spLp);
 
-        Button kbdBtn = styledButton("⌨️ 键盘", 0xFF1E293B, 12f, 9);
-        kbdBtn.setOnClickListener(new View.OnClickListener() {
+        // Tile 4: 键盘
+        kbdTileIcon = new SpatialIconView(this, SpatialIconView.Icon.KEYBOARD, 0xFFCBD5E1);
+        kbdTileLabel = new TextView(this);
+        kbdTileLabel.setText("键盘");
+        kbdTile = buildDockTile(kbdTileIcon, kbdTileLabel);
+        styleIdleDockTile(kbdTile, kbdTileIcon, kbdTileLabel);
+        kbdTile.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 showQuickKeyboardDialog();
             }
         });
+        LinearLayout.LayoutParams kbLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        kbLp.leftMargin = dp(6);
+        bottomDock.addView(kbdTile, kbLp);
 
-        screenModeBtn = styledButton("🕶️ 黑屏板", 0xFF0F172A, 12f, 9);
-        screenModeBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                if (VncDesktopController.get().isPresentationShowing()) {
-                    VncDesktopController.get().toggleGlassesFillFullScreen();
-                } else {
-                    manualPhoneBlackout = !manualPhoneBlackout;
-                }
-                refreshUiState();
-            }
-        });
-
-        muteToggleBtn = styledButton("🎙️ 麦", 0xFF065F46, 12f, 9);
-        muteToggleBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                VoiceDuplexService.setMicMuted(!VoiceDuplexService.isMicMuted());
-                refreshUiState();
-            }
-        });
-
-        Button pocketBtn = styledButton("🌑 揣兜", 0xFF020617, 12f, 9);
-        pocketBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                inAppLockOverlay.setVisibility(View.VISIBLE);
-                applyWindowBrightness(true);
-            }
-        });
-
-        Button feishuQuickBtn = styledButton("📹 飞书", 0xFF0284C7, 12f, 9);
-        feishuQuickBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                hideFeishuCardManually = false;
-                feishuFallbackCard.setVisibility(View.VISIBLE);
-                triggerOrOpenFeishuMeeting();
-            }
-        });
-
-        Button stopBtn = styledButton("🔒 断开", 0xFF334155, 12f, 9);
-        stopBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                disconnectEverything();
-            }
-        });
-
-        View[] btns = new View[]{wakeBtn, escBtn, kbdBtn, feishuQuickBtn, screenModeBtn, muteToggleBtn, pocketBtn, stopBtn};
-        for (int i = 0; i < btns.length; i++) {
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            if (i > 0) lp.leftMargin = dp(4);
-            bottomBar.addView(btns[i], lp);
-        }
-
-        FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        barLp.gravity = Gravity.BOTTOM;
-        barLp.leftMargin = dp(8);
-        barLp.rightMargin = dp(8);
-        barLp.bottomMargin = dp(12);
-        workspaceLayer.addView(bottomBar, barLp);
-
-        // 3. Pure #000000 Pocket Lock Overlay + Bottom-Right Same-Spot Unlock Button
-        inAppLockOverlay = new FrameLayout(this);
-        inAppLockOverlay.setBackgroundColor(Color.BLACK);
-        inAppLockOverlay.setVisibility(View.GONE);
-        TextView lockTxt = new TextView(this);
-        lockTxt.setText("🌑 揣兜防误触已锁定\n双击屏幕 = 盲按 ⌥ 唤醒 AI\n点右下角解锁或长按 1.5 秒解锁");
-        lockTxt.setTextColor(0x44FFFFFF);
-        lockTxt.setTextSize(13f);
-        lockTxt.setGravity(Gravity.CENTER);
-        FrameLayout.LayoutParams ltLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        ltLp.gravity = Gravity.CENTER;
-        inAppLockOverlay.addView(lockTxt, ltLp);
-
-        Button sameSpotUnlockBtn = styledButton("🔓 解锁", 0xFF0F242C, 12f, 10);
-        sameSpotUnlockBtn.setTextColor(0xCC6EE7B7);
-        sameSpotUnlockBtn.setOnClickListener(new View.OnClickListener() {
+        // Tile 5: 揣兜 (Fixed 64x46dp — aligns 1:1 pixel-for-pixel with 解锁 in inAppLockOverlay!)
+        SpatialIconView lockIcon = new SpatialIconView(this, SpatialIconView.Icon.LOCK, 0xFFCBD5E1);
+        TextView lockLabel = new TextView(this);
+        lockLabel.setText("揣兜");
+        LinearLayout pocketTile = buildDockTile(lockIcon, lockLabel);
+        styleIdleDockTile(pocketTile, lockIcon, lockLabel);
+        pocketTile.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                inAppLockOverlay.setVisibility(View.GONE);
-                refreshUiState();
+                engagePocketLockOverlay(true);
             }
         });
-        FrameLayout.LayoutParams unLp = new FrameLayout.LayoutParams(
-                dp(74), ViewGroup.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams pkLp = new LinearLayout.LayoutParams(dp(64), dp(46));
+        pkLp.leftMargin = dp(6);
+        bottomDock.addView(pocketTile, pkLp);
+
+        final FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        barLp.gravity = Gravity.BOTTOM;
+        barLp.leftMargin = dp(12);
+        barLp.rightMargin = dp(12);
+        barLp.bottomMargin = dp(12);
+        workspaceLayer.addView(bottomDock, barLp);
+
+        // 3. Pure #000000 Pocket Lock Overlay + Exact Same-Spot 64x46dp Unlock Tile
+        inAppLockOverlay = new FrameLayout(this);
+        inAppLockOverlay.setBackgroundColor(Color.BLACK);
+        inAppLockOverlay.setVisibility(View.GONE);
+
+        LinearLayout lockCenterCol = new LinearLayout(this);
+        lockCenterCol.setOrientation(LinearLayout.VERTICAL);
+        lockCenterCol.setGravity(Gravity.CENTER);
+        SpatialIconView bigLockIcon = new SpatialIconView(this, SpatialIconView.Icon.LOCK, 0x3D94A3B8);
+        LinearLayout.LayoutParams bliLp = new LinearLayout.LayoutParams(dp(24), dp(24));
+        bliLp.bottomMargin = dp(8);
+        lockCenterCol.addView(bigLockIcon, bliLp);
+
+        TextView lockTitle = new TextView(this);
+        lockTitle.setText("揣兜防误触已锁定");
+        lockTitle.setTextColor(0x4294A3B8);
+        lockTitle.setTextSize(12.5f);
+        lockTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        lockTitle.setGravity(Gravity.CENTER);
+        lockCenterCol.addView(lockTitle);
+
+        TextView lockHint = new TextView(this);
+        lockHint.setText("双击唤醒 AI · 三击静音打断 · 点右下角或长按 1.5s 解锁");
+        lockHint.setTextColor(0x2E94A3B8);
+        lockHint.setTextSize(11f);
+        lockHint.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams lhLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lhLp.topMargin = dp(4);
+        lockCenterCol.addView(lockHint, lhLp);
+
+        FrameLayout.LayoutParams ltLp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        ltLp.gravity = Gravity.CENTER;
+        inAppLockOverlay.addView(lockCenterCol, ltLp);
+
+        SpatialIconView unlockIcon = new SpatialIconView(this, SpatialIconView.Icon.UNLOCK, 0xCC6EE7B7);
+        TextView unlockLabel = new TextView(this);
+        unlockLabel.setText("解锁");
+        unlockLabel.setTextColor(0xCC6EE7B7);
+        sameSpotUnlockTile = buildDockTile(unlockIcon, unlockLabel);
+        sameSpotUnlockTile.setBackground(roundedBox(0x90101822, dp(1), 0x5534D399, dp(17)));
+        sameSpotUnlockTile.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                engagePocketLockOverlay(false);
+            }
+        });
+        // Exact 1:1 geometric match with pocketTile: dock margin (12, 12) + dock padding (8, 7) => (20, 19), size 64x46dp!
+        final FrameLayout.LayoutParams unLp = new FrameLayout.LayoutParams(dp(64), dp(46));
         unLp.gravity = Gravity.BOTTOM | Gravity.END;
-        unLp.rightMargin = dp(16);
-        unLp.bottomMargin = dp(18);
-        inAppLockOverlay.addView(sameSpotUnlockBtn, unLp);
+        unLp.rightMargin = dp(20);
+        unLp.bottomMargin = dp(19);
+        inAppLockOverlay.addView(sameSpotUnlockTile, unLp);
 
         inAppLockOverlay.setOnTouchListener(new View.OnTouchListener() {
             @Override
-            public boolean onTouch(View v, MotionEvent ev) {
+            public boolean onTouch(final View v, MotionEvent ev) {
                 int act = ev.getActionMasked();
+                int unlockMoveSlopPx = dp(18);
+
                 if (act == MotionEvent.ACTION_DOWN) {
+                    cancelPendingUnlockLongPress();
+                    lockTouchDownX = ev.getX();
+                    lockTouchDownY = ev.getY();
+                    lockTouchDownMs = System.currentTimeMillis();
+                    lockTouchMultiPointer = false;
+                    lockTouchMovedBeyondSlop = false;
+
                     inAppUnlockRunnable = new Runnable() {
                         @Override
                         public void run() {
+                            inAppUnlockRunnable = null;
                             v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                            inAppLockOverlay.setVisibility(View.GONE);
-                            refreshUiState();
+                            engagePocketLockOverlay(false);
                         }
                     };
                     uiHandler.postDelayed(inAppUnlockRunnable, 1450L);
-                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
-                    if (inAppUnlockRunnable != null) {
-                        uiHandler.removeCallbacks(inAppUnlockRunnable);
-                        inAppUnlockRunnable = null;
+                } else if (act == MotionEvent.ACTION_POINTER_DOWN) {
+                    lockTouchMultiPointer = true;
+                    cancelPendingUnlockLongPress();
+                } else if (act == MotionEvent.ACTION_MOVE) {
+                    if (!lockTouchMovedBeyondSlop) {
+                        double dist = Math.hypot(ev.getX() - lockTouchDownX, ev.getY() - lockTouchDownY);
+                        if (dist > unlockMoveSlopPx) {
+                            lockTouchMovedBeyondSlop = true;
+                            cancelPendingUnlockLongPress();
+                        }
                     }
-                    if (act == MotionEvent.ACTION_UP) {
+                } else if (act == MotionEvent.ACTION_UP || act == MotionEvent.ACTION_CANCEL) {
+                    cancelPendingUnlockLongPress();
+                    if (act == MotionEvent.ACTION_UP && !lockTouchMultiPointer && !lockTouchMovedBeyondSlop) {
                         long now = System.currentTimeMillis();
-                        if (now - lastInAppTapMs < 350L) {
-                            if (VoiceDuplexService.isMicMuted()) {
-                                VoiceDuplexService.setMicMuted(false);
-                                refreshUiState();
+                        if (now - lockTouchDownMs < 280L) {
+                            if (now - lastPocketTapUpMs <= 340L) {
+                                pocketTapCount++;
+                            } else {
+                                pocketTapCount = 1;
                             }
-                            VoiceDuplexService.sendShortcutToMac("WAKE_OPTION");
-                            lastInAppTapMs = 0L;
-                        } else {
-                            lastInAppTapMs = now;
+                            lastPocketTapUpMs = now;
+
+                            if (pendingPocketTapActionRunnable != null) {
+                                uiHandler.removeCallbacks(pendingPocketTapActionRunnable);
+                                pendingPocketTapActionRunnable = null;
+                            }
+
+                            if (pocketTapCount >= 3) {
+                                // Blind 3-tap: Emergency Mute + Interrupt AI!
+                                pocketTapCount = 0;
+                                lastPocketTapUpMs = 0L;
+                                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                                VoiceDuplexService.setMicMuted(true);
+                                VoiceDuplexService.sendShortcutToMac("STOP_SKYDIVE");
+                                refreshUiState();
+                            } else if (pocketTapCount == 2) {
+                                // Debounce slightly so a 3rd tap converts cleanly into Mute+Interrupt without firing Wake first!
+                                pendingPocketTapActionRunnable = new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        pendingPocketTapActionRunnable = null;
+                                        if (pocketTapCount == 2) {
+                                            pocketTapCount = 0;
+                                            v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                                            if (VoiceDuplexService.isMicMuted()) {
+                                                VoiceDuplexService.setMicMuted(false);
+                                                refreshUiState();
+                                            }
+                                            VoiceDuplexService.sendShortcutToMac("WAKE_OPTION");
+                                        }
+                                    }
+                                };
+                                uiHandler.postDelayed(pendingPocketTapActionRunnable, 260L);
+                            }
                         }
                     }
                 }
@@ -593,7 +1387,73 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
         });
 
-        root.addView(setupCard);
+        // Android 15/16 Edge-to-Edge WindowInsets: systemBars | displayCutout | ime
+        root.setOnApplyWindowInsetsListener(new View.OnApplyWindowInsetsListener() {
+            @Override
+            @SuppressWarnings("deprecation")
+            public WindowInsets onApplyWindowInsets(View v, WindowInsets insets) {
+                int leftInset;
+                int topInset;
+                int rightInset;
+                int bottomSysInset;
+                int bottomImeInset;
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    Insets sys = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                    Insets ime = insets.getInsets(WindowInsets.Type.ime());
+                    leftInset = sys.left;
+                    topInset = sys.top;
+                    rightInset = sys.right;
+                    bottomSysInset = sys.bottom;
+                    bottomImeInset = Math.max(bottomSysInset, ime.bottom);
+                } else {
+                    leftInset = insets.getSystemWindowInsetLeft();
+                    topInset = insets.getSystemWindowInsetTop();
+                    rightInset = insets.getSystemWindowInsetRight();
+                    bottomSysInset = insets.getSystemWindowInsetBottom();
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        DisplayCutout dc = insets.getDisplayCutout();
+                        if (dc != null) {
+                            leftInset = Math.max(leftInset, dc.getSafeInsetLeft());
+                            topInset = Math.max(topInset, dc.getSafeInsetTop());
+                            rightInset = Math.max(rightInset, dc.getSafeInsetRight());
+                            bottomSysInset = Math.max(bottomSysInset, dc.getSafeInsetBottom());
+                        }
+                    }
+                    bottomImeInset = bottomSysInset;
+                }
+
+                int effectiveTop = Math.max(topInset, statusBarTopInset());
+                setupScrollView.setPadding(
+                        leftInset + dp(18),
+                        effectiveTop + dp(12),
+                        rightInset + dp(18),
+                        bottomImeInset + dp(18));
+
+                topLp.topMargin = effectiveTop + dp(6);
+                topLp.leftMargin = leftInset + dp(12);
+                topLp.rightMargin = rightInset + dp(12);
+                topAreaCol.setLayoutParams(topLp);
+
+                // Add identical bottomSysInset + rightInset to BOTH bottomDock and sameSpotUnlockTile!
+                barLp.leftMargin = leftInset + dp(12);
+                barLp.rightMargin = rightInset + dp(12);
+                barLp.bottomMargin = bottomSysInset + dp(12);
+                bottomDock.setLayoutParams(barLp);
+
+                unLp.rightMargin = rightInset + dp(20);
+                unLp.bottomMargin = bottomSysInset + dp(19);
+                sameSpotUnlockTile.setLayoutParams(unLp);
+
+                if (vncCanvas != null) {
+                    vncCanvas.setSafeInsets(leftInset, effectiveTop, rightInset, bottomSysInset);
+                }
+                return insets;
+            }
+        });
+
+        root.addView(setupScrollView, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(workspaceLayer, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         root.addView(inAppLockOverlay, new FrameLayout.LayoutParams(
@@ -602,23 +1462,30 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     }
 
     private void checkGithubUpdateSilently(final boolean manualToast) {
-        AppUpdateManager.checkForUpdates(true, new AppUpdateManager.CheckCallback() {
+        final long epochAtStart = uiConfigEpoch.get();
+        AppUpdateManager.checkForUpdates(this, true, new AppUpdateManager.CheckCallback() {
             @Override
             public void onResult(AppUpdateManager.ReleaseInfo info, String error) {
+                if (uiConfigEpoch.get() != epochAtStart) return;
                 if (info != null && info.hasUpdate) {
                     pendingReleaseInfo = info;
-                    if (updateBannerBtn != null) {
-                        updateBannerBtn.setText("⬆️ 发现新版本 v" + info.latestVersion + " · 点击一键更新");
-                        updateBannerBtn.setVisibility(View.VISIBLE);
+                    if (updateBannerRow != null && updateBannerText != null && updateBannerIcon != null) {
+                        updateBannerIcon.setIcon(SpatialIconView.Icon.ARROW_UP);
+                        updateBannerText.setText("发现新版本 v" + info.latestVersion + " · 点击一键更新");
+                        updateBannerRow.setVisibility(View.VISIBLE);
                     }
                     if (manualToast) {
-                        Toast.makeText(VoiceMainActivity.this, "发现新版本 v" + info.latestVersion + "，正在开始下载更新...", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(
+                                VoiceMainActivity.this,
+                                "发现新版本 v" + info.latestVersion + "（" + info.routeSummary + "）",
+                                Toast.LENGTH_SHORT).show();
                         startOneTapUpdate();
                     }
                 } else if (manualToast) {
                     String msg = (error != null)
                             ? ("检查更新失败: " + error)
-                            : ("当前已是最新版本 v" + AppUpdateManager.CURRENT_VERSION);
+                            : ("当前已是最新版本 v" + AppUpdateManager.CURRENT_VERSION
+                                    + " · " + AppUpdateManager.getUpdateSourceSummary(VoiceMainActivity.this));
                     Toast.makeText(VoiceMainActivity.this, msg, Toast.LENGTH_SHORT).show();
                 }
             }
@@ -630,22 +1497,29 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             checkGithubUpdateSilently(true);
             return;
         }
-        updateBannerBtn.setEnabled(false);
-        updateBannerBtn.setText("⬇️ 正在下载更新 0%...");
+        final AppUpdateManager.ReleaseInfo targetInfo = pendingReleaseInfo;
+        updateBannerRow.setEnabled(false);
+        updateBannerIcon.setIcon(SpatialIconView.Icon.ARROW_DOWN);
+        updateBannerText.setText("正在下载更新 0%...");
         AppUpdateManager.downloadAndInstall(
                 this,
-                pendingReleaseInfo,
+                targetInfo,
                 "com.pockethud.voice.apkprovider",
                 new AppUpdateManager.DownloadCallback() {
                     @Override
                     public void onProgress(int percent) {
-                        updateBannerBtn.setText("⬇️ 正在下载更新 " + percent + "%...");
+                        if (updateBannerText != null) {
+                            updateBannerText.setText("正在下载更新 " + percent + "%...");
+                        }
                     }
 
                     @Override
                     public void onFinished(boolean launchedInstaller, String message) {
-                        updateBannerBtn.setEnabled(true);
-                        updateBannerBtn.setText("⬆️ 发现新版本 v" + pendingReleaseInfo.latestVersion + " · 点击一键更新");
+                        if (updateBannerRow != null) updateBannerRow.setEnabled(true);
+                        if (updateBannerIcon != null) updateBannerIcon.setIcon(SpatialIconView.Icon.ARROW_UP);
+                        if (updateBannerText != null && pendingReleaseInfo != null) {
+                            updateBannerText.setText("发现新版本 v" + pendingReleaseInfo.latestVersion + " · 点击一键更新");
+                        }
                         if (message != null && !message.isEmpty()) {
                             Toast.makeText(VoiceMainActivity.this, message, Toast.LENGTH_LONG).show();
                         }
@@ -653,68 +1527,53 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 });
     }
 
-    private void triggerOrOpenFeishuMeeting() {
-        String existingUrl = VoiceDuplexService.getActiveFeishuMeetingUrl();
-        if (existingUrl != null && !existingUrl.isEmpty()) {
-            openFeishuDeepLink(existingUrl);
-            return;
-        }
-        if (feishuFallbackStatus != null) {
-            feishuFallbackStatus.setText("⏳ 正在通知办公 Mac 自动拉起飞书会议并开启桌面共享...");
-        }
-        VoiceDuplexService.sendShortcutToMac("START_FEISHU_SHARE");
-    }
-
-    private void openFeishuDeepLink(String rawUrl) {
-        try {
-            Intent it = new Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl));
-            it.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-            startActivity(it);
-        } catch (Throwable t) {
-            try {
-                Intent fallback = new Intent(Intent.ACTION_VIEW, Uri.parse("https://vc.feishu.cn/"));
-                fallback.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
-                startActivity(fallback);
-            } catch (Throwable ignored) {}
-        }
-    }
-
     private void showMacUserSettingsDialog() {
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(18), dp(10), dp(18), dp(4));
+        box.setPadding(dp(20), dp(14), dp(20), dp(6));
 
-        final EditText userEd = styledInput("Mac 登录用户名（默认 bytedance）", false);
-        userEd.setText(customMacUser);
+        TextView lbl = new TextView(this);
+        lbl.setText("Mac 登录账号名（默认自动同步电脑账号）");
+        lbl.setTextSize(12.5f);
+        box.addView(lbl);
+
+        final EditText userEd = new EditText(this);
+        userEd.setSingleLine(true);
+        userEd.setText(customMacUser != null && !customMacUser.isEmpty() ? customMacUser : "bytedance");
+        userEd.setSelection(userEd.getText().length());
         box.addView(userEd);
 
-        Button chkBtn = styledButton("🔄 检查 GitHub 新版本 (当前 v" + AppUpdateManager.CURRENT_VERSION + ")", 0xFF0284C7, 13.5f, 11);
-        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+        TextView srcHint = new TextView(this);
+        srcHint.setText("更新通道：" + AppUpdateManager.getUpdateSourceSummary(this));
+        srcHint.setTextSize(11.5f);
+        srcHint.setTextColor(0xFF64748B);
+        LinearLayout.LayoutParams shLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        cLp.topMargin = dp(12);
-        chkBtn.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                checkGithubUpdateSilently(true);
-            }
-        });
-        box.addView(chkBtn, cLp);
+        shLp.topMargin = dp(8);
+        box.addView(srcHint, shLp);
 
         new AlertDialog.Builder(this)
-                .setTitle("ARMux 设置与更新")
-                .setMessage("默认使用你电脑的用户名 bytedance，如需修改可在下方填写：")
+                .setTitle("连接设置与版本更新 (v" + AppUpdateManager.CURRENT_VERSION + ")")
                 .setView(box)
                 .setPositiveButton("保存", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int w) {
                         String u = userEd.getText().toString().trim();
                         customMacUser = u.isEmpty() ? "bytedance" : u;
-                        macPassInput.setHint("Mac 锁屏密码（账号 " + customMacUser + "，本机记住）");
+                        boolean remember = rememberPassCheck != null && rememberPassCheck.isChecked();
+                        String codeSource = resolveEffectiveRawCodeInput();
                         VoiceCodeConfig.saveAll(
                                 VoiceMainActivity.this,
-                                codeInput.getText().toString(),
+                                codeSource,
                                 customMacUser,
-                                macPassInput.getText().toString());
+                                macPassInput.getText().toString(),
+                                remember);
+                    }
+                })
+                .setNeutralButton("检查版本更新", new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int w) {
+                        checkGithubUpdateSilently(true);
                     }
                 })
                 .setNegativeButton("取消", null)
@@ -722,6 +1581,9 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     }
 
     private void showQuickKeyboardDialog() {
+        keyboardDialogShowing = true;
+        refreshUiState();
+
         LinearLayout box = new LinearLayout(this);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(dp(18), dp(12), dp(18), dp(6));
@@ -733,7 +1595,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         LinearLayout keysRow = new LinearLayout(this);
         keysRow.setOrientation(LinearLayout.HORIZONTAL);
         Button retBtn = new Button(this);
-        retBtn.setText("回车 ⏎");
+        retBtn.setText("回车");
         retBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -745,7 +1607,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
         });
         Button bkspBtn = new Button(this);
-        bkspBtn.setText("退格 ⌫");
+        bkspBtn.setText("退格");
         bkspBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -757,7 +1619,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             }
         });
         Button tabBtn = new Button(this);
-        tabBtn.setText("Tab ⇥");
+        tabBtn.setText("Tab");
         tabBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
@@ -773,19 +1635,21 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         keysRow.addView(tabBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         box.addView(keysRow);
 
-        new AlertDialog.Builder(this)
-                .setTitle("⌨️ 远程键盘输入")
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("远程键盘输入")
                 .setView(box)
                 .setPositiveButton("发送并回车", new DialogInterface.OnClickListener() {
                     @Override
                     public void onClick(DialogInterface d, int w) {
                         String t = input.getText().toString();
-                        if (VncDesktopController.get().isConnected()) {
+                        if (VoiceDuplexService.isSessionConnected()) {
+                            if (!t.isEmpty()) VoiceDuplexService.sendTextToMacChunked(t);
+                            VoiceDuplexService.sendShortcutToMac("KEY_SPECIAL:RETURN");
+                        } else if (VncDesktopController.get().isConnected()) {
                             if (!t.isEmpty()) VncDesktopController.get().sendTextToMac(t + "\n");
                             else VncDesktopController.get().sendSpecialKeysym(0xFF0D);
                         } else {
-                            if (!t.isEmpty()) VoiceDuplexService.sendShortcutToMac("KEY_TEXT:" + t);
-                            VoiceDuplexService.sendShortcutToMac("KEY_SPECIAL:RETURN");
+                            Toast.makeText(VoiceMainActivity.this, "当前未连接电脑，文字已保留", Toast.LENGTH_SHORT).show();
                         }
                     }
                 })
@@ -794,108 +1658,261 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                     public void onClick(DialogInterface d, int w) {
                         String t = input.getText().toString();
                         if (!t.isEmpty()) {
-                            if (VncDesktopController.get().isConnected()) {
+                            if (VoiceDuplexService.isSessionConnected()) {
+                                VoiceDuplexService.sendTextToMacChunked(t);
+                            } else if (VncDesktopController.get().isConnected()) {
                                 VncDesktopController.get().sendTextToMac(t);
                             } else {
-                                VoiceDuplexService.sendShortcutToMac("KEY_TEXT:" + t);
+                                Toast.makeText(VoiceMainActivity.this, "当前未连接电脑，文字已保留", Toast.LENGTH_SHORT).show();
                             }
                         }
                     }
                 })
                 .setNegativeButton("关闭", null)
-                .show();
+                .create();
+        dlg.setOnDismissListener(new DialogInterface.OnDismissListener() {
+            @Override
+            public void onDismiss(DialogInterface dialog) {
+                keyboardDialogShowing = false;
+                refreshUiState();
+            }
+        });
+        dlg.show();
     }
 
     private void disconnectEverything() {
+        uiConfigEpoch.incrementAndGet();
+        pendingPermConnectEpoch = 0L;
         manualPhoneBlackout = false;
-        inAppLockOverlay.setVisibility(View.GONE);
+        keyboardDialogShowing = false;
+        engagePocketLockOverlay(false);
+        if (vncCanvas != null) vncCanvas.resetZoom();
         VncDesktopController.get().stop();
-        Intent stop = new Intent(VoiceMainActivity.this, VoiceDuplexService.class)
-                .setAction(VoiceDuplexService.ACTION_STOP);
-        startService(stop);
+        if (VoiceDuplexService.isServiceRunning()) {
+            Intent stop = new Intent(VoiceMainActivity.this, VoiceDuplexService.class)
+                    .setAction(VoiceDuplexService.ACTION_STOP);
+            try {
+                startService(stop);
+            } catch (Throwable ignored) {
+                stopService(new Intent(VoiceMainActivity.this, VoiceDuplexService.class));
+            }
+        }
         applyWindowBrightness(false);
         refreshUiState();
     }
 
+    private String resolveEffectiveRawCodeInput() {
+        String cur = codeInput != null ? codeInput.getText().toString().trim() : "";
+        if (pendingDeepLinkRaw != null && pendingDeepLinkDisplayCode != null
+                && cur.equalsIgnoreCase(pendingDeepLinkDisplayCode)) {
+            return pendingDeepLinkRaw;
+        }
+        return cur;
+    }
+
+    /**
+     * Security-hardened deep-link & notification pocket-lock handler:
+     * - Handles EXTRA_ENGAGE_POCKET_LOCK from notification "防误触" action to engage in-app pocket lock
+     * - For external `phudvoice://` URIs: clears intent data immediately, parses WITHOUT overwriting persistent prefs,
+     *   wipes `macPassInput` + transient memory if target secret/host/port differs from saved config,
+     *   and NEVER auto-calls `onStartOrCancelClicked()`!
+     */
     private void handleIntentLink(Intent intent) {
         if (intent == null) return;
+
+        if (intent.getBooleanExtra(VoiceDuplexService.EXTRA_ENGAGE_POCKET_LOCK, false)
+                || VoiceDuplexService.ACTION_TOGGLE_TOUCH_LOCK.equals(intent.getAction())) {
+            intent.removeExtra(VoiceDuplexService.EXTRA_ENGAGE_POCKET_LOCK);
+            if (VoiceDuplexService.ACTION_TOGGLE_TOUCH_LOCK.equals(intent.getAction())) {
+                intent.setAction(null);
+            }
+            setIntent(intent);
+            if (isAnySessionActive()) {
+                boolean currentlyLocked = inAppLockOverlay != null && inAppLockOverlay.getVisibility() == View.VISIBLE;
+                engagePocketLockOverlay(!currentlyLocked);
+            }
+        }
+
         Uri data = intent.getData();
         if (data != null && "phudvoice".equalsIgnoreCase(data.getScheme())) {
+            uiConfigEpoch.incrementAndGet();
+            pendingPermConnectEpoch = 0L;
             String raw = data.toString();
-            codeInput.setText(raw);
-            codeInput.setSelection(raw.length());
-            VoiceCodeConfig.saveAll(this, raw, customMacUser, macPassInput.getText().toString());
-            if (!macPassInput.getText().toString().isEmpty()) {
-                onStartOrCancelClicked();
+            // Clear intent URI immediately so rotation/relaunch never re-injects stale external links
+            intent.setData(null);
+            setIntent(intent);
+
+            VoiceCodeConfig incoming = VoiceCodeConfig.parseWithContext(null, raw, false);
+            VoiceCodeConfig saved = VoiceCodeConfig.load(this);
+            boolean sameSavedTarget = VoiceCodeConfig.isSameTarget(saved, incoming);
+
+            String displayCode = incoming.valid
+                    ? incoming.getDisplayShortCode()
+                    : raw.trim();
+
+            suppressInputWatchers = true;
+            try {
+                codeInput.setText(displayCode);
+                codeInput.setSelection(displayCode.length());
+                if (!sameSavedTarget) {
+                    // Different target Mac or unverified link: wipe password box & transient session state; do NOT overwrite prefs!
+                    macPassInput.setText("");
+                    autoFilledPasswordTarget = null;
+                    VoiceCodeConfig.clearTransientSessionState();
+                    VncDesktopController.get().promoteVerifiedVoiceHost("");
+                }
+            } finally {
+                suppressInputWatchers = false;
             }
+
+            if (incoming.valid) {
+                pendingDeepLinkRaw = incoming.toCanonicalTargetSpec();
+                pendingDeepLinkDisplayCode = displayCode;
+                showingDeepLinkPromptBanner = true;
+                statusView.setOnClickListener(null);
+                statusView.setVisibility(View.VISIBLE);
+                statusView.setTextColor(sameSavedTarget ? 0xFF5EEAD4 : 0xFFFBBF24);
+                statusView.setText(sameSavedTarget
+                        ? "已载入连接码，请手动点击「一键连接」确认发起"
+                        : "检测到新的电脑连接码，已清空旧密码，请核对后手动点击「一键连接」");
+            } else {
+                pendingDeepLinkRaw = null;
+                pendingDeepLinkDisplayCode = null;
+                showingDeepLinkPromptBanner = true;
+                statusView.setOnClickListener(null);
+                statusView.setVisibility(View.VISIBLE);
+                statusView.setTextColor(0xFFF87171);
+                statusView.setText("外部连接码格式无效，请重新核对");
+            }
+            // NEVER auto-call onStartOrCancelClicked() from an external deep link!
         }
     }
 
-    private void tryPasteFromClipboard() {
-        try {
-            ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
-            if (cm == null || !cm.hasPrimaryClip()) return;
-            ClipData clip = cm.getPrimaryClip();
-            if (clip == null || clip.getItemCount() == 0) return;
-            CharSequence txt = clip.getItemAt(0).getText();
-            if (txt != null && VoiceCodeConfig.looksLikeVoiceClipboard(txt.toString())) {
-                String clean = txt.toString().trim();
-                codeInput.setText(clean);
-                codeInput.setSelection(clean.length());
-            }
-        } catch (Throwable ignored) {}
+    private void onStartOrCancelClicked() {
+        ensurePermissionsAndStart(false);
     }
 
-    private void onStartOrCancelClicked() {
-        if (VoiceDuplexService.isServiceRunning() || VncDesktopController.get().isConnected() || VncDesktopController.get().isConnecting()) {
+    private void showDeferredConnectAfterPermissionHint() {
+        if (statusView != null) {
+            showingDeepLinkPromptBanner = true;
+            statusView.setOnClickListener(null);
+            statusView.setVisibility(View.VISIBLE);
+            statusView.setTextColor(0xFFFBBF24);
+            statusView.setText(DEFERRED_FGS_CONNECT_HINT);
+        }
+    }
+
+    private boolean tryStartVoiceServiceSafely(Intent startIntent) {
+        if (isFinishing() || isDestroyed() || !isActivityInForeground) {
+            return false;
+        }
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                startForegroundService(startIntent);
+            } else {
+                startService(startIntent);
+            }
+            return true;
+        } catch (RuntimeException fgsBlockedEx) {
+            // Covers Android 12–15 ForegroundServiceStartNotAllowedException / IllegalStateException / SecurityException
+            return false;
+        }
+    }
+
+    private void ensurePermissionsAndStart(boolean fromPermCallback) {
+        if (isAnySessionActive()) {
             disconnectEverything();
             return;
         }
 
-        String raw = codeInput.getText().toString().trim();
+        String sourceRaw = resolveEffectiveRawCodeInput();
         String pass = macPassInput.getText().toString();
-        VoiceCodeConfig parsed = VoiceCodeConfig.parse(raw);
+        boolean remember = rememberPassCheck != null && rememberPassCheck.isChecked();
+        VoiceCodeConfig parsed = VoiceCodeConfig.parseWithContext(this, sourceRaw, false);
         if (!parsed.valid || parsed.candidateHosts.isEmpty()) {
+            showingDeepLinkPromptBanner = true;
             statusView.setVisibility(View.VISIBLE);
             statusView.setTextColor(0xFFF87171);
-            statusView.setText("请输入电脑端显示的 14 位连接码或 IP-密钥");
+            statusView.setText("请输入电脑端显示的 14 位连接码或有效端口链接");
             return;
         }
 
-        List<String> missing = new ArrayList<>();
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !fromPermCallback) {
+            List<String> missing = new ArrayList<>();
+            boolean needMic = checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED;
+            if (needMic) {
                 missing.add(Manifest.permission.RECORD_AUDIO);
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
-                    && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
-                missing.add(Manifest.permission.BLUETOOTH_CONNECT);
-            }
-            if (Build.VERSION.SDK_INT >= 33
-                    && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                missing.add(Manifest.permission.POST_NOTIFICATIONS);
+            if (!requestedOptionalPermsOnce) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
+                        && checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                    missing.add(Manifest.permission.BLUETOOTH_CONNECT);
+                }
+                if (Build.VERSION.SDK_INT >= 33
+                        && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    missing.add(Manifest.permission.POST_NOTIFICATIONS);
+                }
+                if (!missing.isEmpty()) {
+                    requestedOptionalPermsOnce = true;
+                }
             }
             if (!missing.isEmpty()) {
+                pendingPermConnectEpoch = uiConfigEpoch.get();
                 requestPermissions(missing.toArray(new String[0]), REQ_PERMS);
                 return;
             }
         }
-        VoiceCodeConfig.saveAll(this, raw, customMacUser, pass);
-        hideFeishuCardManually = false;
-        lastAutoJumpedUrl = "";
 
-        if (!pass.isEmpty()) {
-            // Launch built-in Apple ARD VNC desktop (:5900 -> unlocks locked Mac!) on same LAN
-            VncDesktopController.get().startWithCandidates(this, parsed.candidateHosts, customMacUser, pass);
-        } else {
-            VncDesktopController.get().stop();
+        String cleanDisp = parsed.getDisplayShortCode();
+        if (!cleanDisp.isEmpty() && !cleanDisp.equals(codeInput.getText().toString())) {
+            suppressInputWatchers = true;
+            try {
+                codeInput.setText(cleanDisp);
+                codeInput.setSelection(cleanDisp.length());
+            } finally {
+                suppressInputWatchers = false;
+            }
         }
 
+        String canonicalSpec = parsed.toCanonicalTargetSpec();
+        VoiceCodeConfig.saveAll(this, canonicalSpec, customMacUser, pass, remember);
+        pendingDeepLinkRaw = canonicalSpec;
+        pendingDeepLinkDisplayCode = cleanDisp;
+        showingDeepLinkPromptBanner = false;
+        if (remember && !pass.isEmpty()) {
+            autoFilledPasswordTarget = VoiceCodeConfig.load(this);
+        }
+
+        boolean micGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.M
+                || checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+
+        if (!micGranted) {
+            if (!pass.isEmpty()) {
+                VncDesktopController.get().startWithCandidates(this, parsed.candidateHosts, customMacUser, pass);
+            }
+            showingDeepLinkPromptBanner = true;
+            statusView.setVisibility(View.VISIBLE);
+            statusView.setTextColor(0xFFFBBF24);
+            statusView.setText("未开启麦克风权限（语音暂不可用，点此前往系统设置授权）");
+            statusView.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    try {
+                        Intent it = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + getPackageName()));
+                        startActivity(it);
+                    } catch (Throwable ignored) {}
+                }
+            });
+            refreshUiState();
+            return;
+        }
+        statusView.setOnClickListener(null);
+
         Intent start = new Intent(this, VoiceDuplexService.class).setAction(VoiceDuplexService.ACTION_START);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            startForegroundService(start);
-        } else {
-            startService(start);
+        if (!tryStartVoiceServiceSafely(start)) {
+            showDeferredConnectAfterPermissionHint();
+            return;
         }
         refreshUiState();
     }
@@ -904,13 +1921,51 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
         if (requestCode == REQ_PERMS) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M
-                    && checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                onStartOrCancelClicked();
-            } else {
-                Toast.makeText(this, "需要麦克风权限才能传输蓝牙耳机语音", Toast.LENGTH_LONG).show();
+            requestedOptionalPermsOnce = true;
+            long expectedEpoch = pendingPermConnectEpoch;
+            pendingPermConnectEpoch = 0L;
+            if (expectedEpoch == 0L || expectedEpoch != uiConfigEpoch.get()) {
+                return;
+            }
+            if (isFinishing() || isDestroyed() || !isActivityInForeground) {
+                showDeferredConnectAfterPermissionHint();
+                return;
+            }
+            ensurePermissionsAndStart(true);
+        }
+    }
+
+    public void setCodeAndPasswordForTest(String rawCode, String macPass, boolean remember) {
+        if (codeInput != null) {
+            codeInput.setText(rawCode != null ? rawCode : "");
+            if (VoiceCodeConfig.hasExplicitRouteMetadata(rawCode)) {
+                VoiceCodeConfig p = VoiceCodeConfig.parseWithContext(null, rawCode, false);
+                if (p.valid) {
+                    pendingDeepLinkRaw = p.toCanonicalTargetSpec();
+                    pendingDeepLinkDisplayCode = p.getDisplayShortCode();
+                    suppressInputWatchers = true;
+                    try {
+                        codeInput.setText(pendingDeepLinkDisplayCode);
+                    } finally {
+                        suppressInputWatchers = false;
+                    }
+                }
             }
         }
+        if (macPassInput != null) {
+            macPassInput.setText(macPass != null ? macPass : "");
+        }
+        if (rememberPassCheck != null) {
+            rememberPassCheck.setChecked(remember);
+        }
+    }
+
+    public void clickConnectForTest() {
+        onStartOrCancelClicked();
+    }
+
+    public String getDisplayedStatusTextForTest() {
+        return statusView != null ? statusView.getText().toString() : "";
     }
 
     private void refreshUiState() {
@@ -919,85 +1974,106 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         boolean voiceRun = VoiceDuplexService.isServiceRunning();
         boolean vncConn = vnc.isConnected();
         boolean vncConnecting = vnc.isConnecting();
+        boolean vncReconnecting = vnc.isReconnecting();
+        boolean sessionActive = vncConn || voiceConn || vncConnecting || vncReconnecting || voiceRun;
+        boolean pocketLocked = inAppLockOverlay != null && inAppLockOverlay.getVisibility() == View.VISIBLE;
 
-        if (vncConn || voiceConn || vncConnecting || voiceRun) {
-            setupCard.setVisibility(View.GONE);
+        syncPredictiveBackRegistration(sessionActive || pocketLocked);
+
+        if (sessionActive) {
+            setupScrollView.setVisibility(View.GONE);
             workspaceLayer.setVisibility(View.VISIBLE);
 
             boolean extHmd = vnc.isPresentationShowing();
             boolean useBlackoutTrackpad = (extHmd && vnc.hasFirstFrame()) || manualPhoneBlackout;
             vncCanvas.setBlackoutTrackpadMode(useBlackoutTrackpad);
-            applyWindowBrightness(useBlackoutTrackpad || inAppLockOverlay.getVisibility() == View.VISIBLE);
+            applyWindowBrightness(useBlackoutTrackpad || pocketLocked);
 
-            String host = !VoiceDuplexService.getActiveHost().isEmpty()
-                    ? VoiceDuplexService.getActiveHost()
-                    : "Mac";
-
-            String fUrl = VoiceDuplexService.getActiveFeishuMeetingUrl();
-            String fState = VoiceDuplexService.getActiveFeishuStateText();
-            long fSeq = VoiceDuplexService.getFeishuEventSeq();
-            if (!fUrl.isEmpty() && (fSeq != lastAutoJumpedFeishuSeq || !fUrl.equals(lastAutoJumpedUrl))) {
-                lastAutoJumpedFeishuSeq = fSeq;
-                lastAutoJumpedUrl = fUrl;
-                openFeishuDeepLink(fUrl);
-            }
-
-            if (vncConn) {
-                feishuFallbackCard.setVisibility(View.GONE);
-            } else if (voiceConn && (vnc.isPort5900Blocked() || !vncConnecting) && !hideFeishuCardManually) {
-                feishuFallbackCard.setVisibility(View.VISIBLE);
-                if (!fState.isEmpty()) {
-                    feishuFallbackStatus.setText(fState);
-                }
-                feishuLaunchBtn.setText(!fUrl.isEmpty() ? "🎥 打开飞书观看桌面画面" : "📹 一键拉起 Mac 飞书会议投屏");
-            } else if (!voiceConn) {
-                feishuFallbackCard.setVisibility(View.GONE);
-            }
-
+            GradientDrawable dotBg = new GradientDrawable();
+            dotBg.setShape(GradientDrawable.OVAL);
             if (!vncConn && !voiceConn) {
-                hudTopBadge.setText("🔵 正在连接办公 Mac 并验证锁屏密码...");
-                screenModeBtn.setText("🕶️ 黑屏板");
-            } else if (!vncConn && voiceConn) {
-                hudTopBadge.setText("🟢 语音与触控在线 (" + host + ") · 点「📹 飞书」看桌面");
-                screenModeBtn.setText(manualPhoneBlackout ? "🖥️ 面板" : "🕶️ 黑屏板");
-            } else if (extHmd) {
-                hudTopBadge.setText("🕶️ 双屏头显在线 (" + host + ") · 眼镜满屏 + 手机纯黑触控");
-                screenModeBtn.setText(vnc.isGlassesFillFullScreen() ? "🖥️ 满屏" : "📐 等比");
-            } else if (manualPhoneBlackout) {
-                hudTopBadge.setText("🌑 纯黑触控板 (" + host + ") · 点下方切回画面");
-                screenModeBtn.setText("🖥️ 看画面");
+                dotBg.setColor(0xFF38BDF8);
+                hudTopBadge.setText("正在连接...");
+                hudTopBadge.setTextColor(0xFFCBD5E1);
+            } else if (vncConn && voiceConn) {
+                dotBg.setColor(0xFF34D399);
+                hudTopBadge.setText(extHmd ? "头显桌面+语音在线" : "桌面+语音在线");
+                hudTopBadge.setTextColor(0xFFE2E8F0);
+            } else if (voiceConn) {
+                if (vncConnecting || vncReconnecting) {
+                    dotBg.setColor(0xFFFBBF24);
+                    hudTopBadge.setText("语音在线 · 桌面重连中");
+                    hudTopBadge.setTextColor(0xFFFDE68A);
+                } else {
+                    dotBg.setColor(0xFF34D399);
+                    hudTopBadge.setText("语音与触控在线");
+                    hudTopBadge.setTextColor(0xFFE2E8F0);
+                }
             } else {
-                hudTopBadge.setText("🟢 桌面+双工语音在线 (" + host + ")");
-                screenModeBtn.setText("🕶️ 黑屏板");
+                dotBg.setColor(voiceRun ? 0xFFFBBF24 : 0xFF34D399);
+                hudTopBadge.setText(voiceRun ? "桌面在线 · 语音重连中" : "桌面在线");
+                hudTopBadge.setTextColor(0xFFE2E8F0);
+            }
+            statusDot.setBackground(dotBg);
+
+            float zoom = vncCanvas.getZoomScale();
+            if (vncConn && !useBlackoutTrackpad && zoom > 1.03f) {
+                zoomResetLabel.setText(String.format(Locale.US, "%.1f× 复位", zoom));
+                zoomResetPill.setVisibility(View.VISIBLE);
+            } else {
+                zoomResetPill.setVisibility(View.GONE);
+            }
+
+            screenModePill.setVisibility(extHmd ? View.GONE : View.VISIBLE);
+            screenModeIcon.setIcon(useBlackoutTrackpad ? SpatialIconView.Icon.DISPLAY : SpatialIconView.Icon.TRACKPAD);
+            screenModeLabel.setText(useBlackoutTrackpad ? "看画面" : "触控板");
+
+            String warnMsg = VoiceDuplexService.getActiveFeishuStateText();
+            if (warnMsg != null && !warnMsg.isEmpty()) {
+                workspaceWarnBanner.setText(warnMsg);
+                workspaceWarnBanner.setVisibility(View.VISIBLE);
+            } else {
+                workspaceWarnBanner.setVisibility(View.GONE);
             }
 
             boolean muted = VoiceDuplexService.isMicMuted();
-            muteToggleBtn.setText(muted ? "🔇 静音" : "🎙️ 开麦");
-            GradientDrawable mBg = new GradientDrawable();
-            mBg.setColor(muted ? 0xFF475569 : 0xFF065F46);
-            mBg.setCornerRadius(dp(12));
-            muteToggleBtn.setBackground(mBg);
+            micTileIcon.setIcon(muted ? SpatialIconView.Icon.MIC_OFF : SpatialIconView.Icon.MIC);
+            micTileLabel.setText(muted ? "静音" : "开麦");
+            if (muted) {
+                styleIdleDockTile(micTile, micTileIcon, micTileLabel);
+            } else {
+                styleActiveMintDockTile(micTile, micTileIcon, micTileLabel);
+            }
+
+            kbdTileLabel.setText(keyboardDialogShowing ? "收键盘" : "键盘");
+            if (keyboardDialogShowing) {
+                styleActiveMintDockTile(kbdTile, kbdTileIcon, kbdTileLabel);
+            } else {
+                styleIdleDockTile(kbdTile, kbdTileIcon, kbdTileLabel);
+            }
         } else {
             workspaceLayer.setVisibility(View.GONE);
-            feishuFallbackCard.setVisibility(View.GONE);
-            inAppLockOverlay.setVisibility(View.GONE);
-            setupCard.setVisibility(View.VISIBLE);
+            if (pocketLocked) {
+                engagePocketLockOverlay(false);
+            }
+            setupScrollView.setVisibility(View.VISIBLE);
             applyWindowBrightness(false);
 
-            primaryConnectBtn.setText("🚀 一键连接（内置桌面 + 全双工语音）");
-            GradientDrawable pBg = new GradientDrawable();
-            pBg.setColor(0xFF10B981);
-            pBg.setCornerRadius(dp(12));
-            primaryConnectBtn.setBackground(pBg);
+            primaryConnectBtn.setText("一键连接");
 
-            String vErr = vnc.getLastError();
-            String sMsg = !vErr.isEmpty() ? vErr : VoiceDuplexService.getStatusText();
-            if (sMsg != null && !sMsg.isEmpty() && !"未连接".equals(sMsg)) {
-                statusView.setVisibility(View.VISIBLE);
-                statusView.setTextColor(sMsg.contains("不正确") || sMsg.contains("无法") ? 0xFFF87171 : 0xFF34D399);
-                statusView.setText(sMsg);
-            } else {
-                statusView.setVisibility(View.GONE);
+            if (!showingDeepLinkPromptBanner) {
+                String vErr = vnc.getLastError();
+                String sMsg = !vErr.isEmpty() ? vErr : VoiceDuplexService.getStatusText();
+                if (sMsg != null && !sMsg.isEmpty() && !"未连接".equals(sMsg)) {
+                    statusView.setVisibility(View.VISIBLE);
+                    statusView.setTextColor(
+                            sMsg.contains("不正确") || sMsg.contains("错误") || sMsg.contains("无法") || sMsg.contains("拦截")
+                                    ? 0xFFF87171
+                                    : 0xFF5EEAD4);
+                    statusView.setText(sMsg);
+                } else {
+                    statusView.setVisibility(View.GONE);
+                }
             }
         }
     }

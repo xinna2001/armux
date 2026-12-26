@@ -16,20 +16,41 @@ import android.os.Looper;
 import android.view.Display;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.Toast;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
+import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Manages the built-in macOS ARD VNC desktop stream + Dual-Screen USB-C AR Glasses Presentation.
- * Strictly avoids recursive notifyState loops and gracefully handles Samsung DeX vs DP Presentation displays.
+ * Uses monotonic session generations so exiting worker threads never tear down a newer session/presentation,
+ * safely absorbs `:48021` PHDV `0x17` `IDLE_HEARTBEAT` control packets without error/disconnect,
+ * and dispatches pointer/keyboard events on a lossless FIFO ExecutorService with in-place move coalescing
+ * and bounded non-motion backpressure.
  */
 public final class VncDesktopController {
     private static final VncDesktopController INSTANCE = new VncDesktopController();
+    public static final int PHDV_CTRL_IDLE_HEARTBEAT = 0x17;
+    public static final int PHDV_CTRL_CLIENT_SESSION = 0x19;
+    public static final String INPUT_QUEUE_BUSY_WARNING = "输入队列繁忙，请稍候重试";
+
+    private static final int MAX_INPUT_QUEUE = 256;
+    private static final int MAX_QUEUED_MOVES = 32;
+    private static final int MAX_LOSSLESS_NON_MOTION = 4096;
+    private static final long QUEUE_BUSY_WARN_THROTTLE_MS = 1500L;
 
     public static VncDesktopController get() {
         return INSTANCE;
@@ -40,9 +61,157 @@ public final class VncDesktopController {
         void onFrameRendered();
     }
 
+    public interface QueueWarningListener {
+        void onQueueBusyWarning(String message);
+    }
+
+    public interface InputSinkForTest {
+        void onPointer(int buttonMask, int x, int y);
+        void onText(String text);
+        void onKey(boolean down, int keysym);
+    }
+
+    private enum InputKind {
+        POINTER_MOVE,
+        POINTER_CLICK,
+        TEXT,
+        KEYSYM,
+        KEY_EVENT
+    }
+
+    private static final class QueuedVncInput {
+        final long gen;
+        final RfbArdCore targetCore;
+        final InputKind kind;
+        int x;
+        int y;
+        final int buttonMask;
+        final String text;
+        final int keysym;
+        final boolean keyDown;
+
+        QueuedVncInput(
+                long gen,
+                RfbArdCore targetCore,
+                InputKind kind,
+                int x,
+                int y,
+                int buttonMask,
+                String text,
+                int keysym,
+                boolean keyDown
+        ) {
+            this.gen = gen;
+            this.targetCore = targetCore;
+            this.kind = kind;
+            this.x = x;
+            this.y = y;
+            this.buttonMask = buttonMask;
+            this.text = text;
+            this.keysym = keysym;
+            this.keyDown = keyDown;
+        }
+    }
+
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicLong sessionGen = new AtomicLong(0L);
+    private final AtomicLong idleHeartbeatCount = new AtomicLong(0L);
+    private volatile long lastIdleHeartbeatAtMs = 0L;
     private final Object bmpLock = new Object();
+
+    private final Object inputQueueLock = new Object();
+    private final ArrayDeque<QueuedVncInput> inputQueue = new ArrayDeque<>();
+    private boolean inputDrainScheduled = false;
+    private boolean inputDrainExecuting = false;
+    private volatile InputSinkForTest testInputSink = null;
+    private volatile QueueWarningListener queueWarningListener = null;
+    private final AtomicLong lastQueueBusyWarnAtMs = new AtomicLong(0L);
+    private final AtomicLong inputQueueBusyRejectCount = new AtomicLong(0L);
+    private volatile String activeSessionToken = "";
+    private volatile long clickHoldDelayMs = 22L;
+    private volatile long keysymTapDelayMs = 18L;
+    private final ExecutorService inputExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
+        @Override
+        public Thread newThread(Runnable r) {
+            Thread t = new Thread(r, "ARMux-VncInputFIFO");
+            t.setDaemon(true);
+            return t;
+        }
+    });
+
+    private final Runnable drainInputRunnable = new Runnable() {
+        @Override
+        public void run() {
+            while (true) {
+                QueuedVncInput item;
+                synchronized (inputQueueLock) {
+                    item = inputQueue.pollFirst();
+                    if (item == null) {
+                        inputDrainScheduled = false;
+                        inputDrainExecuting = false;
+                        inputQueueLock.notifyAll();
+                        return;
+                    }
+                    inputDrainExecuting = true;
+                    inputQueueLock.notifyAll();
+                }
+                try {
+                    if (item.gen != sessionGen.get() || !running.get()) {
+                        continue;
+                    }
+                    RfbArdCore cur = core;
+                    InputSinkForTest sink = testInputSink;
+                    if (!connected || (sink == null && (cur == null || cur != item.targetCore))) {
+                        continue;
+                    }
+                    switch (item.kind) {
+                        case POINTER_MOVE:
+                            if (sink != null) sink.onPointer(0, item.x, item.y);
+                            else cur.sendPointer(0, item.x, item.y);
+                            break;
+                        case POINTER_CLICK:
+                            if (sink != null) sink.onPointer(item.buttonMask, item.x, item.y);
+                            else cur.sendPointer(item.buttonMask, item.x, item.y);
+                            if (clickHoldDelayMs > 0L) {
+                                try { Thread.sleep(clickHoldDelayMs); } catch (InterruptedException ignored) {}
+                            }
+                            if (item.gen == sessionGen.get() && (sink != null || core == cur)) {
+                                if (sink != null) sink.onPointer(0, item.x, item.y);
+                                else cur.sendPointer(0, item.x, item.y);
+                            }
+                            break;
+                        case TEXT:
+                            if (sink != null) sink.onText(item.text);
+                            else cur.sendText(item.text);
+                            break;
+                        case KEYSYM:
+                            if (sink != null) sink.onKey(true, item.keysym);
+                            else cur.sendKey(true, item.keysym);
+                            if (keysymTapDelayMs > 0L) {
+                                try { Thread.sleep(keysymTapDelayMs); } catch (InterruptedException ignored) {}
+                            }
+                            if (item.gen == sessionGen.get() && (sink != null || core == cur)) {
+                                if (sink != null) sink.onKey(false, item.keysym);
+                                else cur.sendKey(false, item.keysym);
+                            }
+                            break;
+                        case KEY_EVENT:
+                            if (sink != null) sink.onKey(item.keyDown, item.keysym);
+                            else cur.sendKey(item.keyDown, item.keysym);
+                            break;
+                    }
+                } finally {
+                    synchronized (inputQueueLock) {
+                        if (inputQueue.isEmpty()) {
+                            inputDrainExecuting = false;
+                            inputQueueLock.notifyAll();
+                        }
+                    }
+                }
+            }
+        }
+    };
 
     private volatile RfbArdCore core;
     private Thread workerThread;
@@ -54,6 +223,7 @@ public final class VncDesktopController {
 
     private volatile boolean connected = false;
     private volatile boolean connecting = false;
+    private volatile boolean reconnecting = false;
     private volatile boolean hasFirstFrame = false;
     private volatile boolean port5900Blocked = false;
     private volatile String preferredVoiceHost = "";
@@ -73,7 +243,7 @@ public final class VncDesktopController {
         public void onDisplayAdded(int displayId) {
             if (displayId != Display.DEFAULT_DISPLAY) {
                 failedPresentationDisplayId = -1;
-                if (boundActivity != null) {
+                if (boundActivity != null && !boundActivity.isFinishing() && !boundActivity.isDestroyed()) {
                     bindPresentationWithActivity(boundActivity);
                     notifyState();
                 }
@@ -82,7 +252,8 @@ public final class VncDesktopController {
 
         @Override
         public void onDisplayRemoved(int displayId) {
-            if (activePresentation != null && activePresentation.getDisplay().getDisplayId() == displayId) {
+            if (activePresentation != null && activePresentation.getDisplay() != null
+                    && activePresentation.getDisplay().getDisplayId() == displayId) {
                 dismissPresentation();
                 notifyState();
             }
@@ -90,6 +261,17 @@ public final class VncDesktopController {
 
         @Override
         public void onDisplayChanged(int displayId) {
+            if (displayId != Display.DEFAULT_DISPLAY) {
+                if (displayId == failedPresentationDisplayId) {
+                    failedPresentationDisplayId = -1;
+                }
+                if (!presentationShowing && boundActivity != null
+                        && !boundActivity.isFinishing() && !boundActivity.isDestroyed()
+                        && (connected || connecting || reconnecting)) {
+                    bindPresentationWithActivity(boundActivity);
+                    notifyState();
+                }
+            }
             if (presentationView != null) {
                 presentationView.postInvalidate();
             }
@@ -101,7 +283,7 @@ public final class VncDesktopController {
     public void attachUi(Activity activity, UiListener listener) {
         this.boundActivity = activity;
         this.uiListener = listener;
-        if (displayManager == null) {
+        if (displayManager == null && activity != null) {
             displayManager = (DisplayManager) activity.getApplicationContext().getSystemService(Context.DISPLAY_SERVICE);
             if (displayManager != null) {
                 displayManager.registerDisplayListener(displayListener, mainHandler);
@@ -110,16 +292,42 @@ public final class VncDesktopController {
         bindPresentationWithActivity(activity);
     }
 
-    public void detachUi(UiListener listener) {
+    /**
+     * Called from Activity.onStop(): detaches foreground UI callback while keeping HmdPresentation lit
+     * on AR glasses when the phone screen is locked for pocket mode!
+     */
+    public void onActivityStopped(Activity activity, UiListener listener) {
         if (this.uiListener == listener) {
             this.uiListener = null;
         }
-        dismissPresentation();
-        this.boundActivity = null;
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
+            if (this.boundActivity == activity) {
+                dismissPresentation();
+                this.boundActivity = null;
+            }
+        }
+    }
+
+    /**
+     * Called from Activity.onDestroy(): tears down HmdPresentation and releases Activity reference.
+     */
+    public void detachUi(Activity activity, UiListener listener) {
+        if (this.uiListener == listener) {
+            this.uiListener = null;
+        }
+        if (this.boundActivity == null || this.boundActivity == activity) {
+            dismissPresentation();
+            this.boundActivity = null;
+        }
+    }
+
+    public void detachUi(UiListener listener) {
+        detachUi(this.boundActivity, listener);
     }
 
     public boolean isConnected() { return connected; }
     public boolean isConnecting() { return connecting; }
+    public boolean isReconnecting() { return reconnecting; }
     public boolean hasFirstFrame() { return hasFirstFrame; }
     public boolean isPort5900Blocked() { return port5900Blocked; }
     public String getLastError() { return lastError; }
@@ -134,10 +342,315 @@ public final class VncDesktopController {
     public float getCursorX() { return cursorX; }
     public float getCursorY() { return cursorY; }
 
+    /**
+     * Safely records/ignores `:48021` PHDV `0x17` `IDLE_HEARTBEAT` control packets from Mac
+     * so idle desktop keepalive packets never trigger an unknown-frame error or disconnect.
+     */
+    public boolean handleControlPacket(int packetType, byte[] payload, int offset, int length) {
+        if ((packetType & 0xFF) == PHDV_CTRL_IDLE_HEARTBEAT) {
+            idleHeartbeatCount.incrementAndGet();
+            lastIdleHeartbeatAtMs = System.currentTimeMillis();
+            return true;
+        }
+        return false;
+    }
+
+    public long getIdleHeartbeatCount() {
+        return idleHeartbeatCount.get();
+    }
+
+    public long getLastIdleHeartbeatAtMs() {
+        return lastIdleHeartbeatAtMs;
+    }
+
     public void promoteVerifiedVoiceHost(String host) {
         if (host != null && !host.trim().isEmpty()) {
             this.preferredVoiceHost = host.trim();
+        } else if (host != null) {
+            this.preferredVoiceHost = "";
         }
+    }
+
+    public void bindSessionToken(String sessionToken) {
+        if (VoiceDuplexService.isValidSessionTokenHex(sessionToken)) {
+            this.activeSessionToken = sessionToken;
+        } else if (sessionToken == null || sessionToken.isEmpty()) {
+            this.activeSessionToken = "";
+        }
+    }
+
+    public String getBoundSessionToken() {
+        return activeSessionToken;
+    }
+
+    public void setQueueWarningListener(QueueWarningListener listener) {
+        this.queueWarningListener = listener;
+    }
+
+    public long getInputQueueBusyRejectCount() {
+        return inputQueueBusyRejectCount.get();
+    }
+
+    public void resetQueueBusyWarningStateForTest() {
+        inputQueueBusyRejectCount.set(0L);
+        lastQueueBusyWarnAtMs.set(0L);
+    }
+
+    /**
+     * Builds the 42-byte `:48021` PHDV `type = 0x19` (`CLIENT_SESS`) control frame:
+     * `PHDV` + `0x19` + `0x00` + 4-byte BE length `32` + 32 lowercase ASCII hex bytes of `sessionToken`.
+     */
+    public static byte[] buildPhdvClientSessionFrame(String sessionToken) {
+        if (!VoiceDuplexService.isValidSessionTokenHex(sessionToken)) {
+            return null;
+        }
+        byte[] ascii = sessionToken.getBytes(StandardCharsets.US_ASCII);
+        if (ascii.length != 32) {
+            return null;
+        }
+        byte[] frame = new byte[10 + 32];
+        frame[0] = 'P';
+        frame[1] = 'H';
+        frame[2] = 'D';
+        frame[3] = 'V';
+        frame[4] = (byte) PHDV_CTRL_CLIENT_SESSION;
+        frame[5] = 0x00;
+        frame[6] = 0x00;
+        frame[7] = 0x00;
+        frame[8] = 0x00;
+        frame[9] = 0x20;
+        System.arraycopy(ascii, 0, frame, 10, 32);
+        return frame;
+    }
+
+    public static void sendPhdvClientSessionFrame(OutputStream os, String sessionToken) throws IOException {
+        if (os == null) return;
+        byte[] pkt = buildPhdvClientSessionFrame(sessionToken);
+        if (pkt != null) {
+            os.write(pkt);
+            os.flush();
+        }
+    }
+
+    private static String readPhdvAsciiLine(InputStream is, int maxChars) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < maxChars; i++) {
+            int b = is.read();
+            if (b < 0) break;
+            if (b == '\n') break;
+            if (b != '\r') sb.append((char) b);
+        }
+        return sb.toString().trim();
+    }
+
+    /**
+     * Executes the `:48021` PHDV2 challenge-response handshake (`HELLO PHDV2` -> `CHALLENGE <nonce>` ->
+     * `AUTH2 <hmac>` -> `OK PHDV1`) and immediately emits the `type = 0x19` 32-hex `sessionToken` frame!
+     */
+    public boolean performPhdvHandshakeAndBindSession(
+            InputStream is,
+            OutputStream os,
+            String authHex,
+            String sessionToken
+    ) throws IOException {
+        if (is == null || os == null || authHex == null || authHex.length() != 64) {
+            return false;
+        }
+        String effectiveToken = VoiceDuplexService.isValidSessionTokenHex(sessionToken)
+                ? sessionToken
+                : this.activeSessionToken;
+        os.write("HELLO PHDV2\n".getBytes(StandardCharsets.UTF_8));
+        os.flush();
+        String chall = readPhdvAsciiLine(is, 160);
+        if (!chall.startsWith("CHALLENGE ")) {
+            return false;
+        }
+        String srvNonce = chall.substring("CHALLENGE ".length()).trim();
+        int sp = srvNonce.indexOf(' ');
+        if (sp > 0) {
+            srvNonce = srvNonce.substring(0, sp).trim();
+        }
+        String hmacHex = VoiceCodeConfig.computeAuth2HmacHex(authHex, srvNonce);
+        if (hmacHex.isEmpty()) {
+            return false;
+        }
+        os.write(("AUTH2 " + hmacHex + "\n").getBytes(StandardCharsets.UTF_8));
+        os.flush();
+        String ok = readPhdvAsciiLine(is, 160);
+        if (!ok.startsWith("OK PHDV1")) {
+            return false;
+        }
+        if (VoiceDuplexService.isValidSessionTokenHex(effectiveToken)) {
+            sendPhdvClientSessionFrame(os, effectiveToken);
+        }
+        return true;
+    }
+
+    public void resetTransientState() {
+        stop();
+        preferredVoiceHost = "";
+        activeSessionToken = "";
+        lastError = "";
+        failedPresentationDisplayId = -1;
+        idleHeartbeatCount.set(0L);
+        lastIdleHeartbeatAtMs = 0L;
+        inputQueueBusyRejectCount.set(0L);
+        lastQueueBusyWarnAtMs.set(0L);
+    }
+
+    private void clearQueuedInputs() {
+        synchronized (inputQueueLock) {
+            inputQueue.clear();
+            inputQueueLock.notifyAll();
+        }
+    }
+
+    private static boolean isAndroidMainUiThread() {
+        Looper main = Looper.getMainLooper();
+        return main != null && Looper.myLooper() == main;
+    }
+
+    private int countQueuedPointerMovesLocked(long gen, RfbArdCore targetCore) {
+        int n = 0;
+        for (QueuedVncInput q : inputQueue) {
+            if (q.kind == InputKind.POINTER_MOVE && q.gen == gen && q.targetCore == targetCore) {
+                n++;
+            }
+        }
+        return n;
+    }
+
+    private boolean evictOldestPointerMoveLocked() {
+        for (Iterator<QueuedVncInput> it = inputQueue.iterator(); it.hasNext(); ) {
+            QueuedVncInput q = it.next();
+            if (q.kind == InputKind.POINTER_MOVE) {
+                it.remove();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void ensureInputDrainScheduledLocked() {
+        if (!inputDrainScheduled) {
+            inputDrainScheduled = true;
+            inputExecutor.execute(drainInputRunnable);
+        }
+    }
+
+    private void enqueueInput(QueuedVncInput item) {
+        if (item == null || item.targetCore == null) return;
+        final boolean onUiThread = isAndroidMainUiThread();
+        synchronized (inputQueueLock) {
+            if (item.gen != sessionGen.get() || !running.get()) {
+                return;
+            }
+
+            if (item.kind == InputKind.POINTER_MOVE) {
+                QueuedVncInput tail = inputQueue.peekLast();
+                if (tail != null && tail.kind == InputKind.POINTER_MOVE
+                        && tail.gen == item.gen && tail.targetCore == item.targetCore) {
+                    tail.x = item.x;
+                    tail.y = item.y;
+                    ensureInputDrainScheduledLocked();
+                    return;
+                }
+                if (countQueuedPointerMovesLocked(item.gen, item.targetCore) >= MAX_QUEUED_MOVES) {
+                    evictOldestPointerMoveLocked();
+                }
+                if (inputQueue.size() >= MAX_INPUT_QUEUE) {
+                    if (!evictOldestPointerMoveLocked()) {
+                        // Queue is 100% non-motion events: update last queued move in-place if any, else drop ONLY this pure move!
+                        for (Iterator<QueuedVncInput> it = inputQueue.descendingIterator(); it.hasNext(); ) {
+                            QueuedVncInput prev = it.next();
+                            if (prev.kind == InputKind.POINTER_MOVE
+                                    && prev.gen == item.gen && prev.targetCore == item.targetCore) {
+                                prev.x = item.x;
+                                prev.y = item.y;
+                                ensureInputDrainScheduledLocked();
+                                return;
+                            }
+                        }
+                        ensureInputDrainScheduledLocked();
+                        return;
+                    }
+                }
+                inputQueue.addLast(item);
+                ensureInputDrainScheduledLocked();
+                return;
+            }
+
+            // Non-motion input (key down/up, text, return, click): NEVER evict or silently drop!
+            boolean rejectedForBusyCap = false;
+            while (inputQueue.size() >= MAX_INPUT_QUEUE) {
+                if (evictOldestPointerMoveLocked()) {
+                    continue;
+                }
+                ensureInputDrainScheduledLocked();
+                if (onUiThread) {
+                    if (inputQueue.size() < MAX_LOSSLESS_NON_MOTION) {
+                        break;
+                    }
+                    rejectedForBusyCap = true;
+                    break;
+                }
+                if (item.gen != sessionGen.get() || !running.get()) {
+                    return;
+                }
+                try {
+                    inputQueueLock.wait(20L);
+                } catch (InterruptedException ie) {
+                    Thread.currentThread().interrupt();
+                    return;
+                }
+                if (inputQueue.size() < MAX_LOSSLESS_NON_MOTION) {
+                    break;
+                }
+            }
+
+            if (!rejectedForBusyCap) {
+                if (item.gen != sessionGen.get() || !running.get()) {
+                    return;
+                }
+                inputQueue.addLast(item);
+                ensureInputDrainScheduledLocked();
+                return;
+            }
+        }
+        notifyInputQueueBusyThrottled();
+    }
+
+    private void notifyInputQueueBusyThrottled() {
+        inputQueueBusyRejectCount.incrementAndGet();
+        final long now = System.currentTimeMillis();
+        while (true) {
+            long prev = lastQueueBusyWarnAtMs.get();
+            if (prev > 0L && (now - prev) < QUEUE_BUSY_WARN_THROTTLE_MS) {
+                return;
+            }
+            if (lastQueueBusyWarnAtMs.compareAndSet(prev, now)) {
+                break;
+            }
+        }
+        if (running.get()) {
+            lastError = INPUT_QUEUE_BUSY_WARNING;
+            notifyState();
+        }
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                QueueWarningListener l = queueWarningListener;
+                if (l != null) {
+                    l.onQueueBusyWarning(INPUT_QUEUE_BUSY_WARNING);
+                }
+                Activity act = boundActivity;
+                if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                    try {
+                        Toast.makeText(act, INPUT_QUEUE_BUSY_WARNING, Toast.LENGTH_SHORT).show();
+                    } catch (Throwable ignored) {}
+                }
+            }
+        });
     }
 
     public void start(final Context ctx, final String host, final String username, final String password) {
@@ -161,8 +674,14 @@ public final class VncDesktopController {
             notifyState();
             return;
         }
+
+        final long myGen = sessionGen.incrementAndGet();
+        clearQueuedInputs();
+        idleHeartbeatCount.set(0L);
+        lastIdleHeartbeatAtMs = 0L;
         running.set(true);
         connecting = true;
+        reconnecting = false;
         connected = false;
         hasFirstFrame = false;
         port5900Blocked = false;
@@ -170,14 +689,14 @@ public final class VncDesktopController {
         failedPresentationDisplayId = -1;
         notifyState();
 
-        workerThread = new Thread(new Runnable() {
+        Thread worker = new Thread(new Runnable() {
             @Override
             public void run() {
                 String u = (username == null || username.trim().isEmpty()) ? "bytedance" : username.trim();
                 String p = (password != null) ? password : "";
                 int passCount = 0;
 
-                while (running.get() && !Thread.currentThread().isInterrupted()) {
+                while (running.get() && sessionGen.get() == myGen && !Thread.currentThread().isInterrupted()) {
                     passCount++;
                     Set<String> ordered = new LinkedHashSet<>();
                     String vHost = !VoiceDuplexService.getActiveHost().isEmpty()
@@ -188,11 +707,17 @@ public final class VncDesktopController {
 
                     boolean connectedAny = false;
                     for (String targetHost : ordered) {
-                        if (!running.get() || Thread.currentThread().isInterrupted()) break;
+                        if (!running.get() || sessionGen.get() != myGen || Thread.currentThread().isInterrupted()) break;
                         final RfbArdCore client = new RfbArdCore();
-                        core = client;
+                        if (sessionGen.get() == myGen) {
+                            core = client;
+                        }
                         try {
                             client.connect(targetHost, 5900, u, p);
+                            if (!running.get() || sessionGen.get() != myGen) {
+                                client.close();
+                                break;
+                            }
                             int w = client.getWidth();
                             int h = client.getHeight();
                             synchronized (bmpLock) {
@@ -205,6 +730,7 @@ public final class VncDesktopController {
                                 }
                             }
                             connecting = false;
+                            reconnecting = false;
                             connected = true;
                             port5900Blocked = false;
                             connectedAny = true;
@@ -212,17 +738,19 @@ public final class VncDesktopController {
                             mainHandler.post(new Runnable() {
                                 @Override
                                 public void run() {
-                                    if (boundActivity != null) {
+                                    if (sessionGen.get() != myGen) return;
+                                    if (boundActivity != null && !boundActivity.isFinishing() && !boundActivity.isDestroyed()) {
                                         bindPresentationWithActivity(boundActivity);
                                     }
                                     notifyState();
                                 }
                             });
 
-                            while (running.get() && !Thread.currentThread().isInterrupted()) {
+                            while (running.get() && sessionGen.get() == myGen && !Thread.currentThread().isInterrupted()) {
                                 client.step(new RfbArdCore.FrameListener() {
                                     @Override
                                     public void onFrameUpdated(int width, int height, int[] argbPixels, long frameSeq) {
+                                        if (sessionGen.get() != myGen) return;
                                         synchronized (bmpLock) {
                                             if (frameBitmap == null || frameBitmap.getWidth() != width || frameBitmap.getHeight() != height) {
                                                 fbWidth = width;
@@ -237,30 +765,39 @@ public final class VncDesktopController {
                                 });
                             }
                         } catch (SecurityException authEx) {
-                            lastError = authEx.getMessage() != null ? authEx.getMessage() : "Mac 用户名或锁屏密码不正确";
-                            running.set(false);
+                            if (sessionGen.get() == myGen) {
+                                lastError = authEx.getMessage() != null ? authEx.getMessage() : "Mac 用户名或锁屏密码不正确";
+                                running.set(false);
+                                reconnecting = false;
+                            }
                             break;
                         } catch (Throwable t) {
                             client.close();
                         } finally {
-                            client.close();
+                            if (core == client) {
+                                core = null;
+                            }
+                            client.dispose();
                         }
-                        if (connectedAny || !running.get()) break;
+                        if (connectedAny || !running.get() || sessionGen.get() != myGen) break;
                     }
 
-                    if (!running.get()) break;
+                    if (!running.get() || sessionGen.get() != myGen) break;
                     connected = false;
                     connecting = false;
-                    if (!port5900Blocked) {
+                    reconnecting = true;
+                    clearQueuedInputs();
+                    if (!port5900Blocked && !connectedAny) {
                         port5900Blocked = true;
-                        lastError = "跨网段 :5900 屏幕共享受限，可一键拉起飞书会议投屏";
-                        mainHandler.post(new Runnable() {
-                            @Override
-                            public void run() {
-                                notifyState();
-                            }
-                        });
+                        lastError = "当前网络未放通 :5900 桌面画面，全双工语音与触控板仍可正常使用";
                     }
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (sessionGen.get() != myGen) return;
+                            notifyState();
+                        }
+                    });
                     try {
                         Thread.sleep(passCount == 1 ? 3500L : 6000L);
                     } catch (InterruptedException ie) {
@@ -268,39 +805,52 @@ public final class VncDesktopController {
                     }
                 }
 
-                connecting = false;
-                connected = false;
-                mainHandler.post(new Runnable() {
-                    @Override
-                    public void run() {
-                        dismissPresentation();
-                        notifyState();
-                    }
-                });
+                // Only tear down shared state & presentation if no newer session has replaced myGen!
+                if (sessionGen.get() == myGen) {
+                    connecting = false;
+                    reconnecting = false;
+                    connected = false;
+                    mainHandler.post(new Runnable() {
+                        @Override
+                        public void run() {
+                            if (sessionGen.get() != myGen) return;
+                            dismissPresentation();
+                            notifyState();
+                        }
+                    });
+                }
             }
-        }, "ARMux-BuiltinVNC");
-        workerThread.setDaemon(true);
-        workerThread.start();
+        }, "ARMux-BuiltinVNC-" + myGen);
+        worker.setDaemon(true);
+        workerThread = worker;
+        worker.start();
     }
 
     public void stop() {
+        final long stopGen = sessionGen.incrementAndGet();
         running.set(false);
         connecting = false;
+        reconnecting = false;
         connected = false;
         hasFirstFrame = false;
         port5900Blocked = false;
+        activeSessionToken = "";
+        testInputSink = null;
+        clearQueuedInputs();
         RfbArdCore c = this.core;
         this.core = null;
         if (c != null) {
             c.close();
         }
-        if (workerThread != null) {
-            workerThread.interrupt();
-            workerThread = null;
+        Thread wt = this.workerThread;
+        this.workerThread = null;
+        if (wt != null) {
+            wt.interrupt();
         }
         mainHandler.post(new Runnable() {
             @Override
             public void run() {
+                if (sessionGen.get() != stopGen) return;
                 dismissPresentation();
                 notifyState();
             }
@@ -328,58 +878,35 @@ public final class VncDesktopController {
 
     public void moveCursorRelative(float dxScreen, float dyScreen, float sensitivity) {
         RfbArdCore c = this.core;
+        long gen = sessionGen.get();
         if (c == null || !connected) return;
         cursorX = Math.max(0f, Math.min(fbWidth - 1f, cursorX + dxScreen * sensitivity));
         cursorY = Math.max(0f, Math.min(fbHeight - 1f, cursorY + dyScreen * sensitivity));
         final int ix = Math.round(cursorX);
         final int iy = Math.round(cursorY);
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                RfbArdCore cur = core;
-                if (cur != null) cur.sendPointer(0, ix, iy);
-            }
-        }).start();
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_MOVE, ix, iy, 0, null, 0, false));
         notifyFrame();
     }
 
     public void moveCursorAbsoluteAndClick(float normX, float normY, final int buttonMask) {
         RfbArdCore c = this.core;
+        long gen = sessionGen.get();
         if (c == null || !connected) return;
         cursorX = Math.max(0f, Math.min(fbWidth - 1f, normX * fbWidth));
         cursorY = Math.max(0f, Math.min(fbHeight - 1f, normY * fbHeight));
         final int ix = Math.round(cursorX);
         final int iy = Math.round(cursorY);
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                RfbArdCore cur = core;
-                if (cur != null) {
-                    cur.sendPointer(buttonMask, ix, iy);
-                    try { Thread.sleep(25); } catch (InterruptedException ignored) {}
-                    cur.sendPointer(0, ix, iy);
-                }
-            }
-        }).start();
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_CLICK, ix, iy, buttonMask, null, 0, false));
         notifyFrame();
     }
 
     public void clickAtCurrentCursor(final int buttonMask) {
         RfbArdCore c = this.core;
+        long gen = sessionGen.get();
         if (c == null || !connected) return;
         final int ix = Math.round(cursorX);
         final int iy = Math.round(cursorY);
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                RfbArdCore cur = core;
-                if (cur != null) {
-                    cur.sendPointer(buttonMask, ix, iy);
-                    try { Thread.sleep(25); } catch (InterruptedException ignored) {}
-                    cur.sendPointer(0, ix, iy);
-                }
-            }
-        }).start();
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_CLICK, ix, iy, buttonMask, null, 0, false));
     }
 
     public void scrollAtCurrentCursor(final boolean up) {
@@ -388,27 +915,50 @@ public final class VncDesktopController {
 
     public void sendTextToMac(final String text) {
         if (text == null || text.isEmpty()) return;
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                RfbArdCore cur = core;
-                if (cur != null) cur.sendText(text);
-            }
-        }).start();
+        RfbArdCore c = this.core;
+        long gen = sessionGen.get();
+        if (c == null || !connected) return;
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.TEXT, 0, 0, 0, text, 0, false));
     }
 
     public void sendSpecialKeysym(final int keysym) {
-        new Thread(new Runnable() {
-            @Override
-            public void run() {
-                RfbArdCore cur = core;
-                if (cur != null) {
-                    cur.sendKey(true, keysym);
-                    try { Thread.sleep(20); } catch (InterruptedException ignored) {}
-                    cur.sendKey(false, keysym);
-                }
+        RfbArdCore c = this.core;
+        long gen = sessionGen.get();
+        if (c == null || !connected) return;
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.KEYSYM, 0, 0, 0, null, keysym, false));
+    }
+
+    public void sendKeyEvent(final boolean down, final int keysym) {
+        RfbArdCore c = this.core;
+        long gen = sessionGen.get();
+        if (c == null || !connected) return;
+        enqueueInput(new QueuedVncInput(gen, c, InputKind.KEY_EVENT, 0, 0, 0, null, keysym, down));
+    }
+
+    public void attachConnectedSinkForTest(InputSinkForTest sink, long clickDelayMs, long keyDelayMs) {
+        stop();
+        sessionGen.incrementAndGet();
+        clearQueuedInputs();
+        this.clickHoldDelayMs = Math.max(0L, clickDelayMs);
+        this.keysymTapDelayMs = Math.max(0L, keyDelayMs);
+        this.core = new RfbArdCore();
+        this.testInputSink = sink;
+        this.fbWidth = 1920;
+        this.fbHeight = 1080;
+        this.cursorX = 960f;
+        this.cursorY = 540f;
+        this.running.set(true);
+        this.connected = true;
+    }
+
+    public void waitForInputDrainForTest(long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + Math.max(1L, timeoutMs);
+        synchronized (inputQueueLock) {
+            while ((!inputQueue.isEmpty() || inputDrainScheduled || inputDrainExecuting)
+                    && System.currentTimeMillis() < deadline) {
+                inputQueueLock.wait(15L);
             }
-        }).start();
+        }
     }
 
     private int getActivityDisplayId(Activity activity) {
@@ -432,7 +982,9 @@ public final class VncDesktopController {
         Display[] pres = displayManager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION);
         if (pres != null) {
             for (Display d : pres) {
-                if (d.getDisplayId() != Display.DEFAULT_DISPLAY
+                if (d != null
+                        && d.isValid()
+                        && d.getDisplayId() != Display.DEFAULT_DISPLAY
                         && d.getDisplayId() != myDisplayId
                         && d.getDisplayId() != failedPresentationDisplayId
                         && (d.getFlags() & Display.FLAG_PRESENTATION) != 0) {
@@ -444,16 +996,18 @@ public final class VncDesktopController {
     }
 
     public void bindPresentationWithActivity(Activity activity) {
-        if (activity == null || activity.isFinishing()) {
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) {
             dismissPresentation();
             return;
         }
         Display ext = findPresentationDisplayForPhoneActivity(activity);
-        if ((!connected && !connecting) || ext == null) {
+        if ((!connected && !connecting && !reconnecting) || ext == null || !ext.isValid()) {
             dismissPresentation();
             return;
         }
         if (activePresentation != null && activePresentation.isShowing()
+                && activePresentation.getDisplay() != null
+                && activePresentation.getDisplay().isValid()
                 && activePresentation.getDisplay().getDisplayId() == ext.getDisplayId()) {
             presentationShowing = true;
             return;
@@ -472,12 +1026,13 @@ public final class VncDesktopController {
         }
     }
 
-    private void dismissPresentation() {
+    public void dismissPresentation() {
         presentationShowing = false;
-        if (activePresentation != null) {
-            try { activePresentation.dismiss(); } catch (Throwable ignored) {}
-            activePresentation = null;
-            presentationView = null;
+        HmdPresentation p = activePresentation;
+        activePresentation = null;
+        presentationView = null;
+        if (p != null) {
+            try { p.dismiss(); } catch (Throwable ignored) {}
         }
     }
 
@@ -491,8 +1046,9 @@ public final class VncDesktopController {
     }
 
     private void notifyFrame() {
-        if (presentationView != null) {
-            presentationView.postInvalidate();
+        View pv = presentationView;
+        if (pv != null) {
+            pv.postInvalidate();
         }
         mainHandler.post(new Runnable() {
             @Override
@@ -518,6 +1074,17 @@ public final class VncDesktopController {
             }
             presentationView = new HmdSurfaceView(getContext());
             setContentView(presentationView);
+        }
+
+        @Override
+        protected void onStop() {
+            super.onStop();
+            if (activePresentation == this) {
+                activePresentation = null;
+                presentationView = null;
+                presentationShowing = false;
+                notifyState();
+            }
         }
     }
 
