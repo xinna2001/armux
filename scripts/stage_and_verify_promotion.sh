@@ -279,51 +279,81 @@ download_primary_with_speed_guard() {
   local url="${1}"
   local out_file="${2}"
   local min_window_bytes="${ARMUX_PRIMARY_MIN_WINDOW_BYTES:-204800}"
+  local ttfb_max_ticks="${ARMUX_PRIMARY_TTFB_MAX_TICKS:-14}"
   rm -f "${out_file}"
-  LC_ALL=C curl -fL -sS \
-    --connect-timeout 2 \
-    --speed-time 2 \
-    --speed-limit 102400 \
-    --max-time 25 \
+  LC_ALL=C curl -fL -N -sS \
+    --connect-timeout 3 \
+    --max-time 600 \
     "${url}" -o "${out_file}" &
   ACTIVE_CURL_PID="${!}"
-  local tick=0
-  local s0=0
-  local s1=0
-  local s2=0
-  local s3=0
-  local s4=0
+  local ttfb_ticks=0
+  local started_body=0
+  local body_ticks=0
+  local w0=0
+  local w1=0
+  local w2=0
+  local w3=0
+  local w4=0
+  local w5=0
+  local w6=0
+  local w7=0
+  local w8=0
+  local w9=0
   while kill -0 "${ACTIVE_CURL_PID}" 2>/dev/null; do
-    sleep 0.4
+    sleep 0.2 || sleep 1
     if ! kill -0 "${ACTIVE_CURL_PID}" 2>/dev/null; then
       break
     fi
-    tick=$((tick + 1))
     local cur_sz=0
     if [[ -f "${out_file}" ]]; then
       cur_sz="$(wc -c < "${out_file}" | tr -d '[:space:]')"
       cur_sz="${cur_sz:-0}"
     fi
-    if [[ "${tick}" -ge 5 && "${cur_sz}" -eq 0 ]]; then
-      kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
-      wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
-      ACTIVE_CURL_PID=""
-      return 1
-    fi
-    if [[ "${tick}" -ge 5 ]]; then
-      local gained=$((cur_sz - s0))
-      if [[ "${gained}" -lt "${min_window_bytes}" ]]; then
-        kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
-        wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
-        ACTIVE_CURL_PID=""
-        return 1
+    if [[ "${started_body}" -eq 0 ]]; then
+      if [[ "${cur_sz}" -gt 0 ]]; then
+        started_body=1
+        body_ticks=0
+        w0="${cur_sz}"
+        w1="${cur_sz}"
+        w2="${cur_sz}"
+        w3="${cur_sz}"
+        w4="${cur_sz}"
+        w5="${cur_sz}"
+        w6="${cur_sz}"
+        w7="${cur_sz}"
+        w8="${cur_sz}"
+        w9="${cur_sz}"
+      else
+        ttfb_ticks=$((ttfb_ticks + 1))
+        if [[ "${ttfb_ticks}" -ge "${ttfb_max_ticks}" ]]; then
+          kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
+          wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
+          ACTIVE_CURL_PID=""
+          return 1
+        fi
       fi
+    else
+      body_ticks=$((body_ticks + 1))
+      if [[ "${body_ticks}" -ge 10 ]]; then
+        local gained=$((cur_sz - w0))
+        if [[ "${gained}" -lt "${min_window_bytes}" ]]; then
+          kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
+          wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
+          ACTIVE_CURL_PID=""
+          return 1
+        fi
+      fi
+      w0="${w1}"
+      w1="${w2}"
+      w2="${w3}"
+      w3="${w4}"
+      w4="${w5}"
+      w5="${w6}"
+      w6="${w7}"
+      w7="${w8}"
+      w8="${w9}"
+      w9="${cur_sz}"
     fi
-    s0="${s1}"
-    s1="${s2}"
-    s2="${s3}"
-    s3="${s4}"
-    s4="${cur_sz}"
   done
   local wait_rc=0
   wait "${ACTIVE_CURL_PID}" || wait_rc="${?}"
@@ -341,7 +371,7 @@ else
   if ! download_primary_with_speed_guard "${PKG_URL}" "${TMP_PKG}"; then
     echo "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载..."
     rm -f "${TMP_PKG}"
-    LC_ALL=C curl -fL --connect-timeout 8 --speed-time 10 --speed-limit 16384 --max-time 120 --progress-bar "${MIRROR_PKG_URL}" -o "${TMP_PKG}"
+    LC_ALL=C curl -fL --connect-timeout 8 --speed-time 10 --speed-limit 16384 --max-time 600 --progress-bar "${MIRROR_PKG_URL}" -o "${TMP_PKG}"
   fi
 fi
 

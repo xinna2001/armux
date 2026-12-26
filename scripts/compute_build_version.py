@@ -29,6 +29,7 @@ Mapping contract:
     1.7.4 (Candidate #3 / r3)  -> 10704903
     1.7.4 (Candidate #4 / r4)  -> 10704904
     1.7.4 (Candidate #5 / r5)  -> 10704905
+    1.7.4 (Candidate #6 / r6)  -> 10704906
     1.7.5-beta1                -> 10705100
 """
 
@@ -44,9 +45,9 @@ import sys
 MAX_BUILD_NUMBER = 2_100_000_000
 
 # Final-release candidate revision floor when prior candidate build numbers were already consumed.
-# 1.7.4 Candidate #1..#4 consumed 107049, 10704902, 10704903, 10704904; Candidate #5 uses revision 5 -> 10704905.
+# 1.7.4 Candidate #1..#5 consumed 107049, 10704902..10704905; Candidate #6 uses revision 6 -> 10704906.
 PINNED_FINAL_REVISIONS: dict[str, int] = {
-    "1.7.4": 5,
+    "1.7.4": 6,
 }
 
 VERSION_RE = re.compile(

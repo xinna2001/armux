@@ -6899,7 +6899,7 @@ final class IOSGitHubUpdater: ObservableObject {
     }
 
     static let fallbackVersion = "1.7.4"
-    static let fallbackBuildNumber: Int = 10704905
+    static let fallbackBuildNumber: Int = 10704906
 
     /// Official verified first-party CNB domestic release mirror (`https://cnb.cool/xinna2001/armux`),
     /// synced atomically by `publish-voice-release` with identical SHA-256 verification.

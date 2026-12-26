@@ -1285,7 +1285,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
         self.assertEqual(exp_ver, "1.7.4")
-        self.assertEqual(exp_build, "10704905")
+        self.assertEqual(exp_build, "10704906")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1537,7 +1537,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce Candidate #5 (10704905)
+        # Verify default VERSION file, positional arg, and --version flag all produce Candidate #6 (10704906)
         for cli_args in ([], ["1.7.4"], ["--version", "1.7.4"]):
             meta = json.loads(
                 subprocess.check_output(
@@ -1550,10 +1550,10 @@ class CorpVoiceEditionTest(unittest.TestCase):
             self.assertEqual(meta["marketing_version"], "1.7.4")
             self.assertEqual(meta["voice_tag"], "voice-v1.7.4")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10704905)
+            self.assertEqual(meta["build_number"], 10704906)
 
-        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10705100
-        self.assertTrue(173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10705100)
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10705100
+        self.assertTrue(173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10705100)
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
         historical_builds = [*range(162, 174), 107049]
@@ -1578,7 +1578,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
             ("1.7.4", 2, 10704902),
             ("1.7.4", 3, 10704903),
             ("1.7.4", 4, 10704904),
-            ("1.7.4", None, 10704905),
+            ("1.7.4", 5, 10704905),
+            ("1.7.4", None, 10704906),
             ("1.7.4", 99, 10704999),
             ("1.7.5-alpha1", None, 10705001),
             ("1.7.5-beta1", None, 10705100),
@@ -2810,7 +2811,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 self.assertEqual(res.returncode, 0, f"Gate failed in mode {combined_mode}:\n{res.stderr}\n{res.stdout}")
 
                 plan = json.loads((work_dir / "voice-release/promotion-upload-plan.json").read_text(encoding="utf-8"))
-                self.assertEqual(plan["build_number"], 10704905)
+                self.assertEqual(plan["build_number"], 10704906)
                 self.assertEqual(plan["target_git_sha"], cand_sha)
                 uploaded_names = [a["name"] for a in plan["upload_assets"]]
                 self.assertEqual(
@@ -2981,11 +2982,13 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                     self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out6)
                     self.assertIsNone(mock_daemon.poll(), "Failed preflight must not kill running process")
 
-                    # Case 7..10: Real HTTP loopback tests for Mac installer speed-guarded CNB fallback:
-                    #   (7a) Healthy primary 200 -> ONLY hits primary, zero mirror requests;
+                    # Case 7a..7f: Real HTTP loopback tests for Mac installer two-phase speed-guarded CNB fallback:
+                    #   (7a) Healthy fast primary 200 (mirror 503) -> ONLY hits primary, zero mirror requests;
                     #   (7b) Primary HTTP 503 -> immediately switches to CNB mirror;
-                    #   (7c) Primary 3.4s slow TTFB -> aborts primary in < 2.8s & switches to CNB mirror;
-                    #   (7d) Primary fast initial burst then 8 KB/s mid-download stall -> aborts partial file in < 3.2s & switches to CNB mirror!
+                    #   (7c) Primary 2.35s TTFB (<= 2.8s health contract) + full speed (mirror 503) -> stays on primary, zero mirror hits;
+                    #   (7d) Primary 3.40s slow TTFB (> 2.8s) -> aborts primary in < 3.2s & switches to CNB mirror;
+                    #   (7e) Real-size 3.96MB PKG: fast 2MB burst then 8 KiB/s mid-download stall -> aborts partial file in < 3.2s & switches to CNB mirror;
+                    #   (7f) Real-size 3,960,127-byte PKG: steady 128 KiB/s (> 100 KiB/s threshold, ~30.3s) while mirror returns 503 -> completes 100% on primary!
                     (ipc_dir / "status.json").write_text(
                         json.dumps({"has_active_client": False, "awaiting_lock_confirmation": False}),
                         encoding="utf-8",
@@ -2993,11 +2996,12 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
                     import threading
 
-                    big_pkg_bytes = b"xar!\x00\x1c" + (b"ARMUX174MACPKG!" * 35000)  # ~525 KB
-                    big_pkg_sha = hashlib.sha256(big_pkg_bytes).hexdigest()
+                    real_pkg_bytes = (b"xar!\x00\x1c" + (b"ARMUX174MACPKG!" * 264_009))[:3_960_127]
+                    self.assertEqual(len(real_pkg_bytes), 3_960_127)
+                    real_pkg_sha = hashlib.sha256(real_pkg_bytes).hexdigest()
                     speed_sh = tmp_root / f"install-speed-{loc}.sh"
                     speed_sh.write_text(
-                        mac_sh_text.replace(pkg_m["sha256"], big_pkg_sha),
+                        mac_sh_text.replace(pkg_m["sha256"], real_pkg_sha),
                         encoding="utf-8",
                     )
                     speed_sh.chmod(0o755)
@@ -3012,37 +3016,70 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                             if self.path in ("/primary_ok", "/mirror_ok"):
                                 self.send_response(200)
                                 self.send_header("Content-Type", "application/octet-stream")
-                                self.send_header("Content-Length", str(len(big_pkg_bytes)))
+                                self.send_header("Content-Length", str(len(real_pkg_bytes)))
                                 self.end_headers()
-                                self.wfile.write(big_pkg_bytes)
-                            elif self.path == "/primary_503":
+                                self.wfile.write(real_pkg_bytes)
+                            elif self.path in ("/primary_503", "/mirror_503"):
                                 self.send_response(503)
                                 self.end_headers()
-                            elif self.path == "/primary_slow_ttfb":
+                            elif self.path == "/primary_ttfb_2350ms":
+                                time.sleep(2.35)
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(len(real_pkg_bytes)))
+                                self.end_headers()
+                                try:
+                                    self.wfile.write(real_pkg_bytes)
+                                    self.wfile.flush()
+                                except (BrokenPipeError, ConnectionResetError):
+                                    pass
+                            elif self.path == "/primary_ttfb_3400ms":
                                 time.sleep(3.4)
                                 self.send_response(200)
                                 self.send_header("Content-Type", "application/octet-stream")
-                                self.send_header("Content-Length", str(len(big_pkg_bytes)))
+                                self.send_header("Content-Length", str(len(real_pkg_bytes)))
                                 self.end_headers()
                                 try:
-                                    self.wfile.write(big_pkg_bytes)
+                                    self.wfile.write(real_pkg_bytes)
                                 except (BrokenPipeError, ConnectionResetError):
                                     pass
                             elif self.path == "/primary_slow_mid":
                                 self.send_response(200)
                                 self.send_header("Content-Type", "application/octet-stream")
-                                self.send_header("Content-Length", str(len(big_pkg_bytes)))
+                                self.send_header("Content-Length", str(len(real_pkg_bytes)))
                                 self.end_headers()
                                 try:
-                                    # Fast initial burst (260 KB), then sustained 8 KB/s stall mid-download!
-                                    self.wfile.write(big_pkg_bytes[:260_000])
+                                    # Fast initial burst (2 MB), then sustained 8 KiB/s stall mid-download!
+                                    self.wfile.write(real_pkg_bytes[:2_097_152])
                                     self.wfile.flush()
-                                    off = 260_000
-                                    while off < len(big_pkg_bytes):
+                                    off = 2_097_152
+                                    while off < len(real_pkg_bytes):
                                         time.sleep(0.25)
-                                        self.wfile.write(big_pkg_bytes[off : off + 2048])
+                                        self.wfile.write(real_pkg_bytes[off : off + 2048])
                                         self.wfile.flush()
                                         off += 2048
+                                except (BrokenPipeError, ConnectionResetError):
+                                    pass
+                            elif self.path == "/primary_128k":
+                                time.sleep(0.06)
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(len(real_pkg_bytes)))
+                                self.end_headers()
+                                try:
+                                    # Steady 128 KiB/s (131,072 B/s -> ~30.27s for 3,960,127 bytes)
+                                    t0 = time.monotonic()
+                                    sent = 0
+                                    step = 16384
+                                    while sent < len(real_pkg_bytes):
+                                        chunk = real_pkg_bytes[sent : sent + step]
+                                        self.wfile.write(chunk)
+                                        self.wfile.flush()
+                                        sent += len(chunk)
+                                        target_dt = sent / 131072.0
+                                        rem = target_dt - (time.monotonic() - t0)
+                                        if rem > 0:
+                                            time.sleep(rem)
                                 except (BrokenPipeError, ConnectionResetError):
                                     pass
                             else:
@@ -3054,7 +3091,11 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                     try:
                         hbase = f"http://127.0.0.1:{http_srv.server_port}"
 
-                        def run_speed_case(primary_path: str) -> tuple[int, str, float, list[str]]:
+                        def run_speed_case(
+                            primary_path: str,
+                            mirror_path: str = "/mirror_ok",
+                            timeout_sec: int = 15,
+                        ) -> tuple[int, str, float, list[str]]:
                             http_hits.clear()
                             env_case = {
                                 **os.environ,
@@ -3063,7 +3104,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                                 "HOME": str(tmp_root),
                                 "TMPDIR": str(tmp_root),
                                 "ARMUX_INSTALL_PKG_URL_OVERRIDE": f"{hbase}{primary_path}",
-                                "ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE": f"{hbase}/mirror_ok",
+                                "ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE": f"{hbase}{mirror_path}",
                                 "ARMUX_SAFE_APP_PATH_OVERRIDE": str(fake_app),
                                 "ARMUX_STATE_DIR_OVERRIDE": str(state_dir),
                                 "ARMUX_IPC_RUN_DIR_OVERRIDE": str(ipc_dir),
@@ -3077,38 +3118,63 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                                 ["bash", str(speed_sh)],
                                 env=env_case,
                                 capture_output=True,
-                                timeout=15,
+                                timeout=timeout_sec,
                             )
                             dt_sec = time.monotonic() - t_start
                             out_txt = proc.stdout.decode("utf-8", errors="strict")
                             _ = proc.stderr.decode("utf-8", errors="strict")
                             return proc.returncode, out_txt, dt_sec, list(http_hits)
 
-                        # 7a: Healthy primary -> stays on GitHub, zero mirror hits!
-                        rc_7a, out_7a, _, hits_7a = run_speed_case("/primary_ok")
+                        # 7a: Healthy fast primary (even if mirror is 503) -> stays on GitHub, zero mirror hits!
+                        rc_7a, out_7a, _, hits_7a = run_speed_case("/primary_ok", mirror_path="/mirror_503")
                         self.assertEqual(rc_7a, 0, f"7a healthy primary failed under {loc}")
                         self.assertIn("DRY_RUN_PREFLIGHT_OK", out_7a)
                         self.assertEqual(hits_7a, ["/primary_ok"], f"Healthy primary must NOT hit mirror under {loc}: {hits_7a}")
 
                         # 7b: Primary HTTP 503 -> switches to CNB mirror!
-                        rc_7b, out_7b, _, hits_7b = run_speed_case("/primary_503")
+                        rc_7b, out_7b, _, hits_7b = run_speed_case("/primary_503", mirror_path="/mirror_ok")
                         self.assertEqual(rc_7b, 0, f"7b 503 fallback failed under {loc}")
                         self.assertIn("DRY_RUN_PREFLIGHT_OK", out_7b)
                         self.assertEqual(hits_7b, ["/primary_503", "/mirror_ok"])
 
-                        # 7c: Primary 3.4s slow TTFB -> aborts primary before 3.0s & switches to CNB mirror!
-                        rc_7c, out_7c, dt_7c, hits_7c = run_speed_case("/primary_slow_ttfb")
-                        self.assertEqual(rc_7c, 0, f"7c slow TTFB fallback failed under {loc}")
+                        # 7c: Primary 2.35s TTFB (<= 2.8s contract) + full speed (mirror 503) -> stays on primary, zero mirror hits!
+                        rc_7c, out_7c, _, hits_7c = run_speed_case("/primary_ttfb_2350ms", mirror_path="/mirror_503")
+                        self.assertEqual(rc_7c, 0, f"7c 2.35s TTFB healthy primary failed under {loc}")
                         self.assertIn("DRY_RUN_PREFLIGHT_OK", out_7c)
-                        self.assertEqual(hits_7c, ["/primary_slow_ttfb", "/mirror_ok"])
-                        self.assertLess(dt_7c, 3.0, f"Slow 3.4s TTFB should switch to mirror in < 3.0s, took {dt_7c:.2f}s")
+                        self.assertEqual(
+                            hits_7c,
+                            ["/primary_ttfb_2350ms"],
+                            f"2.35s TTFB (<= 2.8s) must stay on primary under {loc}: {hits_7c}",
+                        )
 
-                        # 7d: Mid-download sustained slowness after fast initial burst -> aborts & switches to CNB mirror!
-                        rc_7d, out_7d, dt_7d, hits_7d = run_speed_case("/primary_slow_mid")
-                        self.assertEqual(rc_7d, 0, f"7d mid-stream slow fallback failed under {loc}")
+                        # 7d: Primary 3.40s slow TTFB (> 2.8s) -> aborts primary before 3.2s & switches to CNB mirror!
+                        rc_7d, out_7d, dt_7d, hits_7d = run_speed_case("/primary_ttfb_3400ms", mirror_path="/mirror_ok")
+                        self.assertEqual(rc_7d, 0, f"7d slow TTFB fallback failed under {loc}")
                         self.assertIn("DRY_RUN_PREFLIGHT_OK", out_7d)
-                        self.assertEqual(hits_7d, ["/primary_slow_mid", "/mirror_ok"])
-                        self.assertLess(dt_7d, 3.5, f"Mid-stream 8KB/s stall should switch to mirror in < 3.5s, took {dt_7d:.2f}s")
+                        self.assertEqual(hits_7d, ["/primary_ttfb_3400ms", "/mirror_ok"])
+                        self.assertLess(dt_7d, 3.25, f"Slow 3.4s TTFB should switch to mirror in < 3.25s, took {dt_7d:.2f}s")
+
+                        # 7e: Mid-download sustained slowness (2MB burst -> 8 KiB/s) -> aborts & switches to CNB mirror!
+                        rc_7e, out_7e, dt_7e, hits_7e = run_speed_case("/primary_slow_mid", mirror_path="/mirror_ok")
+                        self.assertEqual(rc_7e, 0, f"7e mid-stream slow fallback failed under {loc}")
+                        self.assertIn("DRY_RUN_PREFLIGHT_OK", out_7e)
+                        self.assertEqual(hits_7e, ["/primary_slow_mid", "/mirror_ok"])
+                        self.assertLess(dt_7e, 3.25, f"Mid-stream 8KiB/s stall should switch to mirror in < 3.25s, took {dt_7e:.2f}s")
+
+                        # 7f: Steady 128 KiB/s full 3,960,127-byte PKG (~30.3s) while mirror returns 503 -> completes 100% on primary!
+                        if loc == "C.UTF-8":
+                            rc_7f, out_7f, dt_7f, hits_7f = run_speed_case(
+                                "/primary_128k",
+                                mirror_path="/mirror_503",
+                                timeout_sec=55,
+                            )
+                            self.assertEqual(rc_7f, 0, f"7f steady 128 KiB/s full 3.96MB PKG failed ({dt_7f:.2f}s): {hits_7f}")
+                            self.assertIn("DRY_RUN_PREFLIGHT_OK", out_7f)
+                            self.assertEqual(
+                                hits_7f,
+                                ["/primary_128k"],
+                                f"Steady 128 KiB/s primary must complete without touching 503 mirror: {hits_7f}",
+                            )
                     finally:
                         http_srv.shutdown()
                         http_srv.server_close()
@@ -3206,14 +3272,14 @@ sleep 30
                     legacy_daemon.kill()
                     legacy_daemon.wait(timeout=5)
 
-            # 2) Modern 1.7.4 (CFBundleVersion = 10704905) running whose --status-json hangs for 30s:
+            # 2) Modern 1.7.4 (CFBundleVersion = 10704906) running whose --status-json hangs for 30s:
             #    preinstall must time out in ~2.5s and exit non-zero (refuses blind upgrade)!
             with (fake_app / "Contents/Info.plist").open("wb") as pf:
                 plistlib.dump(
                     {
                         "CFBundleIdentifier": "com.pockethud.voice.macos",
                         "CFBundleShortVersionString": "1.7.4",
-                        "CFBundleVersion": "10704905",
+                        "CFBundleVersion": "10704906",
                     },
                     pf,
                 )

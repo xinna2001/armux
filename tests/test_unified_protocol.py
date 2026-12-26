@@ -92,7 +92,7 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
         exp_marketing_ver = ver_meta["marketing_version"]
         exp_build_num = str(ver_meta["build_number"])
         self.assertEqual(exp_display_ver, "1.7.4")
-        self.assertEqual(exp_build_num, "10704905")
+        self.assertEqual(exp_build_num, "10704906")
 
         for plist_rel, exp_ver, exp_bnum in (
             ("unified/macos/PocketHUDApp/Info.plist", "1.6.3", None),
