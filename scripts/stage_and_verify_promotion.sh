@@ -265,16 +265,83 @@ PKG_URL="${ARMUX_INSTALL_PKG_URL_OVERRIDE:-https://github.com/__GITHUB_REPO__/re
 MIRROR_PKG_URL="${ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE:-https://cnb.cool/xinna2001/armux/-/releases/download/__VOICE_TAG__/ARMux-Safe-__DISPLAY_VER__-macos-arm64.pkg}"
 APP_BUNDLE="${ARMUX_SAFE_APP_PATH_OVERRIDE:-/Applications/ARMux-Safe.app}"
 TMP_PKG="$(mktemp "${TMPDIR:-/tmp}/ARMuxSafe.XXXXXX.pkg")"
-trap 'rm -f "${TMP_PKG}"' EXIT
+ACTIVE_CURL_PID=""
+cleanup_installer_temp() {
+  if [[ -n "${ACTIVE_CURL_PID:-}" ]]; then
+    kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
+    wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
+  fi
+  rm -f "${TMP_PKG}"
+}
+trap 'cleanup_installer_temp' EXIT
+
+download_primary_with_speed_guard() {
+  local url="${1}"
+  local out_file="${2}"
+  local min_window_bytes="${ARMUX_PRIMARY_MIN_WINDOW_BYTES:-204800}"
+  rm -f "${out_file}"
+  LC_ALL=C curl -fL -sS \
+    --connect-timeout 2 \
+    --speed-time 2 \
+    --speed-limit 102400 \
+    --max-time 25 \
+    "${url}" -o "${out_file}" &
+  ACTIVE_CURL_PID="${!}"
+  local tick=0
+  local s0=0
+  local s1=0
+  local s2=0
+  local s3=0
+  local s4=0
+  while kill -0 "${ACTIVE_CURL_PID}" 2>/dev/null; do
+    sleep 0.4
+    if ! kill -0 "${ACTIVE_CURL_PID}" 2>/dev/null; then
+      break
+    fi
+    tick=$((tick + 1))
+    local cur_sz=0
+    if [[ -f "${out_file}" ]]; then
+      cur_sz="$(wc -c < "${out_file}" | tr -d '[:space:]')"
+      cur_sz="${cur_sz:-0}"
+    fi
+    if [[ "${tick}" -ge 5 && "${cur_sz}" -eq 0 ]]; then
+      kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
+      wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
+      ACTIVE_CURL_PID=""
+      return 1
+    fi
+    if [[ "${tick}" -ge 5 ]]; then
+      local gained=$((cur_sz - s0))
+      if [[ "${gained}" -lt "${min_window_bytes}" ]]; then
+        kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
+        wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
+        ACTIVE_CURL_PID=""
+        return 1
+      fi
+    fi
+    s0="${s1}"
+    s1="${s2}"
+    s2="${s3}"
+    s3="${s4}"
+    s4="${cur_sz}"
+  done
+  local wait_rc=0
+  wait "${ACTIVE_CURL_PID}" || wait_rc="${?}"
+  ACTIVE_CURL_PID=""
+  if [[ "${wait_rc}" -eq 0 && -s "${out_file}" ]]; then
+    return 0
+  fi
+  return 1
+}
 
 echo "⬇️  正在下载 ARMux 安全版 v__DISPLAY_VER__（企业内网 AR 头显桌面 + AI 语音合流版）..."
 if [[ -n "${ARMUX_INSTALL_PKG_URL_OVERRIDE:-}" && -z "${ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE:-}" ]]; then
   curl -fL --progress-bar "${PKG_URL}" -o "${TMP_PKG}"
 else
-  if ! curl -fL --connect-timeout 6 --progress-bar "${PKG_URL}" -o "${TMP_PKG}"; then
-    echo "⚠️  GitHub 官方源下载受限，自动切换至 CNB 国内镜像源继续下载..."
+  if ! download_primary_with_speed_guard "${PKG_URL}" "${TMP_PKG}"; then
+    echo "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载..."
     rm -f "${TMP_PKG}"
-    curl -fL --connect-timeout 8 --progress-bar "${MIRROR_PKG_URL}" -o "${TMP_PKG}"
+    LC_ALL=C curl -fL --connect-timeout 8 --speed-time 10 --speed-limit 16384 --max-time 120 --progress-bar "${MIRROR_PKG_URL}" -o "${TMP_PKG}"
   fi
 fi
 

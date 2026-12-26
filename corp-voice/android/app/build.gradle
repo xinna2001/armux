@@ -1,7 +1,7 @@
 apply plugin: 'com.android.application'
 
 def voiceVersionName = (System.getenv("POCKETHUD_VOICE_VERSION") ?: "1.7.4").trim()
-def voiceVersionCode = (System.getenv("POCKETHUD_VOICE_VERSION_CODE") ?: "10704904").trim().toInteger()
+def voiceVersionCode = (System.getenv("POCKETHUD_VOICE_VERSION_CODE") ?: "10704905").trim().toInteger()
 
 android {
     namespace "com.pockethud.voice"

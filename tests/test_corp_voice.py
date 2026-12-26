@@ -1285,7 +1285,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
         self.assertEqual(exp_ver, "1.7.4")
-        self.assertEqual(exp_build, "10704904")
+        self.assertEqual(exp_build, "10704905")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1467,7 +1467,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("encodeClientSessionPacket", ios_src)
         self.assertIn("currentLogicalSessionToken", ios_src)
         self.assertTrue(exp_ver in ios_sh_src or "compute_build_version.py" in ios_sh_src)
-        self.assertIn("10704904", ios_sh_src)
+        self.assertIn("10704905", ios_sh_src)
         self.assertIn('configuredDomesticMirrorBaseUrl: String = "https://cnb.cool/xinna2001/armux/-/releases/download"', ios_src)
         self.assertIn('DEFAULT_DOMESTIC_MIRROR_BASE = "https://cnb.cool/xinna2001/armux/-"', and_upd_src)
 
@@ -1537,7 +1537,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce Candidate #4 (10704904)
+        # Verify default VERSION file, positional arg, and --version flag all produce Candidate #5 (10704905)
         for cli_args in ([], ["1.7.4"], ["--version", "1.7.4"]):
             meta = json.loads(
                 subprocess.check_output(
@@ -1550,10 +1550,10 @@ class CorpVoiceEditionTest(unittest.TestCase):
             self.assertEqual(meta["marketing_version"], "1.7.4")
             self.assertEqual(meta["voice_tag"], "voice-v1.7.4")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10704904)
+            self.assertEqual(meta["build_number"], 10704905)
 
-        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10705100
-        self.assertTrue(173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10705100)
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10705100
+        self.assertTrue(173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10705100)
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
         historical_builds = [*range(162, 174), 107049]
@@ -1577,7 +1577,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
             ("1.7.4", 1, 10704901),
             ("1.7.4", 2, 10704902),
             ("1.7.4", 3, 10704903),
-            ("1.7.4", None, 10704904),
+            ("1.7.4", 4, 10704904),
+            ("1.7.4", None, 10704905),
             ("1.7.4", 99, 10704999),
             ("1.7.5-alpha1", None, 10705001),
             ("1.7.5-beta1", None, 10705100),
@@ -2809,7 +2810,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 self.assertEqual(res.returncode, 0, f"Gate failed in mode {combined_mode}:\n{res.stderr}\n{res.stdout}")
 
                 plan = json.loads((work_dir / "voice-release/promotion-upload-plan.json").read_text(encoding="utf-8"))
-                self.assertEqual(plan["build_number"], 10704904)
+                self.assertEqual(plan["build_number"], 10704905)
                 self.assertEqual(plan["target_git_sha"], cand_sha)
                 uploaded_names = [a["name"] for a in plan["upload_assets"]]
                 self.assertEqual(
@@ -2980,20 +2981,137 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                     self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out6)
                     self.assertIsNone(mock_daemon.poll(), "Failed preflight must not kill running process")
 
-                    # Case 7: Primary GitHub PKG URL fails -> automatically falls back to CNB mirror URL & verifies SHA-256!
+                    # Case 7..10: Real HTTP loopback tests for Mac installer speed-guarded CNB fallback:
+                    #   (7a) Healthy primary 200 -> ONLY hits primary, zero mirror requests;
+                    #   (7b) Primary HTTP 503 -> immediately switches to CNB mirror;
+                    #   (7c) Primary 3.4s slow TTFB -> aborts primary in < 2.8s & switches to CNB mirror;
+                    #   (7d) Primary fast initial burst then 8 KB/s mid-download stall -> aborts partial file in < 3.2s & switches to CNB mirror!
                     (ipc_dir / "status.json").write_text(
                         json.dumps({"has_active_client": False, "awaiting_lock_confirmation": False}),
                         encoding="utf-8",
                     )
-                    rc_fb, out_fb, _ = run_install_helper(
-                        loc,
-                        {
-                            "ARMUX_INSTALL_PKG_URL_OVERRIDE": (tmp_root / "nonexistent-github.pkg").as_uri(),
-                            "ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE": good_pkg_file.as_uri(),
-                        },
+                    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+                    import threading
+
+                    big_pkg_bytes = b"xar!\x00\x1c" + (b"ARMUX174MACPKG!" * 35000)  # ~525 KB
+                    big_pkg_sha = hashlib.sha256(big_pkg_bytes).hexdigest()
+                    speed_sh = tmp_root / f"install-speed-{loc}.sh"
+                    speed_sh.write_text(
+                        mac_sh_text.replace(pkg_m["sha256"], big_pkg_sha),
+                        encoding="utf-8",
                     )
-                    self.assertEqual(rc_fb, 0, f"Case 7 GitHub->CNB mirror fallback failed under {loc}")
-                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out_fb)
+                    speed_sh.chmod(0o755)
+                    http_hits: list[str] = []
+
+                    class SpeedFallbackHandler(BaseHTTPRequestHandler):
+                        def log_message(self, fmt: str, *args: object) -> None:
+                            return
+
+                        def do_GET(self) -> None:
+                            http_hits.append(self.path)
+                            if self.path in ("/primary_ok", "/mirror_ok"):
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(len(big_pkg_bytes)))
+                                self.end_headers()
+                                self.wfile.write(big_pkg_bytes)
+                            elif self.path == "/primary_503":
+                                self.send_response(503)
+                                self.end_headers()
+                            elif self.path == "/primary_slow_ttfb":
+                                time.sleep(3.4)
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(len(big_pkg_bytes)))
+                                self.end_headers()
+                                try:
+                                    self.wfile.write(big_pkg_bytes)
+                                except (BrokenPipeError, ConnectionResetError):
+                                    pass
+                            elif self.path == "/primary_slow_mid":
+                                self.send_response(200)
+                                self.send_header("Content-Type", "application/octet-stream")
+                                self.send_header("Content-Length", str(len(big_pkg_bytes)))
+                                self.end_headers()
+                                try:
+                                    # Fast initial burst (260 KB), then sustained 8 KB/s stall mid-download!
+                                    self.wfile.write(big_pkg_bytes[:260_000])
+                                    self.wfile.flush()
+                                    off = 260_000
+                                    while off < len(big_pkg_bytes):
+                                        time.sleep(0.25)
+                                        self.wfile.write(big_pkg_bytes[off : off + 2048])
+                                        self.wfile.flush()
+                                        off += 2048
+                                except (BrokenPipeError, ConnectionResetError):
+                                    pass
+                            else:
+                                self.send_response(404)
+                                self.end_headers()
+
+                    http_srv = ThreadingHTTPServer(("127.0.0.1", 0), SpeedFallbackHandler)
+                    threading.Thread(target=http_srv.serve_forever, daemon=True).start()
+                    try:
+                        hbase = f"http://127.0.0.1:{http_srv.server_port}"
+
+                        def run_speed_case(primary_path: str) -> tuple[int, str, float, list[str]]:
+                            http_hits.clear()
+                            env_case = {
+                                **os.environ,
+                                "LC_ALL": loc,
+                                "LANG": loc,
+                                "HOME": str(tmp_root),
+                                "TMPDIR": str(tmp_root),
+                                "ARMUX_INSTALL_PKG_URL_OVERRIDE": f"{hbase}{primary_path}",
+                                "ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE": f"{hbase}/mirror_ok",
+                                "ARMUX_SAFE_APP_PATH_OVERRIDE": str(fake_app),
+                                "ARMUX_STATE_DIR_OVERRIDE": str(state_dir),
+                                "ARMUX_IPC_RUN_DIR_OVERRIDE": str(ipc_dir),
+                                "ARMUX_SKIP_PKGUTIL_CHECK": "1",
+                                "ARMUX_INSTALL_DRY_RUN": "1",
+                            }
+                            for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
+                                env_case.pop(pk, None)
+                            t_start = time.monotonic()
+                            proc = subprocess.run(
+                                ["bash", str(speed_sh)],
+                                env=env_case,
+                                capture_output=True,
+                                timeout=15,
+                            )
+                            dt_sec = time.monotonic() - t_start
+                            out_txt = proc.stdout.decode("utf-8", errors="strict")
+                            _ = proc.stderr.decode("utf-8", errors="strict")
+                            return proc.returncode, out_txt, dt_sec, list(http_hits)
+
+                        # 7a: Healthy primary -> stays on GitHub, zero mirror hits!
+                        rc_7a, out_7a, _, hits_7a = run_speed_case("/primary_ok")
+                        self.assertEqual(rc_7a, 0, f"7a healthy primary failed under {loc}")
+                        self.assertIn("DRY_RUN_PREFLIGHT_OK", out_7a)
+                        self.assertEqual(hits_7a, ["/primary_ok"], f"Healthy primary must NOT hit mirror under {loc}: {hits_7a}")
+
+                        # 7b: Primary HTTP 503 -> switches to CNB mirror!
+                        rc_7b, out_7b, _, hits_7b = run_speed_case("/primary_503")
+                        self.assertEqual(rc_7b, 0, f"7b 503 fallback failed under {loc}")
+                        self.assertIn("DRY_RUN_PREFLIGHT_OK", out_7b)
+                        self.assertEqual(hits_7b, ["/primary_503", "/mirror_ok"])
+
+                        # 7c: Primary 3.4s slow TTFB -> aborts primary before 3.0s & switches to CNB mirror!
+                        rc_7c, out_7c, dt_7c, hits_7c = run_speed_case("/primary_slow_ttfb")
+                        self.assertEqual(rc_7c, 0, f"7c slow TTFB fallback failed under {loc}")
+                        self.assertIn("DRY_RUN_PREFLIGHT_OK", out_7c)
+                        self.assertEqual(hits_7c, ["/primary_slow_ttfb", "/mirror_ok"])
+                        self.assertLess(dt_7c, 3.0, f"Slow 3.4s TTFB should switch to mirror in < 3.0s, took {dt_7c:.2f}s")
+
+                        # 7d: Mid-download sustained slowness after fast initial burst -> aborts & switches to CNB mirror!
+                        rc_7d, out_7d, dt_7d, hits_7d = run_speed_case("/primary_slow_mid")
+                        self.assertEqual(rc_7d, 0, f"7d mid-stream slow fallback failed under {loc}")
+                        self.assertIn("DRY_RUN_PREFLIGHT_OK", out_7d)
+                        self.assertEqual(hits_7d, ["/primary_slow_mid", "/mirror_ok"])
+                        self.assertLess(dt_7d, 3.5, f"Mid-stream 8KB/s stall should switch to mirror in < 3.5s, took {dt_7d:.2f}s")
+                    finally:
+                        http_srv.shutdown()
+                        http_srv.server_close()
             finally:
                 if mock_daemon.poll() is None:
                     mock_daemon.kill()
@@ -3088,14 +3206,14 @@ sleep 30
                     legacy_daemon.kill()
                     legacy_daemon.wait(timeout=5)
 
-            # 2) Modern 1.7.4 (CFBundleVersion = 10704904) running whose --status-json hangs for 30s:
+            # 2) Modern 1.7.4 (CFBundleVersion = 10704905) running whose --status-json hangs for 30s:
             #    preinstall must time out in ~2.5s and exit non-zero (refuses blind upgrade)!
             with (fake_app / "Contents/Info.plist").open("wb") as pf:
                 plistlib.dump(
                     {
                         "CFBundleIdentifier": "com.pockethud.voice.macos",
                         "CFBundleShortVersionString": "1.7.4",
-                        "CFBundleVersion": "10704904",
+                        "CFBundleVersion": "10704905",
                     },
                     pf,
                 )
