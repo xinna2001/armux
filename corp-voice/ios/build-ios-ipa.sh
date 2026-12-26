@@ -9,9 +9,9 @@ VERSION_TOOL="${SCRIPT_DIR}/../../scripts/compute_build_version.py"
 VERSION="${POCKETHUD_VOICE_VERSION:-1.7.4}"
 MARKETING_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field marketing_version 2>/dev/null || echo "1.7.4")"
 DISPLAY_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field display_version 2>/dev/null || echo "${VERSION}")"
-COMPUTED_BUILD_NUM="$(python3 "${VERSION_TOOL}" "${VERSION}" --field build_number 2>/dev/null || echo "10704906")"
-if [[ "${VERSION}" == "1.7.4" && ( "${COMPUTED_BUILD_NUM}" == "107049" || "${COMPUTED_BUILD_NUM}" == "10704902" || "${COMPUTED_BUILD_NUM}" == "10704903" || "${COMPUTED_BUILD_NUM}" == "10704904" || "${COMPUTED_BUILD_NUM}" == "10704905" ) ]]; then
-  COMPUTED_BUILD_NUM="10704906"
+COMPUTED_BUILD_NUM="$(python3 "${VERSION_TOOL}" "${VERSION}" --field build_number 2>/dev/null || echo "10704907")"
+if [[ "${VERSION}" == "1.7.4" && ( "${COMPUTED_BUILD_NUM}" == "107049" || "${COMPUTED_BUILD_NUM}" == "10704902" || "${COMPUTED_BUILD_NUM}" == "10704903" || "${COMPUTED_BUILD_NUM}" == "10704904" || "${COMPUTED_BUILD_NUM}" == "10704905" || "${COMPUTED_BUILD_NUM}" == "10704906" ) ]]; then
+  COMPUTED_BUILD_NUM="10704907"
 fi
 BUILD_NUM="${POCKETHUD_VOICE_BUILD_NUMBER:-${POCKETHUD_BUILD_NUMBER:-${COMPUTED_BUILD_NUM}}}"
 OUT_IPA="${1:?Usage: build-ios-ipa.sh <output-path/ARMux-Safe-1.7.4-ios-arm64.ipa>}"

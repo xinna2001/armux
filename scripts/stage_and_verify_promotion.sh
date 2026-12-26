@@ -278,83 +278,151 @@ trap 'cleanup_installer_temp' EXIT
 download_primary_with_speed_guard() {
   local url="${1}"
   local out_file="${2}"
-  local min_window_bytes="${ARMUX_PRIMARY_MIN_WINDOW_BYTES:-204800}"
-  local ttfb_max_ticks="${ARMUX_PRIMARY_TTFB_MAX_TICKS:-14}"
+  local ttfb_limit_sec="${ARMUX_PRIMARY_TTFB_LIMIT_SEC:-2.8}"
+  local window_sec="${ARMUX_PRIMARY_WINDOW_SEC:-2.0}"
+  local min_bps="${ARMUX_PRIMARY_MIN_BYTES_PER_SEC:-102400}"
   rm -f "${out_file}"
-  LC_ALL=C curl -fL -N -sS \
-    --connect-timeout 3 \
-    --max-time 600 \
-    "${url}" -o "${out_file}" &
-  ACTIVE_CURL_PID="${!}"
-  local ttfb_ticks=0
-  local started_body=0
-  local body_ticks=0
-  local w0=0
-  local w1=0
-  local w2=0
-  local w3=0
-  local w4=0
-  local w5=0
-  local w6=0
-  local w7=0
-  local w8=0
-  local w9=0
-  while kill -0 "${ACTIVE_CURL_PID}" 2>/dev/null; do
-    sleep 0.2 || sleep 1
-    if ! kill -0 "${ACTIVE_CURL_PID}" 2>/dev/null; then
-      break
-    fi
-    local cur_sz=0
-    if [[ -f "${out_file}" ]]; then
-      cur_sz="$(wc -c < "${out_file}" | tr -d '[:space:]')"
-      cur_sz="${cur_sz:-0}"
-    fi
-    if [[ "${started_body}" -eq 0 ]]; then
-      if [[ "${cur_sz}" -gt 0 ]]; then
-        started_body=1
-        body_ticks=0
-        w0="${cur_sz}"
-        w1="${cur_sz}"
-        w2="${cur_sz}"
-        w3="${cur_sz}"
-        w4="${cur_sz}"
-        w5="${cur_sz}"
-        w6="${cur_sz}"
-        w7="${cur_sz}"
-        w8="${cur_sz}"
-        w9="${cur_sz}"
-      else
-        ttfb_ticks=$((ttfb_ticks + 1))
-        if [[ "${ttfb_ticks}" -ge "${ttfb_max_ticks}" ]]; then
-          kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
-          wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
-          ACTIVE_CURL_PID=""
-          return 1
-        fi
-      fi
-    else
-      body_ticks=$((body_ticks + 1))
-      if [[ "${body_ticks}" -ge 10 ]]; then
-        local gained=$((cur_sz - w0))
-        if [[ "${gained}" -lt "${min_window_bytes}" ]]; then
-          kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
-          wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
-          ACTIVE_CURL_PID=""
-          return 1
-        fi
-      fi
-      w0="${w1}"
-      w1="${w2}"
-      w2="${w3}"
-      w3="${w4}"
-      w4="${w5}"
-      w5="${w6}"
-      w6="${w7}"
-      w7="${w8}"
-      w8="${w9}"
-      w9="${cur_sz}"
-    fi
-  done
+
+  local perl_bin="/usr/bin/perl"
+  if [[ ! -x "${perl_bin}" ]]; then
+    perl_bin="$(command -v perl 2>/dev/null || true)"
+  fi
+
+  if [[ -n "${perl_bin}" ]]; then
+    "${perl_bin}" -e '
+use strict;
+use warnings;
+use POSIX qw(:sys_wait_h);
+use Time::HiRes ();
+my ($url, $out_file, $ttfb_limit, $win_sec, $min_bps) = @ARGV;
+unlink($out_file);
+my $has_mono = eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); 1 } ? 1 : 0;
+sub mono_now {
+  return $has_mono ? Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) : Time::HiRes::time();
+}
+my $t_start = mono_now();
+my $pid = fork();
+exit(1) unless defined($pid);
+if ($pid == 0) {
+  $ENV{LC_ALL} = "C";
+  exec("curl", "-fL", "-N", "-sS", "--connect-timeout", "3", "--max-time", "600", $url, "-o", $out_file);
+  POSIX::_exit(127);
+}
+my $kill_child = sub {
+  if ($pid && $pid > 0) {
+    kill(9, $pid);
+    waitpid($pid, 0);
+    $pid = 0;
+  }
+};
+$SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { $kill_child->(); exit(130); };
+my $first_body_t = undef;
+my @hist = ();
+while (1) {
+  my $now = mono_now();
+  my $sz = (-f $out_file) ? ((-s _) || 0) : 0;
+  if (!defined($first_body_t) && $sz > 0) {
+    if (($now - $t_start) <= $ttfb_limit) {
+      $first_body_t = $now;
+      @hist = ([$now, $sz]);
+    } else {
+      $kill_child->();
+      exit(1);
+    }
+  }
+  my $reaped = waitpid($pid, WNOHANG);
+  if ($reaped == $pid) {
+    my $st = $?;
+    $pid = 0;
+    my $final_now = mono_now();
+    my $final_sz = (-f $out_file) ? ((-s _) || 0) : 0;
+    if (!defined($first_body_t) && $final_sz > 0 && ($final_now - $t_start) <= $ttfb_limit) {
+      $first_body_t = $final_now;
+    }
+    if ($st == 0 && defined($first_body_t) && $final_sz > 0) {
+      exit(0);
+    }
+    exit(1);
+  }
+  if (!defined($first_body_t)) {
+    if (($now - $t_start) >= $ttfb_limit) {
+      $kill_child->();
+      exit(1);
+    }
+  } else {
+    push @hist, [$now, $sz];
+    while (@hist > 1 && ($now - $hist[1][0]) >= $win_sec) {
+      shift @hist;
+    }
+    my $dt = $now - $hist[0][0];
+    if ($dt >= $win_sec) {
+      my $gained = $sz - $hist[0][1];
+      if ($gained < ($min_bps * $dt)) {
+        $kill_child->();
+        exit(1);
+      }
+    }
+  }
+  select(undef, undef, undef, 0.025);
+}
+' -- "${url}" "${out_file}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}" &
+    ACTIVE_CURL_PID="${!}"
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import os, signal, subprocess, sys, time
+url, out_file, ttfb_limit, win_sec, min_bps = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
+try:
+    os.unlink(out_file)
+except FileNotFoundError:
+    pass
+env = dict(os.environ, LC_ALL="C")
+t_start = time.monotonic()
+proc = subprocess.Popen(["curl", "-fL", "-N", "-sS", "--connect-timeout", "3", "--max-time", "600", url, "-o", out_file], env=env)
+def kill_child(*_a):
+    if proc.poll() is None:
+        proc.kill()
+        proc.wait()
+for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(sig, lambda *_a: (kill_child(), sys.exit(130)))
+first_body_t = None
+hist = []
+while True:
+    now = time.monotonic()
+    sz = os.path.getsize(out_file) if os.path.isfile(out_file) else 0
+    if first_body_t is None and sz > 0:
+        if (now - t_start) <= ttfb_limit:
+            first_body_t = now
+            hist = [(now, sz)]
+        else:
+            kill_child()
+            sys.exit(1)
+    rc = proc.poll()
+    if rc is not None:
+        final_now = time.monotonic()
+        final_sz = os.path.getsize(out_file) if os.path.isfile(out_file) else 0
+        if first_body_t is None and final_sz > 0 and (final_now - t_start) <= ttfb_limit:
+            first_body_t = final_now
+        sys.exit(0 if (rc == 0 and first_body_t is not None and final_sz > 0) else 1)
+    if first_body_t is None:
+        if (now - t_start) >= ttfb_limit:
+            kill_child()
+            sys.exit(1)
+    else:
+        hist.append((now, sz))
+        while len(hist) > 1 and (now - hist[1][0]) >= win_sec:
+            hist.pop(0)
+        dt = now - hist[0][0]
+        if dt >= win_sec and (sz - hist[0][1]) < (min_bps * dt):
+            kill_child()
+            sys.exit(1)
+    time.sleep(0.025)
+' "${url}" "${out_file}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}" &
+    ACTIVE_CURL_PID="${!}"
+  else
+    LC_ALL=C curl -fL -sS --connect-timeout 3 --speed-time 2 --speed-limit 102400 --max-time 600 "${url}" -o "${out_file}" &
+    ACTIVE_CURL_PID="${!}"
+  fi
+
   local wait_rc=0
   wait "${ACTIVE_CURL_PID}" || wait_rc="${?}"
   ACTIVE_CURL_PID=""
