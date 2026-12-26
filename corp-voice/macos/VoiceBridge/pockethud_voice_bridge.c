@@ -672,8 +672,33 @@ typedef struct {
 struct voice_session;
 static pthread_mutex_t g_active_mu = PTHREAD_MUTEX_INITIALIZER;
 static struct voice_session *g_active_session = NULL;
+static char g_active_client_sess_token[65] = {0};
 static unsigned long g_session_counter = 0;
 static unsigned long long g_cmd_counter = 0;
+
+static bool parse_valid_client_session_token(const char *raw, char *out_tok, size_t out_cap) {
+    if (!raw || !out_tok || out_cap < 65u) return false;
+    out_tok[0] = '\0';
+    size_t len = strlen(raw);
+    while (len > 0u && (raw[len - 1u] == '\r' || raw[len - 1u] == '\n')) {
+        len--;
+    }
+    if (len < 16u || len > 64u || len >= out_cap) {
+        return false;
+    }
+    for (size_t i = 0u; i < len; i++) {
+        unsigned char c = (unsigned char)raw[i];
+        bool ok = (c >= '0' && c <= '9') ||
+                  (c >= 'a' && c <= 'z') ||
+                  (c >= 'A' && c <= 'Z');
+        if (!ok) {
+            return false;
+        }
+    }
+    memcpy(out_tok, raw, len);
+    out_tok[len] = '\0';
+    return true;
+}
 
 #ifdef __APPLE__
 
@@ -1947,6 +1972,7 @@ typedef struct voice_session {
     char srv_eph_pub_hex[65];
     char seen_unlock_cpubs[64][65];
     uint8_t seen_unlock_count;
+    char client_sess_token[65];
     char status_file[256];
     char meta_file[256];
     char last_sent_meta[512];
@@ -2273,6 +2299,7 @@ typedef struct {
     unsigned long long seq;
     unsigned long session_id;
     char peer_ip[64];
+    char client_sess_token[65];
     char cmd[64];
 } phud_cmd_event_t;
 
@@ -2297,11 +2324,12 @@ static bool read_auto_lock_enabled_from_app_status(void) {
 }
 
 /* Caller MUST hold g_active_mu. Appends event to 8-slot ring and writes 0600 status JSON atomically. */
-static void write_status_json_locked(
+static void write_status_json_with_token_locked(
     const char *status_file,
     bool connected,
     unsigned long session_id,
     const char *peer_ip,
+    const char *event_sess_tok,
     const char *cmd,
     unsigned long long cmd_seq) {
     if (cmd && cmd[0] != '\0' && cmd_seq > 0ULL) {
@@ -2316,29 +2344,37 @@ static void write_status_json_locked(
         g_cmd_events[put_idx].seq = cmd_seq;
         g_cmd_events[put_idx].session_id = session_id;
         snprintf(g_cmd_events[put_idx].peer_ip, sizeof(g_cmd_events[put_idx].peer_ip), "%s", peer_ip ? peer_ip : "");
+        snprintf(
+            g_cmd_events[put_idx].client_sess_token,
+            sizeof(g_cmd_events[put_idx].client_sess_token),
+            "%s",
+            event_sess_tok ? event_sess_tok : "");
         snprintf(g_cmd_events[put_idx].cmd, sizeof(g_cmd_events[put_idx].cmd), "%s", cmd);
     }
 
     if (!status_file || !status_file[0]) return;
 
-    char events_json[1800];
+    char events_json[2400];
     size_t epos = 0u;
     events_json[epos++] = '[';
     for (size_t i = 0u; i < g_cmd_event_count; i++) {
         size_t idx = (g_cmd_event_head + i) % PHUD_CMD_EVENT_RING_CAP;
         char esc_ev[140];
         char esc_ev_ip[140];
+        char esc_ev_tok[140];
         json_escape_string(g_cmd_events[idx].cmd, esc_ev, sizeof(esc_ev));
         json_escape_string(g_cmd_events[idx].peer_ip, esc_ev_ip, sizeof(esc_ev_ip));
+        json_escape_string(g_cmd_events[idx].client_sess_token, esc_ev_tok, sizeof(esc_ev_tok));
         int en = snprintf(
             events_json + epos,
             sizeof(events_json) - epos,
-            "%s{\"seq\":%llu,\"cmd\":\"%s\",\"session_id\":%lu,\"peer_ip\":\"%s\"}",
+            "%s{\"seq\":%llu,\"cmd\":\"%s\",\"session_id\":%lu,\"peer_ip\":\"%s\",\"client_session_token\":\"%s\"}",
             i == 0u ? "" : ",",
             g_cmd_events[idx].seq,
             esc_ev,
             g_cmd_events[idx].session_id,
-            esc_ev_ip);
+            esc_ev_ip,
+            esc_ev_tok);
         if (en <= 0 || (size_t)en >= (sizeof(events_json) - epos - 2u)) break;
         epos += (size_t)en;
     }
@@ -2347,19 +2383,22 @@ static void write_status_json_locked(
 
     char esc_cmd[160];
     char esc_ip[140];
+    char esc_active_tok[140];
     json_escape_string(cmd ? cmd : "", esc_cmd, sizeof(esc_cmd));
     json_escape_string(peer_ip ? peer_ip : "", esc_ip, sizeof(esc_ip));
+    json_escape_string(connected ? g_active_client_sess_token : "", esc_active_tok, sizeof(esc_active_tok));
     unsigned long long up_cnt = atomic_load_explicit(&g_total_up_pkts, memory_order_relaxed);
     unsigned long long down_cnt = atomic_load_explicit(&g_total_down_pkts, memory_order_relaxed);
 
-    char out_json[2560];
+    char out_json[3328];
     int jn = snprintf(
         out_json,
         sizeof(out_json),
-        "{\"connected\":%s,\"session_id\":%lu,\"peer_ip\":\"%s\",\"bridge_pid\":%ld,\"owner_uid\":%lu,\"cmd\":\"%s\",\"cmd_seq\":%llu,\"cmdSeq\":%llu,\"events\":%s,\"up_pkts\":%llu,\"down_pkts\":%llu,\"ts\":%lu}\n",
+        "{\"connected\":%s,\"session_id\":%lu,\"peer_ip\":\"%s\",\"client_session_token\":\"%s\",\"bridge_pid\":%ld,\"owner_uid\":%lu,\"cmd\":\"%s\",\"cmd_seq\":%llu,\"cmdSeq\":%llu,\"events\":%s,\"up_pkts\":%llu,\"down_pkts\":%llu,\"ts\":%lu}\n",
         connected ? "true" : "false",
         session_id,
         esc_ip,
+        esc_active_tok,
         (long)getpid(),
         (unsigned long)getuid(),
         esc_cmd,
@@ -2372,6 +2411,19 @@ static void write_status_json_locked(
     if (jn > 0 && (size_t)jn < sizeof(out_json)) {
         (void)write_owned_atomic_0600(status_file, out_json, (size_t)jn);
     }
+}
+
+static void write_status_json_locked(
+    const char *status_file,
+    bool connected,
+    unsigned long session_id,
+    const char *peer_ip,
+    const char *cmd,
+    unsigned long long cmd_seq) {
+    const char *ev_tok = (connected && g_active_session != NULL && g_active_session->session_id == session_id)
+        ? g_active_client_sess_token
+        : "";
+    write_status_json_with_token_locked(status_file, connected, session_id, peer_ip, ev_tok, cmd, cmd_seq);
 }
 
 static bool send_phv1_frame_locked(voice_session_t *sess, uint8_t ftype, const uint8_t *payload, uint16_t plen) {
@@ -2940,6 +2992,8 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
         shutdown(prev->fd, SHUT_RDWR);
     }
     sess->session_id = ++g_session_counter;
+    sess->client_sess_token[0] = '\0';
+    g_active_client_sess_token[0] = '\0';
     atomic_store_explicit(&sess->alive, 1, memory_order_release);
     g_active_session = sess;
     atomic_store_explicit(&g_active_client_fd, cfd, memory_order_release);
@@ -3173,6 +3227,25 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
             } else if (strncmp(cmd_str, "UNLOCK_MAC:", 11) == 0) {
                 const char *legacy_err = "FEISHU_STATE:UNLOCK_ERR:⚠️ 安全升级：请将手机端 ARMux 更新至 v" PHUD_BRIDGE_VERSION "（已启用端到端加密解锁）";
                 (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)legacy_err, (uint16_t)strlen(legacy_err));
+            } else if (strncmp(cmd_str, "CLIENT_SESS:", 12) == 0) {
+                /* Bind logical cross-channel session token (16..64 ASCII hex/alnum); NEVER enqueue to HID/Skydive! */
+                char clean_tok[65] = {0};
+                if (parse_valid_client_session_token(cmd_str + 12, clean_tok, sizeof(clean_tok))) {
+                    pthread_mutex_lock(&g_active_mu);
+                    if (g_active_session == sess && atomic_load_explicit(&sess->alive, memory_order_acquire) != 0) {
+                        memcpy(sess->client_sess_token, clean_tok, sizeof(sess->client_sess_token));
+                        memcpy(g_active_client_sess_token, clean_tok, sizeof(g_active_client_sess_token));
+                        write_status_json_with_token_locked(
+                            sess->status_file,
+                            true,
+                            sess->session_id,
+                            sess->peer_ip,
+                            sess->client_sess_token,
+                            "CLIENT_SESS_BOUND",
+                            ++g_cmd_counter);
+                    }
+                    pthread_mutex_unlock(&g_active_mu);
+                }
             } else if (strcmp(cmd_str, "DOUBLE_ESC") == 0 ||
                        strcmp(cmd_str, "OPT_SPACE") == 0) {
                 enqueue_session_ctrl_cmd(sess, true, cmd_str);
@@ -3199,13 +3272,17 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                     sess->explicit_end_requested = true;
                     pthread_mutex_lock(&g_active_mu);
                     if (g_active_session == sess) {
+                        char ended_tok[65];
+                        memcpy(ended_tok, sess->client_sess_token, sizeof(ended_tok));
                         g_active_session = NULL;
+                        g_active_client_sess_token[0] = '\0';
                         atomic_store_explicit(&g_active_client_fd, -1, memory_order_release);
-                        write_status_json_locked(
+                        write_status_json_with_token_locked(
                             sess->status_file,
                             false,
                             sess->session_id,
                             sess->peer_ip,
+                            ended_tok,
                             "END_SESSION",
                             ++g_cmd_counter);
                         sess->end_status_written = true;
@@ -3253,13 +3330,17 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
     bool explicit_end = sess->explicit_end_requested;
     pthread_mutex_lock(&g_active_mu);
     if (g_active_session == sess) {
+        char ended_tok[65];
+        memcpy(ended_tok, sess->client_sess_token, sizeof(ended_tok));
         g_active_session = NULL;
+        g_active_client_sess_token[0] = '\0';
         atomic_store_explicit(&g_active_client_fd, -1, memory_order_release);
-        write_status_json_locked(
+        write_status_json_with_token_locked(
             sess->status_file,
             false,
             sess->session_id,
             sess->peer_ip,
+            ended_tok,
             explicit_end ? "END_SESSION" : "DISCONNECTED",
             ++g_cmd_counter);
         became_idle = true;
@@ -3614,6 +3695,15 @@ static int run_self_test(void) {
             fprintf(stderr, "[FAIL] Private 0700 run_dir resolution / sun_path <= 100 check failed: %s\n", resolved_dir);
             return 1;
         }
+        char clean_tok[65] = {0};
+        if (!parse_valid_client_session_token("a1b2c3d4e5f60718293a4b5c6d7e8f90", clean_tok, sizeof(clean_tok)) ||
+            strcmp(clean_tok, "a1b2c3d4e5f60718293a4b5c6d7e8f90") != 0 ||
+            parse_valid_client_session_token("short15charstkn", clean_tok, sizeof(clean_tok)) ||
+            parse_valid_client_session_token("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefX", clean_tok, sizeof(clean_tok)) ||
+            parse_valid_client_session_token("a1b2c3d4e5f60718\"inject\":true", clean_tok, sizeof(clean_tok))) {
+            fprintf(stderr, "[FAIL] parse_valid_client_session_token sanitizer check failed\n");
+            return 1;
+        }
     }
 
     /* 1. Verify FIPS 180-4 SHA-256 + RFC 7748 X25519 Section 6.1 vectors + ECDH UNLOCK_MAC_ENC roundtrip & tamper rejection */
@@ -3906,6 +3996,16 @@ static int run_self_test(void) {
         return 1;
     }
 
+    /* Send CLIENT_SESS token on Phone A first, then verify Phone B preemption clears A's token and records B's token! */
+    {
+        const char *tok_a = "CLIENT_SESS:aaaa1111bbbb2222cccc3333dddd4444";
+        uint8_t tok_a_wire[96];
+        size_t tal = strlen(tok_a);
+        phv1_write_header(tok_a_wire, PHV1_TYPE_CMD_KEY, 0u, (uint16_t)tal);
+        memcpy(tok_a_wire + PHV1_FRAME_HEADER_BYTES, tok_a, tal);
+        (void)send_all_bytes(cfd_a, tok_a_wire, PHV1_FRAME_HEADER_BYTES + tal);
+    }
+
     /* Phone A pushes 60ms of POSITIVE (+14000) PCM16 audio BEFORE Phone B preempts Phone A */
     {
         int16_t pos_16k[320];
@@ -3960,10 +4060,17 @@ static int run_self_test(void) {
         return 1;
     }
 
-    /* Send back-to-back CMD_KEY commands (WAKE_OPTION + STOP_SKYDIVE + DOUBLE_ESC + KEY_TEXT:hi) */
-    const char *cmds[4] = { "WAKE_OPTION", "STOP_SKYDIVE", "DOUBLE_ESC", "KEY_TEXT:hi" };
-    for (int ci = 0; ci < 4; ci++) {
-        uint8_t cmd_wire[64];
+    /* Send back-to-back CMD_KEY commands (CLIENT_SESS + injection attempt + WAKE_OPTION + STOP_SKYDIVE + DOUBLE_ESC + KEY_TEXT:hi) */
+    const char *cmds[6] = {
+        "CLIENT_SESS:bbbb5555cccc6666dddd7777eeee8888",
+        "CLIENT_SESS:bad\"json\\inject_token_12345",
+        "WAKE_OPTION",
+        "STOP_SKYDIVE",
+        "DOUBLE_ESC",
+        "KEY_TEXT:hi"
+    };
+    for (int ci = 0; ci < 6; ci++) {
+        uint8_t cmd_wire[96];
         size_t cl = strlen(cmds[ci]);
         phv1_write_header(cmd_wire, PHV1_TYPE_CMD_KEY, 0u, (uint16_t)cl);
         memcpy(cmd_wire + PHV1_FRAME_HEADER_BYTES, cmds[ci], cl);
@@ -4046,15 +4153,18 @@ static int run_self_test(void) {
         nanosleep(&wait_ts, NULL);
     }
 
-    /* Verify voice-session.json contains cmdSeq and sequenced events ring preserving back-to-back commands! */
+    /* Verify voice-session.json contains cmdSeq, cleared top-level client_session_token after disconnect, and B's token in events! */
     {
-        char sjson[2048];
+        char sjson[3328];
         if (!read_owned_regular_file(status_tmp, sjson, sizeof(sjson), NULL) ||
             strstr(sjson, "\"cmdSeq\":") == NULL ||
+            strstr(sjson, "\"client_session_token\":\"\"") == NULL ||
+            strstr(sjson, "\"bbbb5555cccc6666dddd7777eeee8888\"") == NULL ||
+            strstr(sjson, "inject_token") != NULL ||
             strstr(sjson, "\"events\":[") == NULL ||
             strstr(sjson, "\"AI_MANUAL_WAKE\"") == NULL ||
             strstr(sjson, "\"AI_STOP_SKYDIVE\"") == NULL) {
-            fprintf(stderr, "[FAIL] voice-session.json sequenced events ring check failed: %s\n", sjson);
+            fprintf(stderr, "[FAIL] voice-session.json sequenced events / client_session_token check failed: %s\n", sjson);
             close(lfd); unlink(status_tmp); unlink(meta_tmp); rmdir(test_dir); free(ctx);
             return 1;
         }

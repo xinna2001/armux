@@ -264,70 +264,73 @@ EXPECTED_PKG_SHA256="__EXPECTED_PKG_SHA256__"
 PKG_URL="${ARMUX_INSTALL_PKG_URL_OVERRIDE:-https://github.com/__GITHUB_REPO__/releases/download/__VOICE_TAG__/ARMux-Safe-__DISPLAY_VER__-macos-arm64.pkg}"
 APP_BUNDLE="${ARMUX_SAFE_APP_PATH_OVERRIDE:-/Applications/ARMux-Safe.app}"
 TMP_PKG="$(mktemp "${TMPDIR:-/tmp}/ARMuxSafe.XXXXXX.pkg")"
-trap 'rm -f "$TMP_PKG"' EXIT
+trap 'rm -f "${TMP_PKG}"' EXIT
 
 echo "⬇️  正在下载 ARMux 安全版 v__DISPLAY_VER__（企业内网 AR 头显桌面 + AI 语音合流版）..."
-curl -fL --progress-bar "$PKG_URL" -o "$TMP_PKG"
+curl -fL --progress-bar "${PKG_URL}" -o "${TMP_PKG}"
 
 if command -v shasum >/dev/null 2>&1; then
-  ACTUAL_PKG_SHA256="$(shasum -a 256 "$TMP_PKG" | awk '{print tolower($1)}')"
+  ACTUAL_PKG_SHA256="$(shasum -a 256 "${TMP_PKG}" | awk '{print tolower($1)}')"
 else
-  ACTUAL_PKG_SHA256="$(sha256sum "$TMP_PKG" | awk '{print tolower($1)}')"
+  ACTUAL_PKG_SHA256="$(sha256sum "${TMP_PKG}" | awk '{print tolower($1)}')"
 fi
-if [[ "$ACTUAL_PKG_SHA256" != "$EXPECTED_PKG_SHA256" ]]; then
-  echo "❌ 安装包 SHA-256 校验未通过（实际: $ACTUAL_PKG_SHA256，预期: $EXPECTED_PKG_SHA256），已拒绝触碰本机进程！" >&2
+if [[ "${ACTUAL_PKG_SHA256}" != "${EXPECTED_PKG_SHA256}" ]]; then
+  echo "❌ 安装包 SHA-256 校验未通过（实际: ${ACTUAL_PKG_SHA256}，预期: ${EXPECTED_PKG_SHA256}），已拒绝触碰本机进程！" >&2
   exit 1
 fi
 
 if [[ "${ARMUX_SKIP_PKGUTIL_CHECK:-0}" != "1" ]] && command -v pkgutil >/dev/null 2>&1; then
-  pkgutil --payload-files "$TMP_PKG" >/dev/null
+  pkgutil --payload-files "${TMP_PKG}" >/dev/null
 fi
 if command -v xattr >/dev/null 2>&1; then
-  xattr -dr com.apple.quarantine "$TMP_PKG" 2>/dev/null || true
+  xattr -dr com.apple.quarantine "${TMP_PKG}" 2>/dev/null || true
 fi
 
 CUR_UID="$(id -u)"
-if [[ "$CUR_UID" == "0" ]]; then
+if [[ "${CUR_UID}" == "0" ]]; then
   if [[ "$(uname -s)" == "Darwin" ]]; then
     TARGET_UID="$(stat -f '%u' /dev/console 2>/dev/null || true)"
   else
     TARGET_UID="${SUDO_UID:-0}"
   fi
-  if [[ -z "$TARGET_UID" || "$TARGET_UID" == "0" ]]; then
+  if [[ -z "${TARGET_UID}" || "${TARGET_UID}" == "0" ]]; then
     echo "❌ 未检测到已登录的桌面用户会话（UID=0），已拒绝盲装！" >&2
     exit 1
   fi
 else
-  TARGET_UID="$CUR_UID"
+  TARGET_UID="${CUR_UID}"
 fi
-TARGET_USER="$(id -un "$TARGET_UID")"
-if [[ "$CUR_UID" == "0" && "$(uname -s)" == "Darwin" ]]; then
+TARGET_USER="$(id -un "${TARGET_UID}")"
+if [[ "${CUR_UID}" == "0" && "$(uname -s)" == "Darwin" ]]; then
   TARGET_HOME="$(dscl . -read "/Users/${TARGET_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
 else
   TARGET_HOME="${HOME:-}"
 fi
-if [[ -z "$TARGET_HOME" || ! -d "$TARGET_HOME" ]]; then
+if [[ -z "${TARGET_HOME}" || ! -d "${TARGET_HOME}" ]]; then
   echo "❌ 无法确认目标用户目录（UID=${TARGET_UID}），已拒绝继续安装！" >&2
   exit 1
 fi
 
-if [[ -e "$APP_BUNDLE" ]]; then
-  if [[ -L "$APP_BUNDLE" ]]; then
-    echo "❌ 检测到异常符号链接应用包: $APP_BUNDLE，已中止安装！" >&2
+BUNDLE_VERSION_RAW=""
+if [[ -e "${APP_BUNDLE}" ]]; then
+  if [[ -L "${APP_BUNDLE}" ]]; then
+    echo "❌ 检测到异常符号链接应用包: ${APP_BUNDLE}，已中止安装！" >&2
     exit 1
   fi
   INFO_PLIST="${APP_BUNDLE}/Contents/Info.plist"
-  if [[ ! -f "$INFO_PLIST" ]]; then
-    echo "❌ 现有应用缺少 Info.plist: $INFO_PLIST，已中止安装！" >&2
+  if [[ ! -f "${INFO_PLIST}" ]]; then
+    echo "❌ 现有应用缺少 Info.plist: ${INFO_PLIST}，已中止安装！" >&2
     exit 1
   fi
   BUNDLE_ID=""
   if [[ -x "/usr/bin/plutil" ]]; then
-    BUNDLE_ID="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "$INFO_PLIST" 2>/dev/null || true)"
+    BUNDLE_ID="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
+    BUNDLE_VERSION_RAW="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
   elif command -v python3 >/dev/null 2>&1; then
-    BUNDLE_ID="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleIdentifier",""))' "$INFO_PLIST" 2>/dev/null || true)"
+    BUNDLE_ID="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleIdentifier",""))' "${INFO_PLIST}" 2>/dev/null || true)"
+    BUNDLE_VERSION_RAW="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleVersion",""))' "${INFO_PLIST}" 2>/dev/null || true)"
   fi
-  if [[ "$BUNDLE_ID" != "com.pockethud.voice" && "$BUNDLE_ID" != "com.pockethud.voice.mac" ]]; then
+  if [[ "${BUNDLE_ID}" != "com.pockethud.voice.macos" && "${BUNDLE_ID}" != "com.pockethud.voice" && "${BUNDLE_ID}" != "com.pockethud.voice.mac" ]]; then
     echo "❌ 现有应用 CFBundleIdentifier 校验不匹配（${BUNDLE_ID:-unknown}），已拒绝停止未知进程！" >&2
     exit 1
   fi
@@ -339,33 +342,40 @@ if [[ -e "$APP_BUNDLE" ]]; then
   done
 fi
 
-IPC_RUN_DIR="${ARMUX_IPC_RUN_DIR_OVERRIDE:-${TARGET_HOME}/.pockethud-voice/run}"
-if [[ -e "$IPC_RUN_DIR" ]]; then
-  if [[ -L "$IPC_RUN_DIR" || ! -d "$IPC_RUN_DIR" ]]; then
-    echo "❌ 运行态目录异常（非私有目录）: $IPC_RUN_DIR" >&2
+STATE_ROOT_DIR="${ARMUX_STATE_DIR_OVERRIDE:-${TARGET_HOME}/.pockethud-voice}"
+IPC_RUN_DIR="${ARMUX_IPC_RUN_DIR_OVERRIDE:-${STATE_ROOT_DIR}/run}"
+SAW_IPC_STATUS_JSON=0
+if [[ -e "${IPC_RUN_DIR}" ]]; then
+  if [[ -L "${IPC_RUN_DIR}" || ! -d "${IPC_RUN_DIR}" ]]; then
+    echo "❌ 运行态目录异常（非私有目录）: ${IPC_RUN_DIR}" >&2
     exit 1
   fi
   if [[ "$(uname -s)" == "Darwin" ]]; then
-    DIR_UID="$(stat -f '%u' "$IPC_RUN_DIR")"
-    DIR_PERM="$(stat -f '%Lp' "$IPC_RUN_DIR")"
+    DIR_UID="$(stat -f '%u' "${IPC_RUN_DIR}")"
+    DIR_PERM="$(stat -f '%Lp' "${IPC_RUN_DIR}")"
   else
-    DIR_UID="$(stat -c '%u' "$IPC_RUN_DIR")"
-    DIR_PERM="$(stat -c '%a' "$IPC_RUN_DIR")"
+    DIR_UID="$(stat -c '%u' "${IPC_RUN_DIR}")"
+    DIR_PERM="$(stat -c '%a' "${IPC_RUN_DIR}")"
   fi
-  if [[ "$DIR_UID" != "$TARGET_UID" || "${DIR_PERM: -2}" != "00" ]]; then
-    echo "❌ 运行态私有目录属主或权限异常（UID=${DIR_UID}, perm=${DIR_PERM}），已拒绝操作！" >&2
+  if [[ "${DIR_UID}" != "${TARGET_UID}" || "${DIR_PERM}" != *00 ]]; then
+    echo "❌ 运行态私有目录属主或权限异常（UID=${DIR_UID}，perm=${DIR_PERM}），已拒绝操作！" >&2
     exit 1
   fi
   shopt -s nullglob
-  for status_json in "$IPC_RUN_DIR"/*.json; do
-    [[ -L "$status_json" ]] && { echo "❌ 检测到异常状态文件软链: $status_json" >&2; exit 1; }
-    COMPACT_JSON="$(tr -d '[:space:]' < "$status_json" 2>/dev/null || true)"
-    if [[ "$COMPACT_JSON" == *'"has_active_client":true'* ]] || \
-       [[ "$COMPACT_JSON" == *'"active_client":true'* ]] || \
-       [[ "$COMPACT_JSON" == *'"session_active":true'* ]] || \
-       [[ "$COMPACT_JSON" == *'"awaiting_lock_confirmation":true'* ]] || \
-       [[ "$COMPACT_JSON" == *'"lock_pending":true'* ]] || \
-       [[ "$COMPACT_JSON" == *'"pending_lock_confirmation":true'* ]]; then
+  for status_json in "${IPC_RUN_DIR}"/*.json; do
+    [[ -L "${status_json}" ]] && { echo "❌ 检测到异常状态文件软链: ${status_json}" >&2; exit 1; }
+    COMPACT_JSON="$(tr -d '[:space:]' < "${status_json}" 2>/dev/null || true)"
+    if [[ -z "${COMPACT_JSON}" || "${COMPACT_JSON}" != \{*\} ]]; then
+      echo "❌ 运行态状态文件不完整或损坏（${status_json}），无法确认空闲安全态，已中止升级！" >&2
+      exit 1
+    fi
+    SAW_IPC_STATUS_JSON=1
+    if [[ "${COMPACT_JSON}" == *'"has_active_client":true'* ]] || \
+       [[ "${COMPACT_JSON}" == *'"active_client":true'* ]] || \
+       [[ "${COMPACT_JSON}" == *'"session_active":true'* ]] || \
+       [[ "${COMPACT_JSON}" == *'"awaiting_lock_confirmation":true'* ]] || \
+       [[ "${COMPACT_JSON}" == *'"lock_pending":true'* ]] || \
+       [[ "${COMPACT_JSON}" == *'"pending_lock_confirmation":true'* ]]; then
       echo "❌ 检测到 ARMux-Safe 存在活跃连接或尚未完成锁屏防窥确认，已暂停升级以保护工位隐私！请先断开会话并确认电脑已锁屏后再重试。" >&2
       exit 1
     fi
@@ -373,29 +383,85 @@ if [[ -e "$IPC_RUN_DIR" ]]; then
   shopt -u nullglob
 fi
 
-stop_verified_binary() {
-  local exact_bin="$1"
-  [[ ! -x "$exact_bin" ]] && return 0
-  local pids=()
+is_verified_binary_running() {
+  local exact_bin="${1}"
+  [[ ! -e "${exact_bin}" ]] && return 1
+  local pid=""
+  local cmdline=""
   while read -r pid cmdline; do
-    [[ -z "$pid" ]] && continue
-    if [[ "$cmdline" == "$exact_bin" || "$cmdline" == "$exact_bin "* ]]; then
-      pids+=("$pid")
+    [[ -z "${pid}" ]] && continue
+    if [[ "${cmdline}" == "${exact_bin}" || "${cmdline}" == "${exact_bin} "* ]]; then
+      return 0
     fi
-  done < <(ps -u "$TARGET_UID" -o pid=,args= 2>/dev/null || true)
-  [[ "${#pids[@]}" -eq 0 ]] && return 0
-  kill -TERM "${pids[@]}" 2>/dev/null || true
-  local i
+  done < <(ps -u "${TARGET_UID}" -o pid=,args= 2>/dev/null || true)
+  return 1
+}
+
+if [[ "${SAW_IPC_STATUS_JSON}" -eq 0 ]]; then
+  LEGACY_SESSION_FILE="${STATE_ROOT_DIR}/voice-session.json"
+  LEGACY_BRIGHTNESS_FILE="${STATE_ROOT_DIR}/saved-brightness.txt"
+  if [[ -L "${LEGACY_SESSION_FILE}" || -L "${LEGACY_BRIGHTNESS_FILE}" ]]; then
+    echo "❌ 检测到异常历史运行态软链文件，已拒绝继续安装！" >&2
+    exit 1
+  fi
+  if [[ -s "${LEGACY_BRIGHTNESS_FILE}" ]]; then
+    echo "❌ 检测到屏幕防窥亮度备份尚未恢复（${LEGACY_BRIGHTNESS_FILE}），可能存在活跃旧版会话或未完成锁屏确认，请先正常退出旧版应用后再升级！" >&2
+    exit 1
+  fi
+  if [[ -f "${LEGACY_SESSION_FILE}" ]]; then
+    LEGACY_COMPACT_JSON="$(tr -d '[:space:]' < "${LEGACY_SESSION_FILE}" 2>/dev/null || true)"
+    if [[ "${LEGACY_COMPACT_JSON}" == *'"has_active_client":true'* ]] || \
+       [[ "${LEGACY_COMPACT_JSON}" == *'"active_client":true'* ]] || \
+       [[ "${LEGACY_COMPACT_JSON}" == *'"session_active":true'* ]] || \
+       [[ "${LEGACY_COMPACT_JSON}" == *'"connected":true'* ]] || \
+       [[ "${LEGACY_COMPACT_JSON}" == *'"voice_connected":true'* ]] || \
+       [[ "${LEGACY_COMPACT_JSON}" == *'"video_connected":true'* ]] || \
+       [[ "${LEGACY_COMPACT_JSON}" == *'"awaiting_lock_confirmation":true'* ]] || \
+       [[ "${LEGACY_COMPACT_JSON}" == *'"lock_pending":true'* ]] || \
+       [[ "${LEGACY_COMPACT_JSON}" == *'"pending_lock_confirmation":true'* ]]; then
+      echo "❌ 检测到旧版 ARMux-Safe 存在活跃会话或待锁屏状态（${LEGACY_SESSION_FILE}），请先正常断开并锁屏后再升级！" >&2
+      exit 1
+    fi
+  fi
+  if [[ -e "${APP_BUNDLE}" ]] && ( is_verified_binary_running "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" || is_verified_binary_running "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge" ); then
+    if [[ "${BUNDLE_VERSION_RAW}" =~ ^[0-9]+$ ]] && [[ "${BUNDLE_VERSION_RAW}" -ge 10704900 ]]; then
+      echo "❌ 检测到正在运行的 ARMux-Safe 缺少运行态状态快照（${IPC_RUN_DIR}），拒绝盲目覆盖升级！请先正常退出应用后再重试。" >&2
+      exit 1
+    fi
+  fi
+fi
+
+if [[ "${ARMUX_INSTALL_DRY_RUN:-0}" == "1" ]]; then
+  echo "DRY_RUN_PREFLIGHT_OK"
+  exit 0
+fi
+
+stop_verified_binary() {
+  local exact_bin="${1}"
+  [[ ! -x "${exact_bin}" ]] && return 0
+  local pid_list=""
+  local pid=""
+  local cmdline=""
+  while read -r pid cmdline; do
+    [[ -z "${pid}" ]] && continue
+    if [[ "${cmdline}" == "${exact_bin}" || "${cmdline}" == "${exact_bin} "* ]]; then
+      pid_list="${pid_list} ${pid}"
+    fi
+  done < <(ps -u "${TARGET_UID}" -o pid=,args= 2>/dev/null || true)
+  [[ -z "${pid_list}" ]] && return 0
+  # shellcheck disable=SC2086
+  kill -TERM ${pid_list} 2>/dev/null || true
+  local i=0
   for ((i = 0; i < 25; i++)); do
     local alive=0
-    local p
-    for p in "${pids[@]}"; do
-      if kill -0 "$p" 2>/dev/null; then
+    local p=""
+    for p in ${pid_list}; do
+      if kill -0 "${p}" 2>/dev/null; then
         alive=1
         break
       fi
     done
-    [[ "$alive" -eq 0 ]] && return 0
+    [[ "${alive}" -eq 0 ]] && return 0
     sleep 0.2
   done
   echo "❌ 进程 ${exact_bin} 正在等待锁屏安全确认而暂缓退出，已中止覆盖安装以保留防窥保护。" >&2
@@ -405,18 +471,13 @@ stop_verified_binary() {
 stop_verified_binary "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
 stop_verified_binary "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
 
-if [[ "${ARMUX_INSTALL_DRY_RUN:-0}" == "1" ]]; then
-  echo "DRY_RUN_PREFLIGHT_OK"
-  exit 0
-fi
-
 echo "🔧 请输入 Mac 开机密码完成一键安装..."
-if ! sudo installer -pkg "$TMP_PKG" -target /; then
+if ! sudo installer -pkg "${TMP_PKG}" -target /; then
   echo "⚠️ 安装未完成，正在重新拉起原有应用..." >&2
-  [[ -d "$APP_BUNDLE" ]] && open -a "$APP_BUNDLE" || true
+  [[ -d "${APP_BUNDLE}" ]] && open -a "${APP_BUNDLE}" || true
   exit 1
 fi
-open -a "$APP_BUNDLE"
+open -a "${APP_BUNDLE}"
 echo "✅ ARMux 安全版 v__DISPLAY_VER__ 已安装并启动！"
 SH_TEMPLATE
 

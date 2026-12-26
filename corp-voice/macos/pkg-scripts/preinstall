@@ -1,66 +1,150 @@
 #!/bin/bash
 set -e
 
+CURRENT_EUID="$(/usr/bin/id -u 2>/dev/null || id -u)"
+PYTHON3_BIN="/usr/bin/python3"
+if [[ ! -x "${PYTHON3_BIN}" ]]; then
+  PYTHON3_BIN="$(command -v python3 2>/dev/null || echo "/usr/bin/python3")"
+fi
+
 APP_BUNDLE="/Applications/ARMux-Safe.app"
-APP_EXEC="${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
-BRIDGE_EXEC="${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
 LEGACY_BUNDLE="/Applications/PocketHUD-Voice.app"
+BH_SIG_DIR="/private/var/run/armux-installer"
+if [[ "${CURRENT_EUID}" -ne 0 ]]; then
+  if [[ -n "${ARMUX_SAFE_APP_PATH_OVERRIDE:-}" ]]; then
+    APP_BUNDLE="${ARMUX_SAFE_APP_PATH_OVERRIDE}"
+  fi
+  if [[ -n "${ARMUX_LEGACY_APP_PATH_OVERRIDE:-}" ]]; then
+    LEGACY_BUNDLE="${ARMUX_LEGACY_APP_PATH_OVERRIDE}"
+  fi
+  if [[ -n "${ARMUX_BH_SIG_DIR_OVERRIDE:-}" ]]; then
+    BH_SIG_DIR="${ARMUX_BH_SIG_DIR_OVERRIDE}"
+  fi
+fi
+
+APP_EXEC="${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
+APP_PLIST="${APP_BUNDLE}/Contents/Info.plist"
+BRIDGE_EXEC="${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
 LEGACY_EXEC="${LEGACY_BUNDLE}/Contents/MacOS/PocketHUDVoice"
 
-if [[ -L "$APP_BUNDLE" || -L "$LEGACY_BUNDLE" ]]; then
-  echo "[ARMux Installer] Refusing install: target application bundle is a symlink." >&2
+if [[ -L "${APP_BUNDLE}" || -L "${LEGACY_BUNDLE}" || -L "${APP_BUNDLE}/Contents" || -L "${APP_PLIST}" || -L "${APP_EXEC}" || -L "${BRIDGE_EXEC}" ]]; then
+  echo "[ARMux Installer] Refusing install: target application bundle or binary is a symlink." >&2
   exit 1
+fi
+
+read_installed_bundle_meta() {
+  "${PYTHON3_BIN}" - "${APP_PLIST}" <<'PY' 2>/dev/null || echo "INVALID"
+import os, plistlib, sys
+
+plist_path = sys.argv[1]
+if not os.path.isfile(plist_path) or os.path.islink(plist_path):
+    print("INVALID")
+    sys.exit(0)
+try:
+    with open(plist_path, "rb") as f:
+        pl = plistlib.load(f)
+except Exception:
+    print("INVALID")
+    sys.exit(0)
+
+bid = str(pl.get("CFBundleIdentifier", "")).strip()
+bver_raw = str(pl.get("CFBundleVersion", "")).strip()
+bver_num = int(bver_raw) if bver_raw.isdigit() else 0
+allowed = {
+    "com.pockethud.voice.macos",
+    "com.pockethud.voice",
+    "com.pockethud.voice.mac",
+}
+if bid not in allowed:
+    print(f"REJECT:{bid}")
+    sys.exit(0)
+print(f"OK:{bid}:{bver_num}")
+PY
+}
+
+# Verify existing bundle identity (accepts com.pockethud.voice.macos, com.pockethud.voice, com.pockethud.voice.mac)
+# and extract numeric CFBundleVersion so we NEVER invoke --status-json on <= 1.7.3!
+INSTALLED_BUNDLE_ID=""
+INSTALLED_BUILD_NUM="0"
+if [[ -e "${APP_BUNDLE}" ]]; then
+  BUNDLE_META="$(read_installed_bundle_meta)"
+  case "${BUNDLE_META}" in
+    OK:*)
+      REST_META="${BUNDLE_META#OK:}"
+      INSTALLED_BUNDLE_ID="${REST_META%%:*}"
+      INSTALLED_BUILD_NUM="${REST_META##*:}"
+      ;;
+    REJECT:*)
+      BAD_BID="${BUNDLE_META#REJECT:}"
+      echo "[ARMux Installer] Refusing install: unexpected CFBundleIdentifier '${BAD_BID}' at ${APP_BUNDLE}." >&2
+      exit 1
+      ;;
+    *)
+      echo "[ARMux Installer] Refusing install: unreadable or invalid Info.plist at ${APP_BUNDLE}." >&2
+      exit 1
+      ;;
+  esac
 fi
 
 CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
 CONSOLE_UID=""
 CONSOLE_HOME=""
 USER_RUN_DIR=""
-if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -d "/Users/$CONSOLE_USER" ]]; then
-  CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || echo "")"
-  CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/$CONSOLE_USER" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || echo "")"
-  if [[ -z "$CONSOLE_HOME" || ! -d "$CONSOLE_HOME" ]]; then
-    CONSOLE_HOME="/Users/$CONSOLE_USER"
+
+if [[ "${CURRENT_EUID}" -ne 0 ]]; then
+  if [[ -n "${ARMUX_CONSOLE_USER_OVERRIDE:-}" ]]; then
+    CONSOLE_USER="${ARMUX_CONSOLE_USER_OVERRIDE}"
   fi
-  if [[ -n "$CONSOLE_UID" ]]; then
-    PREF_RUN_DIR="${CONSOLE_HOME}/.pockethud-voice/run"
-    SOCK_CAND="${PREF_RUN_DIR}/sck-audio.sock"
-    SOCK_LEN="$(printf '%s' "$SOCK_CAND" | /usr/bin/wc -c | /usr/bin/tr -d ' ')"
-    if [[ -n "$SOCK_LEN" && "$SOCK_LEN" -le 100 ]]; then
-      USER_RUN_DIR="$PREF_RUN_DIR"
-    else
-      USER_RUN_DIR="/private/tmp/phud-${CONSOLE_UID}"
+fi
+
+if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" && "${CONSOLE_USER}" != "_mbsetupuser" ]]; then
+  if [[ "${CURRENT_EUID}" -ne 0 && -n "${ARMUX_CONSOLE_UID_OVERRIDE:-}" ]]; then
+    CONSOLE_UID="${ARMUX_CONSOLE_UID_OVERRIDE}"
+  else
+    CONSOLE_UID="$(id -u "${CONSOLE_USER}" 2>/dev/null || echo "")"
+  fi
+
+  if [[ "${CURRENT_EUID}" -ne 0 && -n "${ARMUX_CONSOLE_HOME_OVERRIDE:-}" ]]; then
+    CONSOLE_HOME="${ARMUX_CONSOLE_HOME_OVERRIDE}"
+  elif [[ -d "/Users/${CONSOLE_USER}" ]]; then
+    CONSOLE_HOME="$(/usr/bin/dscl . -read "/Users/${CONSOLE_USER}" NFSHomeDirectory 2>/dev/null | /usr/bin/awk '{print $2}' || echo "")"
+    if [[ -z "${CONSOLE_HOME}" || ! -d "${CONSOLE_HOME}" ]]; then
+      CONSOLE_HOME="/Users/${CONSOLE_USER}"
+    fi
+  fi
+
+  if [[ -n "${CONSOLE_UID}" ]]; then
+    if [[ "${CURRENT_EUID}" -ne 0 && -n "${ARMUX_IPC_RUN_DIR_OVERRIDE:-}" ]]; then
+      USER_RUN_DIR="${ARMUX_IPC_RUN_DIR_OVERRIDE}"
+    elif [[ -n "${CONSOLE_HOME}" && -d "${CONSOLE_HOME}" ]]; then
+      PREF_RUN_DIR="${CONSOLE_HOME}/.pockethud-voice/run"
+      SOCK_CAND="${PREF_RUN_DIR}/sck-audio.sock"
+      SOCK_LEN="$(printf '%s' "${SOCK_CAND}" | wc -c | tr -d ' ')"
+      if [[ -n "${SOCK_LEN}" && "${SOCK_LEN}" -le 100 ]]; then
+        USER_RUN_DIR="${PREF_RUN_DIR}"
+      elif [[ -d "/private/tmp" ]]; then
+        USER_RUN_DIR="/private/tmp/phud-${CONSOLE_UID}"
+      else
+        USER_RUN_DIR="/tmp/phud-${CONSOLE_UID}"
+      fi
     fi
   fi
 fi
 
-# Store BlackHole preinstall SHA-256 snapshot in root-owned 0700 /private/var/run/armux-installer
-BH_SIG_DIR="/private/var/run/armux-installer"
-BH_SIG_FILE="${BH_SIG_DIR}/preinstall-bh.sha256"
-if [[ -L "$BH_SIG_DIR" ]]; then
-  rm -f "$BH_SIG_DIR" >/dev/null 2>&1 || true
-fi
-mkdir -p -m 0700 "$BH_SIG_DIR" >/dev/null 2>&1 || true
-chmod 0700 "$BH_SIG_DIR" >/dev/null 2>&1 || true
-if [[ -d "$BH_SIG_DIR" && ! -L "$BH_SIG_DIR" && -O "$BH_SIG_DIR" ]]; then
-  rm -f "$BH_SIG_FILE" >/dev/null 2>&1 || true
-  if [[ ! -e "$BH_SIG_FILE" && ! -L "$BH_SIG_FILE" && \
-        -f "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" && \
-        -f "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" ]]; then
-    /usr/bin/shasum -a 256 \
-      "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
-      "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" \
-      > "$BH_SIG_FILE" 2>/dev/null || true
-    chmod 0600 "$BH_SIG_FILE" >/dev/null 2>&1 || true
+run_as_console_user() {
+  if [[ "${CURRENT_EUID}" -eq 0 ]]; then
+    /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/sudo -H -u "${CONSOLE_USER}" "$@"
+  else
+    "$@"
   fi
-fi
+}
 
 # Strictly enumerate PIDs matching BOTH target console UID AND exact bundle executable path (never blind pkill by name!)
 list_verified_pids_for_exec() {
-  local target_uid="$1"
-  local target_exec="$2"
-  [[ -n "$target_uid" && -n "$target_exec" ]] || return 0
-  /bin/ps -axo pid=,uid=,args= 2>/dev/null | /usr/bin/awk -v want_uid="$target_uid" -v want_bin="$target_exec" '
+  local target_uid="${1}"
+  local target_exec="${2}"
+  [[ -n "${target_uid}" && -n "${target_exec}" ]] || return 0
+  (/bin/ps -axo pid=,uid=,args= 2>/dev/null || ps -eo pid=,uid=,args= 2>/dev/null || true) | awk -v want_uid="${target_uid}" -v want_bin="${target_exec}" '
     {
       pid = $1; uid = $2;
       if (uid != want_uid || pid <= 1) next;
@@ -74,156 +158,562 @@ list_verified_pids_for_exec() {
 }
 
 signal_verified_pids() {
-  local sig="$1"
-  local target_uid="$2"
+  local sig="${1}"
+  local target_uid="${2}"
   shift 2
   local bin_path pid
   for bin_path in "$@"; do
     while IFS= read -r pid; do
-      if [[ -n "$pid" ]]; then
-        /bin/kill "-${sig}" "$pid" >/dev/null 2>&1 || true
+      if [[ -n "${pid}" ]]; then
+        kill "-${sig}" "${pid}" >/dev/null 2>&1 || true
       fi
-    done < <(list_verified_pids_for_exec "$target_uid" "$bin_path")
+    done < <(list_verified_pids_for_exec "${target_uid}" "${bin_path}")
   done
 }
 
 has_any_verified_pids() {
-  local target_uid="$1"
+  local target_uid="${1}"
   shift
   local bin_path found
   for bin_path in "$@"; do
-    found="$(list_verified_pids_for_exec "$target_uid" "$bin_path" | head -n 1)"
-    if [[ -n "$found" ]]; then
+    found="$(list_verified_pids_for_exec "${target_uid}" "${bin_path}" | head -n 1)"
+    if [[ -n "${found}" ]]; then
       return 0
     fi
   done
   return 1
 }
 
-# Read console user's private 0600 IPC status snapshot (verified UID + non-symlink regular file + bundle_path)
-query_ipc_lock_snapshot() {
-  if [[ -z "$CONSOLE_USER" || "$CONSOLE_USER" == "root" || -z "$CONSOLE_UID" ]]; then
-    echo "idle=1 need_lock=0 locked=1 auto_lock=0"
+# Query macOS CGSession screen lock state as console user with hard 2.0s timeout (Quartz -> ctypes CoreGraphics -> ioreg)
+query_console_screen_locked() {
+  if [[ "${CURRENT_EUID}" -ne 0 && -n "${ARMUX_SCREEN_LOCKED_OVERRIDE:-}" ]]; then
+    case "${ARMUX_SCREEN_LOCKED_OVERRIDE}" in
+      1|true|TRUE|locked) echo "known=1 locked=1" ;;
+      0|false|FALSE|unlocked) echo "known=1 locked=0" ;;
+      *) echo "known=0 locked=0" ;;
+    esac
+    return 0
+  fi
+  if [[ -z "${CONSOLE_USER}" || "${CONSOLE_USER}" == "root" || -z "${CONSOLE_UID}" ]]; then
+    echo "known=1 locked=1"
     return 0
   fi
 
-  local live_json=""
-  if [[ -x "$APP_EXEC" && ! -L "$APP_EXEC" ]]; then
-    live_json="$(/bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" "$APP_EXEC" --status-json 2>/dev/null || echo "")"
-  fi
+  local probe_py='
+import ctypes, plistlib, subprocess, sys
 
-  local status_file=""
-  if [[ -n "$USER_RUN_DIR" && -d "$USER_RUN_DIR" && ! -L "$USER_RUN_DIR" ]]; then
-    local dir_uid
-    dir_uid="$(stat -f "%u" "$USER_RUN_DIR" 2>/dev/null || echo "")"
-    if [[ "$dir_uid" == "$CONSOLE_UID" && -f "${USER_RUN_DIR}/app-status.json" && ! -L "${USER_RUN_DIR}/app-status.json" ]]; then
-      local file_uid
-      file_uid="$(stat -f "%u" "${USER_RUN_DIR}/app-status.json" 2>/dev/null || echo "")"
-      if [[ "$file_uid" == "$CONSOLE_UID" ]]; then
-        status_file="${USER_RUN_DIR}/app-status.json"
-      fi
-    fi
-  fi
+try:
+    import Quartz
+    d = Quartz.CGSessionCopyCurrentDictionary()
+    if d is not None:
+        print("known=1 locked=" + ("1" if bool(d.get("CGSSessionScreenIsLocked", False)) else "0"))
+        sys.exit(0)
+except Exception:
+    pass
 
-  /usr/bin/python3 - "$CONSOLE_UID" "$APP_BUNDLE" "$live_json" "$status_file" <<'PY' 2>/dev/null || echo "idle=1 need_lock=0 locked=0 auto_lock=1"
-import json, os, sys
+try:
+    cg = ctypes.CDLL("/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices")
+    cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+    cg.CGSessionCopyCurrentDictionary.restype = ctypes.c_void_p
+    cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+    cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+    cf.CFDictionaryGetValue.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    cf.CFDictionaryGetValue.restype = ctypes.c_void_p
+    cf.CFGetTypeID.argtypes = [ctypes.c_void_p]
+    cf.CFGetTypeID.restype = ctypes.c_ulong
+    cf.CFBooleanGetTypeID.restype = ctypes.c_ulong
+    cf.CFBooleanGetValue.argtypes = [ctypes.c_void_p]
+    cf.CFBooleanGetValue.restype = ctypes.c_bool
+    cf.CFNumberGetTypeID.restype = ctypes.c_ulong
+    cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+    cf.CFNumberGetValue.restype = ctypes.c_bool
+    cf.CFRelease.argtypes = [ctypes.c_void_p]
+    d = cg.CGSessionCopyCurrentDictionary()
+    if d:
+        key = cf.CFStringCreateWithCString(None, b"CGSSessionScreenIsLocked", 0x08000100)
+        val = cf.CFDictionaryGetValue(d, key) if key else None
+        locked = False
+        if val:
+            tid = cf.CFGetTypeID(val)
+            if tid == cf.CFBooleanGetTypeID():
+                locked = bool(cf.CFBooleanGetValue(val))
+            elif tid == cf.CFNumberGetTypeID():
+                iv = ctypes.c_int(0)
+                if cf.CFNumberGetValue(val, 9, ctypes.byref(iv)):
+                    locked = (iv.value != 0)
+        if key:
+            cf.CFRelease(key)
+        cf.CFRelease(d)
+        print("known=1 locked=" + ("1" if locked else "0"))
+        sys.exit(0)
+except Exception:
+    pass
 
-want_uid = int(sys.argv[1])
-want_bundle = os.path.realpath(sys.argv[2])
-live_raw = sys.argv[3].strip()
-status_path = sys.argv[4].strip()
+try:
+    out = subprocess.check_output(["/usr/sbin/ioreg", "-n", "Root", "-d1", "-a"], timeout=1.5, stderr=subprocess.DEVNULL)
+    pl = plistlib.loads(out)
+    users = pl.get("IOConsoleUsers") if isinstance(pl, dict) else None
+    if isinstance(users, list):
+        for u in users:
+            if isinstance(u, dict) and "CGSSessionScreenIsLocked" in u:
+                print("known=1 locked=" + ("1" if bool(u.get("CGSSessionScreenIsLocked")) else "0"))
+                sys.exit(0)
+        print("known=1 locked=0")
+        sys.exit(0)
+except Exception:
+    pass
 
-data = {}
-if live_raw:
+print("known=0 locked=0")
+'
+
+  if [[ "${CURRENT_EUID}" -eq 0 ]]; then
+    "${PYTHON3_BIN}" - "${CONSOLE_UID}" "${CONSOLE_USER}" "${PYTHON3_BIN}" "${probe_py}" <<'PY' 2>/dev/null || echo "known=0 locked=0"
+import os, signal, subprocess, sys
+uid, user, pybin, code = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+cmd = ["/bin/launchctl", "asuser", uid, "/usr/bin/sudo", "-H", "-u", user, pybin, "-c", code]
+p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+try:
+    out, _ = p.communicate(timeout=2.0)
+    txt = out.decode("utf-8", "replace").strip()
+    print(txt if txt.startswith("known=") else "known=0 locked=0")
+except Exception:
     try:
-        data = json.loads(live_raw)
+        os.killpg(p.pid, signal.SIGKILL)
     except Exception:
-        data = {}
-if not data and status_path and os.path.isfile(status_path) and not os.path.islink(status_path):
-    st = os.lstat(status_path)
-    if st.st_uid == want_uid:
-        try:
-            with open(status_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception:
-            data = {}
+        pass
+    p.kill()
+    print("known=0 locked=0")
+PY
+  else
+    "${PYTHON3_BIN}" - "${PYTHON3_BIN}" "${probe_py}" <<'PY' 2>/dev/null || echo "known=0 locked=0"
+import os, signal, subprocess, sys
+pybin, code = sys.argv[1], sys.argv[2]
+p = subprocess.Popen([pybin, "-c", code], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+try:
+    out, _ = p.communicate(timeout=2.0)
+    txt = out.decode("utf-8", "replace").strip()
+    print(txt if txt.startswith("known=") else "known=0 locked=0")
+except Exception:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    p.kill()
+    print("known=0 locked=0")
+PY
+  fi
+}
 
-rec_uid = int(data.get("owner_uid", want_uid))
-bundle = os.path.realpath(str(data.get("bundle_path", want_bundle))) if data.get("bundle_path") else want_bundle
-if rec_uid != want_uid or bundle != want_bundle:
-    print("idle=1 need_lock=0 locked=0 auto_lock=1")
+# Capability check: ONLY call --status-json if CFBundleVersion >= 10704902 AND binary contains "--status-json", with hard 2.5s killpg timeout!
+SUPPORTS_STATUS_JSON=0
+if [[ -x "${APP_EXEC}" && ! -L "${APP_EXEC}" && "${INSTALLED_BUILD_NUM}" -ge 10704902 ]]; then
+  if LC_ALL=C grep -aq -- "--status-json" "${APP_EXEC}" 2>/dev/null; then
+    SUPPORTS_STATUS_JSON=1
+  fi
+fi
+
+run_bounded_status_json() {
+  if [[ "${CURRENT_EUID}" -eq 0 ]]; then
+    "${PYTHON3_BIN}" - "${CONSOLE_UID}" "${CONSOLE_USER}" "${APP_EXEC}" <<'PY' 2>/dev/null || echo "__STATUS_ERR__"
+import os, signal, subprocess, sys
+uid, user, app_exec = sys.argv[1], sys.argv[2], sys.argv[3]
+cmd = ["/bin/launchctl", "asuser", uid, "/usr/bin/sudo", "-H", "-u", user, app_exec, "--status-json"]
+p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+try:
+    out, _ = p.communicate(timeout=2.5)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    p.kill()
+    print("__STATUS_TIMEOUT__")
+    sys.exit(0)
+if p.returncode != 0:
+    print("__STATUS_ERR__")
+    sys.exit(0)
+sys.stdout.write(out.decode("utf-8", "replace").strip())
+PY
+  else
+    "${PYTHON3_BIN}" - "${APP_EXEC}" <<'PY' 2>/dev/null || echo "__STATUS_ERR__"
+import os, signal, subprocess, sys
+app_exec = sys.argv[1]
+p = subprocess.Popen([app_exec, "--status-json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+try:
+    out, _ = p.communicate(timeout=2.5)
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except Exception:
+        pass
+    p.kill()
+    print("__STATUS_TIMEOUT__")
+    sys.exit(0)
+if p.returncode != 0:
+    print("__STATUS_ERR__")
+    sys.exit(0)
+sys.stdout.write(out.decode("utf-8", "replace").strip())
+PY
+  fi
+}
+
+inspect_upgrade_safety() {
+  local proc_running="${1}"
+  local supports_status="${2}"
+  local lock_probe
+  lock_probe="$(query_console_screen_locked)"
+  local live_status_raw=""
+  if [[ "${supports_status}" -eq 1 && -x "${APP_EXEC}" && ! -L "${APP_EXEC}" ]]; then
+    live_status_raw="$(run_bounded_status_json)"
+  fi
+
+  local lsof_bin="/usr/sbin/lsof"
+  if [[ ! -x "${lsof_bin}" ]]; then
+    lsof_bin="$(command -v lsof 2>/dev/null || echo "")"
+  fi
+
+  "${PYTHON3_BIN}" - \
+    "${CONSOLE_UID}" \
+    "${CONSOLE_HOME}" \
+    "${USER_RUN_DIR}" \
+    "${APP_BUNDLE}" \
+    "${proc_running}" \
+    "${supports_status}" \
+    "${lock_probe}" \
+    "${live_status_raw}" \
+    "${lsof_bin}" \
+    "${CURRENT_EUID}" \
+    "${ARMUX_LSOF_OUTPUT_OVERRIDE:-__UNSET__}" <<'PY'
+import glob, json, os, subprocess, sys
+
+want_uid_raw = sys.argv[1].strip()
+console_home = sys.argv[2].strip()
+user_run_dir = sys.argv[3].strip()
+want_bundle = os.path.realpath(sys.argv[4]) if sys.argv[4] else ""
+proc_running = (sys.argv[5] == "1")
+supports_status = (sys.argv[6] == "1")
+lock_probe = sys.argv[7].strip()
+live_raw = sys.argv[8].strip()
+lsof_bin = sys.argv[9].strip()
+cur_euid = int(sys.argv[10])
+lsof_override = sys.argv[11]
+
+want_uid = int(want_uid_raw) if want_uid_raw.isdigit() else -1
+lock_known = ("known=1" in lock_probe)
+live_locked = ("locked=1" in lock_probe)
+
+def block(reason):
+    print(f"BLOCK:{reason}")
     sys.exit(0)
 
-has_active = bool(data.get("has_active_client", False))
-awaiting_lock = bool(data.get("awaiting_lock_confirmation", False))
-auto_lock = bool(data.get("auto_lock_enabled", True))
-locked = bool(data.get("screen_locked", False))
-idle = 0 if (has_active or awaiting_lock) else 1
-need_lock = 1 if (auto_lock and (has_active or awaiting_lock) and not locked) else 0
-print(f"idle={idle} need_lock={need_lock} locked={1 if locked else 0} auto_lock={1 if auto_lock else 0}")
+def owned_regular_file(path):
+    if not path or os.path.islink(path) or not os.path.isfile(path):
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if want_uid >= 0 and st.st_uid != want_uid:
+        return False
+    return True
+
+def read_owned_json(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+# 1. Inspect configured voice/video ports (default 48020-48021) + active ESTABLISHED TCP peers via lsof
+voice_port = 48020
+if console_home:
+    cfg_path = os.path.join(console_home, ".pockethud-voice", "config.json")
+    if owned_regular_file(cfg_path):
+        cfg_obj = read_owned_json(cfg_path)
+        if isinstance(cfg_obj, dict) and isinstance(cfg_obj.get("tcpPort"), int):
+            p = cfg_obj["tcpPort"]
+            if 1024 <= p <= 65534:
+                voice_port = p
+video_port = min(65535, voice_port + 1)
+
+lsof_ok = False
+established_peers = False
+if cur_euid != 0 and lsof_override != "__UNSET__":
+    lsof_ok = True
+    lsof_out = lsof_override
+elif lsof_bin and os.path.isfile(lsof_bin):
+    try:
+        p = subprocess.run(
+            [lsof_bin, "-nP", f"-iTCP:{voice_port}-{video_port}", "-sTCP:ESTABLISHED"],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        # lsof exits 1 when 0 matching sockets exist; exits 0 when matches exist
+        if p.returncode in (0, 1):
+            lsof_ok = True
+            lsof_out = p.stdout or ""
+        else:
+            lsof_out = ""
+    except Exception:
+        lsof_out = ""
+else:
+    lsof_out = ""
+
+if lsof_ok and lsof_out.strip():
+    for line in lsof_out.splitlines():
+        if line.startswith("COMMAND"):
+            continue
+        if "ESTABLISHED" in line:
+            established_peers = True
+            break
+
+if established_peers:
+    block("检测到活跃的远程语音/桌面连接（TCP :48020/:48021 ESTABLISHED），请先断开会话并正常退出 ARMux-Safe 后再升级。")
+
+# 2. Check brightness & audio isolation persistence files (indicate active blackout, disconnect grace, or unrecovered dim state)
+brightness_files = []
+audio_uid_files = ["/tmp/armux-saved-audio-uids.txt"]
+if console_home:
+    pdir = os.path.join(console_home, ".pockethud-voice")
+    brightness_files.extend([
+        os.path.join(pdir, "saved_brightness.txt"),
+        os.path.join(pdir, "saved-brightness.txt"),
+    ])
+    audio_uid_files.append(os.path.join(pdir, "run", "saved-audio-uids.txt"))
+if user_run_dir:
+    audio_uid_files.append(os.path.join(user_run_dir, "saved-audio-uids.txt"))
+
+has_saved_brightness = any(owned_regular_file(p) for p in brightness_files)
+has_saved_audio = any(owned_regular_file(p) for p in audio_uid_files)
+
+# 3. Validate modern --status-json response when supported
+auto_lock_enabled = True
+if supports_status:
+    if live_raw == "__STATUS_TIMEOUT__":
+        block("查询 ARMux-Safe 运行状态超时（>2.5s），拒绝盲目停机覆盖；请先正常退出 ARMux-Safe 后重试。")
+    if live_raw == "__STATUS_ERR__" or not live_raw:
+        block("无法读取 ARMux-Safe 状态输出，拒绝按空闲处理；请先正常退出 ARMux-Safe 后重试。")
+    try:
+        live_obj = json.loads(live_raw)
+    except Exception:
+        block("ARMux-Safe --status-json 返回了损坏的 JSON，请先正常退出 ARMux-Safe 后重试。")
+    if not isinstance(live_obj, dict):
+        block("ARMux-Safe --status-json 格式异常，请先正常退出 ARMux-Safe 后重试。")
+
+    req_bool_keys = ("has_active_client", "awaiting_lock_confirmation", "auto_lock_enabled", "screen_locked")
+    for k in req_bool_keys:
+        if k not in live_obj or not isinstance(live_obj[k], bool):
+            block(f"ARMux-Safe 状态字段不完整（缺少布尔字段 {k}），请先正常退出 ARMux-Safe 后重试。")
+    if "owner_uid" not in live_obj or not isinstance(live_obj["owner_uid"], int) or isinstance(live_obj["owner_uid"], bool):
+        block("ARMux-Safe 状态缺少 owner_uid，请先正常退出 ARMux-Safe 后重试。")
+    if want_uid >= 0 and live_obj["owner_uid"] != want_uid:
+        block("ARMux-Safe 状态 owner_uid 与当前控制台用户不匹配，拒绝升级。")
+    if live_obj.get("bundle_path"):
+        rec_bundle = os.path.realpath(str(live_obj["bundle_path"]))
+        if want_bundle and rec_bundle != want_bundle:
+            block("ARMux-Safe 状态 bundle_path 不匹配，拒绝升级。")
+
+    auto_lock_enabled = live_obj["auto_lock_enabled"]
+    eff_locked = live_obj["screen_locked"] and (live_locked if lock_known else True)
+    grace_active = bool(
+        live_obj.get("disconnect_grace_active", False)
+        or live_obj.get("pending_auto_relock", False)
+        or live_obj.get("in_disconnect_grace", False)
+        or (isinstance(live_obj.get("grace_remaining_ms"), (int, float)) and live_obj.get("grace_remaining_ms", 0) > 0)
+    )
+    if live_obj["has_active_client"] or bool(live_obj.get("video_connected", False)) or bool(live_obj.get("voice_connected", False)):
+        block("当前仍有活跃连接，请先在手机端断开或正常退出 ARMux-Safe 后再升级。")
+    if grace_active and not eff_locked:
+        block("当前处于断线自动锁屏宽限期，尚未完成锁屏确认；请等待锁屏完成或正常退出 ARMux-Safe 后再升级。")
+    if live_obj["awaiting_lock_confirmation"] and not eff_locked:
+        block("ARMux-Safe 正在等待 macOS 锁屏确认（防窥黑罩保护中），请等待锁屏完成或正常退出后再升级。")
+    if str(live_obj.get("lock_state", "")) == "LOCK_STATE:PENDING" and not eff_locked:
+        block("ARMux-Safe 锁屏状态仍为 PENDING，请先完成锁屏或正常退出后再升级。")
+
+# 4. Inspect on-disk JSON state files (both modern run/*.json and legacy <= 1.7.3 state files)
+json_candidates = []
+if user_run_dir and os.path.isdir(user_run_dir) and not os.path.islink(user_run_dir):
+    for p in sorted(glob.glob(os.path.join(user_run_dir, "*.json"))):
+        if p not in json_candidates:
+            json_candidates.append(p)
+if console_home:
+    pdir = os.path.join(console_home, ".pockethud-voice")
+    for p in [
+        os.path.join(pdir, "voice-session.json"),
+        os.path.join(pdir, "app-status.json"),
+    ] + sorted(glob.glob(os.path.join(pdir, "run", "*.json"))):
+        if p not in json_candidates:
+            json_candidates.append(p)
+if "/tmp/pockethud-voice-session.json" not in json_candidates:
+    json_candidates.append("/tmp/pockethud-voice-session.json")
+
+for jpath in json_candidates:
+    if not os.path.exists(jpath) and not os.path.islink(jpath):
+        continue
+    if os.path.islink(jpath):
+        block(f"检测到可疑符号链接状态文件 {jpath}，拒绝升级。")
+    if not owned_regular_file(jpath):
+        continue
+    obj = read_owned_json(jpath)
+    if obj is None:
+        block(f"状态文件 {os.path.basename(jpath)} 无法解析或损坏，请先正常退出 ARMux-Safe 后再升级。")
+    bname = os.path.basename(jpath)
+    if bname == "app-status.json":
+        for req_k in ("has_active_client", "awaiting_lock_confirmation"):
+            if req_k not in obj or not isinstance(obj[req_k], bool):
+                block(f"app-status.json 字段不完整（缺少 {req_k}），请先正常退出 ARMux-Safe 后再升级。")
+        if proc_running:
+            for req_k2 in ("screen_locked", "auto_lock_enabled"):
+                if req_k2 not in obj or not isinstance(obj[req_k2], bool):
+                    block(f"运行中的 app-status.json 缺少 {req_k2}，请先正常退出 ARMux-Safe 后再升级。")
+        if isinstance(obj.get("auto_lock_enabled"), bool):
+            auto_lock_enabled = obj["auto_lock_enabled"]
+        file_locked = bool(obj.get("screen_locked", False)) and (live_locked if lock_known else True)
+        grace_flag = bool(
+            obj.get("disconnect_grace_active", False)
+            or obj.get("pending_auto_relock", False)
+            or obj.get("in_disconnect_grace", False)
+            or (isinstance(obj.get("grace_remaining_ms"), (int, float)) and obj.get("grace_remaining_ms", 0) > 0)
+        )
+        if obj["has_active_client"] or bool(obj.get("video_connected", False)) or bool(obj.get("voice_connected", False)):
+            block("app-status.json 显示当前存在活跃连接，请先断开并正常退出 ARMux-Safe 后再升级。")
+        if grace_flag and not file_locked:
+            block("app-status.json 显示当前处于断线宽限期且屏幕未锁定，拒绝升级。")
+        if obj["awaiting_lock_confirmation"] and not file_locked:
+            block("app-status.json 显示正在等待系统锁屏确认，拒绝升级。")
+        if str(obj.get("lock_state", "")) == "LOCK_STATE:PENDING" and not file_locked:
+            block("app-status.json 显示 LOCK_STATE:PENDING 且屏幕未锁定，拒绝升级。")
+    elif "voice-session" in bname:
+        if "connected" not in obj or not isinstance(obj["connected"], bool):
+            block(f"{bname} 缺少布尔 connected 字段，请先正常退出 ARMux-Safe 后再升级。")
+        if obj["connected"]:
+            block(f"{bname} 显示语音会话仍处于连接中，请先断开并正常退出 ARMux-Safe 后再升级。")
+
+# 5. Legacy (<= 1.7.3) & cross-version fail-closed invariants
+if (has_saved_brightness or (proc_running and has_saved_audio)) and not (lock_known and live_locked):
+    block("检测到屏幕防窥调暗或音频接管状态且当前未确认锁屏（可能处于连接中或断线宽限期），请先正常退出 ARMux-Safe 后再升级。")
+
+if not supports_status and proc_running:
+    if not lsof_ok:
+        block("旧版 ARMux-Safe 正在运行且无法通过 lsof 确认无活跃连接，请先正常退出 ARMux-Safe 后再升级。")
+    if not lock_known:
+        block("旧版 ARMux-Safe 正在运行且无法确认当前屏幕锁定状态，请先正常退出 ARMux-Safe 后再升级。")
+
+print(f"ALLOW:locked={1 if (lock_known and live_locked) else 0}:auto_lock={1 if auto_lock_enabled else 0}")
 PY
 }
 
-if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && -n "$CONSOLE_UID" ]]; then
-  SNAP_VARS="$(query_ipc_lock_snapshot)"
-  WAS_IDLE=1
-  NEED_LOCK_CONFIRM=0
+if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && -n "${CONSOLE_UID}" ]]; then
+  PROC_RUNNING=0
+  if has_any_verified_pids "${CONSOLE_UID}" "${APP_EXEC}" "${LEGACY_EXEC}" "${BRIDGE_EXEC}"; then
+    PROC_RUNNING=1
+  fi
+
+  SAFETY_VERDICT="$(inspect_upgrade_safety "${PROC_RUNNING}" "${SUPPORTS_STATUS_JSON}")"
+  case "${SAFETY_VERDICT}" in
+    ALLOW:*)
+      ;;
+    BLOCK:*)
+      BLOCK_MSG="${SAFETY_VERDICT#BLOCK:}"
+      echo "[ARMux Installer] ${BLOCK_MSG}" >&2
+      exit 1
+      ;;
+    *)
+      echo "[ARMux Installer] 无法确认当前 ARMux-Safe 状态，请先正常退出 ARMux-Safe 后再升级。" >&2
+      exit 1
+      ;;
+  esac
+
   IS_LOCKED=0
   AUTO_LOCK_ON=1
-  case "$SNAP_VARS" in *idle=0*) WAS_IDLE=0 ;; esac
-  case "$SNAP_VARS" in *need_lock=1*) NEED_LOCK_CONFIRM=1 ;; esac
-  case "$SNAP_VARS" in *locked=1*) IS_LOCKED=1 ;; esac
-  case "$SNAP_VARS" in *auto_lock=0*) AUTO_LOCK_ON=0 ;; esac
+  case "${SAFETY_VERDICT}" in *locked=1*) IS_LOCKED=1 ;; esac
+  case "${SAFETY_VERDICT}" in *auto_lock=0*) AUTO_LOCK_ON=0 ;; esac
 
-  # Request controlled SIGTERM shutdown on verified console-user ARMux processes FIRST.
-  # When NEED_LOCK_CONFIRM=1, ARMuxSafe keeps LocalPrivacyShield opaque black while requesting SACLockScreenImmediate
-  # and exits ONLY after macOS confirms screen_locked == true!
-  signal_verified_pids TERM "$CONSOLE_UID" "$APP_EXEC" "$LEGACY_EXEC" "$BRIDGE_EXEC"
-
-  MAX_POLLS=10
-  if [[ "$NEED_LOCK_CONFIRM" -eq 1 ]]; then
-    MAX_POLLS=48
+  # Store BlackHole preinstall SHA-256 snapshot ONLY after preflight safety gates pass
+  if [[ -L "${BH_SIG_DIR}" ]]; then
+    rm -f "${BH_SIG_DIR}" >/dev/null 2>&1 || true
   fi
-  for ((i = 0; i < MAX_POLLS; i++)); do
-    if ! has_any_verified_pids "$CONSOLE_UID" "$APP_EXEC" "$LEGACY_EXEC" "$BRIDGE_EXEC"; then
-      break
-    fi
-    sleep 0.25
-  done
-
-  if [[ "$NEED_LOCK_CONFIRM" -eq 1 ]]; then
-    POST_VARS="$(query_ipc_lock_snapshot)"
-    case "$POST_VARS" in *locked=1*) IS_LOCKED=1 ;; esac
-    case "$POST_VARS" in *auto_lock=0*) AUTO_LOCK_ON=0 ;; esac
-    if [[ "$AUTO_LOCK_ON" -eq 1 && "$IS_LOCKED" -ne 1 ]] && has_any_verified_pids "$CONSOLE_UID" "$APP_EXEC"; then
-      echo "[ARMux Installer] macOS screen lock is not yet confirmed; aborting upgrade before stopping LocalPrivacyShield." >&2
-      exit 1
+  mkdir -p -m 0700 "${BH_SIG_DIR}" >/dev/null 2>&1 || true
+  chmod 0700 "${BH_SIG_DIR}" >/dev/null 2>&1 || true
+  BH_SIG_FILE="${BH_SIG_DIR}/preinstall-bh.sha256"
+  if [[ -d "${BH_SIG_DIR}" && ! -L "${BH_SIG_DIR}" && -O "${BH_SIG_DIR}" ]]; then
+    rm -f "${BH_SIG_FILE}" >/dev/null 2>&1 || true
+    if [[ ! -e "${BH_SIG_FILE}" && ! -L "${BH_SIG_FILE}" && \
+          -f "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" && \
+          -f "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" ]]; then
+      /usr/bin/shasum -a 256 \
+        "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
+        "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" \
+        > "${BH_SIG_FILE}" 2>/dev/null || true
+      chmod 0600 "${BH_SIG_FILE}" >/dev/null 2>&1 || true
     fi
   fi
 
-  # Safe to finalize remaining verified helper processes now that session is idle or screen_locked == true
-  signal_verified_pids KILL "$CONSOLE_UID" "$APP_EXEC" "$LEGACY_EXEC" "$BRIDGE_EXEC"
+  # Controlled SIGTERM ONLY (never force-terminate ARMuxSafe!). Wait up to 12s (48 * 0.25s) for clean exit.
+  if [[ "${PROC_RUNNING}" -eq 1 ]]; then
+    signal_verified_pids TERM "${CONSOLE_UID}" "${APP_EXEC}" "${LEGACY_EXEC}" "${BRIDGE_EXEC}"
+    for ((i = 0; i < 48; i++)); do
+      if ! has_any_verified_pids "${CONSOLE_UID}" "${APP_EXEC}" "${LEGACY_EXEC}" "${BRIDGE_EXEC}"; then
+        break
+      fi
+      sleep 0.25
+    done
+  fi
+
+  # Re-verify process exit & screen lock before finishing preinstall; never force-terminate or unshield!
+  if has_any_verified_pids "${CONSOLE_UID}" "${APP_EXEC}" "${LEGACY_EXEC}" "${BRIDGE_EXEC}"; then
+    echo "[ARMux Installer] ARMux-Safe 未在 12 秒内完成安全退出（可能仍在等待系统锁屏确认），已中止覆盖升级以保护防窥遮罩；请先正常退出 ARMux-Safe 后重试。" >&2
+    exit 1
+  fi
+
+  POST_LOCK_PROBE="$(query_console_screen_locked)"
+  case "${POST_LOCK_PROBE}" in *locked=1*) IS_LOCKED=1 ;; esac
+  if [[ ( -f "${CONSOLE_HOME}/.pockethud-voice/saved_brightness.txt" || -f "${CONSOLE_HOME}/.pockethud-voice/saved-brightness.txt" ) && "${AUTO_LOCK_ON}" -eq 1 && "${IS_LOCKED}" -ne 1 ]]; then
+    echo "[ARMux Installer] 检测到防窥亮度记录但屏幕未确认锁定，拒绝恢复背光并中止升级。" >&2
+    exit 1
+  fi
 
   # Restore physical audio AS CONSOLE USER (never as root)
-  if [[ -x "$BRIDGE_EXEC" && ! -L "$BRIDGE_EXEC" ]]; then
-    if [[ -n "$USER_RUN_DIR" ]]; then
-      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
-        "$BRIDGE_EXEC" --run-dir "$USER_RUN_DIR" --restore-audio >/dev/null 2>&1 || true
+  if [[ -x "${BRIDGE_EXEC}" && ! -L "${BRIDGE_EXEC}" ]]; then
+    if [[ -n "${USER_RUN_DIR}" ]]; then
+      run_as_console_user "${BRIDGE_EXEC}" --run-dir "${USER_RUN_DIR}" --restore-audio >/dev/null 2>&1 || true
     else
-      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
-        "$BRIDGE_EXEC" --restore-audio >/dev/null 2>&1 || true
+      run_as_console_user "${BRIDGE_EXEC}" --restore-audio >/dev/null 2>&1 || true
     fi
   fi
 
-  # NEVER blindly restore unshielded brightness unless session was already idle, auto-lock is disabled, or lock is confirmed!
-  if [[ -x "$APP_EXEC" && ! -L "$APP_EXEC" ]]; then
-    if [[ "$WAS_IDLE" -eq 1 || "$AUTO_LOCK_ON" -eq 0 || "$IS_LOCKED" -eq 1 ]]; then
-      /bin/launchctl asuser "$CONSOLE_UID" /usr/bin/sudo -H -u "$CONSOLE_USER" \
-        "$APP_EXEC" --restore-backlight >/dev/null 2>&1 || true
+  # Only call --restore-backlight when safe (idle with no unconfirmed lock, auto-lock disabled, or screen confirmed locked)
+  if [[ -x "${APP_EXEC}" && ! -L "${APP_EXEC}" ]] && LC_ALL=C grep -aq -- "--restore-backlight" "${APP_EXEC}" 2>/dev/null; then
+    if [[ "${AUTO_LOCK_ON}" -eq 0 || "${IS_LOCKED}" -eq 1 || ( ! -e "${CONSOLE_HOME}/.pockethud-voice/saved_brightness.txt" && ! -e "${CONSOLE_HOME}/.pockethud-voice/saved-brightness.txt" ) ]]; then
+      run_as_console_user "${APP_EXEC}" --restore-backlight >/dev/null 2>&1 || true
+    fi
+  fi
+else
+  # Headless / no active console user: snapshot BlackHole SHA-256 only
+  if [[ -L "${BH_SIG_DIR}" ]]; then
+    rm -f "${BH_SIG_DIR}" >/dev/null 2>&1 || true
+  fi
+  mkdir -p -m 0700 "${BH_SIG_DIR}" >/dev/null 2>&1 || true
+  chmod 0700 "${BH_SIG_DIR}" >/dev/null 2>&1 || true
+  BH_SIG_FILE="${BH_SIG_DIR}/preinstall-bh.sha256"
+  if [[ -d "${BH_SIG_DIR}" && ! -L "${BH_SIG_DIR}" && -O "${BH_SIG_DIR}" ]]; then
+    rm -f "${BH_SIG_FILE}" >/dev/null 2>&1 || true
+    if [[ ! -e "${BH_SIG_FILE}" && ! -L "${BH_SIG_FILE}" && \
+          -f "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" && \
+          -f "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" ]]; then
+      /usr/bin/shasum -a 256 \
+        "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
+        "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" \
+        > "${BH_SIG_FILE}" 2>/dev/null || true
+      chmod 0600 "${BH_SIG_FILE}" >/dev/null 2>&1 || true
     fi
   fi
 fi
 
-rm -rf "$LEGACY_BUNDLE" >/dev/null 2>&1 || true
+if [[ ! -L "${LEGACY_BUNDLE}" ]]; then
+  rm -rf "${LEGACY_BUNDLE}" >/dev/null 2>&1 || true
+fi
 
 exit 0

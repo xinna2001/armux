@@ -549,22 +549,40 @@ struct ConnectedPrivacyPolicy {
 }
 
 /// Binds `:48020` voice `session_id` and `:48021` `VideoClientConn.identity` into a verified logical session owner
-/// so a delayed `END_SESSION` / `LOCK_MAC_NOW` / `0x13` from superseded Phone A can NEVER tear down or lock Phone B!
+/// strictly via an explicit per-client `16..64` ASCII hex/alphanumeric session token (`CLIENT_SESS:<tok>` == `0x19 <tok>`).
+/// Unbound channels NEVER cross-terminate or cross-lock via IP or time-window guessing!
 struct CrossChannelSessionOwnershipTracker {
     private(set) var bridgePid: Int32 = 0
     private(set) var maxSeenVoiceSessionId: UInt64 = 0
     private var voiceFirstSeenUptime: [UInt64: TimeInterval] = [:]
     private var voicePeerIp: [UInt64: String] = [:]
+    private var voiceSessionToken: [UInt64: String] = [:]
     private var voiceBoundVideoId: [UInt64: UUID] = [:]
     private var videoBoundVoiceSessionId: [UUID: UInt64] = [:]
     private var videoPeerIp: [UUID: String] = [:]
     private var videoAttachedUptime: [UUID: TimeInterval] = [:]
+    private var videoSessionToken: [UUID: String] = [:]
+    private var lastObservedActiveVideoId: UUID? = nil
+    private var voiceOrderSeq: [UInt64: UInt64] = [:]
+    private var videoOrderSeq: [UUID: UInt64] = [:]
+    private var eventCounter: UInt64 = 0
 
-    static func peerIpsCompatible(_ a: String, _ b: String) -> Bool {
-        let ca = a.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cb = b.trimmingCharacters(in: .whitespacesAndNewlines)
-        if ca.isEmpty || cb.isEmpty { return true }
-        return ca == cb
+    static func normalizeValidToken(_ raw: String) -> String? {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.hasPrefix("CLIENT_SESS:") {
+            s = String(s.dropFirst("CLIENT_SESS:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let bytes = Array(s.utf8)
+        guard (16...64).contains(bytes.count) else { return nil }
+        for b in bytes {
+            let isDigit = (b >= 0x30 && b <= 0x39)
+            let isUpper = (b >= 0x41 && b <= 0x5A)
+            let isLower = (b >= 0x61 && b <= 0x7A)
+            if !isDigit && !isUpper && !isLower {
+                return nil
+            }
+        }
+        return s
     }
 
     mutating func observeBridgePid(_ pid: Int32) {
@@ -573,8 +591,28 @@ struct CrossChannelSessionOwnershipTracker {
         maxSeenVoiceSessionId = 0
         voiceFirstSeenUptime.removeAll()
         voicePeerIp.removeAll()
+        voiceSessionToken.removeAll()
         voiceBoundVideoId.removeAll()
         videoBoundVoiceSessionId.removeAll()
+        voiceOrderSeq.removeAll()
+    }
+
+    private mutating func tryBindByToken(voiceSessionId: UInt64, videoId: UUID) {
+        guard voiceSessionId > 0,
+              voiceSessionId == maxSeenVoiceSessionId,
+              lastObservedActiveVideoId == videoId,
+              let vTok = voiceSessionToken[voiceSessionId],
+              let dTok = videoSessionToken[videoId],
+              !vTok.isEmpty,
+              vTok == dTok else {
+            return
+        }
+        guard (voiceBoundVideoId[voiceSessionId] == nil || voiceBoundVideoId[voiceSessionId] == videoId),
+              (videoBoundVoiceSessionId[videoId] == nil || videoBoundVoiceSessionId[videoId] == voiceSessionId) else {
+            return
+        }
+        voiceBoundVideoId[voiceSessionId] = videoId
+        videoBoundVoiceSessionId[videoId] = voiceSessionId
     }
 
     mutating func observeActiveVideo(
@@ -583,21 +621,39 @@ struct CrossChannelSessionOwnershipTracker {
         attachedUptime: TimeInterval,
         currentVoiceSessionId: UInt64,
         currentVoiceConnected: Bool,
-        currentVoicePeerIp: String
+        currentVoicePeerIp: String,
+        sessionToken: String = "",
+        currentVoiceSessionToken: String = ""
     ) {
         videoPeerIp[id] = peerIp
         videoAttachedUptime[id] = attachedUptime
-        guard videoBoundVoiceSessionId[id] == nil,
-              currentVoiceConnected,
-              currentVoiceSessionId > 0,
-              voiceBoundVideoId[currentVoiceSessionId] == nil else {
-            return
+        if videoOrderSeq[id] == nil {
+            eventCounter &+= 1
+            videoOrderSeq[id] = eventCounter
         }
-        let vIp = !currentVoicePeerIp.isEmpty ? currentVoicePeerIp : (voicePeerIp[currentVoiceSessionId] ?? "")
-        let vSeen = voiceFirstSeenUptime[currentVoiceSessionId] ?? attachedUptime
-        if Self.peerIpsCompatible(vIp, peerIp) && abs(attachedUptime - vSeen) <= 8.0 {
-            voiceBoundVideoId[currentVoiceSessionId] = id
-            videoBoundVoiceSessionId[id] = currentVoiceSessionId
+        lastObservedActiveVideoId = id
+        if let cleanVidTok = Self.normalizeValidToken(sessionToken) {
+            videoSessionToken[id] = cleanVidTok
+        }
+
+        if currentVoiceConnected && currentVoiceSessionId > 0 {
+            if currentVoiceSessionId > maxSeenVoiceSessionId {
+                maxSeenVoiceSessionId = currentVoiceSessionId
+            }
+            if voiceFirstSeenUptime[currentVoiceSessionId] == nil {
+                voiceFirstSeenUptime[currentVoiceSessionId] = attachedUptime
+            }
+            if voiceOrderSeq[currentVoiceSessionId] == nil {
+                eventCounter &+= 1
+                voiceOrderSeq[currentVoiceSessionId] = eventCounter
+            }
+            if !currentVoicePeerIp.isEmpty {
+                voicePeerIp[currentVoiceSessionId] = currentVoicePeerIp
+            }
+            if let cleanVoiceTok = Self.normalizeValidToken(currentVoiceSessionToken) {
+                voiceSessionToken[currentVoiceSessionId] = cleanVoiceTok
+            }
+            tryBindByToken(voiceSessionId: currentVoiceSessionId, videoId: id)
         }
     }
 
@@ -606,7 +662,9 @@ struct CrossChannelSessionOwnershipTracker {
         connected: Bool,
         peerIp: String,
         nowUptime: TimeInterval,
-        activeVideo: (id: UUID, peerIp: String, attachedUptime: TimeInterval)?
+        activeVideo: (id: UUID, peerIp: String, attachedUptime: TimeInterval)?,
+        sessionToken: String = "",
+        activeVideoSessionToken: String = ""
     ) {
         guard sessionId > 0 else { return }
         if sessionId > maxSeenVoiceSessionId {
@@ -615,20 +673,65 @@ struct CrossChannelSessionOwnershipTracker {
         if voiceFirstSeenUptime[sessionId] == nil {
             voiceFirstSeenUptime[sessionId] = nowUptime
         }
+        if voiceOrderSeq[sessionId] == nil {
+            eventCounter &+= 1
+            voiceOrderSeq[sessionId] = eventCounter
+        }
         if !peerIp.isEmpty {
             voicePeerIp[sessionId] = peerIp
         }
-        guard connected,
-              voiceBoundVideoId[sessionId] == nil,
-              let vid = activeVideo,
-              videoBoundVoiceSessionId[vid.id] == nil else {
-            return
+        if let cleanVoiceTok = Self.normalizeValidToken(sessionToken) {
+            voiceSessionToken[sessionId] = cleanVoiceTok
         }
-        let vSeen = voiceFirstSeenUptime[sessionId] ?? nowUptime
-        if Self.peerIpsCompatible(peerIp, vid.peerIp) && abs(vSeen - vid.attachedUptime) <= 8.0 {
-            voiceBoundVideoId[sessionId] = vid.id
-            videoBoundVoiceSessionId[vid.id] = sessionId
+        if let vid = activeVideo {
+            videoPeerIp[vid.id] = vid.peerIp
+            videoAttachedUptime[vid.id] = vid.attachedUptime
+            if videoOrderSeq[vid.id] == nil {
+                eventCounter &+= 1
+                videoOrderSeq[vid.id] = eventCounter
+            }
+            lastObservedActiveVideoId = vid.id
+            if let cleanVidTok = Self.normalizeValidToken(activeVideoSessionToken) {
+                videoSessionToken[vid.id] = cleanVidTok
+            }
+            if connected {
+                tryBindByToken(voiceSessionId: sessionId, videoId: vid.id)
+            }
         }
+    }
+
+    func evaluateVoiceTerminationOwnership(
+        voiceSessionId: UInt64,
+        eventPeerIp: String = "",
+        currentVoiceConnected: Bool,
+        currentVoiceSessionId: UInt64,
+        activeVideo: (id: UUID, peerIp: String, attachedUptime: TimeInterval)?
+    ) -> (allowEndVoice: Bool, allowDisconnectBoundVideo: Bool, boundVideoId: UUID?, allowLockMac: Bool) {
+        _ = eventPeerIp
+        if voiceSessionId > 0 {
+            if maxSeenVoiceSessionId > voiceSessionId {
+                return (false, false, nil, false)
+            }
+            if currentVoiceConnected && currentVoiceSessionId > 0 && currentVoiceSessionId != voiceSessionId {
+                return (false, false, nil, false)
+            }
+        }
+        if let vid = activeVideo {
+            if voiceSessionId > 0,
+               voiceBoundVideoId[voiceSessionId] == vid.id,
+               videoBoundVoiceSessionId[vid.id] == voiceSessionId {
+                return (true, true, vid.id, true)
+            }
+            // Active video is NOT token-bound to this voice session -> clean up voice ONLY; keep video & Mac unlocked!
+            return (true, false, nil, false)
+        }
+        if voiceSessionId > 0, let lastVid = lastObservedActiveVideoId {
+            if voiceBoundVideoId[voiceSessionId] != lastVid &&
+               (videoOrderSeq[lastVid] ?? 0) > (voiceOrderSeq[voiceSessionId] ?? 0) {
+                return (true, false, nil, false)
+            }
+        }
+        return (true, false, nil, true)
     }
 
     func canVoiceSessionTerminateOrLock(
@@ -638,30 +741,13 @@ struct CrossChannelSessionOwnershipTracker {
         currentVoiceSessionId: UInt64,
         activeVideo: (id: UUID, peerIp: String, attachedUptime: TimeInterval)?
     ) -> Bool {
-        if voiceSessionId > 0 {
-            if maxSeenVoiceSessionId > voiceSessionId {
-                return false
-            }
-            if currentVoiceConnected && currentVoiceSessionId > 0 && currentVoiceSessionId != voiceSessionId {
-                return false
-            }
-        }
-        if let vid = activeVideo {
-            if let boundVid = voiceBoundVideoId[voiceSessionId] {
-                return boundVid == vid.id
-            }
-            if let vidBoundVoice = videoBoundVoiceSessionId[vid.id] {
-                return vidBoundVoice == voiceSessionId
-            }
-            let vIp = !eventPeerIp.isEmpty ? eventPeerIp : (voicePeerIp[voiceSessionId] ?? "")
-            if !Self.peerIpsCompatible(vIp, vid.peerIp) {
-                return false
-            }
-            if let vSeen = voiceFirstSeenUptime[voiceSessionId], (vid.attachedUptime - vSeen) > 8.0 {
-                return false
-            }
-        }
-        return true
+        return evaluateVoiceTerminationOwnership(
+            voiceSessionId: voiceSessionId,
+            eventPeerIp: eventPeerIp,
+            currentVoiceConnected: currentVoiceConnected,
+            currentVoiceSessionId: currentVoiceSessionId,
+            activeVideo: activeVideo
+        ).allowLockMac
     }
 
     func canVideoOriginTerminateOrLock(
@@ -669,24 +755,43 @@ struct CrossChannelSessionOwnershipTracker {
         currentVoiceConnected: Bool,
         currentVoiceSessionId: UInt64,
         activeVideoId: UUID?
-    ) -> (allowDisconnectVideo: Bool, allowEndVoiceAndLock: Bool) {
-        if let curVid = activeVideoId, curVid != videoOrigin {
-            return (false, false)
-        }
-        if currentVoiceConnected && currentVoiceSessionId > 0 {
-            if let boundVoice = videoBoundVoiceSessionId[videoOrigin] {
-                if currentVoiceSessionId != boundVoice {
-                    return (true, false)
-                }
-            } else if let voiceBoundVid = voiceBoundVideoId[currentVoiceSessionId], voiceBoundVid != videoOrigin {
-                return (true, false)
-            } else if let vAttach = videoAttachedUptime[videoOrigin],
-                      let sSeen = voiceFirstSeenUptime[currentVoiceSessionId],
-                      (sSeen - vAttach) > 8.0 {
-                return (true, false)
+    ) -> (allowDisconnectVideo: Bool, allowEndVoiceAndLock: Bool, boundVoiceSessionId: UInt64?) {
+        if let curVid = activeVideoId {
+            guard curVid == videoOrigin else {
+                return (false, false, nil)
+            }
+        } else {
+            guard lastObservedActiveVideoId == videoOrigin else {
+                return (false, false, nil)
             }
         }
-        return (true, true)
+        if let lastVid = lastObservedActiveVideoId, lastVid != videoOrigin {
+            return (false, false, nil)
+        }
+
+        if currentVoiceConnected {
+            guard currentVoiceSessionId > 0,
+                  let boundSid = videoBoundVoiceSessionId[videoOrigin],
+                  boundSid == currentVoiceSessionId,
+                  voiceBoundVideoId[currentVoiceSessionId] == videoOrigin,
+                  maxSeenVoiceSessionId <= boundSid else {
+                return (true, false, nil)
+            }
+            return (true, true, boundSid)
+        }
+
+        if maxSeenVoiceSessionId > 0 {
+            if let boundSid = videoBoundVoiceSessionId[videoOrigin] {
+                if maxSeenVoiceSessionId > boundSid {
+                    return (true, false, nil)
+                }
+                return (true, true, boundSid)
+            }
+            if (voiceOrderSeq[maxSeenVoiceSessionId] ?? 0) > (videoOrderSeq[videoOrigin] ?? 0) {
+                return (true, false, nil)
+            }
+        }
+        return (true, true, nil)
     }
 }
 
@@ -1159,12 +1264,14 @@ struct BridgeCommandEvent {
     var cmd: String
     var sessionId: UInt64
     var peerIp: String = ""
+    var clientSessionToken: String = ""
 }
 
 struct BridgeSessionSnapshot {
     var connected: Bool = false
     var sessionId: UInt64 = 0
     var peerIp: String = ""
+    var clientSessionToken: String = ""
     var bridgePid: Int32 = 0
     var cmd: String = ""
     var cmdSeq: UInt64 = 0
@@ -1283,9 +1390,12 @@ final class VoiceBridgeSupervisor {
 
     func shutdownPermanently() {
         procLock.lock()
+        let already = isShuttingDown
         isShuttingDown = true
         procLock.unlock()
-        stopBridge()
+        if !already {
+            stopBridge()
+        }
     }
 
     private func findOwnedBridgePids() -> [Int32] {
@@ -1390,6 +1500,8 @@ final class VoiceBridgeSupervisor {
         let conn = (obj["connected"] as? Bool) ?? false
         let sid = (obj["session_id"] as? NSNumber)?.uint64Value ?? 0
         let sip = (obj["peer_ip"] as? String) ?? ""
+        let rawTopTok = (obj["client_session_token"] as? String) ?? ""
+        let topTok = CrossChannelSessionOwnershipTracker.normalizeValidToken(rawTopTok) ?? ""
         let bpid = (obj["bridge_pid"] as? NSNumber)?.int32Value ?? 0
         let cmd = (obj["cmd"] as? String) ?? ""
         let cseq = (obj["cmdSeq"] as? NSNumber)?.uint64Value
@@ -1407,17 +1519,20 @@ final class VoiceBridgeSupervisor {
                 }
                 let esid = (item["session_id"] as? NSNumber)?.uint64Value ?? sid
                 let epip = (item["peer_ip"] as? String) ?? sip
-                parsedEvents.append(BridgeCommandEvent(seq: eseq, cmd: ecmd, sessionId: esid, peerIp: epip))
+                let rawEvTok = (item["client_session_token"] as? String) ?? ""
+                let evTok = CrossChannelSessionOwnershipTracker.normalizeValidToken(rawEvTok) ?? ""
+                parsedEvents.append(BridgeCommandEvent(seq: eseq, cmd: ecmd, sessionId: esid, peerIp: epip, clientSessionToken: evTok))
             }
             parsedEvents.sort { $0.seq < $1.seq }
         } else if cseq > 0 && !cmd.isEmpty {
-            parsedEvents.append(BridgeCommandEvent(seq: cseq, cmd: cmd, sessionId: sid, peerIp: sip))
+            parsedEvents.append(BridgeCommandEvent(seq: cseq, cmd: cmd, sessionId: sid, peerIp: sip, clientSessionToken: topTok))
         }
 
         return BridgeSessionSnapshot(
             connected: conn,
             sessionId: sid,
             peerIp: sip,
+            clientSessionToken: topTok,
             bridgePid: bpid,
             cmd: cmd,
             cmdSeq: cseq,
@@ -1520,6 +1635,12 @@ enum PhdvWireCodec {
     static let typeSuperseded: UInt8 = 0x16 // Server -> Client preemption notification ("SUPERSEDED")
     static let typeIdleHeartbeat: UInt8 = 0x17 // Server -> Client ~1.0s keepalive when video pipeline is healthy & idle
     static let typeLockState: UInt8 = 0x18 // Server -> Client explicit lock confirmation state ("LOCK_STATE:PENDING|LOCKED|DISABLED")
+    static let typeClientSession: UInt8 = 0x19 // Client -> Server logical cross-channel session token (16..64 ASCII hex/alnum)
+
+    static func sanitizeSessionToken(_ payload: [UInt8]) -> String? {
+        guard let str = String(bytes: payload, encoding: .utf8) else { return nil }
+        return CrossChannelSessionOwnershipTracker.normalizeValidToken(str)
+    }
 
     static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
         let ba = Array(a.utf8)
@@ -1640,7 +1761,7 @@ enum OtaIpaValidator {
         _ data: Data,
         expectedBundleId: String = "com.pockethud.voice.ios",
         expectedMarketingVersion: String = "1.7.4",
-        expectedBuildNumber: Int = 10704902
+        expectedBuildNumber: Int = 10704903
     ) -> (version: String, buildNumber: Int)? {
         guard data.count >= 22, data.count <= maxIpaBytes else { return nil }
         let searchMin = max(0, data.count - 65557)
@@ -1769,11 +1890,24 @@ private final class VideoClientConn {
     private var fd: Int32
     private var closed = false
     private var remainingUserSendBytes: Int = 0
+    private var _logicalSessionToken: String = ""
 
     init(fd: Int32, peerIp: String = "", attachedUptime: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         self.fd = fd
         self.peerIp = peerIp
         self.attachedUptime = attachedUptime
+    }
+
+    var logicalSessionToken: String {
+        lock.lock()
+        defer { lock.unlock() }
+        return _logicalSessionToken
+    }
+
+    func setLogicalSessionToken(_ token: String) {
+        lock.lock()
+        _logicalSessionToken = token
+        lock.unlock()
     }
 
     deinit {
@@ -1940,6 +2074,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
 
     var onExplicitEndSession: ((UUID) -> Void)?
     var onClientBecameActive: ((UUID) -> Void)?
+    var onClientSessionTokenUpdated: ((UUID, String) -> Void)?
     var onWakeAiRequested: (() -> Void)?
     var onStopAiRequested: (() -> Void)?
 
@@ -2079,6 +2214,20 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         defer { stateLock.unlock() }
         guard let cli = activeClient, cli.isAlive else { return nil }
         return (cli.identity, cli.peerIp, cli.attachedUptime)
+    }
+
+    func activeClientSessionToken(forOrigin origin: UUID? = nil) -> String {
+        stateLock.lock()
+        let cur = activeClient
+        stateLock.unlock()
+        guard let cli = cur, cli.isAlive else { return "" }
+        if let expected = origin, cli.identity != expected { return "" }
+        return cli.logicalSessionToken
+    }
+
+    @discardableResult
+    func disconnectClientIfMatching(id: UUID) -> Bool {
+        return disconnectActiveClientImmediately(onlyIfOrigin: id)
     }
 
     func sendClosingLockStateIfActive(_ stateText: String, onlyIfOrigin: UUID? = nil) {
@@ -2493,7 +2642,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { marketing = clean }
         }
-        var buildNum = 10704902
+        var buildNum = 10704903
         if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
            let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed > 0 {
@@ -2994,6 +3143,16 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             guard !payload.isEmpty, let cmdStr = String(bytes: payload, encoding: .utf8) else { return }
             hidQueue.async { [weak self] in
                 self?.handleKeyCmdOnHidQueue(cmdStr, origin: origin)
+            }
+        case PhdvWireCodec.typeClientSession:
+            guard let cleanToken = PhdvWireCodec.sanitizeSessionToken(payload) else { return }
+            stateLock.lock()
+            let cur = activeClient
+            stateLock.unlock()
+            guard let cli = cur, cli.isAlive, cli.identity == origin else { return }
+            cli.setLogicalSessionToken(cleanToken)
+            DispatchQueue.main.async { [weak self] in
+                self?.onClientSessionTokenUpdated?(origin, cleanToken)
             }
         default:
             break
@@ -3601,6 +3760,28 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         hasUnencodedTrailingFrame = false
 
         guard setupCompressionSessionOnCaptureQueue(width: newW, height: newH, initialTier: 3) else {
+            let nowUp = ProcessInfo.processInfo.systemUptime
+            pendingAsyncVtRebuildTier = 3
+            if consecutiveVtRebuildCount < Self.maxConsecutiveVtRebuilds {
+                let attemptIdx = consecutiveVtRebuildCount
+                consecutiveVtRebuildCount += 1
+                let backoff: TimeInterval = (attemptIdx == 0) ? 0.25 : ((attemptIdx == 1) ? 0.75 : 2.0)
+                let delay: TimeInterval = (attemptIdx + 1 >= Self.maxConsecutiveVtRebuilds) ? 5.0 : backoff
+                nextAllowedVtRebuildUptime = nowUp + delay
+                if consecutiveVtRebuildCount < Self.maxConsecutiveVtRebuilds {
+                    captureQueue.asyncAfter(deadline: .now() + backoff) { [weak self] in
+                        guard let self = self,
+                              self.hasActiveClient,
+                              self.scStream != nil,
+                              self.vtSession == nil,
+                              !self.isStartingCapture,
+                              let tier = self.pendingAsyncVtRebuildTier else { return }
+                        self.scheduleBoundedVtRebuildOnCaptureQueue(targetTier: tier)
+                    }
+                }
+            } else if nextAllowedVtRebuildUptime < nowUp + 5.0 {
+                nextAllowedVtRebuildUptime = nowUp + 5.0
+            }
             return
         }
         if let stream = scStream, let oldCfg = currentStreamConfig {
@@ -3681,7 +3862,27 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             encHeight = prevH
             stateLock.unlock()
             didDownshiftWidthForCongestion = true
-            _ = setupCompressionSessionOnCaptureQueue(width: prevW, height: prevH, initialTier: 0)
+            if !setupCompressionSessionOnCaptureQueue(width: prevW, height: prevH, initialTier: 0) {
+                let nowUp = ProcessInfo.processInfo.systemUptime
+                pendingAsyncVtRebuildTier = 0
+                if consecutiveVtRebuildCount < Self.maxConsecutiveVtRebuilds {
+                    let attemptIdx = consecutiveVtRebuildCount
+                    consecutiveVtRebuildCount += 1
+                    let backoff: TimeInterval = (attemptIdx == 0) ? 0.25 : ((attemptIdx == 1) ? 0.75 : 2.0)
+                    nextAllowedVtRebuildUptime = (attemptIdx + 1 >= Self.maxConsecutiveVtRebuilds) ? (nowUp + 5.0) : (nowUp + backoff)
+                    if consecutiveVtRebuildCount < Self.maxConsecutiveVtRebuilds {
+                        captureQueue.asyncAfter(deadline: .now() + backoff) { [weak self] in
+                            guard let self = self,
+                                  self.hasActiveClient,
+                                  self.scStream != nil,
+                                  self.vtSession == nil,
+                                  !self.isStartingCapture,
+                                  let tier = self.pendingAsyncVtRebuildTier else { return }
+                            self.scheduleBoundedVtRebuildOnCaptureQueue(targetTier: tier)
+                        }
+                    }
+                }
+            }
             return
         }
         fputs("[ARMux-ABR] upshifted encode resolution back to native \(nativeDims.width)x\(nativeDims.height) at Tier 0\n", stderr)
@@ -3715,30 +3916,49 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     /// Bounded VT rebuild scheduler (max 3 consecutive attempts with 0.25s / 0.75s / 2.0s backoff + 5.0s cooldown; zero synchronous recursion!).
-    private func scheduleBoundedVtRebuildOnCaptureQueue(targetTier: Int) {
+    private func scheduleBoundedVtRebuildOnCaptureQueue(
+        targetTier: Int,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
+        let clampedTier = max(0, min(3, targetTier))
+        pendingAsyncVtRebuildTier = clampedTier
         guard !isRebuildingVtSession else { return }
-        let nowUptime = ProcessInfo.processInfo.systemUptime
         if consecutiveVtRebuildCount >= Self.maxConsecutiveVtRebuilds {
             if vtSession != nil {
                 fputs("[ARMux-ABR] reached max consecutive VT rebuilds (\(Self.maxConsecutiveVtRebuilds)); entering 5.0s cooldown\n", stderr)
-                nextAllowedVtRebuildUptime = nowUptime + 5.0
                 destroyCompressionSessionOnCaptureQueue()
+            }
+            if nextAllowedVtRebuildUptime < nowUptime + 5.0 {
+                nextAllowedVtRebuildUptime = nowUptime + 5.0
             }
             return
         }
         if nowUptime < nextAllowedVtRebuildUptime {
-            pendingAsyncVtRebuildTier = targetTier
+            let waitDelay = max(0.05, nextAllowedVtRebuildUptime - nowUptime)
+            captureQueue.asyncAfter(deadline: .now() + waitDelay) { [weak self] in
+                guard let self = self,
+                      self.hasActiveClient,
+                      self.scStream != nil,
+                      self.vtSession == nil,
+                      !self.isStartingCapture,
+                      let tier = self.pendingAsyncVtRebuildTier else { return }
+                self.scheduleBoundedVtRebuildOnCaptureQueue(targetTier: tier)
+            }
             return
         }
         let attemptIdx = consecutiveVtRebuildCount
         consecutiveVtRebuildCount += 1
         let backoff: TimeInterval = (attemptIdx == 0) ? 0.25 : ((attemptIdx == 1) ? 0.75 : 2.0)
-        nextAllowedVtRebuildUptime = nowUptime + backoff
-        pendingAsyncVtRebuildTier = nil
-        rebuildCompressionSessionOnCaptureQueue(targetTier: targetTier)
+        nextAllowedVtRebuildUptime = (attemptIdx + 1 >= Self.maxConsecutiveVtRebuilds)
+            ? (nowUptime + 5.0)
+            : (nowUptime + backoff)
+        rebuildCompressionSessionOnCaptureQueue(targetTier: clampedTier, nowUptime: nowUptime)
     }
 
-    private func rebuildCompressionSessionOnCaptureQueue(targetTier: Int) {
+    private func rebuildCompressionSessionOnCaptureQueue(
+        targetTier: Int,
+        nowUptime: TimeInterval = ProcessInfo.processInfo.systemUptime
+    ) {
         guard !isRebuildingVtSession else { return }
         isRebuildingVtSession = true
         defer { isRebuildingVtSession = false }
@@ -3746,6 +3966,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         stateLock.lock()
         guard let curActive = activeClient, curActive.isAlive else {
             stateLock.unlock()
+            pendingAsyncVtRebuildTier = nil
             return
         }
         let w = encWidth
@@ -3766,8 +3987,22 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         stateLock.unlock()
 
         guard setupCompressionSessionOnCaptureQueue(width: w, height: h, initialTier: targetTier) else {
+            pendingAsyncVtRebuildTier = targetTier
+            if consecutiveVtRebuildCount < Self.maxConsecutiveVtRebuilds {
+                let retryDelay = max(0.05, nextAllowedVtRebuildUptime - nowUptime)
+                captureQueue.asyncAfter(deadline: .now() + retryDelay) { [weak self] in
+                    guard let self = self,
+                          self.hasActiveClient,
+                          self.scStream != nil,
+                          self.vtSession == nil,
+                          !self.isStartingCapture,
+                          let tier = self.pendingAsyncVtRebuildTier else { return }
+                    self.scheduleBoundedVtRebuildOnCaptureQueue(targetTier: tier)
+                }
+            }
             return
         }
+        pendingAsyncVtRebuildTier = nil
         captureQueue.async { [weak self] in
             guard let self = self, self.hasActiveClient else { return }
             self.reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
@@ -3790,13 +4025,16 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
 
         // Recover after bounded VT rebuild cooldown or deferred backoff retry
-        if scStream != nil && vtSession == nil && !isStartingCapture {
-            if consecutiveVtRebuildCount >= Self.maxConsecutiveVtRebuilds && nowUptime >= nextAllowedVtRebuildUptime {
-                teardownCaptureOnCaptureQueue()
-                attemptStartCaptureOrNotifyPermOnCaptureQueue()
-                return
-            } else if let pendTier = pendingAsyncVtRebuildTier, nowUptime >= nextAllowedVtRebuildUptime {
-                scheduleBoundedVtRebuildOnCaptureQueue(targetTier: pendTier)
+        if scStream != nil && vtSession == nil && !isRebuildingVtSession && !isStartingCapture {
+            if consecutiveVtRebuildCount >= Self.maxConsecutiveVtRebuilds {
+                if nowUptime >= nextAllowedVtRebuildUptime {
+                    teardownCaptureOnCaptureQueue()
+                    attemptStartCaptureOrNotifyPermOnCaptureQueue()
+                    return
+                }
+            } else if nowUptime >= nextAllowedVtRebuildUptime {
+                let retryTier = pendingAsyncVtRebuildTier ?? 1
+                scheduleBoundedVtRebuildOnCaptureQueue(targetTier: retryTier, nowUptime: nowUptime)
             }
         }
 
@@ -4195,6 +4433,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             statusPrepare: stPrep
         )
         vtSession = vt
+        pendingAsyncVtRebuildTier = nil
         return true
     }
 
@@ -4584,11 +4823,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             return
         }
 
+        guard let sbuf = sampleBuffer, CMSampleBufferDataIsReady(sbuf) else { return }
         captureQueue.async { [weak self] in
             self?.consecutiveVtRebuildCount = 0
         }
-
-        guard let sbuf = sampleBuffer, CMSampleBufferDataIsReady(sbuf) else { return }
         handleEncodedSampleBuffer(sbuf, frameEpoch: frameEpoch)
     }
 
@@ -5274,6 +5512,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             self.lastObservedVideoClientId = newClientId
             if let vidSnap = self.videoServer.activeClientSnapshot() {
                 let vSnap = self.supervisor.readSessionSnapshot()
+                let vidTok = self.videoServer.activeClientSessionToken(forOrigin: vidSnap.id)
                 self.sessionOwnership.observeBridgePid(vSnap.bridgePid)
                 self.sessionOwnership.observeActiveVideo(
                     id: vidSnap.id,
@@ -5281,10 +5520,29 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     attachedUptime: vidSnap.attachedUptime,
                     currentVoiceSessionId: vSnap.sessionId,
                     currentVoiceConnected: vSnap.connected,
-                    currentVoicePeerIp: vSnap.peerIp
+                    currentVoicePeerIp: vSnap.peerIp,
+                    sessionToken: vidTok,
+                    currentVoiceSessionToken: vSnap.clientSessionToken
                 )
             }
             self.pollSessionEventsAndStatus()
+        }
+        videoServer.onClientSessionTokenUpdated = { [weak self] origin, token in
+            guard let self = self else { return }
+            if let vidSnap = self.videoServer.activeClientSnapshot(), vidSnap.id == origin {
+                let vSnap = self.supervisor.readSessionSnapshot()
+                self.sessionOwnership.observeBridgePid(vSnap.bridgePid)
+                self.sessionOwnership.observeActiveVideo(
+                    id: vidSnap.id,
+                    peerIp: vidSnap.peerIp,
+                    attachedUptime: vidSnap.attachedUptime,
+                    currentVoiceSessionId: vSnap.sessionId,
+                    currentVoiceConnected: vSnap.connected,
+                    currentVoicePeerIp: vSnap.peerIp,
+                    sessionToken: token,
+                    currentVoiceSessionToken: vSnap.clientSessionToken
+                )
+            }
         }
         videoServer.onExplicitEndSession = { [weak self] origin in
             self?.executeImmediateEndSessionLock(videoOrigin: origin)
@@ -5357,6 +5615,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             if lockedNow || (!awaitingLockForceRequired && !config.isAutoLockOnDisconnectEnabled) {
                 awaitingLockConfirmation = false
                 awaitingLockForceRequired = false
+                lastLockRetryUptime = 0
                 brightnessBlocker.setEnforced(false)
                 privacyShield.hide()
                 backlight.restoreOriginal()
@@ -5380,10 +5639,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if lockedNow {
             return "LOCK_STATE:LOCKED"
         }
-        if awaitingLockConfirmation {
+        let autoLockOn = config?.isAutoLockOnDisconnectEnabled ?? true
+        if awaitingLockConfirmation || (pendingAutoRelockUptime != nil && autoLockOn) {
             return "LOCK_STATE:PENDING"
         }
-        if !(config?.isAutoLockOnDisconnectEnabled ?? true) && !awaitingLockForceRequired {
+        if !autoLockOn && !awaitingLockForceRequired {
             return "LOCK_STATE:DISABLED"
         }
         return "LOCK_STATE:UNLOCKED"
@@ -5395,6 +5655,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let vidActive = videoServer.hasActiveClient
         let voiceActive = snap.connected && supervisor.currentBridgePid > 0 && (snap.bridgePid == 0 || snap.bridgePid == supervisor.currentBridgePid)
         let activeClientAny = wasConnected || vidActive || voiceActive
+        let graceActive = (pendingAutoRelockUptime != nil || pendingBrightnessRestoreUptime != nil) && !lockedNow
         let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
         let execPath = (Bundle.main.executableURL ?? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/ARMuxSafe")).standardizedFileURL.path
         let payload: [String: Any] = [
@@ -5408,6 +5669,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             "has_active_client": activeClientAny,
             "video_connected": vidActive,
             "voice_connected": voiceActive,
+            "disconnect_grace_active": graceActive,
             "awaiting_lock_confirmation": awaitingLockConfirmation,
             "screen_locked": lockedNow,
             "auto_lock_enabled": config?.isAutoLockOnDisconnectEnabled ?? true,
@@ -5423,6 +5685,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func confirmLocalManualRecoveryAndUnshield() {
         awaitingLockConfirmation = false
         awaitingLockForceRequired = false
+        lastLockRetryUptime = 0
         lockSequenceId &+= 1
         brightnessBlocker.setEnforced(false)
         privacyShield.hide()
@@ -5432,7 +5695,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func ensureTerminationLockWatchRunning() {
-        if !awaitingLockConfirmation {
+        if !awaitingLockConfirmation || lastLockRetryUptime <= 0 {
             lockAndIlluminateLockScreen(forceLock: awaitingLockForceRequired)
         }
         guard terminationWatchTimer == nil else { return }
@@ -5442,6 +5705,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func completeDeferredTerminationIfReady() {
+        guard pendingAppTerminateReply || pendingSignalExitAfterLock || pendingRelaunchBundlePath != nil else {
+            return
+        }
         let lockedNow = MacSessionLockController.isScreenLocked()
         let lockAllowedToClear = lockedNow || !awaitingLockConfirmation || (!awaitingLockForceRequired && !(config?.isAutoLockOnDisconnectEnabled ?? true))
         guard lockAllowedToClear else {
@@ -5452,6 +5718,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         terminationWatchTimer = nil
         awaitingLockConfirmation = false
         awaitingLockForceRequired = false
+        lastLockRetryUptime = 0
         performGracefulShutdownAndCleanup()
         writeAppStatusSnapshot(terminating: true, running: false)
 
@@ -5487,21 +5754,25 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         if mustConfirmLock {
             // NEVER lift LocalPrivacyShield or expose unshielded brightness before macOS confirms screen lock!
+            // Unify controlled quit with lockAndIlluminateLockScreen -> pollUntilLockedThenIlluminate so retries & emergency recovery UI engage!
             wasConnected = false
             pendingAutoRelockUptime = nil
-            awaitingLockConfirmation = true
-            if backlight.isDimmedByApp {
-                privacyShield.show(interactiveLockRetry: false)
+            pendingAutoRelockHardCapUptime = nil
+            if !awaitingLockConfirmation || lastLockRetryUptime <= 0 {
+                lockAndIlluminateLockScreen(forceLock: awaitingLockForceRequired)
             } else {
-                privacyShield.show(interactiveLockRetry: true)
+                if !privacyShield.visible {
+                    privacyShield.show(interactiveLockRetry: !backlight.isDimmedByApp)
+                }
+                lockController.lockScreenImmediateOnly()
             }
-            lockController.lockScreenImmediateOnly()
             return
         }
 
         didPerformShutdownCleanup = true
         awaitingLockConfirmation = false
         awaitingLockForceRequired = false
+        lastLockRetryUptime = 0
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NotificationCenter.default.removeObserver(self)
         brightnessBlocker.stop()
@@ -5671,10 +5942,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if MacSessionLockController.isScreenLocked() {
             awaitingLockConfirmation = false
             awaitingLockForceRequired = false
+            lastLockRetryUptime = 0
             brightnessBlocker.setEnforced(false)
             lockController.wakeDisplayForLockScreenConfirmation()
             privacyShield.hide()
             backlight.restoreOriginal()
+            completeDeferredTerminationIfReady()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
                 guard let self = self, self.lockSequenceId == seq, !self.wasConnected, !self.videoServer.hasActiveClient else { return }
                 self.backlight.restoreOriginal()
@@ -5684,9 +5957,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         if !awaitingLockForceRequired && !config.isAutoLockOnDisconnectEnabled {
             awaitingLockConfirmation = false
+            lastLockRetryUptime = 0
             brightnessBlocker.setEnforced(false)
             privacyShield.hide()
             backlight.restoreOriginal()
+            completeDeferredTerminationIfReady()
             return
         }
 
@@ -5737,6 +6012,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         // Clear sessionEndingCooldownUntil immediately whenever a brand-new VideoClientConn.identity (!= lastEndedVideoClientId) becomes active!
         let activeVidSnap = videoServer.activeClientSnapshot()
+        let activeVidToken = activeVidSnap.map { videoServer.activeClientSessionToken(forOrigin: $0.id) } ?? ""
         if let vidSnap = activeVidSnap {
             if vidSnap.id != lastEndedVideoClientId && vidSnap.id != lastObservedVideoClientId {
                 lastObservedVideoClientId = vidSnap.id
@@ -5756,7 +6032,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     attachedUptime: vidSnap.attachedUptime,
                     currentVoiceSessionId: snap.sessionId,
                     currentVoiceConnected: snap.connected,
-                    currentVoicePeerIp: snap.peerIp
+                    currentVoicePeerIp: snap.peerIp,
+                    sessionToken: activeVidToken,
+                    currentVoiceSessionToken: snap.clientSessionToken
                 )
             }
             if snap.sessionId > 0 {
@@ -5765,7 +6043,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     connected: snap.connected,
                     peerIp: snap.peerIp,
                     nowUptime: nowUptime,
-                    activeVideo: activeVidSnap
+                    activeVideo: activeVidSnap,
+                    sessionToken: snap.clientSessionToken,
+                    activeVideoSessionToken: activeVidToken
                 )
             }
         }
@@ -5792,30 +6072,40 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             for ev in snap.events where ev.seq > lastHandledCmdSeq {
                 lastHandledCmdSeq = ev.seq
                 if ev.sessionId > 0 {
+                    let evTok = !ev.clientSessionToken.isEmpty
+                        ? ev.clientSessionToken
+                        : ((snap.sessionId == ev.sessionId) ? snap.clientSessionToken : "")
                     sessionOwnership.observeVoiceSession(
                         sessionId: ev.sessionId,
                         connected: snap.connected && snap.sessionId == ev.sessionId,
                         peerIp: ev.peerIp,
                         nowUptime: nowUptime,
-                        activeVideo: activeVidSnap
+                        activeVideo: activeVidSnap,
+                        sessionToken: evTok,
+                        activeVideoSessionToken: activeVidToken
                     )
                 }
                 switch ev.cmd {
+                case "CLIENT_SESS_BOUND":
+                    break
                 case "TOGGLE_MAC_BLACKOUT":
                     // Privacy hard-lock: while connected, NEVER allow un-dimming the unlocked Mac screen!
                     backlight.enforceZeroDuringActiveSession()
                     manualRevealOverride = false
                 case "LOCK_MAC_NOW":
-                    let ownsCurrent = sessionOwnership.canVoiceSessionTerminateOrLock(
+                    let voicePerm = sessionOwnership.evaluateVoiceTerminationOwnership(
                         voiceSessionId: ev.sessionId,
                         eventPeerIp: ev.peerIp,
                         currentVoiceConnected: snap.connected,
                         currentVoiceSessionId: snap.sessionId,
                         activeVideo: activeVidSnap
                     )
-                    if ownsCurrent {
+                    if voicePerm.allowLockMac {
                         executeImmediateEndSessionLock(voiceSessionOrigin: ev.sessionId, forceLock: true)
                         return
+                    } else if voicePerm.allowEndVoice && ev.sessionId > 0 {
+                        ignoredVoiceSessionId = ev.sessionId
+                        ignoredVoiceBridgePid = snap.bridgePid
                     } else if ev.sessionId > 0 {
                         ignoredVoiceSessionId = ev.sessionId
                         ignoredVoiceBridgePid = snap.bridgePid
@@ -5834,16 +6124,16 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 case "AI_AUTO_SLEEP", "AI_STOP_SKYDIVE":
                     skydiveController.sleepVoice()
                 case "END_SESSION":
-                    // Cross-channel ownership gate: reject stale END_SESSION from Phone A's voice session if Phone B
-                    // has ALREADY taken over `:48020` voice OR `:48021` video!
-                    let ownsCurrent = sessionOwnership.canVoiceSessionTerminateOrLock(
+                    // Strict token-bound cross-channel ownership gate:
+                    // Unbound or superseded voice sessions NEVER disconnect an unbound active video stream or lock Mac!
+                    let voicePerm = sessionOwnership.evaluateVoiceTerminationOwnership(
                         voiceSessionId: ev.sessionId,
                         eventPeerIp: ev.peerIp,
                         currentVoiceConnected: snap.connected,
                         currentVoiceSessionId: snap.sessionId,
                         activeVideo: activeVidSnap
                     )
-                    if ownsCurrent {
+                    if voicePerm.allowLockMac {
                         explicitEndRequested = true
                         executeImmediateEndSessionLock(voiceSessionOrigin: ev.sessionId)
                         return
@@ -5886,6 +6176,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             lockSequenceId &+= 1
             awaitingLockConfirmation = false
             awaitingLockForceRequired = false
+            lastLockRetryUptime = 0
             lastExplicitLockTime = 0
             manualRevealOverride = false
             pendingAutoRelockUptime = nil
@@ -5902,6 +6193,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             requestAudioIsolationSerial(isolated: true)
             privacyShield.show(interactiveLockRetry: false)
             backlight.enforceZeroDuringActiveSession()
+            writeAppStatusSnapshot()
             refreshFullUiStatus()
             return
         } else if !activeNow && wasConnected {
@@ -5922,6 +6214,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     pendingAutoRelockHardCapUptime = nil
                     pendingBrightnessRestoreUptime = nowUptime + 4.0
                 }
+                writeAppStatusSnapshot()
             }
             refreshFullUiStatus()
             return
@@ -5937,6 +6230,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             brightnessBlocker.setEnforced(false)
             requestAudioIsolationSerial(isolated: false)
             backlight.restoreOriginal()
+            writeAppStatusSnapshot()
             refreshFullUiStatus()
         }
 
@@ -5956,6 +6250,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     brightnessBlocker.setEnforced(false)
                     privacyShield.hide()
                     backlight.restoreOriginal()
+                    writeAppStatusSnapshot()
                 }
             }
         }
@@ -5968,11 +6263,42 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func executeImmediateEndSessionLock(videoOrigin: UUID? = nil, voiceSessionOrigin: UInt64 = 0, forceLock: Bool = false) {
+        let nowUptime = ProcessInfo.processInfo.systemUptime
         let curSnap = supervisor.readSessionSnapshot()
         let activeVidSnap = videoServer.activeClientSnapshot()
+        let activeVidTok = activeVidSnap.map { videoServer.activeClientSessionToken(forOrigin: $0.id) } ?? ""
+        let liveBridgePid = supervisor.currentBridgePid
+        if liveBridgePid > 0 && (curSnap.bridgePid == 0 || curSnap.bridgePid == liveBridgePid) {
+            sessionOwnership.observeBridgePid(curSnap.bridgePid > 0 ? curSnap.bridgePid : liveBridgePid)
+            if let vidSnap = activeVidSnap {
+                sessionOwnership.observeActiveVideo(
+                    id: vidSnap.id,
+                    peerIp: vidSnap.peerIp,
+                    attachedUptime: vidSnap.attachedUptime,
+                    currentVoiceSessionId: curSnap.sessionId,
+                    currentVoiceConnected: curSnap.connected,
+                    currentVoicePeerIp: curSnap.peerIp,
+                    sessionToken: activeVidTok,
+                    currentVoiceSessionToken: curSnap.clientSessionToken
+                )
+            }
+            if curSnap.sessionId > 0 {
+                sessionOwnership.observeVoiceSession(
+                    sessionId: curSnap.sessionId,
+                    connected: curSnap.connected,
+                    peerIp: curSnap.peerIp,
+                    nowUptime: nowUptime,
+                    activeVideo: activeVidSnap,
+                    sessionToken: curSnap.clientSessionToken,
+                    activeVideoSessionToken: activeVidTok
+                )
+            }
+        }
+
         let lockedBefore = MacSessionLockController.isScreenLocked()
         let willRequestLock = forceLock || config.isAutoLockOnDisconnectEnabled
         let closingLockTag = lockedBefore ? "LOCK_STATE:LOCKED" : (willRequestLock ? "LOCK_STATE:PENDING" : "LOCK_STATE:DISABLED")
+        var verifiedVoiceSessionToIgnore: UInt64 = 0
 
         if let expectedOrigin = videoOrigin {
             let perm = sessionOwnership.canVideoOriginTerminateOrLock(
@@ -5982,33 +6308,83 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 activeVideoId: activeVidSnap?.id
             )
             guard perm.allowDisconnectVideo else { return }
-            videoServer.sendClosingLockStateIfActive(closingLockTag, onlyIfOrigin: expectedOrigin)
-            guard videoServer.disconnectActiveClientImmediately(onlyIfOrigin: expectedOrigin) else {
+            if perm.allowEndVoiceAndLock {
+                videoServer.sendClosingLockStateIfActive(closingLockTag, onlyIfOrigin: expectedOrigin)
+            }
+            guard videoServer.disconnectClientIfMatching(id: expectedOrigin) else {
                 return
             }
             lastEndedVideoClientId = expectedOrigin
             guard perm.allowEndVoiceAndLock else {
-                // Newer Phone B voice session has already taken over `:48020` -> do NOT kill B or lock Mac!
+                // Unbound or newer voice session is active on :48020 -> disconnect ONLY this video stream; keep voice & Mac untouched!
                 writeAppStatusSnapshot()
                 refreshFullUiStatus()
                 return
             }
+            // Re-verify right after video teardown that no newer voice or video session attached concurrently!
+            let postSnap = supervisor.readSessionSnapshot()
+            if postSnap.connected && postSnap.sessionId != (perm.boundVoiceSessionId ?? 0) {
+                writeAppStatusSnapshot()
+                refreshFullUiStatus()
+                return
+            }
+            if let postVid = videoServer.activeClientIdentity, postVid != expectedOrigin {
+                writeAppStatusSnapshot()
+                refreshFullUiStatus()
+                return
+            }
+            if let boundSid = perm.boundVoiceSessionId, boundSid > 0 {
+                verifiedVoiceSessionToIgnore = boundSid
+            }
         } else {
             if voiceSessionOrigin > 0 {
-                let ownsCurrent = sessionOwnership.canVoiceSessionTerminateOrLock(
+                let voicePerm = sessionOwnership.evaluateVoiceTerminationOwnership(
                     voiceSessionId: voiceSessionOrigin,
                     eventPeerIp: "",
                     currentVoiceConnected: curSnap.connected,
                     currentVoiceSessionId: curSnap.sessionId,
                     activeVideo: activeVidSnap
                 )
-                guard ownsCurrent else { return }
+                guard voicePerm.allowLockMac else {
+                    if voicePerm.allowEndVoice {
+                        ignoredVoiceSessionId = voiceSessionOrigin
+                        ignoredVoiceBridgePid = curSnap.bridgePid
+                        writeAppStatusSnapshot()
+                        refreshFullUiStatus()
+                    }
+                    return
+                }
+                if voicePerm.allowDisconnectBoundVideo, let boundVidId = voicePerm.boundVideoId {
+                    videoServer.sendClosingLockStateIfActive(closingLockTag, onlyIfOrigin: boundVidId)
+                    guard videoServer.disconnectClientIfMatching(id: boundVidId) else {
+                        return
+                    }
+                    lastEndedVideoClientId = boundVidId
+                } else if activeVidSnap != nil {
+                    // Active video is NOT bound to voiceSessionOrigin -> NEVER blindly disconnect active video!
+                    return
+                }
+                // Re-verify right before locking that no brand-new video or newer voice session attached!
+                if videoServer.activeClientIdentity != nil {
+                    return
+                }
+                let postSnap = supervisor.readSessionSnapshot()
+                if postSnap.connected && postSnap.sessionId > voiceSessionOrigin {
+                    return
+                }
+                verifiedVoiceSessionToIgnore = voiceSessionOrigin
+            } else {
+                if let vidId = activeVidSnap?.id {
+                    videoServer.sendClosingLockStateIfActive(closingLockTag, onlyIfOrigin: vidId)
+                    guard videoServer.disconnectClientIfMatching(id: vidId) else {
+                        return
+                    }
+                    lastEndedVideoClientId = vidId
+                }
+                if curSnap.sessionId > 0 {
+                    verifiedVoiceSessionToIgnore = curSnap.sessionId
+                }
             }
-            if let vid = activeVidSnap?.id {
-                lastEndedVideoClientId = vid
-                videoServer.sendClosingLockStateIfActive(closingLockTag, onlyIfOrigin: vid)
-            }
-            _ = videoServer.disconnectActiveClientImmediately()
         }
         lastObservedVideoClientId = nil
 
@@ -6017,11 +6393,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         lastExplicitLockTime = now
         sessionEndingCooldownUntil = now + 1.4
 
-        if voiceSessionOrigin > 0 {
-            ignoredVoiceSessionId = voiceSessionOrigin
-            ignoredVoiceBridgePid = curSnap.bridgePid
-        } else if curSnap.sessionId > 0 {
-            ignoredVoiceSessionId = curSnap.sessionId
+        if verifiedVoiceSessionToIgnore > 0 {
+            ignoredVoiceSessionId = verifiedVoiceSessionToIgnore
             ignoredVoiceBridgePid = curSnap.bridgePid
         }
 
@@ -6044,6 +6417,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         } else {
             awaitingLockConfirmation = false
             awaitingLockForceRequired = false
+            lastLockRetryUptime = 0
             brightnessBlocker.setEnforced(false)
             privacyShield.hide()
             backlight.restoreOriginal()
@@ -6382,14 +6756,20 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     @objc private func toggleAutoRelock() {
         config.autoLockOnDisconnect = !config.isAutoLockOnDisconnectEnabled
         store.save(config)
-        if !config.isAutoLockOnDisconnectEnabled && !wasConnected && !videoServer.hasActiveClient && !awaitingLockForceRequired {
+        if !config.isAutoLockOnDisconnectEnabled && !awaitingLockForceRequired {
             pendingAutoRelockUptime = nil
             pendingAutoRelockHardCapUptime = nil
-            awaitingLockConfirmation = false
-            brightnessBlocker.setEnforced(false)
-            privacyShield.hide()
-            backlight.restoreOriginal()
-            completeDeferredTerminationIfReady()
+            if !wasConnected && !videoServer.hasActiveClient {
+                if awaitingLockConfirmation {
+                    awaitingLockConfirmation = false
+                    lastLockRetryUptime = 0
+                    lockSequenceId &+= 1
+                }
+                brightnessBlocker.setEnforced(false)
+                privacyShield.hide()
+                backlight.restoreOriginal()
+                completeDeferredTerminationIfReady()
+            }
         }
         writeAppStatusSnapshot()
         refreshFullUiStatus()
@@ -6821,26 +7201,99 @@ func runSelfTest() -> Int32 {
         return 1
     }
 
-    // Cross-channel (:48020 voice <-> :48021 video) ownership protection check
+    // Strict token-bound CrossChannelSessionOwnershipTracker self-tests (6 scenarios):
+    // 1) Bound voice-first + video across dual IPs (LAN + Seal VPN)
+    // 2) Bound video-first + voice across dual IPs
+    // 3) Unbound different IP (2s apart, video first then voice) -> isolated!
+    // 4) Unbound same NAT egress IP (2s apart, video first then voice) -> isolated!
+    // 5) Unbound reverse order (voice first then video) -> isolated!
+    // 6) Rapid Phone A -> Phone B handover (late END_SESSION & late 0x13 strictly rejected!)
     do {
+        let tokA = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        let tokB = "f0e1d2c3b4a5968778695a4b3c2d1e0f"
+
+        // Case 1: Bound (voice first on LAN IP, then video on Seal CGNAT IP with matching token)
+        var boundVoiceFirst = CrossChannelSessionOwnershipTracker()
+        boundVoiceFirst.observeBridgePid(4200)
+        let bfVid = (id: UUID(), peerIp: "100.64.12.8", attachedUptime: 101.2)
+        boundVoiceFirst.observeVoiceSession(sessionId: 1, connected: true, peerIp: "10.79.241.59", nowUptime: 100.0, activeVideo: nil, sessionToken: tokA)
+        boundVoiceFirst.observeActiveVideo(id: bfVid.id, peerIp: bfVid.peerIp, attachedUptime: bfVid.attachedUptime, currentVoiceSessionId: 1, currentVoiceConnected: true, currentVoicePeerIp: "10.79.241.59", sessionToken: tokA, currentVoiceSessionToken: tokA)
+        let bfVidPerm = boundVoiceFirst.canVideoOriginTerminateOrLock(videoOrigin: bfVid.id, currentVoiceConnected: true, currentVoiceSessionId: 1, activeVideoId: bfVid.id)
+        let bfVoicePerm = boundVoiceFirst.evaluateVoiceTerminationOwnership(voiceSessionId: 1, currentVoiceConnected: true, currentVoiceSessionId: 1, activeVideo: bfVid)
+        guard bfVidPerm.allowDisconnectVideo && bfVidPerm.allowEndVoiceAndLock && bfVidPerm.boundVoiceSessionId == 1,
+              bfVoicePerm.allowEndVoice && bfVoicePerm.allowDisconnectBoundVideo && bfVoicePerm.boundVideoId == bfVid.id && bfVoicePerm.allowLockMac else {
+            fputs("[FAIL] CrossChannelSessionOwnershipTracker Case 1 (bound voice-first dual-IP) failed\n", stderr)
+            return 1
+        }
+
+        // Case 2: Bound (video first on LAN IP, then voice on Seal CGNAT IP with matching token)
+        var boundVidFirst = CrossChannelSessionOwnershipTracker()
+        boundVidFirst.observeBridgePid(4200)
+        let vfVid = (id: UUID(), peerIp: "10.79.241.59", attachedUptime: 200.0)
+        boundVidFirst.observeActiveVideo(id: vfVid.id, peerIp: vfVid.peerIp, attachedUptime: vfVid.attachedUptime, currentVoiceSessionId: 0, currentVoiceConnected: false, currentVoicePeerIp: "", sessionToken: tokA)
+        boundVidFirst.observeVoiceSession(sessionId: 1, connected: true, peerIp: "100.64.12.8", nowUptime: 201.5, activeVideo: vfVid, sessionToken: tokA, activeVideoSessionToken: tokA)
+        let vfVidPerm = boundVidFirst.canVideoOriginTerminateOrLock(videoOrigin: vfVid.id, currentVoiceConnected: true, currentVoiceSessionId: 1, activeVideoId: vfVid.id)
+        let vfVoicePerm = boundVidFirst.evaluateVoiceTerminationOwnership(voiceSessionId: 1, currentVoiceConnected: true, currentVoiceSessionId: 1, activeVideo: vfVid)
+        guard vfVidPerm.allowDisconnectVideo && vfVidPerm.allowEndVoiceAndLock && vfVidPerm.boundVoiceSessionId == 1,
+              vfVoicePerm.allowEndVoice && vfVoicePerm.allowDisconnectBoundVideo && vfVoicePerm.boundVideoId == vfVid.id && vfVoicePerm.allowLockMac else {
+            fputs("[FAIL] CrossChannelSessionOwnershipTracker Case 2 (bound video-first dual-IP) failed\n", stderr)
+            return 1
+        }
+
+        // Case 3 & 4: Unbound video A (192.168.1.42) then voice B 2s later (different IP 192.168.1.43 AND same NAT egress 192.168.1.42)
+        for peerB in ["192.168.1.43", "192.168.1.42"] {
+            var unboundVidFirst = CrossChannelSessionOwnershipTracker()
+            unboundVidFirst.observeBridgePid(100)
+            let uVid = (id: UUID(), peerIp: "192.168.1.42", attachedUptime: 103.0)
+            unboundVidFirst.observeActiveVideo(id: uVid.id, peerIp: uVid.peerIp, attachedUptime: uVid.attachedUptime, currentVoiceSessionId: 0, currentVoiceConnected: false, currentVoicePeerIp: "")
+            unboundVidFirst.observeActiveVideo(id: uVid.id, peerIp: uVid.peerIp, attachedUptime: uVid.attachedUptime, currentVoiceSessionId: 1, currentVoiceConnected: true, currentVoicePeerIp: peerB)
+            unboundVidFirst.observeVoiceSession(sessionId: 1, connected: true, peerIp: peerB, nowUptime: 105.0, activeVideo: uVid)
+            let uRes = unboundVidFirst.canVideoOriginTerminateOrLock(videoOrigin: uVid.id, currentVoiceConnected: true, currentVoiceSessionId: 1, activeVideoId: uVid.id)
+            guard uRes.allowDisconnectVideo && !uRes.allowEndVoiceAndLock && uRes.boundVoiceSessionId == nil else {
+                fputs("[FAIL] CrossChannelSessionOwnershipTracker Case 3/4 (unbound video-first \(peerB)) failed\n", stderr)
+                return 1
+            }
+        }
+
+        // Case 5: Unbound reverse order (voice A first, then video B 1.5s later on same IP with mismatched/empty tokens)
+        var unboundRev = CrossChannelSessionOwnershipTracker()
+        unboundRev.observeBridgePid(100)
+        let revVid = (id: UUID(), peerIp: "192.168.1.42", attachedUptime: 101.5)
+        unboundRev.observeVoiceSession(sessionId: 1, connected: true, peerIp: "192.168.1.42", nowUptime: 100.0, activeVideo: nil)
+        unboundRev.observeActiveVideo(id: revVid.id, peerIp: revVid.peerIp, attachedUptime: revVid.attachedUptime, currentVoiceSessionId: 1, currentVoiceConnected: true, currentVoicePeerIp: "192.168.1.42")
+        let revVoicePerm = unboundRev.evaluateVoiceTerminationOwnership(voiceSessionId: 1, currentVoiceConnected: true, currentVoiceSessionId: 1, activeVideo: revVid)
+        let revVidPerm = unboundRev.canVideoOriginTerminateOrLock(videoOrigin: revVid.id, currentVoiceConnected: true, currentVoiceSessionId: 1, activeVideoId: revVid.id)
+        guard revVoicePerm.allowEndVoice && !revVoicePerm.allowDisconnectBoundVideo && revVoicePerm.boundVideoId == nil && !revVoicePerm.allowLockMac,
+              revVidPerm.allowDisconnectVideo && !revVidPerm.allowEndVoiceAndLock else {
+            fputs("[FAIL] CrossChannelSessionOwnershipTracker Case 5 (unbound reverse order) failed\n", stderr)
+            return 1
+        }
+
+        // Case 6: Rapid Phone A (tokA) -> Phone B (tokB) handover
         var tracker = CrossChannelSessionOwnershipTracker()
         tracker.observeBridgePid(4200)
         let uuidA = UUID()
         let uuidB = UUID()
-        tracker.observeVoiceSession(sessionId: 1, connected: true, peerIp: "10.79.241.59", nowUptime: 100.0, activeVideo: nil)
-        tracker.observeActiveVideo(id: uuidA, peerIp: "10.79.241.59", attachedUptime: 100.4, currentVoiceSessionId: 1, currentVoiceConnected: true, currentVoicePeerIp: "10.79.241.59")
+        tracker.observeVoiceSession(sessionId: 1, connected: true, peerIp: "10.79.241.59", nowUptime: 100.0, activeVideo: nil, sessionToken: tokA)
+        tracker.observeActiveVideo(id: uuidA, peerIp: "10.79.241.59", attachedUptime: 100.4, currentVoiceSessionId: 1, currentVoiceConnected: true, currentVoicePeerIp: "10.79.241.59", sessionToken: tokA, currentVoiceSessionToken: tokA)
         // Phone B takes over :48021 video BEFORE Phone A's :48020 voice session 1 closes
-        tracker.observeActiveVideo(id: uuidB, peerIp: "10.79.241.59", attachedUptime: 125.0, currentVoiceSessionId: 1, currentVoiceConnected: true, currentVoicePeerIp: "10.79.241.59")
+        tracker.observeActiveVideo(id: uuidB, peerIp: "10.79.241.59", attachedUptime: 100.9, currentVoiceSessionId: 1, currentVoiceConnected: true, currentVoicePeerIp: "10.79.241.59", sessionToken: tokB, currentVoiceSessionToken: tokA)
         let allowStaleVoiceEnd = tracker.canVoiceSessionTerminateOrLock(
             voiceSessionId: 1,
             eventPeerIp: "10.79.241.59",
             currentVoiceConnected: false,
             currentVoiceSessionId: 1,
-            activeVideo: (id: uuidB, peerIp: "10.79.241.59", attachedUptime: 125.0)
+            activeVideo: (id: uuidB, peerIp: "10.79.241.59", attachedUptime: 100.9)
         )
-        // Phone B now connects :48020 voice session 2; late 0x13 from uuidA arrives
-        tracker.observeVoiceSession(sessionId: 2, connected: true, peerIp: "10.79.241.59", nowUptime: 125.3, activeVideo: (id: uuidB, peerIp: "10.79.241.59", attachedUptime: 125.0))
+        // Phone B now connects :48020 voice session 2 with tokB; late 0x13 from uuidA arrives
+        tracker.observeVoiceSession(sessionId: 2, connected: true, peerIp: "10.79.241.59", nowUptime: 101.1, activeVideo: (id: uuidB, peerIp: "10.79.241.59", attachedUptime: 100.9), sessionToken: tokB, activeVideoSessionToken: tokB)
         let staleVidPerm = tracker.canVideoOriginTerminateOrLock(
+            videoOrigin: uuidA,
+            currentVoiceConnected: true,
+            currentVoiceSessionId: 2,
+            activeVideoId: uuidB
+        )
+        let staleVidAfterIdlePerm = tracker.canVideoOriginTerminateOrLock(
             videoOrigin: uuidA,
             currentVoiceConnected: true,
             currentVoiceSessionId: 2,
@@ -6851,17 +7304,18 @@ func runSelfTest() -> Int32 {
             eventPeerIp: "10.79.241.59",
             currentVoiceConnected: true,
             currentVoiceSessionId: 2,
-            activeVideo: (id: uuidB, peerIp: "10.79.241.59", attachedUptime: 125.0)
+            activeVideo: (id: uuidB, peerIp: "10.79.241.59", attachedUptime: 100.9)
         )
         guard !allowStaleVoiceEnd,
-              staleVidPerm.allowDisconnectVideo && !staleVidPerm.allowEndVoiceAndLock,
+              !staleVidPerm.allowDisconnectVideo && !staleVidPerm.allowEndVoiceAndLock,
+              !staleVidAfterIdlePerm.allowDisconnectVideo && !staleVidAfterIdlePerm.allowEndVoiceAndLock,
               activeBPerm else {
-            fputs("[FAIL] CrossChannelSessionOwnershipTracker stale END isolation check failed\n", stderr)
+            fputs("[FAIL] CrossChannelSessionOwnershipTracker Case 6 (rapid A->B handover) failed\n", stderr)
             return 1
         }
     }
 
-    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (Candidate #2 build 10704902)
+    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (Candidate #3 build 10704903; rejects 107049 & 10704902)
     let validPlistXml = """
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -6872,13 +7326,18 @@ func runSelfTest() -> Int32 {
         <key>CFBundleShortVersionString</key>
         <string>1.7.4</string>
         <key>CFBundleVersion</key>
-        <string>10704902</string>
+        <string>10704903</string>
     </dict>
     </plist>
     """
+    let staleC2PlistXml = validPlistXml.replacingOccurrences(of: "10704903", with: "10704902")
     let validZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
         content: Data(validPlistXml.utf8)
+    )
+    let staleC2Zip = buildMinimalStoredZipForSelfTest(
+        entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
+        content: Data(staleC2PlistXml.utf8)
     )
     let traversalZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/../PocketHUDVoiceiOS.app/Info.plist",
@@ -6887,15 +7346,17 @@ func runSelfTest() -> Int32 {
     let otaMac = PhdvWireCodec.computeOtaManifestHmacHex(
         authHex: authHex,
         version: "1.7.4",
-        build: 10704902,
+        build: 10704903,
         size: validZip.count,
         sha256Hex: String(repeating: "a", count: 64)
     )
-    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704902),
+    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704903),
           parsedIpa.version == "1.7.4",
-          parsedIpa.buildNumber == 10704902,
+          parsedIpa.buildNumber == 10704903,
           OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 107049) == nil,
-          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704902) == nil,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704902) == nil,
+          OtaIpaValidator.validateIpaArchive(staleC2Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704903) == nil,
+          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704903) == nil,
           otaMac.count == 64 else {
         fputs("[FAIL] OtaIpaValidator / OTA HMAC self-test failed\n", stderr)
         return 1
@@ -6914,6 +7375,7 @@ private func readLiveAppIpcState() -> (
     ownerUid: UInt32,
     bundlePath: String,
     hasActiveClient: Bool,
+    disconnectGraceActive: Bool,
     awaitingLockConfirmation: Bool,
     autoLockEnabled: Bool,
     screenLocked: Bool
@@ -6929,6 +7391,7 @@ private func readLiveAppIpcState() -> (
     var appRunning = false
     var bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
     var hasActive = false
+    var graceActive = false
     var awaitingLock = false
     var autoLock = cfg.isAutoLockOnDisconnectEnabled
 
@@ -6943,6 +7406,7 @@ private func readLiveAppIpcState() -> (
                 bundlePath = bp
             }
             hasActive = (obj["has_active_client"] as? Bool) ?? false
+            graceActive = (obj["disconnect_grace_active"] as? Bool) ?? false
             awaitingLock = (obj["awaiting_lock_confirmation"] as? Bool) ?? false
             if let al = obj["auto_lock_enabled"] as? Bool {
                 autoLock = al
@@ -6959,9 +7423,10 @@ private func readLiveAppIpcState() -> (
         hasActive = true
     }
     if lockedNow {
+        graceActive = false
         awaitingLock = false
     }
-    return (appRunning, appPid, myUid, bundlePath, hasActive, awaitingLock, autoLock, lockedNow)
+    return (appRunning, appPid, myUid, bundlePath, hasActive, graceActive, awaitingLock, autoLock, lockedNow)
 }
 
 if CommandLine.arguments.contains("--self-test") {
@@ -6976,6 +7441,7 @@ if CommandLine.arguments.contains("--status-json") {
         "owner_uid": Int(st.ownerUid),
         "bundle_path": st.bundlePath,
         "has_active_client": st.hasActiveClient,
+        "disconnect_grace_active": st.disconnectGraceActive,
         "awaiting_lock_confirmation": st.awaitingLockConfirmation,
         "auto_lock_enabled": st.autoLockEnabled,
         "screen_locked": st.screenLocked
@@ -6990,9 +7456,9 @@ if CommandLine.arguments.contains("--status-json") {
 if CommandLine.arguments.contains("--restore-backlight") {
     let forceRestore = CommandLine.arguments.contains("--force")
     let st = readLiveAppIpcState()
-    // NEVER blindly restore unshielded screen brightness while an active session or unconfirmed lock is in progress!
-    if !forceRestore && st.autoLockEnabled && !st.screenLocked && (st.hasActiveClient || st.awaitingLockConfirmation) {
-        fputs("[ARMux] Refusing unshielded --restore-backlight while session active or lock confirmation pending.\n", stderr)
+    // NEVER blindly restore unshielded screen brightness while an active session, disconnect grace, or unconfirmed lock is in progress!
+    if !forceRestore && st.autoLockEnabled && !st.screenLocked && (st.hasActiveClient || st.disconnectGraceActive || st.awaitingLockConfirmation) {
+        fputs("[ARMux] Refusing unshielded --restore-backlight while session active, in disconnect grace, or lock confirmation pending.\n", stderr)
         exit(2)
     }
     let store = VoiceConfigStore()

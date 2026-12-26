@@ -16,7 +16,12 @@ import android.os.Looper;
 import android.view.Display;
 import android.view.View;
 import android.view.WindowManager;
+import android.widget.Toast;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Iterator;
@@ -39,10 +44,13 @@ import java.util.concurrent.atomic.AtomicLong;
 public final class VncDesktopController {
     private static final VncDesktopController INSTANCE = new VncDesktopController();
     public static final int PHDV_CTRL_IDLE_HEARTBEAT = 0x17;
+    public static final int PHDV_CTRL_CLIENT_SESSION = 0x19;
+    public static final String INPUT_QUEUE_BUSY_WARNING = "输入队列繁忙，请稍候重试";
 
     private static final int MAX_INPUT_QUEUE = 256;
     private static final int MAX_QUEUED_MOVES = 32;
     private static final int MAX_LOSSLESS_NON_MOTION = 4096;
+    private static final long QUEUE_BUSY_WARN_THROTTLE_MS = 1500L;
 
     public static VncDesktopController get() {
         return INSTANCE;
@@ -51,6 +59,10 @@ public final class VncDesktopController {
     public interface UiListener {
         void onVncStateChanged();
         void onFrameRendered();
+    }
+
+    public interface QueueWarningListener {
+        void onQueueBusyWarning(String message);
     }
 
     public interface InputSinkForTest {
@@ -113,6 +125,10 @@ public final class VncDesktopController {
     private boolean inputDrainScheduled = false;
     private boolean inputDrainExecuting = false;
     private volatile InputSinkForTest testInputSink = null;
+    private volatile QueueWarningListener queueWarningListener = null;
+    private final AtomicLong lastQueueBusyWarnAtMs = new AtomicLong(0L);
+    private final AtomicLong inputQueueBusyRejectCount = new AtomicLong(0L);
+    private volatile String activeSessionToken = "";
     private volatile long clickHoldDelayMs = 22L;
     private volatile long keysymTapDelayMs = 18L;
     private final ExecutorService inputExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
@@ -355,13 +371,131 @@ public final class VncDesktopController {
         }
     }
 
+    public void bindSessionToken(String sessionToken) {
+        if (VoiceDuplexService.isValidSessionTokenHex(sessionToken)) {
+            this.activeSessionToken = sessionToken;
+        } else if (sessionToken == null || sessionToken.isEmpty()) {
+            this.activeSessionToken = "";
+        }
+    }
+
+    public String getBoundSessionToken() {
+        return activeSessionToken;
+    }
+
+    public void setQueueWarningListener(QueueWarningListener listener) {
+        this.queueWarningListener = listener;
+    }
+
+    public long getInputQueueBusyRejectCount() {
+        return inputQueueBusyRejectCount.get();
+    }
+
+    public void resetQueueBusyWarningStateForTest() {
+        inputQueueBusyRejectCount.set(0L);
+        lastQueueBusyWarnAtMs.set(0L);
+    }
+
+    /**
+     * Builds the 42-byte `:48021` PHDV `type = 0x19` (`CLIENT_SESS`) control frame:
+     * `PHDV` + `0x19` + `0x00` + 4-byte BE length `32` + 32 lowercase ASCII hex bytes of `sessionToken`.
+     */
+    public static byte[] buildPhdvClientSessionFrame(String sessionToken) {
+        if (!VoiceDuplexService.isValidSessionTokenHex(sessionToken)) {
+            return null;
+        }
+        byte[] ascii = sessionToken.getBytes(StandardCharsets.US_ASCII);
+        if (ascii.length != 32) {
+            return null;
+        }
+        byte[] frame = new byte[10 + 32];
+        frame[0] = 'P';
+        frame[1] = 'H';
+        frame[2] = 'D';
+        frame[3] = 'V';
+        frame[4] = (byte) PHDV_CTRL_CLIENT_SESSION;
+        frame[5] = 0x00;
+        frame[6] = 0x00;
+        frame[7] = 0x00;
+        frame[8] = 0x00;
+        frame[9] = 0x20;
+        System.arraycopy(ascii, 0, frame, 10, 32);
+        return frame;
+    }
+
+    public static void sendPhdvClientSessionFrame(OutputStream os, String sessionToken) throws IOException {
+        if (os == null) return;
+        byte[] pkt = buildPhdvClientSessionFrame(sessionToken);
+        if (pkt != null) {
+            os.write(pkt);
+            os.flush();
+        }
+    }
+
+    private static String readPhdvAsciiLine(InputStream is, int maxChars) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < maxChars; i++) {
+            int b = is.read();
+            if (b < 0) break;
+            if (b == '\n') break;
+            if (b != '\r') sb.append((char) b);
+        }
+        return sb.toString().trim();
+    }
+
+    /**
+     * Executes the `:48021` PHDV2 challenge-response handshake (`HELLO PHDV2` -> `CHALLENGE <nonce>` ->
+     * `AUTH2 <hmac>` -> `OK PHDV1`) and immediately emits the `type = 0x19` 32-hex `sessionToken` frame!
+     */
+    public boolean performPhdvHandshakeAndBindSession(
+            InputStream is,
+            OutputStream os,
+            String authHex,
+            String sessionToken
+    ) throws IOException {
+        if (is == null || os == null || authHex == null || authHex.length() != 64) {
+            return false;
+        }
+        String effectiveToken = VoiceDuplexService.isValidSessionTokenHex(sessionToken)
+                ? sessionToken
+                : this.activeSessionToken;
+        os.write("HELLO PHDV2\n".getBytes(StandardCharsets.UTF_8));
+        os.flush();
+        String chall = readPhdvAsciiLine(is, 160);
+        if (!chall.startsWith("CHALLENGE ")) {
+            return false;
+        }
+        String srvNonce = chall.substring("CHALLENGE ".length()).trim();
+        int sp = srvNonce.indexOf(' ');
+        if (sp > 0) {
+            srvNonce = srvNonce.substring(0, sp).trim();
+        }
+        String hmacHex = VoiceCodeConfig.computeAuth2HmacHex(authHex, srvNonce);
+        if (hmacHex.isEmpty()) {
+            return false;
+        }
+        os.write(("AUTH2 " + hmacHex + "\n").getBytes(StandardCharsets.UTF_8));
+        os.flush();
+        String ok = readPhdvAsciiLine(is, 160);
+        if (!ok.startsWith("OK PHDV1")) {
+            return false;
+        }
+        if (VoiceDuplexService.isValidSessionTokenHex(effectiveToken)) {
+            sendPhdvClientSessionFrame(os, effectiveToken);
+        }
+        return true;
+    }
+
     public void resetTransientState() {
         stop();
         preferredVoiceHost = "";
+        activeSessionToken = "";
         lastError = "";
         failedPresentationDisplayId = -1;
         idleHeartbeatCount.set(0L);
         lastIdleHeartbeatAtMs = 0L;
+        inputQueueBusyRejectCount.set(0L);
+        lastQueueBusyWarnAtMs.set(0L);
     }
 
     private void clearQueuedInputs() {
@@ -447,6 +581,7 @@ public final class VncDesktopController {
             }
 
             // Non-motion input (key down/up, text, return, click): NEVER evict or silently drop!
+            boolean rejectedForBusyCap = false;
             while (inputQueue.size() >= MAX_INPUT_QUEUE) {
                 if (evictOldestPointerMoveLocked()) {
                     continue;
@@ -456,7 +591,8 @@ public final class VncDesktopController {
                     if (inputQueue.size() < MAX_LOSSLESS_NON_MOTION) {
                         break;
                     }
-                    return;
+                    rejectedForBusyCap = true;
+                    break;
                 }
                 if (item.gen != sessionGen.get() || !running.get()) {
                     return;
@@ -472,12 +608,49 @@ public final class VncDesktopController {
                 }
             }
 
-            if (item.gen != sessionGen.get() || !running.get()) {
+            if (!rejectedForBusyCap) {
+                if (item.gen != sessionGen.get() || !running.get()) {
+                    return;
+                }
+                inputQueue.addLast(item);
+                ensureInputDrainScheduledLocked();
                 return;
             }
-            inputQueue.addLast(item);
-            ensureInputDrainScheduledLocked();
         }
+        notifyInputQueueBusyThrottled();
+    }
+
+    private void notifyInputQueueBusyThrottled() {
+        inputQueueBusyRejectCount.incrementAndGet();
+        final long now = System.currentTimeMillis();
+        while (true) {
+            long prev = lastQueueBusyWarnAtMs.get();
+            if (prev > 0L && (now - prev) < QUEUE_BUSY_WARN_THROTTLE_MS) {
+                return;
+            }
+            if (lastQueueBusyWarnAtMs.compareAndSet(prev, now)) {
+                break;
+            }
+        }
+        if (running.get()) {
+            lastError = INPUT_QUEUE_BUSY_WARNING;
+            notifyState();
+        }
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                QueueWarningListener l = queueWarningListener;
+                if (l != null) {
+                    l.onQueueBusyWarning(INPUT_QUEUE_BUSY_WARNING);
+                }
+                Activity act = boundActivity;
+                if (act != null && !act.isFinishing() && !act.isDestroyed()) {
+                    try {
+                        Toast.makeText(act, INPUT_QUEUE_BUSY_WARNING, Toast.LENGTH_SHORT).show();
+                    } catch (Throwable ignored) {}
+                }
+            }
+        });
     }
 
     public void start(final Context ctx, final String host, final String username, final String password) {
@@ -661,6 +834,7 @@ public final class VncDesktopController {
         connected = false;
         hasFirstFrame = false;
         port5900Blocked = false;
+        activeSessionToken = "";
         testInputSink = null;
         clearQueuedInputs();
         RfbArdCore c = this.core;

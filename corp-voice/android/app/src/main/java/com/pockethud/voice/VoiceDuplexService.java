@@ -31,6 +31,7 @@ import android.os.PowerManager;
 import android.os.Process;
 import android.util.Log;
 import android.view.Display;
+import android.widget.Toast;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -46,6 +47,7 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -73,6 +75,8 @@ public class VoiceDuplexService extends Service {
 
     public static final String DISCONNECTED_LOCK_REQUESTED_STATUS = "已断开 · 已请求 Mac 锁屏";
     public static final String DISCONNECTED_LOCK_CONFIRMED_STATUS = "已断开 · Mac 已确认锁屏";
+    public static final String INPUT_QUEUE_BUSY_WARNING = "输入队列繁忙，请稍候重试";
+    public static final String CLIENT_SESS_PREFIX = "CLIENT_SESS:";
 
     public static final int MAX_KEY_TEXT_WIRE_BYTES = 1024;
     private static final String KEY_TEXT_PREFIX = "KEY_TEXT:";
@@ -80,6 +84,36 @@ public class VoiceDuplexService extends Service {
     private static final int MAX_CMD_QUEUE = 256;
     private static final int MAX_QUEUED_MOVES = 32;
     private static final int MAX_LOSSLESS_NON_MOTION = 4096;
+    private static final long QUEUE_BUSY_WARN_THROTTLE_MS = 1500L;
+    private static final SecureRandom SESSION_RNG = new SecureRandom();
+    private static final char[] LOWER_HEX = "0123456789abcdef".toCharArray();
+
+    public interface QueueWarningListener {
+        void onQueueBusyWarning(String message);
+    }
+
+    public static String generateSessionTokenHex() {
+        byte[] rnd = new byte[16];
+        SESSION_RNG.nextBytes(rnd);
+        char[] out = new char[32];
+        for (int i = 0; i < rnd.length; i++) {
+            int v = rnd[i] & 0xFF;
+            out[i * 2] = LOWER_HEX[v >>> 4];
+            out[i * 2 + 1] = LOWER_HEX[v & 0x0F];
+        }
+        return new String(out);
+    }
+
+    public static boolean isValidSessionTokenHex(String s) {
+        if (s == null || s.length() != 32) return false;
+        for (int i = 0; i < 32; i++) {
+            char c = s.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     private static final byte PHV1_TYPE_AUDIO_UP = 0x01;
     private static final byte PHV1_TYPE_AUDIO_DOWN = 0x02;
@@ -110,6 +144,7 @@ public class VoiceDuplexService extends Service {
      */
     public static final class SessionTargetSnapshot {
         public final long sessionGen;
+        public final String sessionToken;
         public final String shortCode;
         public final String secret;
         public final String authTokenHex;
@@ -122,6 +157,7 @@ public class VoiceDuplexService extends Service {
 
         public SessionTargetSnapshot(long sessionGen, VoiceCodeConfig cfg) {
             this.sessionGen = sessionGen;
+            this.sessionToken = generateSessionTokenHex();
             this.shortCode = cfg != null ? cfg.getDisplayShortCode() : "";
             this.secret = (cfg != null && cfg.secret != null) ? cfg.secret : "";
             this.authTokenHex = cfg != null ? cfg.getAuthTokenHex() : "";
@@ -218,6 +254,9 @@ public class VoiceDuplexService extends Service {
     private final ArrayDeque<QueuedControlCmd> cmdQueue = new ArrayDeque<>();
     private boolean cmdDrainScheduled = false;
     private boolean cmdDrainExecuting = false;
+    private final AtomicLong lastQueueBusyWarnAtMs = new AtomicLong(0L);
+    private final AtomicLong inputQueueBusyRejectCount = new AtomicLong(0L);
+    private volatile QueueWarningListener queueWarningListener = null;
     private final ExecutorService cmdExecutor = Executors.newSingleThreadExecutor(new ThreadFactory() {
         @Override
         public Thread newThread(Runnable r) {
@@ -566,6 +605,7 @@ public class VoiceDuplexService extends Service {
             }
 
             // Non-motion command (key down/up, text, return, click, shortcut, disconnect): NEVER evict or silently drop!
+            boolean rejectedForBusyCap = false;
             while (cmdQueue.size() >= MAX_CMD_QUEUE) {
                 if (compactOneQueuedMoveLocked(tok, out)) {
                     continue;
@@ -575,7 +615,8 @@ public class VoiceDuplexService extends Service {
                     if (cmdQueue.size() < MAX_LOSSLESS_NON_MOTION || critical) {
                         break;
                     }
-                    return false;
+                    rejectedForBusyCap = true;
+                    break;
                 }
                 if (!critical && (tok != this.currentSession || tok.cancelled.get())) {
                     return false;
@@ -595,13 +636,48 @@ public class VoiceDuplexService extends Service {
                 }
             }
 
-            if (!critical && (tok != this.currentSession || tok.cancelled.get())) {
-                return false;
+            if (!rejectedForBusyCap) {
+                if (!critical && (tok != this.currentSession || tok.cancelled.get())) {
+                    return false;
+                }
+                cmdQueue.addLast(new QueuedControlCmd(tok, out, tok.connWriteLock, false, critical, 0, 0, cmdName));
+                ensureCmdDrainScheduledLocked();
+                return true;
             }
-            cmdQueue.addLast(new QueuedControlCmd(tok, out, tok.connWriteLock, false, critical, 0, 0, cmdName));
-            ensureCmdDrainScheduledLocked();
-            return true;
         }
+        notifyInputQueueBusyThrottled(tok);
+        return false;
+    }
+
+    private void notifyInputQueueBusyThrottled(final SessionToken tok) {
+        inputQueueBusyRejectCount.incrementAndGet();
+        final long now = System.currentTimeMillis();
+        while (true) {
+            long prev = lastQueueBusyWarnAtMs.get();
+            if (prev > 0L && (now - prev) < QUEUE_BUSY_WARN_THROTTLE_MS) {
+                return;
+            }
+            if (lastQueueBusyWarnAtMs.compareAndSet(prev, now)) {
+                break;
+            }
+        }
+        synchronized (sessionStateLock) {
+            if (tok != null && tok == this.currentSession && !tok.disconnectingForLock && serviceRunning && sessionConnected) {
+                statusText = INPUT_QUEUE_BUSY_WARNING;
+            }
+        }
+        mainHandler.post(new Runnable() {
+            @Override
+            public void run() {
+                QueueWarningListener l = queueWarningListener;
+                if (l != null) {
+                    l.onQueueBusyWarning(INPUT_QUEUE_BUSY_WARNING);
+                }
+                try {
+                    Toast.makeText(getApplicationContext(), INPUT_QUEUE_BUSY_WARNING, Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {}
+            }
+        });
     }
 
     @Override
@@ -1143,6 +1219,7 @@ public class VoiceDuplexService extends Service {
                     tok.negotiatedMacUser)) {
                 return;
             }
+            VncDesktopController.get().bindSessionToken(target.sessionToken);
             attempt = 0;
 
             // Re-check runtime mic permission & FGS state dynamically
@@ -1365,6 +1442,12 @@ public class VoiceDuplexService extends Service {
                         tok.serverEphPubHex = parsedPub;
                         tok.negotiatedMacUser = parsedUser;
                         tok.activeConnOut = os;
+                        if (tok.target != null && isValidSessionTokenHex(tok.target.sessionToken)) {
+                            writeControlCommandToStream(
+                                    os,
+                                    tok.connWriteLock,
+                                    CLIENT_SESS_PREFIX + tok.target.sessionToken);
+                        }
                         succeeded = true;
                         return s;
                     }
@@ -1898,6 +1981,24 @@ public class VoiceDuplexService extends Service {
     public boolean enqueueControlCommandForTest(Object tokenHandle, String cmdName, boolean critical) {
         if (!(tokenHandle instanceof SessionToken)) return false;
         return enqueueControlCommandForToken((SessionToken) tokenHandle, cmdName, critical);
+    }
+
+    public Socket tryConnectAndAuthenticateForTest(Object tokenHandle, String host, int port, String authHex) {
+        if (!(tokenHandle instanceof SessionToken)) return null;
+        return tryConnectAndAuthenticate((SessionToken) tokenHandle, host, port, authHex);
+    }
+
+    public void setQueueWarningListener(QueueWarningListener listener) {
+        this.queueWarningListener = listener;
+    }
+
+    public long getInputQueueBusyRejectCountForTest() {
+        return inputQueueBusyRejectCount.get();
+    }
+
+    public void resetQueueBusyWarningStateForTest() {
+        inputQueueBusyRejectCount.set(0L);
+        lastQueueBusyWarnAtMs.set(0L);
     }
 
     public void waitForCommandDrainForTest(long timeoutMs) throws InterruptedException {

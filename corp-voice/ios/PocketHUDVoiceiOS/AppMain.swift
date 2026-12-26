@@ -308,6 +308,24 @@ enum IOSVoiceCodeParser {
         return mac.map { String(format: "%02x", $0) }.joined()
     }
 
+    static func generateSessionTokenHex() -> String {
+        var bytes = [UInt8](repeating: 0, count: 16)
+        let st = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if st != errSecSuccess {
+            var rng = SystemRandomNumberGenerator()
+            for i in 0..<bytes.count {
+                bytes[i] = UInt8.random(in: 0...255, using: &rng)
+            }
+        }
+        return bytes.map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func isValidSessionTokenHex(_ raw: String) -> Bool {
+        let utf8 = Array(raw.utf8)
+        guard utf8.count == 32 else { return false }
+        return utf8.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || ($0 >= 0x61 && $0 <= 0x66) }
+    }
+
     static func verifyOtaManifestHmac(
         authHex: String,
         version: String,
@@ -3177,6 +3195,10 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     )
                     self.startVideoHealthTimer(conn: conn, attempt: attempt, logicalEpoch: logicalEpoch)
 
+                    let sessToken = SharedVoiceDesktopHub.shared.currentLogicalSessionToken()
+                    if !sessToken.isEmpty {
+                        self.sendClientSessionToken(sessToken)
+                    }
                     self.sendTouchActive(SharedVoiceDesktopHub.shared.userTouchingCursor)
                     self.requestImmediateKeyframe()
                     self.rxQueue.async { [weak self] in
@@ -3705,6 +3727,26 @@ final class IOSHardwareVideoEngine: ObservableObject {
         trailingKeyframeWorkItem = nil
         decoderLock.unlock()
         let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00])
+        conn.send(content: pkt, completion: .contentProcessed { _ in })
+    }
+
+    static func encodeClientSessionPacket(_ sessionToken: String) -> Data? {
+        let clean = sessionToken.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard IOSVoiceCodeParser.isValidSessionTokenHex(clean) else { return nil }
+        let utf8 = Array(clean.utf8)
+        var pkt = Data(capacity: 42)
+        pkt.append(contentsOf: [
+            0x50, 0x48, 0x44, 0x56,
+            0x19, 0x00,
+            0x00, 0x00, 0x00, 0x20
+        ])
+        pkt.append(contentsOf: utf8)
+        return pkt
+    }
+
+    func sendClientSessionToken(_ sessionToken: String) {
+        guard let conn = currentLockedVideoConn(),
+              let pkt = Self.encodeClientSessionPacket(sessionToken) else { return }
         conn.send(content: pkt, completion: .contentProcessed { _ in })
     }
 
@@ -5002,6 +5044,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     private var logicalSessionEpoch: UInt64 = 0
     private var configGeneration: UInt64 = 1
     private var logicalSessionState: LogicalSessionState = .idle
+    private var currentSessionToken: String = ""
     private var pendingPairing: PendingPairingCandidate? = nil
 
     private let fpsLock = NSLock()
@@ -5041,6 +5084,13 @@ final class SharedVoiceDesktopHub: ObservableObject {
         return ep
     }
 
+    func currentLogicalSessionToken() -> String {
+        sessionStateLock.lock()
+        let tok = (logicalSessionState == .active) ? currentSessionToken : ""
+        sessionStateLock.unlock()
+        return tok
+    }
+
     func currentConfigGeneration() -> UInt64 {
         sessionStateLock.lock()
         let gen = configGeneration
@@ -5058,12 +5108,14 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func beginNewLogicalSession(bumpConfigGen: Bool = false) -> (epoch: UInt64, configGen: UInt64) {
+        let freshToken = IOSVoiceCodeParser.generateSessionTokenHex()
         sessionStateLock.lock()
         logicalSessionEpoch &+= 1
         if bumpConfigGen {
             configGeneration &+= 1
         }
         logicalSessionState = .active
+        currentSessionToken = freshToken
         pendingPairing = nil
         let ep = logicalSessionEpoch
         let gen = configGeneration
@@ -5175,6 +5227,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         sessionStateLock.lock()
         logicalSessionEpoch &+= 1
         logicalSessionState = .userStopped
+        currentSessionToken = ""
         pendingPairing = nil
         sessionStateLock.unlock()
         resetMeasuredFps()
@@ -5196,6 +5249,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         }
         logicalSessionState = .superseded
         logicalSessionEpoch &+= 1
+        currentSessionToken = ""
         pendingPairing = nil
         sessionStateLock.unlock()
 
@@ -5213,6 +5267,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         configGeneration &+= 1
         logicalSessionEpoch &+= 1
         logicalSessionState = .cleared
+        currentSessionToken = ""
         pendingPairing = nil
         sessionStateLock.unlock()
         confirmedPairingSecret = ""
@@ -6844,7 +6899,7 @@ final class IOSGitHubUpdater: ObservableObject {
     }
 
     static let fallbackVersion = "1.7.4"
-    static let fallbackBuildNumber: Int = 10704902
+    static let fallbackBuildNumber: Int = 10704903
 
     /// Empty tonight per architecture contract: when unconfigured, UI honestly shows Official GitHub (`国内镜像未配置`).
     /// Once a verified Gitee / GitCode release mirror URL base is configured, bounded `Range: bytes=0-65535` probing activates automatically.
@@ -9438,6 +9493,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     self.statusMessage = ""
                     self.recordInboundActivity(isPong: true)
 
+                    let sessToken = SharedVoiceDesktopHub.shared.currentLogicalSessionToken()
+                    if IOSVoiceCodeParser.isValidSessionTokenHex(sessToken) {
+                        self.sendCommand("CLIENT_SESS:\(sessToken)", haptic: false)
+                    }
                     self.triggerEncryptedUnlock(overridePassword: macPass, force: true)
                     if self.muted {
                         self.sendCommand("MUTE_AI_NOW", haptic: false)

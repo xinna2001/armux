@@ -13,7 +13,7 @@ if [[ -z "${POCKETHUD_VOICE_VERSION:-}" && -f "${SCRIPT_DIR}/../../VERSION" ]]; 
   fi
 fi
 VERSION="${POCKETHUD_VOICE_VERSION:-${DEFAULT_VER}}"
-DEFAULT_BUILD_NUM="10704902"
+DEFAULT_BUILD_NUM="10704903"
 VERSION_TOOL="${SCRIPT_DIR}/../../scripts/compute_build_version.py"
 if [[ -f "${VERSION_TOOL}" ]]; then
   MARKETING_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field marketing_version)"
@@ -24,7 +24,7 @@ else
   DISPLAY_VER="${VERSION}"
   COMPUTED_BUILD_NUM="${DEFAULT_BUILD_NUM}"
 fi
-if [[ "${MARKETING_VER}" == "1.7.4" && "${COMPUTED_BUILD_NUM}" == "107049" && -z "${POCKETHUD_BUILD_NUMBER:-}" ]]; then
+if [[ "${MARKETING_VER}" == "1.7.4" && ( "${COMPUTED_BUILD_NUM}" == "107049" || "${COMPUTED_BUILD_NUM}" == "10704902" ) && -z "${POCKETHUD_BUILD_NUMBER:-}" ]]; then
   COMPUTED_BUILD_NUM="${DEFAULT_BUILD_NUM}"
 fi
 BUILD_NUM="${POCKETHUD_BUILD_NUMBER:-${COMPUTED_BUILD_NUM:-${DEFAULT_BUILD_NUM}}}"
@@ -38,7 +38,7 @@ BH16_URL="https://existential.audio/downloads/BlackHole16ch-0.7.1.pkg"
 BH16_SHA256="57254e2f76cd40db7f3f715238b1a2cb2bd08819d38abf4087f2944f71a3641a"
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "$WORK"' EXIT
+trap 'rm -rf "${WORK}"' EXIT
 
 APP_BUNDLE="${WORK}/pkgroot/Applications/ARMux-Safe.app"
 mkdir -p \

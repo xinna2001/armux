@@ -344,6 +344,7 @@ try IntranetH264DesktopServer().runMkcasesAndHandoffChecks()
 def build_pair_swift(ios_src: str) -> str:
     parser_block = extract_swift_block(ios_src, r"^enum IOSVoiceCodeParser \{")
     vault_block = extract_swift_block(ios_src, r"^enum IOSMacPasswordVault \{")
+    sess_pkt_fn = extract_swift_block(ios_src, r"^    static func encodeClientSessionPacket\(")
 
     parser_block = parser_block.replace("UserDefaults.standard", "MemoryDefaults.standard")
     vault_block = vault_block.replace("UserDefaults.standard", "MemoryDefaults.standard")
@@ -410,7 +411,25 @@ final class MemoryDefaults {{
 
 {parser_block}
 
+enum VideoSessionPacketCheck {{
+{sess_pkt_fn}
+}}
+
 {vault_block}
+
+let sessTok1 = IOSVoiceCodeParser.generateSessionTokenHex()
+let sessTok2 = IOSVoiceCodeParser.generateSessionTokenHex()
+precondition(sessTok1.count == 32 && IOSVoiceCodeParser.isValidSessionTokenHex(sessTok1), "Invalid generated session token 1")
+precondition(sessTok2.count == 32 && IOSVoiceCodeParser.isValidSessionTokenHex(sessTok2), "Invalid generated session token 2")
+precondition(sessTok1 != sessTok2, "Generated 128-bit session tokens must be unique")
+let phdvSessPkt = VideoSessionPacketCheck.encodeClientSessionPacket(sessTok1)!
+precondition(
+    phdvSessPkt.count == 42 &&
+    Array(phdvSessPkt.prefix(10)) == [0x50, 0x48, 0x44, 0x56, 0x19, 0x00, 0x00, 0x00, 0x00, 0x20] &&
+    String(decoding: phdvSessPkt.dropFirst(10), as: UTF8.self) == sessTok1,
+    "PHDV 0x19 client session packet wire layout mismatch"
+)
+precondition(VideoSessionPacketCheck.encodeClientSessionPacket("not-a-valid-hex-token") == nil, "Invalid token must return nil")
 
 let a = IOSVoiceCodeParser.encodeIpv4("192.168.6.21")! + "-AAAAAA"
 let b = IOSVoiceCodeParser.encodeIpv4("192.168.6.22")! + "-BBBBBB"
@@ -476,12 +495,177 @@ precondition(mismatchLoaded.shortCode == b && mismatchLoaded.macPassword.isEmpty
 """
 
 
+def build_isolated_macos_lock_harness(mac_src: str, extra_methods: list[str] | None = None) -> str:
+    """Build isolated LockTest class from macOS NSApplicationDelegate lock/termination methods without AppKit/OS side effects."""
+    app_delegate_block = extract_swift_block(
+        mac_src,
+        r"^(?:@objc[^\n]*\n)?(?:final\s+|private\s+)?class\s+[A-Za-z0-9_]+\s*:\s*[^{]*\bNSApplicationDelegate\b",
+    )
+    wanted_methods = [
+        "pollUntilLockedThenIlluminate",
+        "performGracefulShutdownAndCleanup",
+        "lockAndIlluminateLockScreen",
+        "completeDeferredTerminationIfReady",
+        "ensureTerminationLockWatchRunning",
+    ]
+    if extra_methods:
+        for m in extra_methods:
+            if m not in wanted_methods:
+                wanted_methods.append(m)
+
+    extracted_members: dict[str, str] = {}
+    for name in wanted_methods:
+        pat = rf"^    (?:@objc\s+)?(?:private\s+)?func {re.escape(name)}\("
+        if re.search(pat, app_delegate_block, flags=re.MULTILINE):
+            raw = extract_swift_block(app_delegate_block, pat)
+            cleaned = re.sub(r"^    (?:@objc\s+)?private\s+func\b", "    func", raw, count=1)
+            extracted_members[name] = cleaned
+
+    if "pollUntilLockedThenIlluminate" not in extracted_members or "performGracefulShutdownAndCleanup" not in extracted_members:
+        raise ValueError("Missing required lock lifecycle methods in AppDelegate")
+
+    known_names = {
+        "lockController",
+        "videoServer",
+        "privacyShield",
+        "backlight",
+        "brightnessBlocker",
+        "caffeinate",
+        "supervisor",
+        "store",
+        "awaitingLockForceRequired",
+        "awaitingLockConfirmation",
+        "wasConnected",
+        "lockSequenceId",
+        "config",
+        "lastLockRetryUptime",
+        "didPerformShutdownCleanup",
+        "fastPollTimer",
+        "pendingAutoRelockUptime",
+        "terminationWatchTimer",
+        "pendingAppTerminateReply",
+        "pendingSignalExitAfterLock",
+        "pendingRelaunchBundlePath",
+        "pendingAutoRelockHardCapUptime",
+        "writeAppStatusSnapshot",
+        "refreshFullUiStatus",
+        "simulate",
+        *extracted_members.keys(),
+    }
+    forbidden_ui_tokens = ("NSMenu", "NSStatusItem", "NSAlert", "NSWindow", "NSPasteboard", "NSImage")
+
+    # Pull in any referenced private helper computed properties, stored vars, or non-UI helper funcs in AppDelegate
+    changed = True
+    while changed:
+        changed = False
+        combined = "\n".join(extracted_members.values())
+        for tok in set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", combined)):
+            if tok in known_names:
+                continue
+            comp_pat = rf"^    private\s+var\s+{re.escape(tok)}\s*:\s*[^{{=\n]+\{{"
+            fn_pat = rf"^    (?:@objc\s+)?private\s+func\s+{re.escape(tok)}\("
+            stored_pat = rf"^    private\s+(?:var|let)\s+{re.escape(tok)}\b[^\n]*"
+            if re.search(comp_pat, app_delegate_block, flags=re.MULTILINE):
+                blk = extract_swift_block(app_delegate_block, comp_pat)
+                if not any(u in blk for u in forbidden_ui_tokens):
+                    extracted_members[tok] = re.sub(r"^    private\s+var\b", "    var", blk, count=1)
+                    known_names.add(tok)
+                    changed = True
+            elif re.search(fn_pat, app_delegate_block, flags=re.MULTILINE):
+                blk = extract_swift_block(app_delegate_block, fn_pat)
+                if not any(u in blk for u in forbidden_ui_tokens):
+                    extracted_members[tok] = re.sub(r"^    (?:@objc\s+)?private\s+func\b", "    func", blk, count=1)
+                    known_names.add(tok)
+                    changed = True
+            else:
+                m_stored = re.search(stored_pat, app_delegate_block, flags=re.MULTILINE)
+                if m_stored:
+                    line = m_stored.group(0)
+                    if not any(u in line for u in forbidden_ui_tokens):
+                        extracted_members[tok] = re.sub(r"^    private\s+", "    ", line, count=1)
+                        known_names.add(tok)
+                        changed = True
+
+    joined_members = "\n\n".join(extracted_members.values())
+    return f"""enum NSApp {{
+    static var terminateReplies: [Bool] = []
+    static func reply(toApplicationShouldTerminate yes: Bool) {{ terminateReplies.append(yes) }}
+    static func terminate(_ sender: Any?) {{}}
+}}
+final class MacSessionLockController {{
+    static var locked = false
+    static func isScreenLocked() -> Bool {{ locked }}
+    var retries = 0
+    func lockScreenImmediateOnly() {{ retries += 1 }}
+    func wakeDisplayForLockScreenConfirmation() {{}}
+}}
+struct Config {{
+    var autoLockOnDisconnect: Bool = true
+    var isAutoLockOnDisconnectEnabled: Bool {{
+        get {{ autoLockOnDisconnect }}
+        set {{ autoLockOnDisconnect = newValue }}
+    }}
+}}
+final class Fake {{
+    var hasActiveClient = false
+    var isDimmedByApp = true
+    var visible = true
+    var isInteractiveRetryMode = false
+    var stops = 0
+    func restoreOriginal() {{ isDimmedByApp = false }}
+    func setEnforced(_ x: Bool) {{}}
+    func show(interactiveLockRetry: Bool) {{
+        visible = true
+        isInteractiveRetryMode = interactiveLockRetry
+    }}
+    func hide() {{
+        visible = false
+        isInteractiveRetryMode = false
+    }}
+    func stop() {{}}
+    func shutdownPermanently() {{ stops += 1 }}
+    func runAudioFlag(_ flag: String) -> String {{ "" }}
+    func save(_ config: Config) {{}}
+}}
+struct NSWorkspace {{
+    static let shared = NSWorkspace()
+    let notificationCenter = NotificationCenter.default
+}}
+final class LockTest {{
+    let lockController = MacSessionLockController()
+    let videoServer = Fake()
+    let privacyShield = Fake()
+    let backlight = Fake()
+    let brightnessBlocker = Fake()
+    let caffeinate = Fake()
+    let supervisor = Fake()
+    let store = Fake()
+    var awaitingLockForceRequired = false
+    var awaitingLockConfirmation = true
+    var wasConnected = false
+    var lockSequenceId: UInt64 = 1
+    var config: Config! = Config()
+    var lastLockRetryUptime: TimeInterval = 0
+    var didPerformShutdownCleanup = false
+    var fastPollTimer: Timer?
+    var pendingAutoRelockUptime: TimeInterval?
+    var terminationWatchTimer: Timer?
+    var pendingAppTerminateReply = false
+    var pendingSignalExitAfterLock = false
+    var pendingRelaunchBundlePath: String?
+    var pendingAutoRelockHardCapUptime: TimeInterval?
+    func writeAppStatusSnapshot(terminating: Bool = false, running: Bool = true) {{}}
+    func refreshFullUiStatus() {{}}
+
+{joined_members}
+"""
+
+
 def build_repro_swift(ios_src: str, mac_src: str) -> str:
     vnc_handle = extract_swift_block(ios_src, r"^    private final class VncSessionHandle \{").replace(
         "private final class VncSessionHandle", "final class VncSessionHandle", 1
     )
-    poll_lock_fn = extract_swift_block(mac_src, r"^    private func pollUntilLockedThenIlluminate\(")
-    graceful_quit_fn = extract_swift_block(mac_src, r"^    private func performGracefulShutdownAndCleanup\(")
+    lock_harness_prefix = build_isolated_macos_lock_harness(mac_src)
 
     corner_key = extract_swift_block(ios_src, r"^struct CornerVirtualKey:")
     kb_spec = extract_swift_block(ios_src, r"^enum DesktopCornerKeyboardSpec \{")
@@ -505,6 +689,7 @@ def build_repro_swift(ios_src: str, mac_src: str) -> str:
     joined_kb = "\n\n".join(kb_methods)
 
     return f"""import Foundation
+import Darwin
 import CoreGraphics
 import CoreMedia
 
@@ -538,54 +723,10 @@ let destroyedAfterClose = (freed.wait(timeout: .now() + 1.0) == .success)
 print("VNC destroy after close returns:", destroyedAfterClose)
 precondition(destroyedAfterClose, "VNC handle must be destroyed once phud_rfb_close and all leases finish")
 
-final class MacSessionLockController {{
-    static var locked = false
-    static func isScreenLocked() -> Bool {{ locked }}
-    var retries = 0
-    func lockScreenImmediateOnly() {{ retries += 1 }}
-    func wakeDisplayForLockScreenConfirmation() {{}}
-}}
-struct Config {{ var isAutoLockOnDisconnectEnabled = true }}
-final class Fake {{
-    var hasActiveClient = false
-    var isDimmedByApp = true
-    var visible = true
-    var isInteractiveRetryMode = false
-    func restoreOriginal() {{ isDimmedByApp = false }}
-    func setEnforced(_ x: Bool) {{}}
-    func show(interactiveLockRetry: Bool) {{
-        visible = true
-        isInteractiveRetryMode = interactiveLockRetry
-    }}
-    func hide() {{ visible = false }}
-    func stop() {{}}
-    func shutdownPermanently() {{}}
-    func runAudioFlag(_ flag: String) -> String {{ "" }}
-}}
-struct NSWorkspace {{
-    static let shared = NSWorkspace()
-    let notificationCenter = NotificationCenter.default
-}}
-final class LockTest {{
-    let lockController = MacSessionLockController()
-    let videoServer = Fake()
-    let privacyShield = Fake()
-    let backlight = Fake()
-    let brightnessBlocker = Fake()
-    let caffeinate = Fake()
-    let supervisor = Fake()
-    var awaitingLockForceRequired = false
-    var awaitingLockConfirmation = true
-    var wasConnected = false
-    var lockSequenceId: UInt64 = 1
-    var config = Config()
-    var lastLockRetryUptime: TimeInterval = 0
-    var didPerformShutdownCleanup = false
-    var fastPollTimer: Timer?
-    var pendingAutoRelockUptime: TimeInterval?
-
+{lock_harness_prefix}
     func simulate() {{
         MacSessionLockController.locked = false
+        pendingAppTerminateReply = true
         pollUntilLockedThenIlluminate(seq: 1, attempt: 22)
         print("lock pending at attempt 22 shield", privacyShield.visible, "dimmed", backlight.isDimmedByApp)
         precondition(privacyShield.visible && !backlight.isDimmedByApp, "Attempt 22 must keep shield visible while restoring backlight behind shield")
@@ -599,11 +740,9 @@ final class LockTest {{
         print("quit after lock confirmed shield", privacyShield.visible, "dimmed", backlight.isDimmedByApp)
         precondition(!privacyShield.visible && didPerformShutdownCleanup, "Graceful shutdown must lift shield once lock is confirmed")
         lockSequenceId &+= 1
+        fastPollTimer?.invalidate()
+        terminationWatchTimer?.invalidate()
     }}
-
-{poll_lock_fn}
-
-{graceful_quit_fn}
 }}
 LockTest().simulate()
 
@@ -715,6 +854,370 @@ final class FpsMeter {{
     }}
 }}
 FpsMeter().simulate()
+"""
+
+
+def _synthesize_tracker_token_binding_swift(tracker_block: str) -> tuple[str, str]:
+    """Synthesize Swift statements to bind a 32-hex sessionToken on video and voice in CrossChannelSessionOwnershipTracker."""
+    vid_bind_stmt = ""
+    voc_bind_stmt = ""
+
+    if re.search(r"^    mutating\s+func\s+observeActiveVideo\(", tracker_block, flags=re.MULTILINE):
+        vid_fn_blk = extract_swift_block(tracker_block, r"^    mutating\s+func\s+observeActiveVideo\(")
+        vid_sig = vid_fn_blk.split("{", 1)[0]
+        if "sessionToken" in vid_sig:
+            extra_cur = ", currentVoiceSessionToken: token" if "currentVoiceSessionToken" in vid_sig else ""
+            vid_bind_stmt = (
+                "tracker.observeActiveVideo(id: vidId, peerIp: vidIp, attachedUptime: vidTs, "
+                f"currentVoiceSessionId: voiceSessionId, currentVoiceConnected: true, currentVoicePeerIp: voiceIp, sessionToken: token{extra_cur})"
+            )
+
+    if re.search(r"^    mutating\s+func\s+observeVoiceSession\(", tracker_block, flags=re.MULTILINE):
+        voc_fn_blk = extract_swift_block(tracker_block, r"^    mutating\s+func\s+observeVoiceSession\(")
+        voc_sig = voc_fn_blk.split("{", 1)[0]
+        if "sessionToken" in voc_sig:
+            extra_act = ", activeVideoSessionToken: token" if "activeVideoSessionToken" in voc_sig else ""
+            voc_bind_stmt = (
+                "tracker.observeVoiceSession(sessionId: voiceSessionId, connected: true, peerIp: voiceIp, "
+                f"nowUptime: nowTs, activeVideo: (id: vidId, peerIp: vidIp, attachedUptime: vidTs), sessionToken: token{extra_act})"
+            )
+
+    return vid_bind_stmt, voc_bind_stmt
+
+
+def build_round2_macos_lifecycle_and_vt_swift(mac_src: str) -> str:
+    lock_harness_prefix = build_isolated_macos_lock_harness(
+        mac_src,
+        extra_methods=["toggleAutoRelock", "confirmLocalManualRecoveryAndUnshield"],
+    )
+    for req_fn in ("func toggleAutoRelock(", "func confirmLocalManualRecoveryAndUnshield("):
+        if req_fn not in lock_harness_prefix:
+            raise ValueError(f"Expected {req_fn} in extracted LockTest harness")
+
+    tracker_block = extract_swift_block(
+        mac_src,
+        r"^(?:private\s+|internal\s+|public\s+)?struct CrossChannelSessionOwnershipTracker\b",
+    )
+    tracker_block = re.sub(r"^private\s+struct\b", "struct", tracker_block, count=1)
+    vid_bind_stmt, voc_bind_stmt = _synthesize_tracker_token_binding_swift(tracker_block)
+
+    server_block = extract_swift_block(mac_src, r"^(?:final\s+)?class IntranetH264DesktopServer\b")
+    sched_vt_fn = extract_swift_block(server_block, r"^    (?:private\s+)?func scheduleBoundedVtRebuildOnCaptureQueue\(")
+    rebuild_vt_fn = extract_swift_block(server_block, r"^    (?:private\s+)?func rebuildCompressionSessionOnCaptureQueue\(")
+    on_poll_fn = extract_swift_block(server_block, r"^    (?:private\s+)?func onPollTickOnCaptureQueue\(")
+    sched_vt_fn = re.sub(r"^    private\s+func\b", "    func", sched_vt_fn, count=1)
+    rebuild_vt_fn = re.sub(r"^    private\s+func\b", "    func", rebuild_vt_fn, count=1)
+
+    # Extract VT poll recovery block from IntranetH264DesktopServer.onPollTickOnCaptureQueue
+    poll_body = extract_swift_block(
+        on_poll_fn,
+        r"^        if\s+scStream\s*!=\s*nil\s*&&\s*vtSession\s*==\s*nil\b",
+    )
+
+    # Pull any constants/stored vars/helper methods from IntranetH264DesktopServer referenced by the VT snippets
+    vt_known = {
+        "isRebuildingVtSession",
+        "consecutiveVtRebuildCount",
+        "pendingAsyncVtRebuildTier",
+        "nextAllowedVtRebuildUptime",
+        "activeClient",
+        "sendSlotTargetClient",
+        "encWidth",
+        "encHeight",
+        "currentEncodeEpoch",
+        "sendSlotEncodeEpoch",
+        "awaitingFirstKeyframe",
+        "forceNextKeyframe",
+        "pendingVideoFrames",
+        "pendingVideoFrameEnqueuedUptime",
+        "pendingVideoBytes",
+        "droppedReferenceFrame",
+        "stateLock",
+        "sendSlotLock",
+        "captureQueue",
+        "scStream",
+        "vtSession",
+        "isStartingCapture",
+        "hasActiveClient",
+        "starts",
+        "retry",
+        "failUntilAttempt",
+        "setupCompressionSessionOnCaptureQueue",
+        "destroyCompressionSessionOnCaptureQueue",
+        "teardownCaptureOnCaptureQueue",
+        "attemptStartCaptureOrNotifyPermOnCaptureQueue",
+        "reencodeLastPixelBufferAsKeyframeOnCaptureQueue",
+        "scheduleBoundedVtRebuildOnCaptureQueue",
+        "rebuildCompressionSessionOnCaptureQueue",
+        "tick",
+        "nowUptime",
+    }
+    vt_extras: dict[str, str] = {}
+    changed = True
+    while changed:
+        changed = False
+        combined_vt = "\n".join([sched_vt_fn, rebuild_vt_fn, poll_body, *vt_extras.values()])
+        for tok in set(re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", combined_vt)):
+            if tok in vt_known:
+                continue
+            prop_pat = rf"^    (?:private\s+)?(?:static\s+)?(?:let|var)\s+{re.escape(tok)}\b[^\n]*"
+            fn_pat = rf"^    (?:private\s+)?(?:static\s+)?func\s+{re.escape(tok)}\("
+            m_prop = re.search(prop_pat, server_block, flags=re.MULTILINE)
+            if m_prop and "VTCompressionSession" not in m_prop.group(0) and "SCStream" not in m_prop.group(0):
+                vt_extras[tok] = re.sub(r"^    private\s+", "    ", m_prop.group(0), count=1)
+                vt_known.add(tok)
+                changed = True
+            elif re.search(fn_pat, server_block, flags=re.MULTILINE):
+                blk = extract_swift_block(server_block, fn_pat)
+                if "VTCompressionSessionCreate" not in blk and "SCStream(" not in blk:
+                    vt_extras[tok] = re.sub(r"^    private\s+", "    ", blk, count=1)
+                    vt_known.add(tok)
+                    changed = True
+    if "maxConsecutiveVtRebuilds" in "\n".join([sched_vt_fn, rebuild_vt_fn, poll_body]) and "maxConsecutiveVtRebuilds" not in vt_extras:
+        vt_extras["maxConsecutiveVtRebuilds"] = "    static let maxConsecutiveVtRebuilds = 3"
+
+    joined_vt_extras = "\n".join(vt_extras.values())
+    bind_swift_body = ""
+    if vid_bind_stmt and voc_bind_stmt:
+        bind_swift_body = f"""
+do {{
+    let vidId = UUID()
+    let vidIp = "192.168.1.42"
+    let voiceIp = "10.79.241.88"
+    let vidTs: TimeInterval = 103.0
+    let nowTs: TimeInterval = 105.0
+    let voiceSessionId: UInt64 = 1
+    let token = "0123456789abcdef0123456789abcdef"
+    var tracker = CrossChannelSessionOwnershipTracker()
+    tracker.observeBridgePid(100)
+    tracker.observeActiveVideo(
+        id: vidId,
+        peerIp: vidIp,
+        attachedUptime: vidTs,
+        currentVoiceSessionId: 0,
+        currentVoiceConnected: false,
+        currentVoicePeerIp: ""
+    )
+    {vid_bind_stmt}
+    {voc_bind_stmt}
+    let boundRes = tracker.canVideoOriginTerminateOrLock(
+        videoOrigin: vidId,
+        currentVoiceConnected: true,
+        currentVoiceSessionId: voiceSessionId,
+        activeVideoId: vidId
+    )
+    let boundVoiceTerm = tracker.evaluateVoiceTerminationOwnership(
+        voiceSessionId: voiceSessionId,
+        eventPeerIp: voiceIp,
+        currentVoiceConnected: true,
+        currentVoiceSessionId: voiceSessionId,
+        activeVideo: (id: vidId, peerIp: vidIp, attachedUptime: vidTs)
+    )
+    print("bound matching sessionToken across different IPs -> allowEndVoiceAndLock", boundRes.allowEndVoiceAndLock, "allowDisconnectBoundVideo", boundVoiceTerm.allowDisconnectBoundVideo, "allowLockMac", boundVoiceTerm.allowLockMac)
+    precondition(boundRes.allowEndVoiceAndLock, "Matching 32-hex sessionToken must authorize cross-channel end & lock even across different IPs")
+    precondition(boundVoiceTerm.allowDisconnectBoundVideo && boundVoiceTerm.allowLockMac, "Matching 32-hex sessionToken must authorize voice termination to disconnect bound video & lock Mac")
+}}
+"""
+    else:
+        # Ensure we fail loudly if sessionToken binding methods are missing once main.swift has Blocker 4!
+        bind_swift_body = """
+// Session-token binding methods not yet present in CrossChannelSessionOwnershipTracker
+preconditionFailure("CrossChannelSessionOwnershipTracker missing sessionToken binding methods")
+"""
+
+    return f"""import Foundation
+import Darwin
+
+{tracker_block}
+
+{lock_harness_prefix}
+}}
+
+// 1) Idle disable auto-relock -> must NOT shut down voice bridge or run termination cleanup
+MacSessionLockController.locked = false
+let idle = LockTest()
+idle.awaitingLockConfirmation = false
+idle.toggleAutoRelock()
+print("idle disable autolock -> cleanup", idle.didPerformShutdownCleanup, "shutdown calls", idle.supervisor.stops)
+precondition(!idle.didPerformShutdownCleanup && idle.supervisor.stops == 0, "Idle toggleAutoRelock must NOT stop supervisor")
+
+// 2) Manual local recovery unshield (no pending quit) -> must NOT shut down voice bridge
+let manual = LockTest()
+manual.confirmLocalManualRecoveryAndUnshield()
+print("manual unshield (no quit) -> cleanup", manual.didPerformShutdownCleanup, "shutdown calls", manual.supervisor.stops)
+precondition(!manual.didPerformShutdownCleanup && manual.supervisor.stops == 0, "Manual unshield must NOT stop supervisor")
+
+// 3) Live session quit with unconfirmed screen lock -> retries >= 2 within 2.5s, restores backlight behind shield, enters interactive retry mode
+MacSessionLockController.locked = false
+let liveQuit = LockTest()
+liveQuit.awaitingLockConfirmation = false
+liveQuit.wasConnected = true
+liveQuit.performGracefulShutdownAndCleanup()
+liveQuit.pendingAppTerminateReply = true
+liveQuit.ensureTerminationLockWatchRunning()
+RunLoop.main.run(until: Date(timeIntervalSinceNow: 2.5))
+print(
+    "live session quit, no lock reply in 2.5s -> requests",
+    liveQuit.lockController.retries,
+    "interactive",
+    liveQuit.privacyShield.isInteractiveRetryMode,
+    "dimmed",
+    liveQuit.backlight.isDimmedByApp,
+    "shield",
+    liveQuit.privacyShield.visible
+)
+precondition(
+    liveQuit.lockController.retries >= 2 &&
+    liveQuit.privacyShield.isInteractiveRetryMode &&
+    !liveQuit.backlight.isDimmedByApp &&
+    liveQuit.privacyShield.visible,
+    "Live session quit must retry lock, restore backlight behind shield, and show interactive recovery"
+)
+liveQuit.terminationWatchTimer?.invalidate()
+liveQuit.fastPollTimer?.invalidate()
+
+// 4) CrossChannelSessionOwnershipTracker: unbound different IP & unbound same egress IP (2s apart) MUST be false; bound sessionToken MUST be true
+do {{
+    let vid = (id: UUID(), peerIp: "192.168.1.42", attachedUptime: 103.0)
+    for (name, ip, ts) in [
+        ("unbound different IP (2s apart)", "192.168.1.43", 105.0),
+        ("unbound same egress IP (2s apart)", "192.168.1.42", 105.0),
+        ("unbound different IP (>8s apart)", "192.168.1.43", 115.0)
+    ] {{
+        var tracker = CrossChannelSessionOwnershipTracker()
+        tracker.observeBridgePid(100)
+        tracker.observeActiveVideo(
+            id: vid.id,
+            peerIp: vid.peerIp,
+            attachedUptime: vid.attachedUptime,
+            currentVoiceSessionId: 0,
+            currentVoiceConnected: false,
+            currentVoicePeerIp: ""
+        )
+        tracker.observeActiveVideo(
+            id: vid.id,
+            peerIp: vid.peerIp,
+            attachedUptime: vid.attachedUptime,
+            currentVoiceSessionId: 1,
+            currentVoiceConnected: true,
+            currentVoicePeerIp: ip
+        )
+        tracker.observeVoiceSession(
+            sessionId: 1,
+            connected: true,
+            peerIp: ip,
+            nowUptime: ts,
+            activeVideo: vid
+        )
+        let result = tracker.canVideoOriginTerminateOrLock(
+            videoOrigin: vid.id,
+            currentVoiceConnected: true,
+            currentVoiceSessionId: 1,
+            activeVideoId: vid.id
+        )
+        print(name, "-> allowEndVoiceAndLock", result.allowEndVoiceAndLock)
+        precondition(!result.allowEndVoiceAndLock, "Unbound video origin must NEVER terminate active voice or lock Mac: \\(name)")
+    }}
+}}
+{bind_swift_body}
+
+// 5) VT encoder rebuild: 1st setup fails, 2nd succeeds -> recovers automatically; 3 consecutive failures -> triggers capture restart
+final class VtConn {{ var isAlive = true }}
+final class VtRebuildHarness {{
+    var isRebuildingVtSession = false
+    var consecutiveVtRebuildCount = 0
+    var pendingAsyncVtRebuildTier: Int? = nil
+    var nextAllowedVtRebuildUptime: TimeInterval = 0
+    var activeClient: VtConn? = VtConn()
+    var sendSlotTargetClient: VtConn? = nil
+    var encWidth = 3024
+    var encHeight = 1964
+    var currentEncodeEpoch: UInt64 = 2
+    var sendSlotEncodeEpoch: UInt64 = 2
+    var awaitingFirstKeyframe = false
+    var forceNextKeyframe = false
+    var pendingVideoFrames: [Data] = []
+    var pendingVideoFrameEnqueuedUptime: [TimeInterval] = []
+    var pendingVideoBytes = 0
+    var droppedReferenceFrame = false
+    let stateLock = NSLock()
+    let sendSlotLock = NSLock()
+    let captureQueue = DispatchQueue.main
+    var scStream: Int? = 1
+    var vtSession: Int? = 1
+    var isStartingCapture = false
+    var hasActiveClient = true
+    var starts = 0
+    var retry = 0
+    var failUntilAttempt = 1
+{joined_vt_extras}
+
+    func setupCompressionSessionOnCaptureQueue(width: Int, height: Int, initialTier: Int) -> Bool {{
+        destroyCompressionSessionOnCaptureQueue()
+        starts += 1
+        if starts <= failUntilAttempt {{
+            return false
+        }}
+        vtSession = 2
+        consecutiveVtRebuildCount = 0
+        pendingAsyncVtRebuildTier = nil
+        return true
+    }}
+
+    func destroyCompressionSessionOnCaptureQueue() {{ vtSession = nil }}
+    func teardownCaptureOnCaptureQueue() {{
+        scStream = nil
+        vtSession = nil
+        isRebuildingVtSession = false
+        consecutiveVtRebuildCount = 0
+        pendingAsyncVtRebuildTier = nil
+        nextAllowedVtRebuildUptime = 0
+    }}
+    func attemptStartCaptureOrNotifyPermOnCaptureQueue() {{
+        retry += 1
+        scStream = 1
+        vtSession = 3
+    }}
+    func reencodeLastPixelBufferAsKeyframeOnCaptureQueue() {{}}
+
+    func tick(_ nowUptime: TimeInterval) {{
+{poll_body}
+    }}
+
+{sched_vt_fn}
+
+{rebuild_vt_fn}
+}}
+
+do {{
+    let h1 = VtRebuildHarness()
+    h1.failUntilAttempt = 1
+    h1.sendSlotTargetClient = h1.activeClient
+    let baseNow = ProcessInfo.processInfo.systemUptime
+    h1.scheduleBoundedVtRebuildOnCaptureQueue(targetTier: 1, nowUptime: baseNow)
+    for i in 1...120 {{
+        h1.tick(baseNow + Double(i) * 0.1)
+    }}
+    print("VT 1st fail -> 2nd succeed: starts=\\(h1.starts) retry=\\(h1.retry) vtNil=\\(h1.vtSession == nil) pendingTier=\\(String(describing: h1.pendingAsyncVtRebuildTier))")
+    precondition(
+        h1.starts == 2 && h1.vtSession != nil && h1.pendingAsyncVtRebuildTier == nil,
+        "Expected 1st VT setup failure to recover on 2nd attempt without user reconnect"
+    )
+}}
+
+do {{
+    let h3 = VtRebuildHarness()
+    h3.failUntilAttempt = 99
+    h3.sendSlotTargetClient = h3.activeClient
+    let baseNow = ProcessInfo.processInfo.systemUptime
+    h3.scheduleBoundedVtRebuildOnCaptureQueue(targetTier: 1, nowUptime: baseNow)
+    for i in 1...180 {{
+        h3.tick(baseNow + Double(i) * 0.1)
+        if h3.retry >= 1 {{ break }}
+    }}
+    print("VT 3 consecutive failures -> starts=\\(h3.starts) captureRestarts=\\(h3.retry)")
+    precondition(h3.starts >= 3 && h3.retry >= 1, "Expected >=3 consecutive VT failures to trigger capture restart")
+}}
 """
 
 
@@ -1000,6 +1503,7 @@ def main() -> int:
         "pair": build_pair_swift(ios_src),
         "repro": build_repro_swift(ios_src, mac_src),
         "canvas": build_canvas_swift(ios_src),
+        "round2_macos_lifecycle_and_vt": build_round2_macos_lifecycle_and_vt_swift(mac_src),
     }
 
     if args.emit_only is not None:

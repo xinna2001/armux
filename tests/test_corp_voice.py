@@ -1285,7 +1285,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
         self.assertEqual(exp_ver, "1.7.4")
-        self.assertEqual(exp_build, "10704902")
+        self.assertEqual(exp_build, "10704903")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1462,7 +1462,12 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertEqual(ios_plist["CFBundleShortVersionString"], exp_mkt_ver)
         self.assertEqual(str(ios_plist["CFBundleVersion"]), exp_build)
         self.assertIn(exp_ver, ios_src)
+        self.assertIn(f"fallbackBuildNumber: Int = {exp_build}", ios_src)
+        self.assertIn("CLIENT_SESS:", ios_src)
+        self.assertIn("encodeClientSessionPacket", ios_src)
+        self.assertIn("currentLogicalSessionToken", ios_src)
         self.assertTrue(exp_ver in ios_sh_src or "compute_build_version.py" in ios_sh_src)
+        self.assertIn("10704903", ios_sh_src)
 
         self.assertIn("POCKETHUD_VOICE_VERSION", and_gradle_src)
         self.assertIn("POCKETHUD_VOICE_VERSION_CODE", and_gradle_src)
@@ -1530,7 +1535,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce Candidate #2 (10704902)
+        # Verify default VERSION file, positional arg, and --version flag all produce Candidate #3 (10704903)
         for cli_args in ([], ["1.7.4"], ["--version", "1.7.4"]):
             meta = json.loads(
                 subprocess.check_output(
@@ -1543,7 +1548,10 @@ class CorpVoiceEditionTest(unittest.TestCase):
             self.assertEqual(meta["marketing_version"], "1.7.4")
             self.assertEqual(meta["voice_tag"], "voice-v1.7.4")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10704902)
+            self.assertEqual(meta["build_number"], 10704903)
+
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902 < 10704903 < 10705100
+        self.assertTrue(173 < 107049 < 10704900 < 10704902 < 10704903 < 10705100)
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
         historical_builds = [*range(162, 174), 107049]
@@ -1565,7 +1573,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
             ("1.7.4-rc399", None, 10704898),
             ("1.7.4", 0, 10704900),
             ("1.7.4", 1, 10704901),
-            ("1.7.4", None, 10704902),
+            ("1.7.4", 2, 10704902),
+            ("1.7.4", None, 10704903),
             ("1.7.4", 99, 10704999),
             ("1.7.5-alpha1", None, 10705001),
             ("1.7.5-beta1", None, 10705100),
@@ -2111,6 +2120,239 @@ public final class AndroidV174BehavioralDriver {
         assertTrue(savedFromUi.port == 49998 && savedFromUi.candidateHosts.size() == 2,
                 "VoiceMainActivity connect save must preserve custom port 49998 & multi-IPs");
 
+        // 9. Blocker 4 (Client Side): Shared 32-hex sessionToken on :48020 ("CLIENT_SESS:<hex>") & :48021 (PHDV 0x19)
+        assertTrue(VoiceDuplexService.isValidSessionTokenHex(snapA.sessionToken),
+                "Session A token must be 32 lowercase hex chars: " + snapA.sessionToken);
+        assertTrue(VoiceDuplexService.isValidSessionTokenHex(qSnap.sessionToken),
+                "Session B token must be 32 lowercase hex chars: " + qSnap.sessionToken);
+        assertTrue(!snapA.sessionToken.equals(qSnap.sessionToken),
+                "Separate logical sessions must generate distinct 128-bit session tokens");
+
+        VoiceDuplexService authSvc = new VoiceDuplexService();
+        VoiceCodeConfig authCfg = VoiceCodeConfig.parse("phudvoice://" + tokPrimary + "-" + "8W3Q7Z" + "?port=48020")
+                .withMacCredentials("bytedance", "Pass#2026!", false);
+        Object authTok = authSvc.beginSessionSnapshotForTest(authCfg, true);
+        final VoiceDuplexService.SessionTargetSnapshot authSnap = authSvc.getSessionTargetSnapshotForTest(authTok);
+        assertTrue(authHex.equals(authSnap.authTokenHex), "Expected matching authHex for 8W3Q7Z");
+
+        final java.net.ServerSocket mockPhvSrv = new java.net.ServerSocket(0, 2, java.net.InetAddress.getByName("127.0.0.1"));
+        final java.util.concurrent.atomic.AtomicReference<String> receivedClientSessCmd =
+                new java.util.concurrent.atomic.AtomicReference<>("");
+        Thread phvSrvThread = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    java.net.Socket peer = mockPhvSrv.accept();
+                    try {
+                        peer.setSoTimeout(3000);
+                        java.io.InputStream pis = peer.getInputStream();
+                        java.io.OutputStream pos = peer.getOutputStream();
+                        StringBuilder hello = new StringBuilder();
+                        int ch;
+                        while ((ch = pis.read()) >= 0 && ch != '\n') {
+                            if (ch != '\r') hello.append((char) ch);
+                        }
+                        if (!"HELLO PHV2".equals(hello.toString().trim())) return;
+                        pos.write(("CHALLENGE " + srvNonce + " " + srvPubHex + "\n").getBytes(StandardCharsets.UTF_8));
+                        pos.flush();
+                        StringBuilder authLine = new StringBuilder();
+                        while ((ch = pis.read()) >= 0 && ch != '\n') {
+                            if (ch != '\r') authLine.append((char) ch);
+                        }
+                        if (!("AUTH2 " + expectedAuth2).equals(authLine.toString().trim())) return;
+                        pos.write(("OK PHV1 NONCE=" + srvNonce + " PUB=" + srvPubHex + " SMAC=" + expectedSmac + " USER=bytedance\n")
+                                .getBytes(StandardCharsets.UTF_8));
+                        pos.flush();
+                        byte[] hdr = new byte[8];
+                        int off = 0;
+                        while (off < 8) {
+                            int n = pis.read(hdr, off, 8 - off);
+                            if (n < 0) return;
+                            off += n;
+                        }
+                        if (hdr[0] == 'P' && hdr[1] == 'H' && hdr[2] == 'V' && hdr[3] == '1' && hdr[4] == 0x03) {
+                            int flen = ((hdr[6] & 0xFF) << 8) | (hdr[7] & 0xFF);
+                            byte[] body = new byte[flen];
+                            int boff = 0;
+                            while (boff < flen) {
+                                int n = pis.read(body, boff, flen - boff);
+                                if (n < 0) return;
+                                boff += n;
+                            }
+                            receivedClientSessCmd.set(new String(body, StandardCharsets.UTF_8));
+                        }
+                    } finally {
+                        peer.close();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+        phvSrvThread.start();
+        try {
+            java.net.Socket cliSock = authSvc.tryConnectAndAuthenticateForTest(
+                    authTok, "127.0.0.1", mockPhvSrv.getLocalPort(), authHex);
+            assertTrue(cliSock != null, "Expected PHV2 loopback handshake to succeed");
+            phvSrvThread.join(3000L);
+            cliSock.close();
+        } finally {
+            authSvc.stopSessionForTest();
+            mockPhvSrv.close();
+        }
+        assertTrue(("CLIENT_SESS:" + authSnap.sessionToken).equals(receivedClientSessCmd.get()),
+                "Expected immediate PHV1 0x03 CLIENT_SESS:<32-hex> frame on :48020, got: " + receivedClientSessCmd.get());
+
+        // Verify :48021 PHDV handshake + type=0x19 42-byte CLIENT_SESS frame in VncDesktopController
+        byte[] phdvFrame = VncDesktopController.buildPhdvClientSessionFrame(authSnap.sessionToken);
+        assertTrue(phdvFrame != null && phdvFrame.length == 42, "PHDV 0x19 frame must be 42 bytes");
+        assertTrue(phdvFrame[0] == 'P' && phdvFrame[1] == 'H' && phdvFrame[2] == 'D' && phdvFrame[3] == 'V'
+                && phdvFrame[4] == 0x19 && phdvFrame[5] == 0x00
+                && phdvFrame[6] == 0x00 && phdvFrame[7] == 0x00 && phdvFrame[8] == 0x00 && phdvFrame[9] == 0x20,
+                "PHDV 0x19 10-byte header mismatch");
+        assertTrue(authSnap.sessionToken.equals(new String(phdvFrame, 10, 32, StandardCharsets.US_ASCII)),
+                "PHDV 0x19 payload must equal exact 32-hex sessionToken");
+
+        final java.net.ServerSocket mockPhdvSrv = new java.net.ServerSocket(0, 2, java.net.InetAddress.getByName("127.0.0.1"));
+        final java.util.concurrent.atomic.AtomicReference<byte[]> receivedPhdv0x19 =
+                new java.util.concurrent.atomic.AtomicReference<>(null);
+        Thread phdvSrvThread = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    java.net.Socket peer = mockPhdvSrv.accept();
+                    try {
+                        peer.setSoTimeout(3000);
+                        java.io.InputStream pis = peer.getInputStream();
+                        java.io.OutputStream pos = peer.getOutputStream();
+                        StringBuilder hello = new StringBuilder();
+                        int ch;
+                        while ((ch = pis.read()) >= 0 && ch != '\n') {
+                            if (ch != '\r') hello.append((char) ch);
+                        }
+                        if (!"HELLO PHDV2".equals(hello.toString().trim())) return;
+                        pos.write(("CHALLENGE " + srvNonce + "\n").getBytes(StandardCharsets.UTF_8));
+                        pos.flush();
+                        StringBuilder authLine = new StringBuilder();
+                        while ((ch = pis.read()) >= 0 && ch != '\n') {
+                            if (ch != '\r') authLine.append((char) ch);
+                        }
+                        if (!("AUTH2 " + expectedAuth2).equals(authLine.toString().trim())) return;
+                        pos.write("OK PHDV1\n".getBytes(StandardCharsets.UTF_8));
+                        pos.flush();
+                        byte[] pkt = new byte[42];
+                        int off = 0;
+                        while (off < 42) {
+                            int n = pis.read(pkt, off, 42 - off);
+                            if (n < 0) return;
+                            off += n;
+                        }
+                        receivedPhdv0x19.set(pkt);
+                    } finally {
+                        peer.close();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+        phdvSrvThread.start();
+        try {
+            java.net.Socket vcli = new java.net.Socket("127.0.0.1", mockPhdvSrv.getLocalPort());
+            try {
+                vcli.setSoTimeout(3000);
+                vnc.bindSessionToken(authSnap.sessionToken);
+                boolean hsOk = vnc.performPhdvHandshakeAndBindSession(
+                        vcli.getInputStream(), vcli.getOutputStream(), authHex, null);
+                assertTrue(hsOk, "Expected PHDV2 handshake to succeed");
+                phdvSrvThread.join(3000L);
+            } finally {
+                vcli.close();
+            }
+        } finally {
+            vnc.resetTransientState();
+            mockPhdvSrv.close();
+        }
+        assertTrue(java.util.Arrays.equals(phdvFrame, receivedPhdv0x19.get()),
+                "Expected exact 42-byte PHDV 0x19 frame immediately after OK PHDV1");
+
+        // 10. Advisory Polish: UI-thread 4096 non-motion cap throttled user-visible warning ("输入队列繁忙，请稍候重试")
+        final java.util.concurrent.CountDownLatch holdDrainLatch = new java.util.concurrent.CountDownLatch(1);
+        final java.util.concurrent.atomic.AtomicInteger svcWarnCallbacks = new java.util.concurrent.atomic.AtomicInteger(0);
+        final java.util.concurrent.atomic.AtomicReference<String> svcWarnMsg = new java.util.concurrent.atomic.AtomicReference<>("");
+        VoiceDuplexService capSvc = new VoiceDuplexService();
+        capSvc.resetQueueBusyWarningStateForTest();
+        capSvc.setQueueWarningListener(new VoiceDuplexService.QueueWarningListener() {
+            @Override public void onQueueBusyWarning(String message) {
+                svcWarnCallbacks.incrementAndGet();
+                svcWarnMsg.set(message);
+            }
+        });
+        Object capTok = capSvc.beginSessionSnapshotForTest(targetCfgB, true);
+        VoiceDuplexService.SessionTargetSnapshot capSnap = capSvc.getSessionTargetSnapshotForTest(capTok);
+        java.io.OutputStream pausedOut = new java.io.OutputStream() {
+            @Override public void write(int b) {
+                try { holdDrainLatch.await(3L, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+            }
+            @Override public void write(byte[] b, int off, int len) {
+                try { holdDrainLatch.await(3L, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+            }
+        };
+        assertTrue(capSvc.tryCommitConnectedSocketForTest(capTok, capSnap.shortCode, new java.net.Socket(), pausedOut, "192.168.6.23", "bob"),
+                "Commit paused stream for 4096 UI cap test");
+        android.os.Looper.setMyLooperForTest(android.os.Looper.getMainLooper());
+        try {
+            // 1st item may be polled by drain thread and block on holdDrainLatch; fill until 4096 remain queued!
+            int accepted = 0;
+            for (int i = 0; i < 4200; i++) {
+                if (capSvc.enqueueControlCommandForTest(capTok, "KEY_TEXT:x", false)) {
+                    accepted++;
+                } else {
+                    break;
+                }
+            }
+            assertTrue(accepted >= 4096 && accepted <= 4097, "Expected 4096 queued cap before UI rejection, got accepted=" + accepted);
+            // Enqueue 5 more while capped -> all 5 rejected cleanly, warning callback throttled to 1!
+            for (int r = 0; r < 5; r++) {
+                assertTrue(!capSvc.enqueueControlCommandForTest(capTok, "KEY_TEXT:overflow", false),
+                        "Overflow UI command must return false cleanly");
+            }
+            assertTrue(capSvc.getInputQueueBusyRejectCountForTest() == 6L,
+                    "Expected 6 busy rejections (1 initial + 5 extra), got " + capSvc.getInputQueueBusyRejectCountForTest());
+            assertTrue(svcWarnCallbacks.get() == 1,
+                    "Busy warning callback must be throttled to 1 within window, got " + svcWarnCallbacks.get());
+            assertTrue(VoiceDuplexService.INPUT_QUEUE_BUSY_WARNING.equals(svcWarnMsg.get())
+                    && VoiceDuplexService.INPUT_QUEUE_BUSY_WARNING.equals(VoiceDuplexService.getStatusText()),
+                    "Expected user-visible warning '输入队列繁忙，请稍候重试', got: " + VoiceDuplexService.getStatusText());
+
+            // Same check on VncDesktopController UI-thread 4096 cap
+            final java.util.concurrent.CountDownLatch holdVncLatch = new java.util.concurrent.CountDownLatch(1);
+            final java.util.concurrent.atomic.AtomicInteger vncWarnCallbacks = new java.util.concurrent.atomic.AtomicInteger(0);
+            vnc.resetTransientState();
+            vnc.setQueueWarningListener(new VncDesktopController.QueueWarningListener() {
+                @Override public void onQueueBusyWarning(String message) {
+                    if (VncDesktopController.INPUT_QUEUE_BUSY_WARNING.equals(message)) {
+                        vncWarnCallbacks.incrementAndGet();
+                    }
+                }
+            });
+            vnc.attachConnectedSinkForTest(new VncDesktopController.InputSinkForTest() {
+                @Override public void onPointer(int buttonMask, int x, int y) {}
+                @Override public void onText(String text) {
+                    try { holdVncLatch.await(3L, java.util.concurrent.TimeUnit.SECONDS); } catch (InterruptedException ignored) {}
+                }
+                @Override public void onKey(boolean down, int keysym) {}
+            }, 0L, 0L);
+            for (int i = 0; i < 4105; i++) {
+                vnc.sendTextToMac("k");
+            }
+            assertTrue(vnc.getInputQueueBusyRejectCount() >= 8L,
+                    "Expected VncDesktopController 4096 UI cap rejections, got " + vnc.getInputQueueBusyRejectCount());
+            assertTrue(vncWarnCallbacks.get() == 1
+                    && VncDesktopController.INPUT_QUEUE_BUSY_WARNING.equals(vnc.getLastError()),
+                    "Expected throttled VNC busy warning '输入队列繁忙，请稍候重试', got lastError=" + vnc.getLastError());
+            holdVncLatch.countDown();
+            vnc.stop();
+        } finally {
+            android.os.Looper.setMyLooperForTest(null);
+            holdDrainLatch.countDown();
+            capSvc.stopSessionForTest();
+        }
+
         System.out.println("ENVELOPE=" + sealed);
     }
 }
@@ -2543,7 +2785,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 self.assertEqual(res.returncode, 0, f"Gate failed in mode {combined_mode}:\n{res.stderr}\n{res.stdout}")
 
                 plan = json.loads((work_dir / "voice-release/promotion-upload-plan.json").read_text(encoding="utf-8"))
-                self.assertEqual(plan["build_number"], 10704902)
+                self.assertEqual(plan["build_number"], 10704903)
                 self.assertEqual(plan["target_git_sha"], cand_sha)
                 uploaded_names = [a["name"] for a in plan["upload_assets"]]
                 self.assertEqual(
@@ -2591,8 +2833,22 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
             self.assertNotEqual(res_bad_zip.returncode, 0, "Tampered macos-app.zip must block promotion")
             (artifact_store / "armux-safe-apple" / zip_name).write_bytes(zip_bytes)
 
-            # 5) Test generated hardened install-safe-mac.sh preflight guards (SHA-256, bundle ID, IPC active/lock state)
+            # 5) Test generated hardened install-safe-mac.sh across BOTH LC_ALL=C & LC_ALL=C.UTF-8,
+            #    real macOS CFBundleIdentifier ("com.pockethud.voice.macos"), UTF-8 brace safety, and zero-kill dry-run!
+            import re
+            import time
+
             mac_sh = tmp_root / "work-0/voice-release/install-safe-mac.sh"
+            mac_sh_text = mac_sh.read_text(encoding="utf-8")
+            # Audit every '$' outside single-quoted awk snippets: zero unbraced $VAR next to ASCII/UTF-8 punctuation!
+            stripped_single_quotes = re.sub(r"'[^']*'", "''", mac_sh_text)
+            unbraced_vars = re.findall(r"\$[A-Za-z0-9_@#?*!-]", stripped_single_quotes)
+            self.assertEqual(unbraced_vars, [], f"Found unbraced shell variables in install-safe-mac.sh: {unbraced_vars}")
+
+            real_mac_plist_bytes = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/Info.plist").read_bytes()
+            real_mac_plist = plistlib.loads(real_mac_plist_bytes)
+            self.assertEqual(real_mac_plist.get("CFBundleIdentifier"), "com.pockethud.voice.macos")
+
             good_pkg_file = tmp_root / "good.pkg"
             good_pkg_file.write_bytes(pkg_bytes)
             bad_pkg_file = tmp_root / "bad.pkg"
@@ -2600,48 +2856,297 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
 
             fake_app = tmp_root / "FakeARMux-Safe.app"
             (fake_app / "Contents/MacOS").mkdir(parents=True)
-            with (fake_app / "Contents/Info.plist").open("wb") as pf:
-                plistlib.dump({"CFBundleIdentifier": "com.pockethud.voice"}, pf)
+            mock_armux_bin = fake_app / "Contents/MacOS/ARMuxSafe"
+            mock_armux_bin.write_text(
+                "#!/bin/bash\ntrap 'exit 0' TERM INT\nsleep 30\n",
+                encoding="utf-8",
+            )
+            mock_armux_bin.chmod(0o755)
 
-            ipc_dir = tmp_root / "ipc-run"
-            ipc_dir.mkdir()
+            state_dir = tmp_root / ".pockethud-voice"
+            ipc_dir = state_dir / "run"
+            ipc_dir.mkdir(parents=True)
             ipc_dir.chmod(0o700)
 
-            sh_base_env = {
+            def run_install_helper(locale_name: str, extra_env: dict[str, str] | None = None) -> tuple[int, str, str]:
+                env_run = {
+                    **os.environ,
+                    "LC_ALL": locale_name,
+                    "LANG": locale_name,
+                    "HOME": str(tmp_root),
+                    "TMPDIR": str(tmp_root),
+                    "ARMUX_INSTALL_PKG_URL_OVERRIDE": good_pkg_file.as_uri(),
+                    "ARMUX_SAFE_APP_PATH_OVERRIDE": str(fake_app),
+                    "ARMUX_STATE_DIR_OVERRIDE": str(state_dir),
+                    "ARMUX_IPC_RUN_DIR_OVERRIDE": str(ipc_dir),
+                    "ARMUX_SKIP_PKGUTIL_CHECK": "1",
+                    "ARMUX_INSTALL_DRY_RUN": "1",
+                }
+                if extra_env:
+                    env_run.update(extra_env)
+                proc = subprocess.run(["bash", str(mac_sh)], env=env_run, capture_output=True, timeout=15)
+                # Must decode strictly as valid UTF-8 with zero invalid bytes and zero 'unbound variable'!
+                out_str = proc.stdout.decode("utf-8", errors="strict")
+                err_str = proc.stderr.decode("utf-8", errors="strict")
+                self.assertNotIn("unbound variable", err_str, f"Unbound variable under {locale_name}: {err_str}")
+                return proc.returncode, out_str, err_str
+
+            mock_daemon = subprocess.Popen([str(mock_armux_bin)])
+            try:
+                time.sleep(0.08)
+                self.assertIsNone(mock_daemon.poll(), "Mock ARMuxSafe daemon should be running")
+
+                for loc in ("C", "C.UTF-8"):
+                    # Case 1: Real Info.plist (com.pockethud.voice.macos) + valid PKG + idle IPC -> exit 0 & mock NOT killed!
+                    (fake_app / "Contents/Info.plist").write_bytes(real_mac_plist_bytes)
+                    (ipc_dir / "status.json").write_text(
+                        json.dumps({"has_active_client": False, "awaiting_lock_confirmation": False}),
+                        encoding="utf-8",
+                    )
+                    rc1, out1, err1 = run_install_helper(loc)
+                    self.assertEqual(rc1, 0, f"Case 1 failed under {loc}: {err1}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out1)
+                    self.assertIsNone(
+                        mock_daemon.poll(),
+                        f"DRY_RUN must NEVER kill or signal running ARMuxSafe process (locale={loc})!",
+                    )
+
+                    # Case 2: Legacy com.pockethud.voice -> exit 0 when idle; blocked if legacy saved-brightness/session active!
+                    with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                        plistlib.dump({"CFBundleIdentifier": "com.pockethud.voice", "CFBundleVersion": "173"}, pf)
+                    rc2, out2, err2 = run_install_helper(loc)
+                    self.assertEqual(rc2, 0, f"Case 2 failed under {loc}: {err2}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out2)
+
+                    # Also verify legacy 1.7.3 without IPC status.json blocks if saved-brightness.txt exists
+                    (ipc_dir / "status.json").unlink()
+                    (state_dir / "saved-brightness.txt").write_text("0.72\n", encoding="utf-8")
+                    rc2_dim, _, _ = run_install_helper(loc)
+                    self.assertNotEqual(rc2_dim, 0, f"Legacy active saved-brightness.txt must block under {loc}")
+                    (state_dir / "saved-brightness.txt").unlink()
+                    (ipc_dir / "status.json").write_text(
+                        json.dumps({"has_active_client": False, "awaiting_lock_confirmation": False}),
+                        encoding="utf-8",
+                    )
+
+                    # Case 3: Unknown CFBundleIdentifier (com.example.other) -> exit non-zero, valid UTF-8 stderr
+                    with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                        plistlib.dump({"CFBundleIdentifier": "com.example.other", "CFBundleVersion": "1"}, pf)
+                    rc3, _, err3 = run_install_helper(loc)
+                    self.assertNotEqual(rc3, 0, f"Case 3 must fail for unknown bundle ID under {loc}")
+                    self.assertIn("com.example.other", err3)
+
+                    # Case 4 & 5: Corrupt PKG under LC_ALL=C and LC_ALL=C.UTF-8 -> exit non-zero, valid UTF-8 stderr!
+                    (fake_app / "Contents/Info.plist").write_bytes(real_mac_plist_bytes)
+                    rc_bad, out_bad, err_bad = run_install_helper(
+                        loc,
+                        {"ARMUX_INSTALL_PKG_URL_OVERRIDE": bad_pkg_file.as_uri()},
+                    )
+                    self.assertNotEqual(rc_bad, 0, f"Corrupt PKG must exit non-zero under {loc}")
+                    self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out_bad)
+                    self.assertIn("SHA-256", err_bad)
+
+                    # Case 6: Active session / awaiting_lock_confirmation: true -> exit non-zero!
+                    (ipc_dir / "status.json").write_text(
+                        json.dumps({"has_active_client": False, "awaiting_lock_confirmation": True}),
+                        encoding="utf-8",
+                    )
+                    rc6, out6, _ = run_install_helper(loc)
+                    self.assertNotEqual(rc6, 0, f"Case 6 awaiting_lock_confirmation must fail under {loc}")
+                    self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out6)
+                    self.assertIsNone(mock_daemon.poll(), "Failed preflight must not kill running process")
+            finally:
+                if mock_daemon.poll() is None:
+                    mock_daemon.kill()
+                    mock_daemon.wait(timeout=5)
+
+    def test_macos_pkg_preinstall_legacy_and_timeout_safety(self) -> None:
+        import time
+
+        preinstall = CORP_VOICE_DIR / "macos/pkg-scripts/preinstall"
+        self.assertTrue(preinstall.is_file(), f"Missing {preinstall}")
+        syn = subprocess.run(["bash", "-n", str(preinstall)], capture_output=True, text=True)
+        self.assertEqual(syn.returncode, 0, f"Syntax error in preinstall:\n{syn.stderr}")
+
+        with tempfile.TemporaryDirectory(prefix="armux-preinstall-test-") as td:
+            root = Path(td).resolve()
+            vol = root / "vol"
+            fake_app = vol / "Applications/ARMux-Safe.app"
+            (fake_app / "Contents/MacOS").mkdir(parents=True)
+            home_dir = root / "home"
+            state_dir = home_dir / ".pockethud-voice"
+            ipc_dir = state_dir / "run"
+            ipc_dir.mkdir(parents=True)
+            ipc_dir.chmod(0o700)
+            dummy_pkg = root / "ARMux-Safe.pkg"
+            dummy_pkg.write_bytes(b"pkg")
+            bh_sig_dir = root / "bh-sig"
+
+            armux_bin = fake_app / "Contents/MacOS/ARMuxSafe"
+            status_called_marker = root / "status_json_invoked.flag"
+            cur_uid = os.getuid()
+            cur_user = os.environ.get("USER") or "tester"
+
+            env_exec = {
                 **os.environ,
-                "HOME": str(tmp_root),
-                "ARMUX_INSTALL_PKG_URL_OVERRIDE": good_pkg_file.as_uri(),
+                "LC_ALL": "C.UTF-8",
+                "LANG": "C.UTF-8",
+                "HOME": str(home_dir),
+                "USER": cur_user,
+                "LOGNAME": cur_user,
                 "ARMUX_SAFE_APP_PATH_OVERRIDE": str(fake_app),
+                "ARMUX_LEGACY_APP_PATH_OVERRIDE": str(vol / "Applications/PocketHUD-Voice.app"),
+                "ARMUX_BH_SIG_DIR_OVERRIDE": str(bh_sig_dir),
+                "ARMUX_CONSOLE_USER_OVERRIDE": cur_user,
+                "ARMUX_CONSOLE_UID_OVERRIDE": str(cur_uid),
+                "ARMUX_CONSOLE_HOME_OVERRIDE": str(home_dir),
                 "ARMUX_IPC_RUN_DIR_OVERRIDE": str(ipc_dir),
-                "ARMUX_SKIP_PKGUTIL_CHECK": "1",
-                "ARMUX_INSTALL_DRY_RUN": "1",
+                "ARMUX_SCREEN_LOCKED_OVERRIDE": "0",
+                "ARMUX_LSOF_OUTPUT_OVERRIDE": "",
             }
 
-            # 5a) Corrupt PKG SHA-256 -> exits 1 immediately
-            res_corrupt = subprocess.run(
-                ["bash", str(mac_sh)],
-                env={**sh_base_env, "ARMUX_INSTALL_PKG_URL_OVERRIDE": bad_pkg_file.as_uri()},
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(res_corrupt.returncode, 0)
-
-            # 5b) IPC status awaiting_lock_confirmation=true -> refuses to stop or upgrade!
-            (ipc_dir / "status.json").write_text(
-                json.dumps({"has_active_client": False, "awaiting_lock_confirmation": True}),
+            # 1) Legacy 1.7.3 (CFBundleVersion = 173) whose ARMuxSafe sleeps 30s if invoked with --status-json:
+            #    preinstall must detect legacy version and NEVER invoke --status-json (completes in < 2.0s)!
+            with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                plistlib.dump(
+                    {
+                        "CFBundleIdentifier": "com.pockethud.voice.macos",
+                        "CFBundleShortVersionString": "1.7.3",
+                        "CFBundleVersion": "173",
+                    },
+                    pf,
+                )
+            armux_bin.write_text(
+                f"""#!/bin/bash
+if [[ "${{1:-}}" == "--status-json" ]]; then
+  touch "{status_called_marker}"
+  sleep 30
+  exit 0
+fi
+trap 'exit 0' TERM INT
+sleep 30
+""",
                 encoding="utf-8",
             )
-            res_lock_wait = subprocess.run(["bash", str(mac_sh)], env=sh_base_env, capture_output=True, text=True)
-            self.assertNotEqual(res_lock_wait.returncode, 0)
+            armux_bin.chmod(0o755)
+            legacy_daemon = subprocess.Popen([str(armux_bin)])
+            try:
+                time.sleep(0.08)
+                t0 = time.monotonic()
+                res_leg = subprocess.run(
+                    ["bash", str(preinstall), str(dummy_pkg), str(vol / "Applications"), str(vol)],
+                    env=env_exec,
+                    capture_output=True,
+                    timeout=8,
+                )
+                elapsed_leg = time.monotonic() - t0
+                err_leg = res_leg.stderr.decode("utf-8", errors="strict")
+                self.assertEqual(res_leg.returncode, 0, f"Idle legacy 1.7.3 preinstall should succeed: {err_leg}")
+                self.assertFalse(status_called_marker.exists(), "preinstall MUST NOT call --status-json on legacy 1.7.3!")
+                self.assertLess(elapsed_leg, 2.5, f"Legacy 1.7.3 preinstall took too long: {elapsed_leg:.2f}s")
+            finally:
+                if legacy_daemon.poll() is None:
+                    legacy_daemon.kill()
+                    legacy_daemon.wait(timeout=5)
 
-            # 5c) IPC status idle & lock confirmed -> preflight succeeds cleanly!
-            (ipc_dir / "status.json").write_text(
-                json.dumps({"has_active_client": False, "awaiting_lock_confirmation": False}),
+            # 2) Modern 1.7.4 (CFBundleVersion = 10704903) running whose --status-json hangs for 30s:
+            #    preinstall must time out in ~2.5s and exit non-zero (refuses blind upgrade)!
+            with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                plistlib.dump(
+                    {
+                        "CFBundleIdentifier": "com.pockethud.voice.macos",
+                        "CFBundleShortVersionString": "1.7.4",
+                        "CFBundleVersion": "10704903",
+                    },
+                    pf,
+                )
+            for f in ipc_dir.glob("*.json"):
+                f.unlink()
+            armux_bin.write_text(
+                """#!/bin/bash
+if [[ "${1:-}" == "--status-json" ]]; then
+  sleep 30
+  exit 0
+fi
+trap '' TERM
+sleep 30
+""",
                 encoding="utf-8",
             )
-            res_idle_ok = subprocess.run(["bash", str(mac_sh)], env=sh_base_env, capture_output=True, text=True)
-            self.assertEqual(res_idle_ok.returncode, 0, res_idle_ok.stderr)
-            self.assertIn("DRY_RUN_PREFLIGHT_OK", res_idle_ok.stdout)
+            armux_bin.chmod(0o755)
+            hung_daemon = subprocess.Popen([str(armux_bin)])
+            try:
+                time.sleep(0.08)
+                t0 = time.monotonic()
+                res_hang = subprocess.run(
+                    ["bash", str(preinstall), str(dummy_pkg), str(vol / "Applications"), str(vol)],
+                    env=env_exec,
+                    capture_output=True,
+                    timeout=10,
+                )
+                elapsed_hang = time.monotonic() - t0
+                err_hang = res_hang.stderr.decode("utf-8", errors="strict")
+                out_hang = res_hang.stdout.decode("utf-8", errors="strict")
+                self.assertNotEqual(
+                    res_hang.returncode,
+                    0,
+                    f"preinstall MUST exit non-zero when --status-json times out! out={out_hang!r} err={err_hang!r}",
+                )
+                self.assertGreaterEqual(elapsed_hang, 2.0, f"Expected ~2.5s bounded timeout, got {elapsed_hang:.2f}s")
+                self.assertLess(elapsed_hang, 6.5, f"preinstall hung instead of timing out (~2.5s): {elapsed_hang:.2f}s")
+                self.assertIsNone(hung_daemon.poll(), "preinstall MUST NOT SIGKILL running app when status times out!")
+            finally:
+                if hung_daemon.poll() is None:
+                    hung_daemon.kill()
+                    hung_daemon.wait(timeout=5)
+
+            # 3) Modern 1.7.4 whose --status-json reports awaiting_lock_confirmation: true -> exits non-zero without SIGKILL!
+            status_payload = json.dumps(
+                {
+                    "running": True,
+                    "owner_uid": cur_uid,
+                    "bundle_path": str(fake_app.resolve()),
+                    "has_active_client": False,
+                    "awaiting_lock_confirmation": True,
+                    "auto_lock_enabled": True,
+                    "screen_locked": False,
+                }
+            )
+            armux_bin.write_text(
+                f"""#!/bin/bash
+if [[ "${{1:-}}" == "--status-json" ]]; then
+  printf '%s\\n' '{status_payload}'
+  exit 0
+fi
+trap '' TERM
+sleep 30
+""",
+                encoding="utf-8",
+            )
+            armux_bin.chmod(0o755)
+            lock_daemon = subprocess.Popen([str(armux_bin)])
+            try:
+                time.sleep(0.08)
+                res_lock = subprocess.run(
+                    ["bash", str(preinstall), str(dummy_pkg), str(vol / "Applications"), str(vol)],
+                    env=env_exec,
+                    capture_output=True,
+                    timeout=10,
+                )
+                _ = res_lock.stderr.decode("utf-8", errors="strict")
+                self.assertNotEqual(
+                    res_lock.returncode,
+                    0,
+                    "preinstall MUST exit non-zero when awaiting_lock_confirmation=true!",
+                )
+                self.assertIsNone(
+                    lock_daemon.poll(),
+                    "preinstall MUST NOT SIGKILL app awaiting lock confirmation!",
+                )
+            finally:
+                if lock_daemon.poll() is None:
+                    lock_daemon.kill()
+                    lock_daemon.wait(timeout=5)
 
     def test_apple_behavioral_checks_generator_and_c11_audio_cut(self) -> None:
         script = REPO_ROOT / "scripts" / "run_apple_behavioral_checks.py"
@@ -2652,11 +3157,24 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 [sys.executable, str(script), str(REPO_ROOT), "--emit-only", str(emit_dir)],
                 check=True,
             )
-            for expected in ("handoff_and_mkcases.swift", "pair.swift", "repro.swift", "canvas.swift", "audio_switch.c"):
+            for expected in (
+                "handoff_and_mkcases.swift",
+                "pair.swift",
+                "repro.swift",
+                "canvas.swift",
+                "round2_macos_lifecycle_and_vt.swift",
+                "audio_switch.c",
+            ):
                 p = emit_dir / expected
                 self.assertTrue(p.is_file() and p.stat().st_size > 200, f"Missing or empty emitted check: {p}")
                 txt = p.read_text(encoding="utf-8")
                 self.assertNotIn("app.run()", txt)
+            r2_txt = (emit_dir / "round2_macos_lifecycle_and_vt.swift").read_text(encoding="utf-8")
+            self.assertIn("toggleAutoRelock", r2_txt)
+            self.assertIn("confirmLocalManualRecoveryAndUnshield", r2_txt)
+            self.assertIn("CrossChannelSessionOwnershipTracker", r2_txt)
+            self.assertIn("scheduleBoundedVtRebuildOnCaptureQueue", r2_txt)
+            self.assertNotIn("preconditionFailure(\"CrossChannelSessionOwnershipTracker missing", r2_txt)
             pair_txt = (emit_dir / "pair.swift").read_text(encoding="utf-8")
             self.assertNotIn("SecItemUpdate", pair_txt)
             self.assertNotIn("SecItemCopyMatching", pair_txt)

@@ -522,7 +522,7 @@ public class JavaArdDriver {
                 encoding="utf-8",
             )
             c_res = subprocess.run(
-                [javac, "--release", "8", str(pkg_dir / "RfbArdCore.java"), str(driver)],
+                [javac, "-encoding", "UTF-8", "--release", "8", str(pkg_dir / "RfbArdCore.java"), str(driver)],
                 capture_output=True,
                 text=True,
             )
@@ -531,7 +531,7 @@ public class JavaArdDriver {
             srv = MockMacScreensharingdServer("bytedance", "MacSecret99!")
             try:
                 j_res = subprocess.run(
-                    [java, "-cp", str(tmp_path), "JavaArdDriver", str(srv.port), "bytedance", "MacSecret99!"],
+                    [java, "-Dfile.encoding=UTF-8", "-cp", str(tmp_path), "JavaArdDriver", str(srv.port), "bytedance", "MacSecret99!"],
                     capture_output=True,
                     text=True,
                 )
