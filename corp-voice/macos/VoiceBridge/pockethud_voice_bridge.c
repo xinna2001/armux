@@ -38,7 +38,7 @@ extern char **environ;
 #endif
 
 #ifndef PHUD_BRIDGE_VERSION
-#define PHUD_BRIDGE_VERSION "1.7.4"
+#define PHUD_BRIDGE_VERSION "1.8.0"
 #endif
 
 /* Runtime IPC directory & legacy migration note:
@@ -172,7 +172,7 @@ static bool resolve_private_run_dir(const char *explicit_dir, char *out_dir, siz
     }
 
     char home_buf[512] = {0};
-    char pw_scratch[1024];
+    char pw_scratch[4096];
     struct passwd pwd;
     struct passwd *pw_res = NULL;
     if (getpwuid_r(getuid(), &pwd, pw_scratch, sizeof(pw_scratch), &pw_res) == 0 &&

@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builder for ARMux-Safe-1.7.4-macos-arm64.pkg (ByteDance Corporate Compliant Edition)
+# Builder for ARMux-Safe-1.8.0-macos-arm64.pkg (ByteDance Corporate Compliant Edition)
 # Zero P2P tunnels, Zero third-party screen capture SDKs, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEFAULT_VER="1.7.4"
+DEFAULT_VER="1.8.0"
 if [[ -z "${POCKETHUD_VOICE_VERSION:-}" && -f "${SCRIPT_DIR}/../../VERSION" ]]; then
   FILE_VER="$(tr -d '[:space:]' < "${SCRIPT_DIR}/../../VERSION")"
   if [[ -n "${FILE_VER}" ]]; then
@@ -13,32 +13,44 @@ if [[ -z "${POCKETHUD_VOICE_VERSION:-}" && -f "${SCRIPT_DIR}/../../VERSION" ]]; 
   fi
 fi
 VERSION="${POCKETHUD_VOICE_VERSION:-${DEFAULT_VER}}"
-DEFAULT_BUILD_NUM="10704907"
+DEFAULT_BUILD_NUM="10800900"
 VERSION_TOOL="${SCRIPT_DIR}/../../scripts/compute_build_version.py"
 if [[ -f "${VERSION_TOOL}" ]]; then
   MARKETING_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field marketing_version)"
   DISPLAY_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field display_version)"
   COMPUTED_BUILD_NUM="$(python3 "${VERSION_TOOL}" "${VERSION}" --field build_number 2>/dev/null || echo "${DEFAULT_BUILD_NUM}")"
 else
-  MARKETING_VER="1.7.4"
+  MARKETING_VER="1.8.0"
   DISPLAY_VER="${VERSION}"
   COMPUTED_BUILD_NUM="${DEFAULT_BUILD_NUM}"
 fi
 if [[ "${MARKETING_VER}" == "1.7.4" && ( "${COMPUTED_BUILD_NUM}" == "107049" || "${COMPUTED_BUILD_NUM}" == "10704902" || "${COMPUTED_BUILD_NUM}" == "10704903" || "${COMPUTED_BUILD_NUM}" == "10704904" || "${COMPUTED_BUILD_NUM}" == "10704905" || "${COMPUTED_BUILD_NUM}" == "10704906" ) && -z "${POCKETHUD_BUILD_NUMBER:-}" ]]; then
-  COMPUTED_BUILD_NUM="${DEFAULT_BUILD_NUM}"
+  COMPUTED_BUILD_NUM="10704907"
 fi
 BUILD_NUM="${POCKETHUD_BUILD_NUMBER:-${COMPUTED_BUILD_NUM:-${DEFAULT_BUILD_NUM}}}"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.7.4-macos-arm64.pkg> [optional-app-zip] [optional-embed-ios-ipa]}"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.8.0-macos-arm64.pkg> [optional-app-zip] [optional-embed-ios-ipa]}"
 OUT_APP_ZIP="${2:-}"
 EMBED_IOS_IPA="${3:-}"
 
 BH2_URL="https://existential.audio/downloads/BlackHole2ch-0.7.1.pkg"
+BH2_MIRROR_URL="https://github.com/ExistentialAudio/BlackHole/releases/download/v0.6.1/BlackHole2ch-0.6.1.pkg"
 BH2_SHA256="57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf"
 BH16_URL="https://existential.audio/downloads/BlackHole16ch-0.7.1.pkg"
 BH16_SHA256="57254e2f76cd40db7f3f715238b1a2cb2bd08819d38abf4087f2944f71a3641a"
 
 WORK="$(mktemp -d)"
-trap 'rm -rf "${WORK}"' EXIT
+TEMP_SIGN_KEYCHAIN=""
+ORIG_USER_KEYCHAINS=()
+cleanup_pkg_work() {
+  if [[ -n "${TEMP_SIGN_KEYCHAIN}" ]]; then
+    if [[ "${#ORIG_USER_KEYCHAINS[@]}" -gt 0 ]]; then
+      security list-keychain -d user -s "${ORIG_USER_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+    fi
+    security delete-keychain "${TEMP_SIGN_KEYCHAIN}" >/dev/null 2>&1 || true
+  fi
+  rm -rf "${WORK}"
+}
+trap 'cleanup_pkg_work' EXIT
 
 APP_BUNDLE="${WORK}/pkgroot/Applications/ARMux-Safe.app"
 mkdir -p \
@@ -124,14 +136,14 @@ if [[ -n "${EMBED_IOS_IPA}" && -s "${EMBED_IOS_IPA}" ]]; then
 fi
 
 echo "[4/5] Staging Apple-notarized BlackHole 2ch + BlackHole 16ch drivers..."
-curl --retry 4 --retry-delay 2 -fsSL -L "${BH2_URL}" -o "${WORK}/dl/BlackHole2ch.pkg"
+curl --retry 6 --retry-all-errors --retry-delay 3 -fsSL -L "${BH2_URL}" -o "${WORK}/dl/BlackHole2ch.pkg"
 echo "${BH2_SHA256}  ${WORK}/dl/BlackHole2ch.pkg" | shasum -a 256 -c -
 pkgutil --expand-full "${WORK}/dl/BlackHole2ch.pkg" "${WORK}/bh2_exp"
 BH2_DRV="$(find "${WORK}/bh2_exp" -type d -name "BlackHole2ch.driver" | head -n 1)"
 codesign --verify --deep --strict "${BH2_DRV}"
 ditto "${BH2_DRV}" "${WORK}/pkgroot/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver"
 
-curl --retry 4 --retry-delay 2 -fsSL -L "${BH16_URL}" -o "${WORK}/dl/BlackHole16ch.pkg"
+curl --retry 6 --retry-all-errors --retry-delay 3 -fsSL -L "${BH16_URL}" -o "${WORK}/dl/BlackHole16ch.pkg"
 echo "${BH16_SHA256}  ${WORK}/dl/BlackHole16ch.pkg" | shasum -a 256 -c -
 pkgutil --expand-full "${WORK}/dl/BlackHole16ch.pkg" "${WORK}/bh16_exp"
 BH16_DRV="$(find "${WORK}/bh16_exp" -type d -name "BlackHole16ch.driver" | head -n 1)"
@@ -139,9 +151,54 @@ codesign --verify --deep --strict "${BH16_DRV}"
 ditto "${BH16_DRV}" "${WORK}/pkgroot/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver"
 
 SIGN_IDENTITY="${POCKETHUD_CODESIGN_IDENTITY:--}"
-codesign --force --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
-codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
-codesign --verify --deep "${APP_BUNDLE}"
+SIGN_EXTRA_ARGS=()
+if [[ "${SIGN_IDENTITY}" == "-" && -n "${MAC_CSC_LINK:-}" && -n "${MAC_CSC_KEY_PASSWORD:-}" ]]; then
+  echo "[4.5/5] Importing persistent macOS code-signing identity (MAC_CSC_LINK) for TCC-preserving upgrades..."
+  TEMP_SIGN_KEYCHAIN="${WORK}/armux-signing.keychain-db"
+  TEMP_P12="${WORK}/armux-signing.p12"
+  KC_PASS="$(openssl rand -hex 32)"
+  if [[ -f "${MAC_CSC_LINK}" ]]; then
+    cp "${MAC_CSC_LINK}" "${TEMP_P12}"
+  else
+    printf '%s' "${MAC_CSC_LINK#*base64,}" | tr -d '[:space:]' | /usr/bin/base64 -D > "${TEMP_P12}"
+  fi
+  test -s "${TEMP_P12}"
+  while IFS= read -r kc_entry; do
+    kc_entry="${kc_entry#"${kc_entry%%[![:space:]]*}"}"
+    kc_entry="${kc_entry#\"}"
+    kc_entry="${kc_entry%\"}"
+    [[ -n "${kc_entry}" ]] && ORIG_USER_KEYCHAINS+=("${kc_entry}")
+  done < <(security list-keychain -d user)
+  security create-keychain -p "${KC_PASS}" "${TEMP_SIGN_KEYCHAIN}"
+  security set-keychain-settings -lut 21600 "${TEMP_SIGN_KEYCHAIN}"
+  security unlock-keychain -p "${KC_PASS}" "${TEMP_SIGN_KEYCHAIN}"
+  security list-keychain -d user -s "${TEMP_SIGN_KEYCHAIN}"
+  security import "${TEMP_P12}" -k "${TEMP_SIGN_KEYCHAIN}" -P "${MAC_CSC_KEY_PASSWORD}" -T /usr/bin/codesign -T /usr/bin/security
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KC_PASS}" "${TEMP_SIGN_KEYCHAIN}" >/dev/null
+  rm -f "${TEMP_P12}"
+  FOUND_ID="$(security find-identity -v -p codesigning "${TEMP_SIGN_KEYCHAIN}" | awk '/"Developer ID Application:/ { print $2; exit }')"
+  if [[ -z "${FOUND_ID}" ]]; then
+    FOUND_ID="$(security find-identity -v -p codesigning "${TEMP_SIGN_KEYCHAIN}" | awk '/^[[:space:]]*[0-9]+\)/ { print $2; exit }')"
+  fi
+  if [[ -z "${FOUND_ID}" ]]; then
+    echo "Error: MAC_CSC_LINK provided, but no valid codesigning identity found in imported PKCS#12!" >&2
+    exit 1
+  fi
+  SIGN_IDENTITY="${FOUND_ID}"
+  SIGN_EXTRA_ARGS=(--keychain "${TEMP_SIGN_KEYCHAIN}" --options runtime --timestamp)
+fi
+
+codesign --force --sign "${SIGN_IDENTITY}" "${SIGN_EXTRA_ARGS[@]}" --identifier "com.pockethud.voice.bridge" "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
+codesign --force --sign "${SIGN_IDENTITY}" "${SIGN_EXTRA_ARGS[@]}" "${APP_BUNDLE}"
+codesign --verify --deep --strict "${APP_BUNDLE}"
+if [[ "${SIGN_IDENTITY}" != "-" ]]; then
+  DESIG_REQ="$(codesign -dr - "${APP_BUNDLE}" 2>&1 | sed -n 's/^designated => //p')"
+  if [[ -z "${DESIG_REQ}" || "${DESIG_REQ}" == *cdhash* ]]; then
+    echo "Error: Persistent signing identity produced cdhash requirement (${DESIG_REQ})!" >&2
+    exit 1
+  fi
+  echo "Verified stable designated requirement: ${DESIG_REQ}"
+fi
 
 if [[ -n "${OUT_APP_ZIP}" ]]; then
   mkdir -p "$(dirname "${OUT_APP_ZIP}")"

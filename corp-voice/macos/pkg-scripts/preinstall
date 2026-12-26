@@ -523,7 +523,10 @@ if supports_status:
         or live_obj.get("in_disconnect_grace", False)
         or (isinstance(live_obj.get("grace_remaining_ms"), (int, float)) and live_obj.get("grace_remaining_ms", 0) > 0)
     )
-    if live_obj["has_active_client"] or bool(live_obj.get("video_connected", False)) or bool(live_obj.get("voice_connected", False)):
+    if bool(live_obj.get("state_unknown", False)) or str(live_obj.get("status_state", "")) == "unknown":
+        diag_reason = str(live_obj.get("diagnostic_reason", "unknown_state")).strip() or "unknown_state"
+        block(f"ARMux-Safe 运行状态不明（{diag_reason}），拒绝盲目覆盖升级；请先正常退出 ARMux-Safe 后重试。")
+    if live_obj["has_active_client"] or bool(live_obj.get("video_connected", False)) or bool(live_obj.get("voice_connected", False)) or str(live_obj.get("status_state", "")) == "connected":
         block("当前仍有活跃连接，请先在手机端断开或正常退出 ARMux-Safe 后再升级。")
     if grace_active and not eff_locked:
         block("当前处于断线自动锁屏宽限期，尚未完成锁屏确认；请等待锁屏完成或正常退出 ARMux-Safe 后再升级。")

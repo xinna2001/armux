@@ -38,7 +38,7 @@ import java.util.regex.Pattern;
  * - Strictly fail-closed SHA-256 verification before launching Android PackageInstaller (never accepts empty or mismatched digests)
  */
 public final class AppUpdateManager {
-    public static final String CURRENT_VERSION = "1.7.4";
+    public static final String CURRENT_VERSION = "1.8.0";
     public static final String DEFAULT_DOMESTIC_MIRROR_BASE = "https://cnb.cool/xinna2001/armux/-";
 
     private static final String UPDATER_PREFS = "PocketHudUpdaterPrefs";

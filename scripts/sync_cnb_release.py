@@ -48,7 +48,7 @@ def _http_request(
     body: bytes | None = None,
     timeout: float = 30.0,
 ) -> tuple[int, dict[str, str], bytes]:
-    hdrs = {"User-Agent": "ARMux-Release-Gate/1.7.4"}
+    hdrs = {"User-Agent": "ARMux-Release-Gate/1.8.0"}
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, data=body, headers=hdrs, method=method)

@@ -1277,15 +1277,15 @@ class CorpVoiceEditionTest(unittest.TestCase):
 
         ver_meta = json.loads(
             subprocess.check_output(
-                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.7.4"],
+                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.0"],
                 text=True,
             )
         )
         exp_ver = ver_meta["display_version"]
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
-        self.assertEqual(exp_ver, "1.7.4")
-        self.assertEqual(exp_build, "10704907")
+        self.assertEqual(exp_ver, "1.8.0")
+        self.assertEqual(exp_build, "10800900")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1366,6 +1366,18 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("appDisplayVersion", swift_src)
         self.assertIn("NSTitlebarAccessoryViewController", swift_src)
         self.assertIn("showMissingPermissionsGateAlert", swift_src)
+        self.assertNotIn('NSMenuItem(title: "复制连接码"', swift_src)
+        self.assertNotIn("一键重置并重授", swift_src)
+        self.assertIn('NSButton(title: "复制连接码"', swift_src)
+        self.assertIn('"选择配对网络：飞连"', swift_src)
+        self.assertIn('"选择配对网络：Wi-Fi"', swift_src)
+        self.assertIn("reconcilePostUpgradePermissionsIfNeeded", swift_src)
+        self.assertIn("status_state", swift_src)
+        self.assertIn("state_unknown", swift_src)
+        self.assertNotIn(
+            "选择配对网络",
+            (REPO_ROOT / "unified/macos/PocketHUDApp/main.swift").read_text(encoding="utf-8"),
+        )
         self.assertIn("typePermState", swift_src)
         self.assertIn("refreshDynamicMenuVisibility", swift_src)
         self.assertIn("SkydiveVoiceController", swift_src)
@@ -1537,23 +1549,25 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce Candidate #7 (10704907)
-        for cli_args in ([], ["1.7.4"], ["--version", "1.7.4"]):
+        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.0 (10800900)
+        for cli_args in ([], ["1.8.0"], ["--version", "1.8.0"]):
             meta = json.loads(
                 subprocess.check_output(
                     [sys.executable, str(COMPUTE_VERSION_SCRIPT), *cli_args],
                     text=True,
                 )
             )
-            self.assertEqual(meta["version"], "1.7.4")
-            self.assertEqual(meta["display_version"], "1.7.4")
-            self.assertEqual(meta["marketing_version"], "1.7.4")
-            self.assertEqual(meta["voice_tag"], "voice-v1.7.4")
+            self.assertEqual(meta["version"], "1.8.0")
+            self.assertEqual(meta["display_version"], "1.8.0")
+            self.assertEqual(meta["marketing_version"], "1.8.0")
+            self.assertEqual(meta["voice_tag"], "voice-v1.8.0")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10704907)
+            self.assertEqual(meta["build_number"], 10800900)
 
-        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100
-        self.assertTrue(173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100)
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900
+        self.assertTrue(
+            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900
+        )
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
         historical_builds = [*range(162, 174), 107049]
@@ -2633,7 +2647,7 @@ public final class AndroidV174BehavioralDriver {
         )
 
         ver_meta = json.loads(
-            subprocess.check_output([sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", "1.7.4"], text=True)
+            subprocess.check_output([sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", "1.8.0"], text=True)
         )
         ver = ver_meta["display_version"]
         mkt_ver = ver_meta["marketing_version"]
@@ -2649,10 +2663,10 @@ public final class AndroidV174BehavioralDriver {
             (artifact_store / "armux-safe-android-apk").mkdir(parents=True)
             (artifact_store / "armux-safe-apple").mkdir(parents=True)
 
-            pkg_bytes = b"xar!\x00\x1cARMux-Safe-1.7.4-macos-arm64.pkg-payload" * 40
-            ipa_bytes = b"PK\x03\x04ARMux-Safe-1.7.4-ios-arm64.ipa-payload" * 40
-            apk_bytes = b"PK\x03\x04ARMux-Safe-1.7.4-android-arm64.apk-payload" * 40
-            zip_bytes = b"PK\x03\x04ARMux-Safe-1.7.4-macos-app.zip-payload" * 40
+            pkg_bytes = b"xar!\x00\x1cARMux-Safe-1.8.0-macos-arm64.pkg-payload" * 40
+            ipa_bytes = b"PK\x03\x04ARMux-Safe-1.8.0-ios-arm64.ipa-payload" * 40
+            apk_bytes = b"PK\x03\x04ARMux-Safe-1.8.0-android-arm64.apk-payload" * 40
+            zip_bytes = b"PK\x03\x04ARMux-Safe-1.8.0-macos-app.zip-payload" * 40
 
             pkg_name = f"ARMux-Safe-{ver}-macos-arm64.pkg"
             ipa_name = f"ARMux-Safe-{ver}-ios-arm64.ipa"
@@ -2793,7 +2807,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 "CANDIDATE_RUN_ID": cand_run_id,
                 "GITHUB_RUN_ID": "51841859999",
                 "GITHUB_REPOSITORY": "xinna2001/armux",
-                "REQUESTED_VERSION": "1.7.4",
+                "REQUESTED_VERSION": "1.8.0",
                 "EXPECTED_ANDROID_CERT_SHA256": PINNED_ANDROID_CERT_SHA256,
                 "ARMUX_REPO_ROOT_OVERRIDE": str(REPO_ROOT),
                 "MOCK_ARTIFACT_STORE": str(artifact_store),
@@ -2812,7 +2826,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 self.assertEqual(res.returncode, 0, f"Gate failed in mode {combined_mode}:\n{res.stderr}\n{res.stdout}")
 
                 plan = json.loads((work_dir / "voice-release/promotion-upload-plan.json").read_text(encoding="utf-8"))
-                self.assertEqual(plan["build_number"], 10704907)
+                self.assertEqual(plan["build_number"], 10800900)
                 self.assertEqual(plan["target_git_sha"], cand_sha)
                 uploaded_names = [a["name"] for a in plan["upload_assets"]]
                 self.assertEqual(
@@ -3381,6 +3395,67 @@ sleep 30
                 if lock_daemon.poll() is None:
                     lock_daemon.kill()
                     lock_daemon.wait(timeout=5)
+
+            # 4) Modern 1.8.0 whose --status-json reports status_state="unknown" / state_unknown=true
+            #    (even with has_active_client=false) MUST be hard-blocked without SIGKILL!
+            with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                plistlib.dump(
+                    {
+                        "CFBundleIdentifier": "com.pockethud.voice.macos",
+                        "CFBundleShortVersionString": "1.8.0",
+                        "CFBundleVersion": "10800900",
+                    },
+                    pf,
+                )
+            unknown_payload = json.dumps(
+                {
+                    "app_running": True,
+                    "owner_uid": cur_uid,
+                    "bundle_path": str(fake_app.resolve()),
+                    "has_active_client": False,
+                    "awaiting_lock_confirmation": False,
+                    "auto_lock_enabled": True,
+                    "screen_locked": False,
+                    "status_state": "unknown",
+                    "state_unknown": True,
+                    "diagnostic_reason": "live_process_without_app_status_snapshot",
+                }
+            )
+            armux_bin.write_text(
+                f"""#!/bin/bash
+if [[ "${{1:-}}" == "--status-json" ]]; then
+  printf '%s\\n' '{unknown_payload}'
+  exit 0
+fi
+trap '' TERM
+sleep 30
+""",
+                encoding="utf-8",
+            )
+            armux_bin.chmod(0o755)
+            unk_daemon = subprocess.Popen([str(armux_bin)])
+            try:
+                time.sleep(0.08)
+                res_unk = subprocess.run(
+                    ["bash", str(preinstall), str(dummy_pkg), str(vol / "Applications"), str(vol)],
+                    env=env_exec,
+                    capture_output=True,
+                    timeout=10,
+                )
+                err_unk = res_unk.stderr.decode("utf-8", errors="strict")
+                self.assertNotEqual(
+                    res_unk.returncode,
+                    0,
+                    f"preinstall MUST exit non-zero when status_state=unknown! err={err_unk!r}",
+                )
+                self.assertIsNone(
+                    unk_daemon.poll(),
+                    "preinstall MUST NOT SIGKILL app when status_state=unknown!",
+                )
+            finally:
+                if unk_daemon.poll() is None:
+                    unk_daemon.kill()
+                    unk_daemon.wait(timeout=5)
 
     def test_apple_behavioral_checks_generator_and_c11_audio_cut(self) -> None:
         script = REPO_ROOT / "scripts" / "run_apple_behavioral_checks.py"

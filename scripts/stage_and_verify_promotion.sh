@@ -10,7 +10,7 @@ if [[ "${CANDIDATE_RUN_ID}" == "${GITHUB_RUN_ID:-}" ]]; then
   exit 1
 fi
 
-RAW_VER="${REQUESTED_VERSION:-1.7.4}"
+RAW_VER="${REQUESTED_VERSION:-1.8.0}"
 REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
 eval "$(python3 - "$REPO_ROOT_DIR/scripts/compute_build_version.py" "$RAW_VER" <<'PY'
 import json, shlex, subprocess, sys
@@ -519,6 +519,47 @@ fi
 STATE_ROOT_DIR="${ARMUX_STATE_DIR_OVERRIDE:-${TARGET_HOME}/.pockethud-voice}"
 IPC_RUN_DIR="${ARMUX_IPC_RUN_DIR_OVERRIDE:-${STATE_ROOT_DIR}/run}"
 SAW_IPC_STATUS_JSON=0
+
+if [[ -e "${APP_BUNDLE}" && -x "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" && "${BUNDLE_VERSION_RAW}" =~ ^[0-9]+$ && "${BUNDLE_VERSION_RAW}" -ge 10704902 ]]; then
+  if LC_ALL=C grep -aq -- "--status-json" "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" 2>/dev/null; then
+    LIVE_STATUS_RAW=""
+    if command -v python3 >/dev/null 2>&1; then
+      LIVE_STATUS_RAW="$(ARMUX_IPC_RUN_DIR_OVERRIDE="${ARMUX_IPC_RUN_DIR_OVERRIDE:-}" ARMUX_STATUS_RUN_DIRS_OVERRIDE="${ARMUX_STATUS_RUN_DIRS_OVERRIDE:-}" python3 -c '
+import os, signal, subprocess, sys
+p = subprocess.Popen([sys.argv[1], "--status-json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+try:
+    out, _ = p.communicate(timeout=2.5)
+    sys.stdout.write(out.decode("utf-8", errors="replace").strip() if p.returncode == 0 else "__STATUS_ERR__")
+except subprocess.TimeoutExpired:
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except Exception:
+        p.kill()
+    p.wait()
+    sys.stdout.write("__STATUS_TIMEOUT__")
+' "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" 2>/dev/null || echo "__STATUS_ERR__")"
+    else
+      LIVE_STATUS_RAW="$("${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" --status-json 2>/dev/null || echo "__STATUS_ERR__")"
+    fi
+    LIVE_COMPACT="$(printf '%s' "${LIVE_STATUS_RAW}" | tr -d '[:space:]')"
+    if [[ -z "${LIVE_COMPACT}" || "${LIVE_COMPACT}" == "__STATUS_TIMEOUT__" || "${LIVE_COMPACT}" == "__STATUS_ERR__" || "${LIVE_COMPACT}" != \{*\} ]]; then
+      echo "❌ 无法确认现有 ARMux-Safe 运行状态（${LIVE_COMPACT:-empty}），已拒绝盲目覆盖升级！请先正常退出应用后再重试。" >&2
+      exit 1
+    fi
+    if [[ "${LIVE_COMPACT}" == *'"state_unknown":true'* || "${LIVE_COMPACT}" == *'"status_state":"unknown"'* ]]; then
+      echo "❌ 现有 ARMux-Safe 状态不明（${LIVE_COMPACT}），已拒绝盲目覆盖升级！请先正常退出应用后再重试。" >&2
+      exit 1
+    fi
+    if [[ "${LIVE_COMPACT}" == *'"status_state":"connected"'* || "${LIVE_COMPACT}" == *'"has_active_client":true'* ]]; then
+      echo "❌ 检测到 ARMux-Safe 当前正在连接使用中，已暂停升级以保护工位隐私！请先断开会话后再重试。" >&2
+      exit 1
+    fi
+    if [[ "${LIVE_COMPACT}" != *'"screen_locked":true'* ]] && ( [[ "${LIVE_COMPACT}" == *'"awaiting_lock_confirmation":true'* ]] || [[ "${LIVE_COMPACT}" == *'"disconnect_grace_active":true'* ]] ); then
+      echo "❌ 检测到 ARMux-Safe 尚未完成锁屏防窥确认，已暂停升级！请确认电脑已锁屏后再重试。" >&2
+      exit 1
+    fi
+  fi
+fi
 if [[ -e "${IPC_RUN_DIR}" ]]; then
   if [[ -L "${IPC_RUN_DIR}" || ! -d "${IPC_RUN_DIR}" ]]; then
     echo "❌ 运行态目录异常（非私有目录）: ${IPC_RUN_DIR}" >&2

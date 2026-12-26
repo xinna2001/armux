@@ -190,22 +190,57 @@ enum RuntimeIpcDirectory {
         return true
     }
 
-    static func resolvePath(homeOverride: String? = nil) -> String {
+    static func resolveAccountHomeDirectory() -> String {
+        let myUid = Darwin.getuid()
+        let rawMax = Int(Darwin.sysconf(Darwin._SC_GETPW_R_SIZE_MAX))
+        let bufCap = max(4096, rawMax > 0 ? rawMax : 4096)
+        var buf = [CChar](repeating: 0, count: bufCap)
+        var pwd = Darwin.passwd()
+        var resolved = ""
+        buf.withUnsafeMutableBufferPointer { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var pwRes: UnsafeMutablePointer<Darwin.passwd>? = nil
+            if Darwin.getpwuid_r(myUid, &pwd, base, rawBuf.count, &pwRes) == 0,
+               let res = pwRes,
+               let dirPtr = res.pointee.pw_dir {
+                let cand = String(cString: dirPtr)
+                if cand.hasPrefix("/") && cand.count > 1 {
+                    resolved = cand
+                }
+            }
+        }
+        if resolved.isEmpty {
+            let fmHome = FileManager.default.homeDirectoryForCurrentUser.path
+            if fmHome.hasPrefix("/") {
+                resolved = fmHome
+            }
+        }
+        while resolved.count > 1 && resolved.hasSuffix("/") {
+            resolved.removeLast()
+        }
+        return resolved
+    }
+
+    static func resolvePath(homeOverride: String? = nil, createIfMissing: Bool = true) -> String {
+        if let envOverride = ProcessInfo.processInfo.environment["ARMUX_IPC_RUN_DIR_OVERRIDE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !envOverride.isEmpty,
+           homeOverride == nil {
+            var cleanEnv = envOverride
+            while cleanEnv.count > 1 && cleanEnv.hasSuffix("/") {
+                cleanEnv.removeLast()
+            }
+            if createIfMissing {
+                _ = ensureOwned0700Directory(cleanEnv)
+            }
+            return cleanEnv
+        }
+
         let sockSuffixBytes = "/sck-audio.sock".utf8.count
         let myUid = Darwin.getuid()
 
         var homeDir = homeOverride ?? ""
         if homeDir.isEmpty {
-            var pwd = Darwin.passwd()
-            var pwRes: UnsafeMutablePointer<Darwin.passwd>?
-            var buf = [CChar](repeating: 0, count: 1024)
-            if Darwin.getpwuid_r(myUid, &pwd, &buf, buf.count, &pwRes) == 0,
-               let res = pwRes,
-               let dirPtr = res.pointee.pw_dir {
-                homeDir = String(cString: dirPtr)
-            } else {
-                homeDir = FileManager.default.homeDirectoryForCurrentUser.path
-            }
+            homeDir = resolveAccountHomeDirectory()
         }
         while homeDir.count > 1 && homeDir.hasSuffix("/") {
             homeDir.removeLast()
@@ -213,16 +248,85 @@ enum RuntimeIpcDirectory {
         if !homeDir.isEmpty {
             let baseDir = "\(homeDir)/.pockethud-voice"
             let prefRun = "\(baseDir)/run"
-            if (prefRun.utf8.count + sockSuffixBytes) <= 100,
-               ensureOwned0700Directory(baseDir),
-               ensureOwned0700Directory(prefRun) {
-                return prefRun
+            if (prefRun.utf8.count + sockSuffixBytes) <= 100 {
+                if !createIfMissing {
+                    return prefRun
+                }
+                if ensureOwned0700Directory(baseDir),
+                   ensureOwned0700Directory(prefRun) {
+                    return prefRun
+                }
             }
         }
 
         let fallback = "/private/tmp/phud-\(myUid)"
-        _ = ensureOwned0700Directory(fallback)
+        if createIfMissing {
+            _ = ensureOwned0700Directory(fallback)
+        }
         return fallback
+    }
+
+    static func inspectOwnedDirectoryReadOnly(_ path: String) -> (exists: Bool, valid: Bool, error: String?) {
+        guard !path.isEmpty else { return (false, false, nil) }
+        let myUid = Darwin.getuid()
+        var lst = Darwin.stat()
+        if path.withCString({ Darwin.lstat($0, &lst) }) != 0 {
+            let err = Darwin.errno
+            if err == ENOENT || err == ENOTDIR {
+                return (false, false, nil)
+            }
+            return (true, false, "dir_lstat_errno_\(err)")
+        }
+        let modeType = lst.st_mode & S_IFMT
+        if modeType == S_IFLNK || modeType != S_IFDIR {
+            return (true, false, "dir_not_regular_dir")
+        }
+        if lst.st_uid != myUid {
+            return (true, false, "dir_uid_mismatch")
+        }
+        if (lst.st_mode & 0o022) != 0 {
+            return (true, false, "dir_group_or_world_writable")
+        }
+        let dfd = path.withCString { Darwin.open($0, O_RDONLY | O_NOFOLLOW | O_DIRECTORY) }
+        guard dfd >= 0 else {
+            return (true, false, "dir_open_errno_\(Darwin.errno)")
+        }
+        defer { Darwin.close(dfd) }
+        var fst = Darwin.stat()
+        guard Darwin.fstat(dfd, &fst) == 0,
+              (fst.st_mode & S_IFMT) == S_IFDIR,
+              fst.st_uid == myUid,
+              (fst.st_mode & 0o022) == 0 else {
+            return (true, false, "dir_fstat_invalid")
+        }
+        return (true, true, nil)
+    }
+
+    static func readOwnedJsonObjectReadOnly(path: String) -> (exists: Bool, dict: [String: Any]?, error: String?) {
+        guard !path.isEmpty else { return (false, nil, nil) }
+        let myUid = Darwin.getuid()
+        var lst = Darwin.stat()
+        if path.withCString({ Darwin.lstat($0, &lst) }) != 0 {
+            let err = Darwin.errno
+            if err == ENOENT || err == ENOTDIR {
+                return (false, nil, nil)
+            }
+            return (true, nil, "file_lstat_errno_\(err)")
+        }
+        let modeType = lst.st_mode & S_IFMT
+        if modeType == S_IFLNK || modeType != S_IFREG {
+            return (true, nil, "file_not_regular")
+        }
+        if lst.st_uid != myUid {
+            return (true, nil, "file_uid_mismatch")
+        }
+        guard let data = readOwnedRegularFile(path: path), !data.isEmpty else {
+            return (true, nil, "file_unreadable_or_empty")
+        }
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return (true, nil, "file_invalid_json")
+        }
+        return (true, obj, nil)
     }
 
     @discardableResult
@@ -1591,7 +1695,7 @@ final class VoiceBridgeSupervisor {
 
         let ordered = preferLanOverSeal
             ? (enLanIps + utunSealIps + otherIps)
-            : ((enLanIps.filter { $0.hasPrefix("10.") }) + utunSealIps + enLanIps.filter { !$0.hasPrefix("10.") } + otherIps)
+            : (utunSealIps + enLanIps + otherIps)
         var dedup: [String] = []
         for ip in ordered where !dedup.contains(ip) { dedup.append(ip) }
         let primary = dedup.first ?? "127.0.0.1"
@@ -1760,8 +1864,8 @@ enum OtaIpaValidator {
     static func validateIpaArchive(
         _ data: Data,
         expectedBundleId: String = "com.pockethud.voice.ios",
-        expectedMarketingVersion: String = "1.7.4",
-        expectedBuildNumber: Int = 10704907
+        expectedMarketingVersion: String = "1.8.0",
+        expectedBuildNumber: Int = 10800900
     ) -> (version: String, buildNumber: Int)? {
         guard data.count >= 22, data.count <= maxIpaBytes else { return nil }
         let searchMin = max(0, data.count - 65557)
@@ -2637,12 +2741,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     private static func expectedOtaBuildAndMarketingVersion() -> (marketingVersion: String, buildNumber: Int) {
-        var marketing = "1.7.4"
+        var marketing = "1.8.0"
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
             let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { marketing = clean }
         }
-        var buildNum = 10704907
+        var buildNum = 10800900
         if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
            let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed > 0 {
@@ -5331,7 +5435,7 @@ final class SkydiveVoiceController {
     }
 }
 
-// MARK: - Ultra-Minimalist Corporate Window (v1.7.4 Dynamic Menu + Version Badge + Privacy Lock Guard)
+// MARK: - Ultra-Minimalist Corporate Window (v1.8.0 Dynamic Menu + Version Badge + Privacy Lock Guard)
 
 final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static var appDisplayVersion: String {
@@ -5347,7 +5451,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 return clean
             }
         }
-        return "1.7.4"
+        return "1.8.0"
     }
 
     private static let menuBarIdleImage: NSImage = buildMenuBarBrandImage(connected: false)
@@ -5470,6 +5574,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var statusItem: NSStatusItem!
     private var settingsMenu: NSMenu!
     private var showPanelItem: NSMenuItem!
+    private var switchNetItem: NSMenuItem!
     private var scPermItem: NSMenuItem!
     private var axPermItem: NSMenuItem!
     private var permSeparatorItem: NSMenuItem!
@@ -5560,12 +5665,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
             AVCaptureDevice.requestAccess(for: .audio) { _ in }
         }
-        if !CGPreflightScreenCaptureAccess(),
-           !MacSessionLockController.isScreenLocked(),
-           !UserDefaults.standard.bool(forKey: "armux_prompted_sc_access_v1") {
-            UserDefaults.standard.set(true, forKey: "armux_prompted_sc_access_v1")
-            _ = CGRequestScreenCaptureAccess()
-        }
+        reconcilePostUpgradePermissionsIfNeeded()
         startAllServices()
         writeAppStatusSnapshot()
         refreshFullUiStatus()
@@ -6440,12 +6540,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         showPanelItem.target = self
         settingsMenu.addItem(showPanelItem)
 
-        let quickCopyItem = NSMenuItem(title: "复制连接码", action: #selector(copySmartLink), keyEquivalent: "c")
-        quickCopyItem.image = Self.symbol("doc.on.doc", size: 13)
-        quickCopyItem.target = self
-        settingsMenu.addItem(quickCopyItem)
-
-        let switchNetItem = NSMenuItem(title: "切换显示网卡（Wi-Fi 局域网 / 飞连内网）", action: #selector(toggleNetworkCodeDisplay), keyEquivalent: "n")
+        switchNetItem = NSMenuItem(title: "选择配对网络：飞连", action: #selector(toggleNetworkCodeDisplay), keyEquivalent: "n")
         switchNetItem.image = Self.symbol("network", size: 13)
         switchNetItem.target = self
         settingsMenu.addItem(switchNetItem)
@@ -6459,11 +6554,6 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         axPermItem.image = Self.symbol("exclamationmark.triangle", size: 13)
         axPermItem.target = self
         settingsMenu.addItem(axPermItem)
-
-        let resetTccItem = NSMenuItem(title: "升级后权限已勾仍无效？一键重置并重授", action: #selector(resetAndRepromptPermissions), keyEquivalent: "")
-        resetTccItem.image = Self.symbol("arrow.clockwise", size: 13)
-        resetTccItem.target = self
-        settingsMenu.addItem(resetTccItem)
 
         permSeparatorItem = NSMenuItem.separator()
         settingsMenu.addItem(permSeparatorItem)
@@ -6667,7 +6757,17 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             DispatchQueue.main.async {
                 guard !self.didPerformShutdownCleanup else { return }
                 self.codeLabel.stringValue = cfgSnap.displayCode(primaryIp: ips.primary)
-                self.hintLabel.stringValue = "复制连接码到手机即可一键直连"
+                let usingSealRoute: Bool = {
+                    if let seal = ips.sealIp, ips.primary == seal { return true }
+                    if let lan = ips.lanIp, ips.primary == lan { return false }
+                    return !preferLan
+                }()
+                self.switchNetItem?.title = usingSealRoute ? "选择配对网络：飞连" : "选择配对网络：Wi-Fi"
+                if ips.lanIp != nil && ips.sealIp != nil {
+                    self.hintLabel.stringValue = "复制连接码到手机即可一键直连（当前：\(usingSealRoute ? "飞连" : "Wi-Fi")）"
+                } else {
+                    self.hintLabel.stringValue = "复制连接码到手机即可一键直连"
+                }
                 if connected {
                     self.autoBlackoutItem.title = "连接期间电脑纯黑防窥生效中"
                     self.autoBlackoutItem.state = .on
@@ -6775,31 +6875,104 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         refreshFullUiStatus()
     }
 
-    @objc private func openGithubReleasesPage() {
-        if let u = URL(string: "https://github.com/xinna2001/armux/releases") {
-            NSWorkspace.shared.open(u)
+    private static func computeCurrentExecutableSha256() -> String {
+        guard let execUrl = Bundle.main.executableURL,
+              let data = try? Data(contentsOf: execUrl),
+              !data.isEmpty else {
+            return ""
         }
+        let digest = SHA256.hash(data: data)
+        return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func resetSingleTccServiceForOwnBundle(_ service: String, bundleId: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
+        p.arguments = ["reset", service, bundleId]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        p.waitUntilExit()
+    }
+
+    private func reconcilePostUpgradePermissionsIfNeeded() {
+        guard !MacSessionLockController.isScreenLocked() else { return }
+        let execSha = Self.computeCurrentExecutableSha256()
+        guard !execSha.isEmpty else { return }
+
+        let stampFile = store.dir.appendingPathComponent("auth-perm-stamp.json")
+        _ = RuntimeIpcDirectory.ensureOwned0700Directory(store.dir.path)
+        var stamp: [String: Any] = [:]
+        if let raw = RuntimeIpcDirectory.readOwnedRegularFile(path: stampFile.path),
+           let parsed = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
+            stamp = parsed
+        }
+        let prevExecSha = stamp["last_exec_sha256"] as? String
+        let resetScSha = stamp["reset_sc_exec_sha256"] as? String
+        let resetAxSha = stamp["reset_ax_exec_sha256"] as? String
+        let hadPriorInstall = (prevExecSha != nil && prevExecSha != execSha)
+            || UserDefaults.standard.bool(forKey: "armux_prompted_sc_access_v1")
+            || ((stamp["ever_granted_sc"] as? Bool) == true)
+            || ((stamp["ever_granted_ax"] as? Bool) == true)
+
+        let scGranted = CGPreflightScreenCaptureAccess()
+        let axGranted = AXIsProcessTrusted()
+        if scGranted { stamp["ever_granted_sc"] = true }
+        if axGranted { stamp["ever_granted_ax"] = true }
+        stamp["last_exec_sha256"] = execSha
+
+        let needRepromptSc = !scGranted && (resetScSha != execSha)
+        let needRepromptAx = !axGranted && (resetAxSha != execSha)
+        if needRepromptSc { stamp["reset_sc_exec_sha256"] = execSha }
+        if needRepromptAx { stamp["reset_ax_exec_sha256"] = execSha }
+
+        if let outData = try? JSONSerialization.data(withJSONObject: stamp, options: [.sortedKeys]) {
+            _ = RuntimeIpcDirectory.writeOwnedAtomic0600(path: stampFile.path, data: outData)
+        }
+        UserDefaults.standard.set(true, forKey: "armux_prompted_sc_access_v1")
+
+        let bundleId = Bundle.main.bundleIdentifier ?? "com.pockethud.voice.macos"
+        if needRepromptSc {
+            if hadPriorInstall {
+                Self.resetSingleTccServiceForOwnBundle("ScreenCapture", bundleId: bundleId)
+            }
+            _ = CGRequestScreenCaptureAccess()
+        }
+        if needRepromptAx {
+            if hadPriorInstall {
+                Self.resetSingleTccServiceForOwnBundle("Accessibility", bundleId: bundleId)
+            }
+            let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(opts)
+        }
+    }
+
+    @objc private func openGithubReleasesPage() {
+        let ghUrl = URL(string: "https://github.com/xinna2001/armux/releases")!
+        let mirrorUrl = URL(string: "https://cnb.cool/xinna2001/armux/-/releases")!
+        guard let probeUrl = URL(string: "https://github.com/xinna2001/armux/releases/latest") else {
+            NSWorkspace.shared.open(ghUrl)
+            return
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2.5
+        cfg.timeoutIntervalForResource = 2.5
+        let sess = URLSession(configuration: cfg)
+        var req = URLRequest(url: probeUrl)
+        req.httpMethod = "HEAD"
+        req.timeoutInterval = 2.5
+        sess.dataTask(with: req) { _, resp, err in
+            sess.finishTasksAndInvalidate()
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            let target = (err == nil && code >= 200 && code < 400) ? ghUrl : mirrorUrl
+            DispatchQueue.main.async {
+                NSWorkspace.shared.open(target)
+            }
+        }.resume()
     }
 
     @objc private func toggleNetworkCodeDisplay() {
         preferLanCodeDisplay.toggle()
-        refreshFullUiStatus()
-    }
-
-    @objc private func resetAndRepromptPermissions() {
-        for svc in ["ScreenCapture", "Accessibility"] {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-            p.arguments = ["reset", svc, "com.pockethud.voice.macos"]
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
-            try? p.run()
-            p.waitUntilExit()
-        }
-        _ = CGRequestScreenCaptureAccess()
-        let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
-        _ = AXIsProcessTrustedWithOptions(opts)
-        openSystemScreenRecordingSettings()
         refreshFullUiStatus()
     }
 
@@ -7138,10 +7311,11 @@ func runSelfTest() -> Int32 {
         return 1
     }
 
-    // Private runtime directory <= 100-byte Unix socket path limit check
-    let runDir = RuntimeIpcDirectory.resolvePath()
-    let longHomeRunDir = RuntimeIpcDirectory.resolvePath(homeOverride: "/Users/" + String(repeating: "a", count: 110))
-    guard ("\(runDir)/sck-audio.sock").utf8.count <= 100,
+    // Private runtime directory <= 100-byte Unix socket path limit check (createIfMissing: false avoids leaving /private/tmp/phud-<uid> side effects)
+    let runDir = RuntimeIpcDirectory.resolvePath(createIfMissing: false)
+    let longHomeRunDir = RuntimeIpcDirectory.resolvePath(homeOverride: "/Users/" + String(repeating: "a", count: 110), createIfMissing: false)
+    guard runDir.hasPrefix("/"),
+          ("\(runDir)/sck-audio.sock").utf8.count <= 100,
           ("\(longHomeRunDir)/sck-audio.sock").utf8.count <= 100,
           longHomeRunDir.hasPrefix("/private/tmp/phud-") else {
         fputs("[FAIL] RuntimeIpcDirectory <= 100-byte socket path check failed\n", stderr)
@@ -7315,7 +7489,7 @@ func runSelfTest() -> Int32 {
         }
     }
 
-    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (Candidate #7 build 10704907; rejects 107049..10704906)
+    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.0 build 10800900; rejects <= 1.7.4 / 10704907)
     let validPlistXml = """
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -7324,20 +7498,22 @@ func runSelfTest() -> Int32 {
         <key>CFBundleIdentifier</key>
         <string>com.pockethud.voice.ios</string>
         <key>CFBundleShortVersionString</key>
-        <string>1.7.4</string>
+        <string>1.8.0</string>
         <key>CFBundleVersion</key>
-        <string>10704907</string>
+        <string>10800900</string>
     </dict>
     </plist>
     """
-    let staleC6PlistXml = validPlistXml.replacingOccurrences(of: "10704907", with: "10704906")
+    let stale174PlistXml = validPlistXml
+        .replacingOccurrences(of: "<string>1.8.0</string>", with: "<string>1.7.4</string>")
+        .replacingOccurrences(of: "<string>10800900</string>", with: "<string>10704907</string>")
     let validZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
         content: Data(validPlistXml.utf8)
     )
-    let staleC6Zip = buildMinimalStoredZipForSelfTest(
+    let stale174Zip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
-        content: Data(staleC6PlistXml.utf8)
+        content: Data(stale174PlistXml.utf8)
     )
     let traversalZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/../PocketHUDVoiceiOS.app/Info.plist",
@@ -7345,25 +7521,158 @@ func runSelfTest() -> Int32 {
     )
     let otaMac = PhdvWireCodec.computeOtaManifestHmacHex(
         authHex: authHex,
-        version: "1.7.4",
-        build: 10704907,
+        version: "1.8.0",
+        build: 10800900,
         size: validZip.count,
         sha256Hex: String(repeating: "a", count: 64)
     )
-    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704907),
-          parsedIpa.version == "1.7.4",
-          parsedIpa.buildNumber == 10704907,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 107049) == nil,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704902) == nil,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704903) == nil,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704904) == nil,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704905) == nil,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704906) == nil,
-          OtaIpaValidator.validateIpaArchive(staleC6Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704907) == nil,
-          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704907) == nil,
+    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800900),
+          parsedIpa.version == "1.8.0",
+          parsedIpa.buildNumber == 10800900,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10704907) == nil,
+          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800900) == nil,
+          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800900) == nil,
           otaMac.count == 64 else {
         fputs("[FAIL] OtaIpaValidator / OTA HMAC self-test failed\n", stderr)
         return 1
+    }
+
+    // Compiled -O subprocess --status-json 4-state verification (connected / idle_running / not_running / unknown)
+    do {
+        let selfExec = CommandLine.arguments[0]
+        func runStatusSubprocess(extraEnv: [String: String]) -> [String: Any]? {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: selfExec)
+            p.arguments = ["--status-json"]
+            var env = ProcessInfo.processInfo.environment
+            env.removeValue(forKey: "ARMUX_IPC_RUN_DIR_OVERRIDE")
+            env.removeValue(forKey: "ARMUX_STATUS_RUN_DIRS_OVERRIDE")
+            env.removeValue(forKey: "ARMUX_STATUS_FORCE_EXTRA_LIVE_PID")
+            env.removeValue(forKey: "ARMUX_STATUS_SCREEN_LOCKED_OVERRIDE")
+            for (k, v) in extraEnv { env[k] = v }
+            p.environment = env
+            let outPipe = Pipe()
+            p.standardOutput = outPipe
+            p.standardError = FileHandle.nullDevice
+            try? p.run()
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            guard p.terminationStatus == 0 else { return nil }
+            return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        }
+
+        // Default un-overridden path resolution check under compiled -O
+        guard let defaultObj = runStatusSubprocess(extraEnv: [:]),
+              let defaultResolved = defaultObj["resolved_run_dir"] as? String,
+              defaultResolved.hasPrefix("/") else {
+            fputs("[FAIL] --status-json default resolved_run_dir check failed\n", stderr)
+            return 1
+        }
+
+        let tmpBase = (NSTemporaryDirectory() as NSString).appendingPathComponent("armux-st4-\(ProcessInfo.processInfo.processIdentifier)")
+        defer { try? FileManager.default.removeItem(atPath: tmpBase) }
+        guard RuntimeIpcDirectory.ensureOwned0700Directory(tmpBase) else {
+            fputs("[FAIL] Failed to create 0700 self-test temp dir\n", stderr)
+            return 1
+        }
+        let myPid = Int(ProcessInfo.processInfo.processIdentifier)
+        let myUid = Int(Darwin.getuid())
+
+        // 1) not_running
+        guard let sNotRun = runStatusSubprocess(extraEnv: [
+            "ARMUX_STATUS_RUN_DIRS_OVERRIDE": tmpBase,
+            "ARMUX_STATUS_FORCE_EXTRA_LIVE_PID": "0",
+            "ARMUX_STATUS_SCREEN_LOCKED_OVERRIDE": "0"
+        ]),
+        (sNotRun["status_state"] as? String) == "not_running",
+        (sNotRun["app_running"] as? Bool) == false,
+        (sNotRun["state_unknown"] as? Bool) == false else {
+            fputs("[FAIL] --status-json 4-state (not_running) check failed\n", stderr)
+            return 1
+        }
+
+        // 2) idle_running
+        let idleJson: [String: Any] = [
+            "running": true,
+            "terminating": false,
+            "pid": myPid,
+            "owner_uid": myUid,
+            "bundle_path": "/Applications/ARMux-Safe.app",
+            "has_active_client": false,
+            "disconnect_grace_active": false,
+            "awaiting_lock_confirmation": false,
+            "auto_lock_enabled": true,
+            "screen_locked": false,
+            "lock_state": "LOCK_STATE:UNLOCKED",
+            "ts": Int(Date().timeIntervalSince1970)
+        ]
+        _ = RuntimeIpcDirectory.writeOwnedAtomic0600(
+            path: "\(tmpBase)/app-status.json",
+            data: try! JSONSerialization.data(withJSONObject: idleJson)
+        )
+        guard let sIdle = runStatusSubprocess(extraEnv: [
+            "ARMUX_STATUS_RUN_DIRS_OVERRIDE": tmpBase,
+            "ARMUX_STATUS_FORCE_EXTRA_LIVE_PID": "0",
+            "ARMUX_STATUS_SCREEN_LOCKED_OVERRIDE": "0"
+        ]),
+        (sIdle["status_state"] as? String) == "idle_running",
+        (sIdle["app_running"] as? Bool) == true,
+        (sIdle["state_unknown"] as? Bool) == false,
+        (sIdle["has_active_client"] as? Bool) == false else {
+            fputs("[FAIL] --status-json 4-state (idle_running) check failed\n", stderr)
+            return 1
+        }
+
+        // 3) connected
+        var connJson = idleJson
+        connJson["has_active_client"] = true
+        connJson["video_connected"] = true
+        _ = RuntimeIpcDirectory.writeOwnedAtomic0600(
+            path: "\(tmpBase)/app-status.json",
+            data: try! JSONSerialization.data(withJSONObject: connJson)
+        )
+        guard let sConn = runStatusSubprocess(extraEnv: [
+            "ARMUX_STATUS_RUN_DIRS_OVERRIDE": tmpBase,
+            "ARMUX_STATUS_FORCE_EXTRA_LIVE_PID": "0",
+            "ARMUX_STATUS_SCREEN_LOCKED_OVERRIDE": "0"
+        ]),
+        (sConn["status_state"] as? String) == "connected",
+        (sConn["app_running"] as? Bool) == true,
+        (sConn["state_unknown"] as? Bool) == false,
+        (sConn["has_active_client"] as? Bool) == true else {
+            fputs("[FAIL] --status-json 4-state (connected) check failed\n", stderr)
+            return 1
+        }
+
+        // 4a) unknown (corrupt app-status.json)
+        _ = RuntimeIpcDirectory.writeOwnedAtomic0600(
+            path: "\(tmpBase)/app-status.json",
+            data: Data("{corrupt_json".utf8)
+        )
+        guard let sUnkCorrupt = runStatusSubprocess(extraEnv: [
+            "ARMUX_STATUS_RUN_DIRS_OVERRIDE": tmpBase,
+            "ARMUX_STATUS_FORCE_EXTRA_LIVE_PID": "0",
+            "ARMUX_STATUS_SCREEN_LOCKED_OVERRIDE": "0"
+        ]),
+        (sUnkCorrupt["status_state"] as? String) == "unknown",
+        (sUnkCorrupt["state_unknown"] as? Bool) == true else {
+            fputs("[FAIL] --status-json 4-state (unknown corrupt json) check failed\n", stderr)
+            return 1
+        }
+
+        // 4b) unknown (running process exists without app-status.json snapshot)
+        try? FileManager.default.removeItem(atPath: "\(tmpBase)/app-status.json")
+        guard let sUnkMissing = runStatusSubprocess(extraEnv: [
+            "ARMUX_STATUS_RUN_DIRS_OVERRIDE": tmpBase,
+            "ARMUX_STATUS_FORCE_EXTRA_LIVE_PID": "\(myPid)",
+            "ARMUX_STATUS_SCREEN_LOCKED_OVERRIDE": "0"
+        ]),
+        (sUnkMissing["status_state"] as? String) == "unknown",
+        (sUnkMissing["state_unknown"] as? Bool) == true,
+        (sUnkMissing["app_running"] as? Bool) == true else {
+            fputs("[FAIL] --status-json 4-state (unknown missing snapshot with live proc) check failed\n", stderr)
+            return 1
+        }
     }
 
     _ = MacSessionLockController.isScreenLocked()
@@ -7371,6 +7680,82 @@ func runSelfTest() -> Int32 {
 
     print("[OK] ARMux-Safe v\(VoiceAppDelegate.appDisplayVersion) 60fps VideoToolbox + 4-Tier ABR + Skydive Voice + ARD Unlock self-test passed.")
     return 0
+}
+
+private func isPosixPidAlive(_ pid: Int32) -> Bool {
+    guard pid > 1 else { return false }
+    if Darwin.kill(pid, 0) == 0 {
+        return true
+    }
+    return Darwin.errno == EPERM
+}
+
+private func findLiveOwnedArmuxPidsExcludingSelf() -> [Int32] {
+    let env = ProcessInfo.processInfo.environment
+    if let forcedRaw = env["ARMUX_STATUS_FORCE_EXTRA_LIVE_PID"]?.trimmingCharacters(in: .whitespacesAndNewlines) {
+        if let forcedPid = Int32(forcedRaw), forcedPid > 1, isPosixPidAlive(forcedPid) {
+            return [forcedPid]
+        }
+        return []
+    }
+
+    let myUid = Darwin.getuid()
+    let selfPid = ProcessInfo.processInfo.processIdentifier
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_UID, Int32(myUid)]
+    var byteSize: Int = 0
+    guard Darwin.sysctl(&mib, 4, nil, &byteSize, nil, 0) == 0, byteSize > 0 else {
+        return []
+    }
+    let allocBytes = byteSize + 16 * MemoryLayout<kinfo_proc>.stride
+    let count = allocBytes / MemoryLayout<kinfo_proc>.stride
+    var procs = [kinfo_proc](repeating: kinfo_proc(), count: count)
+    var actualBytes = allocBytes
+    let rc = procs.withUnsafeMutableBytes { rawBuf -> Int32 in
+        guard let base = rawBuf.baseAddress else { return -1 }
+        return Darwin.sysctl(&mib, 4, base, &actualBytes, nil, 0)
+    }
+    guard rc == 0, actualBytes >= MemoryLayout<kinfo_proc>.stride else {
+        return []
+    }
+
+    typealias ProcPidPathFn = @convention(c) (Int32, UnsafeMutableRawPointer, UInt32) -> Int32
+    let pidPathSym = Darwin.dlsym(UnsafeMutableRawPointer(bitPattern: -2), "proc_pidpath")
+    let procPidPath: ProcPidPathFn? = pidPathSym.map { unsafeBitCast($0, to: ProcPidPathFn.self) }
+
+    let actualCount = actualBytes / MemoryLayout<kinfo_proc>.stride
+    var found: [Int32] = []
+    for idx in 0..<actualCount {
+        let kp = procs[idx]
+        let pid = kp.kp_proc.p_pid
+        if pid <= 1 || pid == selfPid { continue }
+        if kp.kp_eproc.e_ucred.cr_uid != myUid { continue }
+        if kp.kp_proc.p_stat == SZOMB { continue }
+
+        var commTuple = kp.kp_proc.p_comm
+        let comm = withUnsafePointer(to: &commTuple) { ptr -> String in
+            ptr.withMemoryRebound(to: CChar.self, capacity: Int(MAXCOMLEN) + 1) { cPtr in
+                String(cString: cPtr)
+            }
+        }
+        if comm == "ARMuxSafe" || comm.hasPrefix("pockethud-voice") {
+            if let fn = procPidPath {
+                var pathBuf = [CChar](repeating: 0, count: 4096)
+                let n = pathBuf.withUnsafeMutableBytes { rb -> Int32 in
+                    guard let b = rb.baseAddress else { return 0 }
+                    return fn(pid, b, UInt32(rb.count))
+                }
+                if n > 0 {
+                    let fullPath = String(cString: pathBuf)
+                    if fullPath.hasSuffix("/Contents/MacOS/ARMuxSafe") || fullPath.hasSuffix("/Contents/MacOS/pockethud-voice-bridge") {
+                        found.append(pid)
+                    }
+                    continue
+                }
+            }
+            found.append(pid)
+        }
+    }
+    return found
 }
 
 private func readLiveAppIpcState() -> (
@@ -7382,55 +7767,228 @@ private func readLiveAppIpcState() -> (
     disconnectGraceActive: Bool,
     awaitingLockConfirmation: Bool,
     autoLockEnabled: Bool,
-    screenLocked: Bool
+    screenLocked: Bool,
+    statusState: String,
+    stateUnknown: Bool,
+    diagnosticReason: String,
+    resolvedRunDir: String,
+    checkedDirs: [String]
 ) {
-    let store = VoiceConfigStore()
-    let cfg = store.loadOrCreate()
-    let runDir = RuntimeIpcDirectory.resolvePath()
-    let appStatusPath = "\(runDir)/app-status.json"
-    let voiceStatusPath = "\(runDir)/voice-session.json"
-    let lockedNow = MacSessionLockController.isScreenLocked()
+    let env = ProcessInfo.processInfo.environment
     let myUid = Darwin.getuid()
-    var appPid: Int32 = 0
-    var appRunning = false
-    var bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
-    var hasActive = false
-    var graceActive = false
-    var awaitingLock = false
-    var autoLock = cfg.isAutoLockOnDisconnectEnabled
+    let lockedNow: Bool = {
+        if let ov = env["ARMUX_STATUS_SCREEN_LOCKED_OVERRIDE"]?.trimmingCharacters(in: .whitespacesAndNewlines) {
+            return ov == "1" || ov.lowercased() == "true"
+        }
+        return MacSessionLockController.isScreenLocked()
+    }()
 
-    if let data = RuntimeIpcDirectory.readOwnedRegularFile(path: appStatusPath),
-       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-        let recordedUid = (obj["owner_uid"] as? NSNumber)?.uint32Value ?? myUid
-        let pid = (obj["pid"] as? NSNumber)?.int32Value ?? 0
-        if recordedUid == myUid && pid > 1 && Darwin.kill(pid, 0) == 0 {
-            appPid = pid
-            appRunning = (obj["running"] as? Bool) ?? true
-            if let bp = obj["bundle_path"] as? String, !bp.isEmpty {
-                bundlePath = bp
+    var candidateDirs: [String] = []
+    func addCandidateDir(_ raw: String) {
+        var clean = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        while clean.count > 1 && clean.hasSuffix("/") { clean.removeLast() }
+        if clean.hasPrefix("/") && !candidateDirs.contains(clean) {
+            candidateDirs.append(clean)
+        }
+    }
+
+    if let listOv = env["ARMUX_STATUS_RUN_DIRS_OVERRIDE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !listOv.isEmpty {
+        for part in listOv.split(separator: ":") {
+            addCandidateDir(String(part))
+        }
+    } else if let singleOv = env["ARMUX_IPC_RUN_DIR_OVERRIDE"]?.trimmingCharacters(in: .whitespacesAndNewlines), !singleOv.isEmpty {
+        addCandidateDir(singleOv)
+    } else {
+        let primaryCalc = RuntimeIpcDirectory.resolvePath(createIfMissing: false)
+        addCandidateDir(primaryCalc)
+        let acctHome = RuntimeIpcDirectory.resolveAccountHomeDirectory()
+        if !acctHome.isEmpty {
+            addCandidateDir("\(acctHome)/.pockethud-voice/run")
+        }
+        if let envHome = env["HOME"], envHome.hasPrefix("/") {
+            var cleanHome = envHome
+            while cleanHome.count > 1 && cleanHome.hasSuffix("/") { cleanHome.removeLast() }
+            addCandidateDir("\(cleanHome)/.pockethud-voice/run")
+        }
+        addCandidateDir("/private/tmp/phud-\(myUid)")
+    }
+
+    var defaultAutoLock = true
+    let acctHomeForCfg = RuntimeIpcDirectory.resolveAccountHomeDirectory()
+    if !acctHomeForCfg.isEmpty {
+        let cfgPath = "\(acctHomeForCfg)/.pockethud-voice/config.json"
+        if let cfgObj = RuntimeIpcDirectory.readOwnedJsonObjectReadOnly(path: cfgPath).dict,
+           let al = cfgObj["autoLockOnDisconnect"] as? Bool {
+            defaultAutoLock = al
+        }
+    }
+
+    var probeErrors: [String] = []
+    var bestSnapshot: (
+        dir: String,
+        pid: Int32,
+        ts: Int,
+        running: Bool,
+        terminating: Bool,
+        bundlePath: String,
+        hasActive: Bool,
+        graceActive: Bool,
+        awaitingLock: Bool,
+        autoLock: Bool,
+        lockState: String
+    )? = nil
+    var liveVoiceConnected = false
+    var liveVoiceBridgePid: Int32 = 0
+    var selectedRunDir = candidateDirs.first ?? "/private/tmp/phud-\(myUid)"
+
+    for dir in candidateDirs {
+        let dirCheck = RuntimeIpcDirectory.inspectOwnedDirectoryReadOnly(dir)
+        if !dirCheck.exists {
+            continue
+        }
+        if !dirCheck.valid {
+            probeErrors.append("\(dir):\(dirCheck.error ?? "invalid_dir")")
+            continue
+        }
+
+        let appStatusPath = "\(dir)/app-status.json"
+        let appRead = RuntimeIpcDirectory.readOwnedJsonObjectReadOnly(path: appStatusPath)
+        if appRead.exists {
+            if let err = appRead.error {
+                probeErrors.append("\(appStatusPath):\(err)")
+            } else if let obj = appRead.dict {
+                guard let hasActiveVal = obj["has_active_client"] as? Bool,
+                      let awaitLockVal = obj["awaiting_lock_confirmation"] as? Bool else {
+                    probeErrors.append("\(appStatusPath):missing_required_bool_fields")
+                    continue
+                }
+                let recordedUid = (obj["owner_uid"] as? NSNumber)?.uint32Value ?? UInt32.max
+                let pid = (obj["pid"] as? NSNumber)?.int32Value ?? 0
+                if recordedUid != myUid {
+                    probeErrors.append("\(appStatusPath):owner_uid_mismatch")
+                } else if isPosixPidAlive(pid) {
+                    let ts = (obj["ts"] as? NSNumber)?.intValue ?? 0
+                    let runningFlag = (obj["running"] as? Bool) ?? true
+                    let terminatingFlag = (obj["terminating"] as? Bool) ?? false
+                    let bp = (obj["bundle_path"] as? String) ?? Bundle.main.bundleURL.standardizedFileURL.path
+                    let vidConn = (obj["video_connected"] as? Bool) ?? false
+                    let voxConn = (obj["voice_connected"] as? Bool) ?? false
+                    let graceVal = (obj["disconnect_grace_active"] as? Bool) ?? false
+                    let alVal = (obj["auto_lock_enabled"] as? Bool) ?? defaultAutoLock
+                    let lockStateStr = (obj["lock_state"] as? String) ?? ""
+                    let combinedActive = hasActiveVal || vidConn || voxConn
+                    if bestSnapshot == nil || ts >= bestSnapshot!.ts {
+                        bestSnapshot = (
+                            dir: dir,
+                            pid: pid,
+                            ts: ts,
+                            running: runningFlag,
+                            terminating: terminatingFlag,
+                            bundlePath: bp.isEmpty ? Bundle.main.bundleURL.standardizedFileURL.path : bp,
+                            hasActive: combinedActive,
+                            graceActive: graceVal,
+                            awaitingLock: awaitLockVal,
+                            autoLock: alVal,
+                            lockState: lockStateStr
+                        )
+                        selectedRunDir = dir
+                    }
+                }
             }
-            hasActive = (obj["has_active_client"] as? Bool) ?? false
-            graceActive = (obj["disconnect_grace_active"] as? Bool) ?? false
-            awaitingLock = (obj["awaiting_lock_confirmation"] as? Bool) ?? false
-            if let al = obj["auto_lock_enabled"] as? Bool {
-                autoLock = al
+        }
+
+        let voiceStatusPath = "\(dir)/voice-session.json"
+        let voiceRead = RuntimeIpcDirectory.readOwnedJsonObjectReadOnly(path: voiceStatusPath)
+        if voiceRead.exists {
+            if let err = voiceRead.error {
+                probeErrors.append("\(voiceStatusPath):\(err)")
+            } else if let vobj = voiceRead.dict {
+                let bpid = (vobj["bridge_pid"] as? NSNumber)?.int32Value ?? 0
+                if isPosixPidAlive(bpid) {
+                    liveVoiceBridgePid = bpid
+                    if (vobj["connected"] as? Bool) == true {
+                        liveVoiceConnected = true
+                    }
+                }
             }
         }
     }
-    if !hasActive,
-       let vdata = RuntimeIpcDirectory.readOwnedRegularFile(path: voiceStatusPath),
-       let vobj = try? JSONSerialization.jsonObject(with: vdata) as? [String: Any],
-       let bpid = (vobj["bridge_pid"] as? NSNumber)?.int32Value,
-       bpid > 1,
-       Darwin.kill(bpid, 0) == 0,
-       (vobj["connected"] as? Bool) == true {
-        hasActive = true
+
+    let extraLivePids = findLiveOwnedArmuxPidsExcludingSelf()
+    var appRunning = false
+    var appPid: Int32 = 0
+    var bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+    var hasActive = liveVoiceConnected
+    var graceActive = false
+    var awaitingLock = false
+    var autoLock = defaultAutoLock
+    var statusState = "not_running"
+    var stateUnknown = false
+    var diagReason = "ok"
+
+    if let snap = bestSnapshot {
+        appPid = snap.pid
+        appRunning = snap.running || snap.terminating
+        bundlePath = snap.bundlePath
+        hasActive = snap.hasActive || liveVoiceConnected
+        graceActive = lockedNow ? false : snap.graceActive
+        awaitingLock = lockedNow ? false : snap.awaitingLock
+        autoLock = snap.autoLock
+        let lockPendingUnlocked = !lockedNow && (graceActive || awaitingLock || snap.lockState == "LOCK_STATE:PENDING")
+
+        if !probeErrors.isEmpty {
+            statusState = "unknown"
+            stateUnknown = true
+            diagReason = probeErrors.joined(separator: ";")
+        } else if !snap.running && !snap.terminating {
+            statusState = "unknown"
+            stateUnknown = true
+            diagReason = "live_pid_marked_not_running"
+        } else if hasActive || snap.terminating || lockPendingUnlocked {
+            statusState = "connected"
+            stateUnknown = false
+            diagReason = hasActive ? "active_session" : (snap.terminating ? "terminating_in_progress" : "lock_confirmation_pending")
+        } else {
+            statusState = "idle_running"
+            stateUnknown = false
+            diagReason = "idle_verified"
+        }
+    } else if !probeErrors.isEmpty {
+        appRunning = !extraLivePids.isEmpty || liveVoiceBridgePid > 0
+        appPid = extraLivePids.first ?? liveVoiceBridgePid
+        statusState = "unknown"
+        stateUnknown = true
+        diagReason = probeErrors.joined(separator: ";")
+    } else if !extraLivePids.isEmpty || liveVoiceBridgePid > 0 {
+        appRunning = true
+        appPid = extraLivePids.first ?? liveVoiceBridgePid
+        statusState = "unknown"
+        stateUnknown = true
+        diagReason = "live_process_without_app_status_snapshot"
+    } else {
+        appRunning = false
+        appPid = 0
+        statusState = "not_running"
+        stateUnknown = false
+        diagReason = "no_live_process_or_snapshot"
     }
-    if lockedNow {
-        graceActive = false
-        awaitingLock = false
-    }
-    return (appRunning, appPid, myUid, bundlePath, hasActive, graceActive, awaitingLock, autoLock, lockedNow)
+
+    return (
+        appRunning,
+        appPid,
+        myUid,
+        bundlePath,
+        hasActive,
+        graceActive,
+        awaitingLock,
+        autoLock,
+        lockedNow,
+        statusState,
+        stateUnknown,
+        diagReason,
+        selectedRunDir,
+        candidateDirs
+    )
 }
 
 if CommandLine.arguments.contains("--self-test") {
@@ -7448,7 +8006,12 @@ if CommandLine.arguments.contains("--status-json") {
         "disconnect_grace_active": st.disconnectGraceActive,
         "awaiting_lock_confirmation": st.awaitingLockConfirmation,
         "auto_lock_enabled": st.autoLockEnabled,
-        "screen_locked": st.screenLocked
+        "screen_locked": st.screenLocked,
+        "status_state": st.statusState,
+        "state_unknown": st.stateUnknown,
+        "diagnostic_reason": st.diagnosticReason,
+        "resolved_run_dir": st.resolvedRunDir,
+        "checked_dirs": st.checkedDirs
     ]
     if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]),
        let str = String(data: data, encoding: .utf8) {
@@ -7460,9 +8023,9 @@ if CommandLine.arguments.contains("--status-json") {
 if CommandLine.arguments.contains("--restore-backlight") {
     let forceRestore = CommandLine.arguments.contains("--force")
     let st = readLiveAppIpcState()
-    // NEVER blindly restore unshielded screen brightness while an active session, disconnect grace, or unconfirmed lock is in progress!
-    if !forceRestore && st.autoLockEnabled && !st.screenLocked && (st.hasActiveClient || st.disconnectGraceActive || st.awaitingLockConfirmation) {
-        fputs("[ARMux] Refusing unshielded --restore-backlight while session active, in disconnect grace, or lock confirmation pending.\n", stderr)
+    // NEVER blindly restore unshielded screen brightness while state is unknown, active, in disconnect grace, or unconfirmed lock!
+    if !forceRestore && (st.stateUnknown || (st.autoLockEnabled && !st.screenLocked && (st.hasActiveClient || st.disconnectGraceActive || st.awaitingLockConfirmation))) {
+        fputs("[ARMux] Refusing unshielded --restore-backlight while state unknown, session active, in disconnect grace, or lock confirmation pending.\n", stderr)
         exit(2)
     }
     let store = VoiceConfigStore()
