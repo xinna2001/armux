@@ -13,7 +13,7 @@ if [[ -z "${POCKETHUD_VOICE_VERSION:-}" && -f "${SCRIPT_DIR}/../../VERSION" ]]; 
   fi
 fi
 VERSION="${POCKETHUD_VOICE_VERSION:-${DEFAULT_VER}}"
-DEFAULT_BUILD_NUM="10800902"
+DEFAULT_BUILD_NUM="10800903"
 VERSION_TOOL="${SCRIPT_DIR}/../../scripts/compute_build_version.py"
 if [[ -f "${VERSION_TOOL}" ]]; then
   MARKETING_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field marketing_version)"
@@ -27,8 +27,8 @@ fi
 if [[ "${MARKETING_VER}" == "1.7.4" && ( "${COMPUTED_BUILD_NUM}" == "107049" || "${COMPUTED_BUILD_NUM}" == "10704902" || "${COMPUTED_BUILD_NUM}" == "10704903" || "${COMPUTED_BUILD_NUM}" == "10704904" || "${COMPUTED_BUILD_NUM}" == "10704905" || "${COMPUTED_BUILD_NUM}" == "10704906" ) && -z "${POCKETHUD_BUILD_NUMBER:-}" ]]; then
   COMPUTED_BUILD_NUM="10704907"
 fi
-if [[ "${MARKETING_VER}" == "1.8.0" && "${COMPUTED_BUILD_NUM}" == "10800900" && -z "${POCKETHUD_BUILD_NUMBER:-}" ]]; then
-  COMPUTED_BUILD_NUM="10800902"
+if [[ "${MARKETING_VER}" == "1.8.0" && ( "${COMPUTED_BUILD_NUM}" == "10800900" || "${COMPUTED_BUILD_NUM}" == "10800902" ) && -z "${POCKETHUD_BUILD_NUMBER:-}" ]]; then
+  COMPUTED_BUILD_NUM="10800903"
 fi
 BUILD_NUM="${POCKETHUD_BUILD_NUMBER:-${COMPUTED_BUILD_NUM:-${DEFAULT_BUILD_NUM}}}"
 OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.8.0-macos-arm64.pkg> [optional-app-zip] [optional-embed-ios-ipa]}"

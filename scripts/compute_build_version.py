@@ -47,10 +47,10 @@ MAX_BUILD_NUMBER = 2_100_000_000
 
 # Final-release candidate revision floor when prior candidate build numbers were already consumed.
 # 1.7.4 Candidate #1..#6 consumed 107049, 10704902..10704906; Candidate #7 uses revision 7 -> 10704907.
-# 1.8.0 Candidate #1 consumed 10800900; Candidate #2 uses revision 2 -> 10800902.
+# 1.8.0 Candidate #1..#2 consumed 10800900, 10800902; Candidate #3 uses revision 3 -> 10800903.
 PINNED_FINAL_REVISIONS: dict[str, int] = {
     "1.7.4": 7,
-    "1.8.0": 2,
+    "1.8.0": 3,
 }
 
 VERSION_RE = re.compile(

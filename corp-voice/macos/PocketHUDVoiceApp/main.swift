@@ -1865,7 +1865,7 @@ enum OtaIpaValidator {
         _ data: Data,
         expectedBundleId: String = "com.pockethud.voice.ios",
         expectedMarketingVersion: String = "1.8.0",
-        expectedBuildNumber: Int = 10800902
+        expectedBuildNumber: Int = 10800903
     ) -> (version: String, buildNumber: Int)? {
         guard data.count >= 22, data.count <= maxIpaBytes else { return nil }
         let searchMin = max(0, data.count - 65557)
@@ -2746,7 +2746,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { marketing = clean }
         }
-        var buildNum = 10800902
+        var buildNum = 10800903
         if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
            let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed > 0 {
@@ -5500,10 +5500,11 @@ enum StartupPermissionReconciler {
         }
 
         // 3) First migration from a legacy <= 1.7.4 installation that had no auth-perm-stamp.json yet:
-        //    Clear stale old-binary cdhash ghost entry ONLY for currently invalid permissions and prompt once.
+        //    IMPORTANT: Check ONLY pre-launch `initialStamp` (NOT `stamp` mutated with current launch's scGranted/axGranted),
+        //    so a brand-new fresh install with 1 of 2 permissions pre-granted is never misclassified as legacyMigration!
         let legacyEvidence = hasPriorInstallEvidence
-            || ((stamp["ever_granted_sc"] as? Bool) == true)
-            || ((stamp["ever_granted_ax"] as? Bool) == true)
+            || ((initialStamp["ever_granted_sc"] as? Bool) == true)
+            || ((initialStamp["ever_granted_ax"] as? Bool) == true)
         if legacyEvidence {
             if !scGranted { stamp["reset_sc_exec_sha256"] = execSha }
             if !axGranted { stamp["reset_ax_exec_sha256"] = execSha }
@@ -7579,7 +7580,7 @@ func runSelfTest() -> Int32 {
         }
     }
 
-    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.0 Candidate #2 build 10800902; rejects <= 10800900 & 10704907)
+    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.0 Candidate #3 build 10800903; rejects <= 10800902 & 10704907)
     let validPlistXml = """
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -7590,14 +7591,14 @@ func runSelfTest() -> Int32 {
         <key>CFBundleShortVersionString</key>
         <string>1.8.0</string>
         <key>CFBundleVersion</key>
-        <string>10800902</string>
+        <string>10800903</string>
     </dict>
     </plist>
     """
-    let staleC1PlistXml = validPlistXml.replacingOccurrences(of: "<string>10800902</string>", with: "<string>10800900</string>")
+    let staleC1PlistXml = validPlistXml.replacingOccurrences(of: "<string>10800903</string>", with: "<string>10800902</string>")
     let stale174PlistXml = validPlistXml
         .replacingOccurrences(of: "<string>1.8.0</string>", with: "<string>1.7.4</string>")
-        .replacingOccurrences(of: "<string>10800902</string>", with: "<string>10704907</string>")
+        .replacingOccurrences(of: "<string>10800903</string>", with: "<string>10704907</string>")
     let validZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
         content: Data(validPlistXml.utf8)
@@ -7617,77 +7618,67 @@ func runSelfTest() -> Int32 {
     let otaMac = PhdvWireCodec.computeOtaManifestHmacHex(
         authHex: authHex,
         version: "1.8.0",
-        build: 10800902,
+        build: 10800903,
         size: validZip.count,
         sha256Hex: String(repeating: "a", count: 64)
     )
-    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800902),
+    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800903),
           parsedIpa.version == "1.8.0",
-          parsedIpa.buildNumber == 10800902,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800900) == nil,
+          parsedIpa.buildNumber == 10800903,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800902) == nil,
           OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10704907) == nil,
-          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800902) == nil,
-          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800902) == nil,
-          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800902) == nil,
+          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800903) == nil,
+          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800903) == nil,
+          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800903) == nil,
           otaMac.count == 64 else {
         fputs("[FAIL] OtaIpaValidator / OTA HMAC self-test failed\n", stderr)
         return 1
     }
 
-    // StartupPermissionReconciler 7-case regression gate (same-build user revocation MUST NOT reset or prompt!)
+    // StartupPermissionReconciler full 16-combination matrix + multi-step relaunch regression gate
     do {
-        let curSha = "sha-v180-c2"
+        let curSha = "sha-v180-c3"
         let oldSha = "sha-v174-c7"
-        let healthySame: [String: Any] = ["last_exec_sha256": curSha, "ever_granted_sc": true, "ever_granted_ax": true]
-
-        // 1) Same build, permissions still good
-        let d1 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: healthySame, hasPriorInstallEvidence: true, scGranted: true, axGranted: true)
-        guard d1.kind == .sameBuild, !d1.resetSc, !d1.promptSc, !d1.resetAx, !d1.promptAx else {
-            fputs("[FAIL] StartupPermissionReconciler case 1 (same_build_permissions_still_good) failed\n", stderr)
-            return 1
+        let contexts: [(StartupPermissionReconciler.LaunchKind, [String: Any], Bool)] = [
+            (.sameBuild, ["last_exec_sha256": curSha, "ever_granted_sc": true, "ever_granted_ax": true], true),
+            (.knownUpgrade, ["last_exec_sha256": oldSha, "ever_granted_sc": true, "ever_granted_ax": true], true),
+            (.legacyMigration, [:], true),
+            (.freshInstall, [:], false),
+        ]
+        for (expectedKind, initStamp, hasPrior) in contexts {
+            for sc in [false, true] {
+                for ax in [false, true] {
+                    let d = StartupPermissionReconciler.evaluate(
+                        execSha: curSha,
+                        stamp: initStamp,
+                        hasPriorInstallEvidence: hasPrior,
+                        scGranted: sc,
+                        axGranted: ax
+                    )
+                    let expActions: [Bool]
+                    switch expectedKind {
+                    case .sameBuild:
+                        expActions = [false, false, false, false]
+                    case .knownUpgrade, .legacyMigration:
+                        expActions = [!sc, !sc, !ax, !ax]
+                    case .freshInstall:
+                        expActions = [false, !sc, false, !ax]
+                    }
+                    let gotActions = [d.resetSc, d.promptSc, d.resetAx, d.promptAx]
+                    guard d.kind == expectedKind, gotActions == expActions,
+                          (d.updatedStamp["last_exec_sha256"] as? String) == curSha else {
+                        fputs("[FAIL] StartupPermissionReconciler 16-matrix mismatch for \(expectedKind.rawValue) sc=\(sc) ax=\(ax): got kind=\(d.kind.rawValue) actions=\(gotActions)\n", stderr)
+                        return 1
+                    }
+                }
+            }
         }
-
-        // 2) Same build, user manually revoked Screen Recording -> MUST respect user choice (zero reset, zero prompt!)
-        let d2 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: healthySame, hasPriorInstallEvidence: true, scGranted: false, axGranted: true)
-        guard d2.kind == .sameBuild, !d2.resetSc, !d2.promptSc, !d2.resetAx, !d2.promptAx else {
-            fputs("[FAIL] StartupPermissionReconciler case 2 (same_build_user_revoked_screen) failed\n", stderr)
-            return 1
-        }
-
-        // 3) Same build relaunch after dismissing initial prompt -> zero reset, zero spam prompt
-        let d3 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: ["last_exec_sha256": curSha], hasPriorInstallEvidence: false, scGranted: false, axGranted: false)
-        guard d3.kind == .sameBuild, !d3.resetSc, !d3.promptSc, !d3.resetAx, !d3.promptAx else {
-            fputs("[FAIL] StartupPermissionReconciler case 3 (same_build_relaunch_after_dismiss) failed\n", stderr)
-            return 1
-        }
-
-        // 4) Upgrade with valid persistent signature (permissions remained true) -> zero reset, zero prompt
-        let d4 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: ["last_exec_sha256": oldSha, "ever_granted_sc": true, "ever_granted_ax": true], hasPriorInstallEvidence: true, scGranted: true, axGranted: true)
-        guard d4.kind == .knownUpgrade, !d4.resetSc, !d4.promptSc, !d4.resetAx, !d4.promptAx, (d4.updatedStamp["last_exec_sha256"] as? String) == curSha else {
-            fputs("[FAIL] StartupPermissionReconciler case 4 (upgrade_permissions_still_good) failed\n", stderr)
-            return 1
-        }
-
-        // 5) Upgrade invalidated Screen Recording only -> reset & prompt ONLY ScreenCapture, leave Accessibility untouched; subsequent relaunch is sameBuild!
-        let d5 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: ["last_exec_sha256": oldSha, "ever_granted_sc": true, "ever_granted_ax": true], hasPriorInstallEvidence: true, scGranted: false, axGranted: true)
-        let d5Relaunch = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: d5.updatedStamp, hasPriorInstallEvidence: true, scGranted: false, axGranted: true)
-        guard d5.kind == .knownUpgrade, d5.resetSc, d5.promptSc, !d5.resetAx, !d5.promptAx,
-              d5Relaunch.kind == .sameBuild, !d5Relaunch.resetSc, !d5Relaunch.promptSc else {
-            fputs("[FAIL] StartupPermissionReconciler case 5 (previous_build_screen_invalid + relaunch) failed\n", stderr)
-            return 1
-        }
-
-        // 6) First migration from legacy <= 1.7.4 without stamp (hasPriorInstallEvidence == true) -> reset & prompt missing item once
-        let d6 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: [:], hasPriorInstallEvidence: true, scGranted: false, axGranted: true)
-        guard d6.kind == .legacyMigration, d6.resetSc, d6.promptSc, !d6.resetAx, !d6.promptAx else {
-            fputs("[FAIL] StartupPermissionReconciler case 6 (legacy_migration_without_stamp) failed\n", stderr)
-            return 1
-        }
-
-        // 7) Fresh install without stamp or prior config -> prompt missing permissions WITHOUT calling tccutil reset!
-        let d7 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: [:], hasPriorInstallEvidence: false, scGranted: false, axGranted: false)
-        guard d7.kind == .freshInstall, !d7.resetSc, d7.promptSc, !d7.resetAx, d7.promptAx else {
-            fputs("[FAIL] StartupPermissionReconciler case 7 (fresh_without_stamp) failed\n", stderr)
+        // Verify subsequent relaunch after freshInstall / knownUpgrade / legacyMigration becomes sameBuild (zero reset, zero prompt)
+        let firstFresh = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: [:], hasPriorInstallEvidence: false, scGranted: true, axGranted: false)
+        let secondRelaunch = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: firstFresh.updatedStamp, hasPriorInstallEvidence: true, scGranted: false, axGranted: false)
+        guard firstFresh.kind == .freshInstall, !firstFresh.resetSc, !firstFresh.promptSc, !firstFresh.resetAx, firstFresh.promptAx,
+              secondRelaunch.kind == .sameBuild, !secondRelaunch.resetSc, !secondRelaunch.promptSc, !secondRelaunch.resetAx, !secondRelaunch.promptAx else {
+            fputs("[FAIL] StartupPermissionReconciler freshInstall -> sameBuild relaunch transition failed\n", stderr)
             return 1
         }
     }

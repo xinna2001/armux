@@ -1278,89 +1278,46 @@ do {{
     precondition(h3.starts >= 3 && h3.retry >= 1, "Expected >=3 consecutive VT failures to trigger capture restart")
 }}
 
-// 6) StartupPermissionReconciler: same_build revocation MUST NOT reset/prompt; known_upgrade / legacy_migration / fresh_install separated
+// 6) StartupPermissionReconciler: full 16-combination matrix (same_build / known_upgrade / legacy_migration / fresh_install × 4 (sc, ax) combos)
 {reconciler_block}
 
 do {{
     let oldSha = String(repeating: "a", count: 64)
     let curSha = String(repeating: "b", count: 64)
-
-    let d1 = StartupPermissionReconciler.evaluate(
-        execSha: curSha,
-        stamp: ["last_exec_sha256": curSha, "ever_granted_sc": true, "ever_granted_ax": true],
-        hasPriorInstallEvidence: true,
-        scGranted: false,
-        axGranted: true
-    )
-    print("perm_reconciler same_build_user_revoked_screen -> kind=\\(d1.kind.rawValue) resetSc=\\(d1.resetSc) promptSc=\\(d1.promptSc) resetAx=\\(d1.resetAx) promptAx=\\(d1.promptAx)")
-    precondition(d1.kind == .sameBuild && !d1.resetSc && !d1.promptSc && !d1.resetAx && !d1.promptAx, "Same-build user revocation of Screen Recording must NEVER reset TCC or re-prompt")
-
-    let d2 = StartupPermissionReconciler.evaluate(
-        execSha: curSha,
-        stamp: ["last_exec_sha256": curSha, "ever_granted_sc": true, "ever_granted_ax": true],
-        hasPriorInstallEvidence: true,
-        scGranted: true,
-        axGranted: false
-    )
-    print("perm_reconciler same_build_user_revoked_ax -> kind=\\(d2.kind.rawValue) resetSc=\\(d2.resetSc) promptSc=\\(d2.promptSc) resetAx=\\(d2.resetAx) promptAx=\\(d2.promptAx)")
-    precondition(d2.kind == .sameBuild && !d2.resetSc && !d2.promptSc && !d2.resetAx && !d2.promptAx, "Same-build user revocation of Accessibility must NEVER reset TCC or re-prompt")
-
-    let d3 = StartupPermissionReconciler.evaluate(
-        execSha: curSha,
-        stamp: ["last_exec_sha256": curSha],
-        hasPriorInstallEvidence: true,
-        scGranted: false,
-        axGranted: false
-    )
-    print("perm_reconciler same_build_relaunch -> kind=\\(d3.kind.rawValue) resetSc=\\(d3.resetSc) promptSc=\\(d3.promptSc)")
-    precondition(d3.kind == .sameBuild && !d3.resetSc && !d3.promptSc && !d3.resetAx && !d3.promptAx, "Same-build relaunch must NEVER reset TCC or re-prompt")
-
-    let d4 = StartupPermissionReconciler.evaluate(
-        execSha: curSha,
-        stamp: ["last_exec_sha256": oldSha, "ever_granted_sc": true, "ever_granted_ax": true],
-        hasPriorInstallEvidence: true,
-        scGranted: true,
-        axGranted: true
-    )
-    print("perm_reconciler upgrade_permissions_still_good -> kind=\\(d4.kind.rawValue) resetSc=\\(d4.resetSc) promptSc=\\(d4.promptSc) resetAx=\\(d4.resetAx) promptAx=\\(d4.promptAx)")
-    precondition(d4.kind == .knownUpgrade && !d4.resetSc && !d4.promptSc && !d4.resetAx && !d4.promptAx, "Upgrade with valid permissions must not reset or prompt")
-
-    let d5 = StartupPermissionReconciler.evaluate(
-        execSha: curSha,
-        stamp: ["last_exec_sha256": oldSha, "ever_granted_sc": true, "ever_granted_ax": true],
-        hasPriorInstallEvidence: true,
-        scGranted: false,
-        axGranted: true
-    )
-    let d5Next = StartupPermissionReconciler.evaluate(
-        execSha: curSha,
-        stamp: d5.updatedStamp,
-        hasPriorInstallEvidence: true,
-        scGranted: false,
-        axGranted: true
-    )
-    print("perm_reconciler previous_build_screen_invalid -> kind=\\(d5.kind.rawValue) resetSc=\\(d5.resetSc) promptSc=\\(d5.promptSc) resetAx=\\(d5.resetAx) nextKind=\\(d5Next.kind.rawValue) nextResetSc=\\(d5Next.resetSc)")
-    precondition(d5.kind == .knownUpgrade && d5.resetSc && d5.promptSc && !d5.resetAx && !d5.promptAx && d5Next.kind == .sameBuild && !d5Next.resetSc && !d5Next.promptSc, "Upgrade invalidating Screen Recording must reset/prompt once and stay quiet on same-build relaunch")
-
-    let d6 = StartupPermissionReconciler.evaluate(
-        execSha: curSha,
-        stamp: [:],
-        hasPriorInstallEvidence: true,
-        scGranted: false,
-        axGranted: true
-    )
-    print("perm_reconciler legacy_migration_without_stamp -> kind=\\(d6.kind.rawValue) resetSc=\\(d6.resetSc) promptSc=\\(d6.promptSc) resetAx=\\(d6.resetAx)")
-    precondition(d6.kind == .legacyMigration && d6.resetSc && d6.promptSc && !d6.resetAx && !d6.promptAx, "Legacy migration without stamp must reset/prompt invalid permission once")
-
-    let d7 = StartupPermissionReconciler.evaluate(
-        execSha: curSha,
-        stamp: [:],
-        hasPriorInstallEvidence: false,
-        scGranted: false,
-        axGranted: false
-    )
-    print("perm_reconciler fresh_without_stamp -> kind=\\(d7.kind.rawValue) resetSc=\\(d7.resetSc) promptSc=\\(d7.promptSc) resetAx=\\(d7.resetAx) promptAx=\\(d7.promptAx)")
-    precondition(d7.kind == .freshInstall && !d7.resetSc && d7.promptSc && !d7.resetAx && d7.promptAx, "Fresh install must prompt without tccutil reset")
+    let contexts: [(StartupPermissionReconciler.LaunchKind, [String: Any], Bool)] = [
+        (.sameBuild, ["last_exec_sha256": curSha, "ever_granted_sc": true, "ever_granted_ax": true], true),
+        (.knownUpgrade, ["last_exec_sha256": oldSha, "ever_granted_sc": true, "ever_granted_ax": true], true),
+        (.legacyMigration, [:], true),
+        (.freshInstall, [:], false),
+    ]
+    for (expectedKind, initStamp, hasPrior) in contexts {{
+        for sc in [false, true] {{
+            for ax in [false, true] {{
+                let d = StartupPermissionReconciler.evaluate(
+                    execSha: curSha,
+                    stamp: initStamp,
+                    hasPriorInstallEvidence: hasPrior,
+                    scGranted: sc,
+                    axGranted: ax
+                )
+                let expActions: [Bool]
+                switch expectedKind {{
+                case .sameBuild:
+                    expActions = [false, false, false, false]
+                case .knownUpgrade, .legacyMigration:
+                    expActions = [!sc, !sc, !ax, !ax]
+                case .freshInstall:
+                    expActions = [false, !sc, false, !ax]
+                }}
+                let gotActions = [d.resetSc, d.promptSc, d.resetAx, d.promptAx]
+                print("perm_matrix \\(expectedKind.rawValue) sc=\\(sc) ax=\\(ax) -> kind=\\(d.kind.rawValue) actions=\\(gotActions)")
+                precondition(
+                    d.kind == expectedKind && gotActions == expActions,
+                    "16-combo StartupPermissionReconciler mismatch for \\(expectedKind.rawValue) sc=\\(sc) ax=\\(ax): got kind=\\(d.kind.rawValue) actions=\\(gotActions) expected=\\(expActions)"
+                )
+            }}
+        }}
+    }}
 }}
 """
 
