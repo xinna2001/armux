@@ -345,6 +345,14 @@ def build_pair_swift(ios_src: str) -> str:
     parser_block = extract_swift_block(ios_src, r"^enum IOSVoiceCodeParser \{")
     vault_block = extract_swift_block(ios_src, r"^enum IOSMacPasswordVault \{")
     sess_pkt_fn = extract_swift_block(ios_src, r"^    static func encodeClientSessionPacket\(")
+    route_enum_block = extract_swift_block(ios_src, r"^    enum RouteSourceKind: String \{")
+    route_select_fn = extract_swift_block(ios_src, r"^    static func selectPreferredRouteKind\(")
+    mirror_url_fn = extract_swift_block(ios_src, r"^    private static func buildConfiguredDomesticMirrorIpaUrl\(")
+    mirror_url_fn = mirror_url_fn.replace("private static func", "static func", 1)
+    m_const = re.search(r'^\s*static let configuredDomesticMirrorBaseUrl:\s*String\s*=\s*"([^"]*)"', ios_src, flags=re.MULTILINE)
+    if not m_const:
+        raise ValueError("Missing configuredDomesticMirrorBaseUrl in AppMain.swift")
+    mirror_base_literal = json.dumps(m_const.group(1))
 
     parser_block = parser_block.replace("UserDefaults.standard", "MemoryDefaults.standard")
     vault_block = vault_block.replace("UserDefaults.standard", "MemoryDefaults.standard")
@@ -415,7 +423,53 @@ enum VideoSessionPacketCheck {{
 {sess_pkt_fn}
 }}
 
+enum UpdaterRoutePolicyCheck {{
+    static let configuredDomesticMirrorBaseUrl: String = {mirror_base_literal}
+{route_enum_block}
+{route_select_fn}
+{mirror_url_fn}
+}}
+
 {vault_block}
+
+let builtMirrorUrl = UpdaterRoutePolicyCheck.buildConfiguredDomesticMirrorIpaUrl(version: "1.7.4")
+precondition(
+    builtMirrorUrl == "https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.7.4/ARMux-Safe-1.7.4-ios-arm64.ipa",
+    "Unexpected built-in iOS CNB mirror URL: \\(builtMirrorUrl)"
+)
+precondition(
+    UpdaterRoutePolicyCheck.selectPreferredRouteKind(
+        ghOk: true, ghBps: 450_000, ghTtfbSec: 0.45,
+        canProbeMirror: true, mirrorOk: true, mirrorBps: 2_800_000,
+        sizesConsistent: true, canProbeMac: true, macOk: true
+    ) == .officialGitHub,
+    "Must prefer official GitHub whenever GitHub is healthy"
+)
+precondition(
+    UpdaterRoutePolicyCheck.selectPreferredRouteKind(
+        ghOk: false, ghBps: 0, ghTtfbSec: 0,
+        canProbeMirror: true, mirrorOk: true, mirrorBps: 1_200_000,
+        sizesConsistent: true, canProbeMac: false, macOk: false
+    ) == .verifiedDomesticMirror,
+    "Must fall back to verified CNB mirror when GitHub fails"
+)
+precondition(
+    UpdaterRoutePolicyCheck.selectPreferredRouteKind(
+        ghOk: true, ghBps: 25_000, ghTtfbSec: 1.9,
+        canProbeMirror: true, mirrorOk: true, mirrorBps: 1_200_000,
+        sizesConsistent: true, canProbeMac: false, macOk: false
+    ) == .verifiedDomesticMirror,
+    "Must fall back to verified CNB mirror when GitHub stalls (<100KB/s)"
+)
+precondition(
+    UpdaterRoutePolicyCheck.selectPreferredRouteKind(
+        ghOk: true, ghBps: 25_000, ghTtfbSec: 1.9,
+        canProbeMirror: true, mirrorOk: true, mirrorBps: 1_200_000,
+        sizesConsistent: false, canProbeMac: false, macOk: false
+    ) == .officialGitHub,
+    "Must reject mirror when Content-Range total size disagrees with official GitHub"
+)
+print("iOS updater GitHub-first + CNB fallback policy verified:", builtMirrorUrl)
 
 let sessTok1 = IOSVoiceCodeParser.generateSessionTokenHex()
 let sessTok2 = IOSVoiceCodeParser.generateSessionTokenHex()

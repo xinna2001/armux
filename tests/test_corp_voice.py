@@ -1285,7 +1285,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
         self.assertEqual(exp_ver, "1.7.4")
-        self.assertEqual(exp_build, "10704903")
+        self.assertEqual(exp_build, "10704904")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1467,7 +1467,9 @@ class CorpVoiceEditionTest(unittest.TestCase):
         self.assertIn("encodeClientSessionPacket", ios_src)
         self.assertIn("currentLogicalSessionToken", ios_src)
         self.assertTrue(exp_ver in ios_sh_src or "compute_build_version.py" in ios_sh_src)
-        self.assertIn("10704903", ios_sh_src)
+        self.assertIn("10704904", ios_sh_src)
+        self.assertIn('configuredDomesticMirrorBaseUrl: String = "https://cnb.cool/xinna2001/armux/-/releases/download"', ios_src)
+        self.assertIn('DEFAULT_DOMESTIC_MIRROR_BASE = "https://cnb.cool/xinna2001/armux/-"', and_upd_src)
 
         self.assertIn("POCKETHUD_VOICE_VERSION", and_gradle_src)
         self.assertIn("POCKETHUD_VOICE_VERSION_CODE", and_gradle_src)
@@ -1535,7 +1537,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce Candidate #3 (10704903)
+        # Verify default VERSION file, positional arg, and --version flag all produce Candidate #4 (10704904)
         for cli_args in ([], ["1.7.4"], ["--version", "1.7.4"]):
             meta = json.loads(
                 subprocess.check_output(
@@ -1548,10 +1550,10 @@ class CorpVoiceEditionTest(unittest.TestCase):
             self.assertEqual(meta["marketing_version"], "1.7.4")
             self.assertEqual(meta["voice_tag"], "voice-v1.7.4")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10704903)
+            self.assertEqual(meta["build_number"], 10704904)
 
-        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902 < 10704903 < 10705100
-        self.assertTrue(173 < 107049 < 10704900 < 10704902 < 10704903 < 10705100)
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10705100
+        self.assertTrue(173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10705100)
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
         historical_builds = [*range(162, 174), 107049]
@@ -1574,7 +1576,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
             ("1.7.4", 0, 10704900),
             ("1.7.4", 1, 10704901),
             ("1.7.4", 2, 10704902),
-            ("1.7.4", None, 10704903),
+            ("1.7.4", 3, 10704903),
+            ("1.7.4", None, 10704904),
             ("1.7.4", 99, 10704999),
             ("1.7.5-alpha1", None, 10705001),
             ("1.7.5-beta1", None, 10705100),
@@ -1810,6 +1813,27 @@ public final class AndroidV174BehavioralDriver {
         String notesExact = sampleSha + "  ARMux-Safe-1.7.4-android-arm64.apk\n";
         assertTrue(sampleSha.equals(AppUpdateManager.extractAndroidSha256FromBody(notesExact, "1.7.4")),
                 "Must extract exact 1.7.4 APK hash");
+
+        // Verify built-in CNB domestic mirror URL + strict GitHub-first fallback policy
+        android.content.Context freshUpdCtx = new android.content.Context();
+        assertTrue("https://cnb.cool/xinna2001/armux/-".equals(AppUpdateManager.getConfiguredDomesticMirrorBaseUrl(freshUpdCtx)),
+                "Fresh context must default to verified CNB domestic mirror");
+        assertTrue("https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.7.4/ARMux-Safe-1.7.4-android-arm64.apk"
+                .equals(AppUpdateManager.buildMirrorApkUrl(AppUpdateManager.DEFAULT_DOMESTIC_MIRROR_BASE, true, "1.7.4")),
+                "Unexpected CNB mirror APK URL");
+        assertTrue("https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.7.4/ARMux-Safe-1.7.4-android-arm64.apk"
+                .equals(AppUpdateManager.buildMirrorApkUrl("https://cnb.cool/xinna2001/armux/-/releases/download/", true, "1.7.4")),
+                "Mirror base ending in /releases/download/ must normalize cleanly");
+        assertTrue(!AppUpdateManager.shouldPreferMirrorOverOfficial(true, 420L, 450_000.0, true, 3_200_000.0),
+                "Healthy GitHub MUST remain preferred over faster mirror");
+        assertTrue(AppUpdateManager.shouldPreferMirrorOverOfficial(false, 9999L, 0.0, true, 1_200_000.0),
+                "Failed GitHub MUST switch to healthy CNB mirror");
+        assertTrue(AppUpdateManager.shouldPreferMirrorOverOfficial(true, 1500L, 25_000.0, true, 1_200_000.0),
+                "Stalled GitHub (<100KB/s) MUST switch to healthy CNB mirror");
+        assertTrue(AppUpdateManager.setConfiguredDomesticMirrorBaseUrl(freshUpdCtx, ""),
+                "Explicit empty string override must succeed");
+        assertTrue(AppUpdateManager.getConfiguredDomesticMirrorBaseUrl(freshUpdCtx).isEmpty(),
+                "Explicitly cleared mirror base must stay empty");
 
         // 3. RfbArdCore.buildArdAuthPacket rejecting degenerate DH parameters (0, 1, p-1, p, even p, short p)
         byte[] pBytes = hexToBytes(PRIME_1024_HEX);
@@ -2785,7 +2809,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 self.assertEqual(res.returncode, 0, f"Gate failed in mode {combined_mode}:\n{res.stderr}\n{res.stdout}")
 
                 plan = json.loads((work_dir / "voice-release/promotion-upload-plan.json").read_text(encoding="utf-8"))
-                self.assertEqual(plan["build_number"], 10704903)
+                self.assertEqual(plan["build_number"], 10704904)
                 self.assertEqual(plan["target_git_sha"], cand_sha)
                 uploaded_names = [a["name"] for a in plan["upload_assets"]]
                 self.assertEqual(
@@ -2955,6 +2979,21 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                     self.assertNotEqual(rc6, 0, f"Case 6 awaiting_lock_confirmation must fail under {loc}")
                     self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out6)
                     self.assertIsNone(mock_daemon.poll(), "Failed preflight must not kill running process")
+
+                    # Case 7: Primary GitHub PKG URL fails -> automatically falls back to CNB mirror URL & verifies SHA-256!
+                    (ipc_dir / "status.json").write_text(
+                        json.dumps({"has_active_client": False, "awaiting_lock_confirmation": False}),
+                        encoding="utf-8",
+                    )
+                    rc_fb, out_fb, _ = run_install_helper(
+                        loc,
+                        {
+                            "ARMUX_INSTALL_PKG_URL_OVERRIDE": (tmp_root / "nonexistent-github.pkg").as_uri(),
+                            "ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE": good_pkg_file.as_uri(),
+                        },
+                    )
+                    self.assertEqual(rc_fb, 0, f"Case 7 GitHub->CNB mirror fallback failed under {loc}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out_fb)
             finally:
                 if mock_daemon.poll() is None:
                     mock_daemon.kill()
@@ -3049,14 +3088,14 @@ sleep 30
                     legacy_daemon.kill()
                     legacy_daemon.wait(timeout=5)
 
-            # 2) Modern 1.7.4 (CFBundleVersion = 10704903) running whose --status-json hangs for 30s:
+            # 2) Modern 1.7.4 (CFBundleVersion = 10704904) running whose --status-json hangs for 30s:
             #    preinstall must time out in ~2.5s and exit non-zero (refuses blind upgrade)!
             with (fake_app / "Contents/Info.plist").open("wb") as pf:
                 plistlib.dump(
                     {
                         "CFBundleIdentifier": "com.pockethud.voice.macos",
                         "CFBundleShortVersionString": "1.7.4",
-                        "CFBundleVersion": "10704903",
+                        "CFBundleVersion": "10704904",
                     },
                     pf,
                 )
@@ -3186,6 +3225,329 @@ sleep 30
             )
             log_txt = out_log.read_text(encoding="utf-8")
             self.assertIn("first 20ms after simulated switch, old-positive=0 new-negative=960", log_txt)
+
+    def test_sync_cnb_release_check_and_publish_mock_server(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        import threading
+
+        sync_script = REPO_ROOT / "scripts" / "sync_cnb_release.py"
+        self.assertTrue(sync_script.is_file(), f"Missing {sync_script}")
+
+        state: dict[str, object] = {
+            "releases": {},
+            "assets": {},
+            "tamper_readback": False,
+            "upload_metas": [],
+        }
+
+        class MockCnbHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                rels = state["releases"]
+                assets = state["assets"]
+                assert isinstance(rels, dict) and isinstance(assets, dict)
+
+                if self.path == "/xinna2001/armux":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(b"<html>ARMux CNB Mirror</html>")
+                    return
+
+                if self.path == "/xinna2001/armux/-/releases":
+                    tags_html = "".join(
+                        f'<a href="/xinna2001/armux/-/releases/tag/{t}">{t}</a>' for t in rels
+                    )
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.end_headers()
+                    self.wfile.write(f"<html>{tags_html}</html>".encode("utf-8"))
+                    return
+
+                if self.path.startswith("/xinna2001/armux/-/releases/tags/"):
+                    tag = self.path.rsplit("/", 1)[-1]
+                    if tag in rels:
+                        body = json.dumps(rels[tag]).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(body)
+                    else:
+                        self.send_response(404)
+                        self.send_header("Content-Type", "application/json")
+                        self.end_headers()
+                        self.wfile.write(b'{"errcode":5,"errmsg":"not found"}')
+                    return
+
+                if self.path.startswith("/xinna2001/armux/-/releases/download/"):
+                    rest = self.path[len("/xinna2001/armux/-/releases/download/") :]
+                    key = rest
+                    if key in assets and assets[key].get("confirmed"):
+                        payload: bytes = assets[key]["bytes"]
+                        if state["tamper_readback"]:
+                            payload = payload[:-1] + bytes([payload[-1] ^ 0xFF])
+                        rng = self.headers.get("Range", "")
+                        if rng.startswith("bytes=0-"):
+                            end = min(len(payload) - 1, int(rng.split("-")[1]))
+                            chunk = payload[: end + 1]
+                            self.send_response(206)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Range", f"bytes 0-{end}/{len(payload)}")
+                            self.send_header("Content-Length", str(len(chunk)))
+                            self.end_headers()
+                            self.wfile.write(chunk)
+                        else:
+                            self.send_response(200)
+                            self.send_header("Content-Type", "application/octet-stream")
+                            self.send_header("Content-Length", str(len(payload)))
+                            self.end_headers()
+                            self.wfile.write(payload)
+                    else:
+                        self.send_response(404)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.end_headers()
+                        self.wfile.write(b"<!DOCTYPE html>Not Found")
+                    return
+
+                self.send_response(404)
+                self.end_headers()
+
+            def do_POST(self) -> None:
+                rels = state["releases"]
+                assets = state["assets"]
+                metas = state["upload_metas"]
+                assert isinstance(rels, dict) and isinstance(assets, dict) and isinstance(metas, list)
+
+                length = int(self.headers.get("Content-Length", "0"))
+                raw = self.rfile.read(length) if length > 0 else b""
+                auth = self.headers.get("Authorization", "")
+                if auth != "Bearer mock-cnb-token":
+                    self.send_response(401)
+                    self.end_headers()
+                    return
+
+                if self.path == "/xinna2001/armux/-/releases":
+                    req = json.loads(raw.decode("utf-8"))
+                    tag = req["tag_name"]
+                    rel_id = "9001"
+                    rec = {"id": rel_id, "tag_name": tag, "name": req["name"], "prerelease": req["prerelease"]}
+                    rels[tag] = rec
+                    self.send_response(201)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(rec).encode("utf-8"))
+                    return
+
+                if self.path.endswith("/asset-upload-url"):
+                    meta = json.loads(raw.decode("utf-8"))
+                    metas.append(meta)
+                    name = meta["asset_name"]
+                    base = f"http://127.0.0.1:{self.server.server_port}"
+                    resp = {
+                        "upload_url": f"{base}/put/{name}",
+                        "verify_url": f"{base}/confirm/{name}",
+                        "expires_in_sec": 600,
+                    }
+                    self.send_response(201)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(json.dumps(resp).encode("utf-8"))
+                    return
+
+                if self.path.startswith("/confirm/"):
+                    name = self.path[len("/confirm/") :]
+                    tag = next(iter(rels.keys()))
+                    key = f"{tag}/{name}"
+                    if key in assets:
+                        assets[key]["confirmed"] = True
+                        self.send_response(200)
+                        self.end_headers()
+                        return
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+
+                self.send_response(404)
+                self.end_headers()
+
+            def do_PUT(self) -> None:
+                rels = state["releases"]
+                assets = state["assets"]
+                assert isinstance(rels, dict) and isinstance(assets, dict)
+                if self.path.startswith("/put/"):
+                    name = self.path[len("/put/") :]
+                    length = int(self.headers.get("Content-Length", "0"))
+                    payload = self.rfile.read(length)
+                    tag = next(iter(rels.keys()))
+                    assets[f"{tag}/{name}"] = {"bytes": payload, "confirmed": False}
+                    self.send_response(201)
+                    self.end_headers()
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = HTTPServer(("127.0.0.1", 0), MockCnbHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            base_url = f"http://127.0.0.1:{srv.server_port}"
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                uploads = []
+                for idx in range(5):
+                    fn = f"asset-{idx}.bin"
+                    b = f"PK\x03\x04-payload-{idx}-".encode("utf-8") * 20
+                    fp = td_p / fn
+                    fp.write_bytes(b)
+                    uploads.append(
+                        {
+                            "path": str(fp),
+                            "name": fn,
+                            "size_bytes": len(b),
+                            "sha256": hashlib.sha256(b).hexdigest(),
+                        }
+                    )
+                plan_p = td_p / "plan.json"
+                plan_p.write_text(
+                    json.dumps(
+                        {
+                            "version": "1.7.4",
+                            "build_number": 10704904,
+                            "is_prerelease": False,
+                            "voice_tag": "voice-v1.7.4",
+                            "title": "ARMux 合规版 v1.7.4",
+                            "target_git_sha": "a" * 40,
+                            "candidate_run_id": "51899999",
+                            "upload_assets": uploads,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                notes_p = td_p / "notes.md"
+                notes_p.write_text("Release notes\n", encoding="utf-8")
+
+                # 1) Read-only check succeeds before publish
+                rc_chk = subprocess.run(
+                    [
+                        sys.executable,
+                        str(sync_script),
+                        "--mode",
+                        "check",
+                        "--plan",
+                        str(plan_p),
+                        "--api-base",
+                        base_url,
+                        "--web-base",
+                        base_url,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(rc_chk.returncode, 0, rc_chk.stderr)
+
+                # 2) Publish without CNB_TOKEN fails closed
+                env_no_tok = {k: v for k, v in os.environ.items() if k != "CNB_TOKEN"}
+                rc_notok = subprocess.run(
+                    [
+                        sys.executable,
+                        str(sync_script),
+                        "--mode",
+                        "publish",
+                        "--skip-git-push",
+                        "--plan",
+                        str(plan_p),
+                        "--api-base",
+                        base_url,
+                        "--web-base",
+                        base_url,
+                    ],
+                    env=env_no_tok,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(rc_notok.returncode, 0, "Publish without CNB_TOKEN must fail closed")
+
+                # 3) Tampered readback fails closed
+                state["tamper_readback"] = True
+                env_tok = {**os.environ, "CNB_TOKEN": "mock-cnb-token"}
+                rc_tamp = subprocess.run(
+                    [
+                        sys.executable,
+                        str(sync_script),
+                        "--mode",
+                        "publish",
+                        "--skip-git-push",
+                        "--plan",
+                        str(plan_p),
+                        "--notes",
+                        str(notes_p),
+                        "--api-base",
+                        base_url,
+                        "--web-base",
+                        base_url,
+                    ],
+                    env=env_tok,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(rc_tamp.returncode, 0, "Tampered CNB readback must fail closed")
+
+                # Reset mock server state and verify clean publish + ttl=0 + overwrite=False + duplicate block
+                state["releases"] = {}
+                state["assets"] = {}
+                state["upload_metas"] = []
+                state["tamper_readback"] = False
+                rc_pub = subprocess.run(
+                    [
+                        sys.executable,
+                        str(sync_script),
+                        "--mode",
+                        "publish",
+                        "--skip-git-push",
+                        "--plan",
+                        str(plan_p),
+                        "--notes",
+                        str(notes_p),
+                        "--api-base",
+                        base_url,
+                        "--web-base",
+                        base_url,
+                    ],
+                    env=env_tok,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(rc_pub.returncode, 0, rc_pub.stderr)
+                metas_list = state["upload_metas"]
+                assert isinstance(metas_list, list)
+                self.assertEqual(len(metas_list), 5)
+                for um in metas_list:
+                    self.assertEqual(um["ttl"], 0, "CNB release asset ttl must be 0 (permanent)")
+                    self.assertFalse(um["overwrite"], "CNB release asset overwrite must be False")
+
+                # 4) Subsequent check/publish for same tag must refuse same-tag overwrite!
+                rc_dup = subprocess.run(
+                    [
+                        sys.executable,
+                        str(sync_script),
+                        "--mode",
+                        "check",
+                        "--plan",
+                        str(plan_p),
+                        "--api-base",
+                        base_url,
+                        "--web-base",
+                        base_url,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(rc_dup.returncode, 0, "Existing CNB tag must block duplicate promotion")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 

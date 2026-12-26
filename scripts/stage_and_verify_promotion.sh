@@ -262,12 +262,21 @@ set -euo pipefail
 
 EXPECTED_PKG_SHA256="__EXPECTED_PKG_SHA256__"
 PKG_URL="${ARMUX_INSTALL_PKG_URL_OVERRIDE:-https://github.com/__GITHUB_REPO__/releases/download/__VOICE_TAG__/ARMux-Safe-__DISPLAY_VER__-macos-arm64.pkg}"
+MIRROR_PKG_URL="${ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE:-https://cnb.cool/xinna2001/armux/-/releases/download/__VOICE_TAG__/ARMux-Safe-__DISPLAY_VER__-macos-arm64.pkg}"
 APP_BUNDLE="${ARMUX_SAFE_APP_PATH_OVERRIDE:-/Applications/ARMux-Safe.app}"
 TMP_PKG="$(mktemp "${TMPDIR:-/tmp}/ARMuxSafe.XXXXXX.pkg")"
 trap 'rm -f "${TMP_PKG}"' EXIT
 
 echo "⬇️  正在下载 ARMux 安全版 v__DISPLAY_VER__（企业内网 AR 头显桌面 + AI 语音合流版）..."
-curl -fL --progress-bar "${PKG_URL}" -o "${TMP_PKG}"
+if [[ -n "${ARMUX_INSTALL_PKG_URL_OVERRIDE:-}" && -z "${ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE:-}" ]]; then
+  curl -fL --progress-bar "${PKG_URL}" -o "${TMP_PKG}"
+else
+  if ! curl -fL --connect-timeout 6 --progress-bar "${PKG_URL}" -o "${TMP_PKG}"; then
+    echo "⚠️  GitHub 官方源下载受限，自动切换至 CNB 国内镜像源继续下载..."
+    rm -f "${TMP_PKG}"
+    curl -fL --connect-timeout 8 --progress-bar "${MIRROR_PKG_URL}" -o "${TMP_PKG}"
+  fi
+fi
 
 if command -v shasum >/dev/null 2>&1; then
   ACTUAL_PKG_SHA256="$(shasum -a 256 "${TMP_PKG}" | awk '{print tolower($1)}')"
@@ -524,9 +533,13 @@ notes = textwrap.dedent(f"""\
 
     > **Android 升级说明**：`v1.7.3` 及更早历史版本使用了单次临时构建证书签名，从 `<= 1.7.3` 升级到 `v1.7.4` 时需一次性卸载旧版后重装；自 `v1.7.4` 起已永久锁定正式发布签名证书（SHA-256: `{cert_sha}`），后续所有版本均支持原位覆盖升级并保留连接配置。
 
-    ### ⚡ Mac 端一行命令极速安装
+    ### ⚡ Mac 端一行命令极速安装（优先 GitHub，国内网络可直接用下方 CNB 镜像）
     ```bash
+    # GitHub 官方源（脚本内置失败自动回退 CNB 国内镜像 + SHA-256 强校验）
     curl -fsSL https://github.com/xinna2001/armux/releases/download/{tag}/install-safe-mac.sh | bash
+
+    # 纯国内网络直连 CNB 镜像源
+    curl -fsSL https://cnb.cool/xinna2001/armux/-/releases/download/{tag}/install-safe-mac.sh | bash
     ```
 
     ### 📦 安装包下载

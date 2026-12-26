@@ -39,6 +39,7 @@ import java.util.regex.Pattern;
  */
 public final class AppUpdateManager {
     public static final String CURRENT_VERSION = "1.7.4";
+    public static final String DEFAULT_DOMESTIC_MIRROR_BASE = "https://cnb.cool/xinna2001/armux/-";
 
     private static final String UPDATER_PREFS = "PocketHudUpdaterPrefs";
     private static final String KEY_DOMESTIC_MIRROR_BASE = "verified_domestic_mirror_base_v1";
@@ -76,7 +77,7 @@ public final class AppUpdateManager {
         public final String routeSummary;
 
         public ReleaseInfo(boolean hasUpdate, String latestVersion, String apkDownloadUrl, String htmlReleaseUrl) {
-            this(hasUpdate, latestVersion, apkDownloadUrl, htmlReleaseUrl, "", Collections.<String>emptyList(), "GitHub 官方源（国内镜像未配置）");
+            this(hasUpdate, latestVersion, apkDownloadUrl, htmlReleaseUrl, "", Collections.<String>emptyList(), "优先 GitHub 官方源（不通或过慢自动切 CNB 国内镜像）");
         }
 
         public ReleaseInfo(
@@ -87,7 +88,7 @@ public final class AppUpdateManager {
                 String expectedSha256,
                 List<String> fallbackApkUrls
         ) {
-            this(hasUpdate, latestVersion, apkDownloadUrl, htmlReleaseUrl, expectedSha256, fallbackApkUrls, "GitHub 官方源（国内镜像未配置）");
+            this(hasUpdate, latestVersion, apkDownloadUrl, htmlReleaseUrl, expectedSha256, fallbackApkUrls, "优先 GitHub 官方源（不通或过慢自动切 CNB 国内镜像）");
         }
 
         public ReleaseInfo(
@@ -109,7 +110,7 @@ public final class AppUpdateManager {
                     : Collections.<String>emptyList();
             this.routeSummary = (routeSummary != null && !routeSummary.isEmpty())
                     ? routeSummary
-                    : "GitHub 官方源（国内镜像未配置）";
+                    : "优先 GitHub 官方源（不通或过慢自动切 CNB 国内镜像）";
         }
     }
 
@@ -150,13 +151,17 @@ public final class AppUpdateManager {
     }
 
     public static String getConfiguredDomesticMirrorBaseUrl(Context ctx) {
-        if (ctx == null) return "";
+        if (ctx == null) return DEFAULT_DOMESTIC_MIRROR_BASE;
         try {
             SharedPreferences sp = ctx.getSharedPreferences(UPDATER_PREFS, Context.MODE_PRIVATE);
+            if (!sp.contains(KEY_DOMESTIC_MIRROR_BASE)) {
+                return DEFAULT_DOMESTIC_MIRROR_BASE;
+            }
             String raw = sp.getString(KEY_DOMESTIC_MIRROR_BASE, "");
+            if (raw == null) return DEFAULT_DOMESTIC_MIRROR_BASE;
             return sanitizeHttpsMirrorBaseUrl(raw);
         } catch (Throwable ignored) {
-            return "";
+            return DEFAULT_DOMESTIC_MIRROR_BASE;
         }
     }
 
@@ -197,17 +202,64 @@ public final class AppUpdateManager {
         if (mirror.isEmpty()) {
             return "GitHub 官方源（国内镜像未配置）";
         }
-        return "GitHub 官方源 ⇄ 已配置国内镜像自动测速";
+        return "优先 GitHub 官方源（不通或过慢自动切 CNB 国内镜像）";
     }
 
-    private static String buildMirrorApkUrl(String mirrorBase, boolean safeEdition, String ver) {
+    private static String normalizeMirrorRootPrefix(String mirrorBase) {
         String cleanBase = sanitizeHttpsMirrorBaseUrl(mirrorBase);
-        if (cleanBase.isEmpty() || ver == null || ver.isEmpty()) return "";
+        if (cleanBase.isEmpty()) return "";
+        String lower = cleanBase.toLowerCase(Locale.US);
+        if (lower.endsWith("/releases/download")) {
+            return cleanBase.substring(0, cleanBase.length() - "/releases/download".length());
+        }
+        return cleanBase;
+    }
+
+    public static String buildMirrorApkUrl(String mirrorBase, boolean safeEdition, String ver) {
+        String root = normalizeMirrorRootPrefix(mirrorBase);
+        if (root.isEmpty() || ver == null || ver.isEmpty()) return "";
         String tag = safeEdition ? ("voice-v" + ver) : ("v" + ver);
         String asset = safeEdition
                 ? ("ARMux-Safe-" + ver + "-android-arm64.apk")
                 : ("ARMux-" + ver + "-android-arm64.apk");
-        return cleanBase + "/releases/download/" + tag + "/" + asset;
+        return root + "/releases/download/" + tag + "/" + asset;
+    }
+
+    private static String buildMirrorSumsUrl(String mirrorBase, boolean safeEdition, String ver) {
+        String root = normalizeMirrorRootPrefix(mirrorBase);
+        if (root.isEmpty() || ver == null || ver.isEmpty()) return "";
+        String tag = safeEdition ? ("voice-v" + ver) : ("v" + ver);
+        return root + "/releases/download/" + tag + "/SHA256SUMS.txt";
+    }
+
+    private static String buildMirrorTagPageUrl(String mirrorBase, boolean safeEdition, String ver) {
+        String root = normalizeMirrorRootPrefix(mirrorBase);
+        if (root.isEmpty() || ver == null || ver.isEmpty()) return "";
+        String tag = safeEdition ? ("voice-v" + ver) : ("v" + ver);
+        return root + "/releases/tag/" + tag;
+    }
+
+    private static String buildMirrorReleasesWebUrl(String mirrorBase) {
+        String root = normalizeMirrorRootPrefix(mirrorBase);
+        if (root.isEmpty()) return "";
+        return root + "/releases";
+    }
+
+    public static boolean shouldPreferMirrorOverOfficial(
+            boolean ghOk,
+            long ghTtfbMs,
+            double ghBytesPerSec,
+            boolean mirrorOk,
+            double mirrorBytesPerSec
+    ) {
+        boolean ghHealthy = ghOk && ghBytesPerSec >= (100.0 * 1024.0) && ghTtfbMs <= 2800L;
+        if (ghHealthy) {
+            return false;
+        }
+        if (!ghOk && mirrorOk) {
+            return true;
+        }
+        return !ghHealthy && mirrorOk && mirrorBytesPerSec > Math.max(ghBytesPerSec * 1.25, 100.0 * 1024.0);
     }
 
     public static String normalizeSha256(String raw) {
@@ -522,18 +574,13 @@ public final class AppUpdateManager {
         ProbeMetrics ghProbe = probeBinarySource(base.apkDownloadUrl);
         ProbeMetrics mirrorProbe = probeBinarySource(mirrorApkUrl);
 
-        boolean chooseMirror = false;
-        if (!ghProbe.ok && mirrorProbe.ok) {
-            chooseMirror = true;
-        } else if (ghProbe.ok && mirrorProbe.ok) {
-            // Hysteresis: keep official GitHub if already fast (>= 512 KiB/s & TTFB <= 2200ms), unless mirror is >= 1.25x faster
-            boolean ghHealthy = ghProbe.bytesPerSec >= (512.0 * 1024.0) && ghProbe.ttfbMs <= 2200L;
-            if (!ghHealthy && mirrorProbe.bytesPerSec > ghProbe.bytesPerSec * 1.10) {
-                chooseMirror = true;
-            } else if (mirrorProbe.bytesPerSec > ghProbe.bytesPerSec * 1.25) {
-                chooseMirror = true;
-            }
-        }
+        boolean chooseMirror = shouldPreferMirrorOverOfficial(
+                ghProbe.ok,
+                ghProbe.ttfbMs,
+                ghProbe.bytesPerSec,
+                mirrorProbe.ok,
+                mirrorProbe.bytesPerSec
+        );
 
         String primary = chooseMirror ? mirrorApkUrl : base.apkDownloadUrl;
         String secondary = chooseMirror ? base.apkDownloadUrl : mirrorApkUrl;
@@ -547,8 +594,8 @@ public final class AppUpdateManager {
         }
 
         String summary = chooseMirror
-                ? "测速优选：国内镜像源（官方源保底）"
-                : "测速优选：GitHub 官方源（国内镜像保底）";
+                ? "GitHub 受限，已自动切 CNB 国内镜像（官方源保底）"
+                : "优先使用 GitHub 官方源（CNB 国内镜像保底）";
         return new ReleaseInfo(
                 base.hasUpdate,
                 base.latestVersion,
@@ -622,7 +669,7 @@ public final class AppUpdateManager {
         return new ReleaseInfo(false, CURRENT_VERSION, "", RELEASES_WEB);
     }
 
-    private static ReleaseInfo tryCheckJsDelivrMirror(boolean safeEdition) throws Exception {
+    private static ReleaseInfo tryCheckJsDelivrMirror(boolean safeEdition, String mirrorBase) throws Exception {
         String raw = httpGetUtf8(JSDELIVR_API, 5000, 6500, "application/json");
         JSONObject pkg = new JSONObject(raw);
         List<String> candidates = new ArrayList<>();
@@ -668,14 +715,73 @@ public final class AppUpdateManager {
 
         String apkUrl = defaultGithubApkUrl(safeEdition, bestVer);
         String htmlUrl = defaultGithubReleasePage(safeEdition, bestVer);
-        String sha = "";
-        try {
-            String tagHtml = httpGetUtf8(htmlUrl, 3500, 4500, "text/html");
-            sha = extractAndroidSha256FromBody(tagHtml, bestVer);
-        } catch (Throwable ignored) {}
+        String sha = fetchAndroidSha256WithMirrorFallback(bestVer, safeEdition, htmlUrl, mirrorBase);
 
         boolean newer = compareSemver(bestVer, CURRENT_VERSION) > 0;
         return new ReleaseInfo(newer, bestVer, apkUrl, htmlUrl, sha, Collections.<String>emptyList());
+    }
+
+    private static String fetchAndroidSha256WithMirrorFallback(
+            String ver,
+            boolean safeEdition,
+            String ghTagPageUrl,
+            String mirrorBase
+    ) {
+        if (ver == null || ver.isEmpty()) return "";
+        List<String> sources = new ArrayList<>();
+        if (ghTagPageUrl != null && !ghTagPageUrl.isEmpty()) {
+            sources.add(ghTagPageUrl);
+        }
+        String sumsUrl = buildMirrorSumsUrl(mirrorBase, safeEdition, ver);
+        if (!sumsUrl.isEmpty()) {
+            sources.add(sumsUrl);
+        }
+        String mirrorTagUrl = buildMirrorTagPageUrl(mirrorBase, safeEdition, ver);
+        if (!mirrorTagUrl.isEmpty()) {
+            sources.add(mirrorTagUrl);
+        }
+        for (String u : sources) {
+            try {
+                String txt = httpGetUtf8(u, 3500, 4500, "text/plain, text/html");
+                String sha = extractAndroidSha256FromBody(txt, ver);
+                if (!sha.isEmpty()) {
+                    return sha;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return "";
+    }
+
+    private static ReleaseInfo tryCheckDomesticMirrorWeb(String mirrorBase, boolean safeEdition) throws Exception {
+        String webUrl = buildMirrorReleasesWebUrl(mirrorBase);
+        if (webUrl.isEmpty()) {
+            throw new RuntimeException("国内镜像未配置");
+        }
+        String html = httpGetUtf8(webUrl, 4500, 5500, "text/html");
+        Pattern pat = safeEdition
+                ? Pattern.compile("voice-v(\\d+\\.\\d+\\.\\d+)(?![0-9A-Za-z._-])")
+                : Pattern.compile("(?<![0-9A-Za-z._-])v(\\d+\\.\\d+\\.\\d+)(?![0-9A-Za-z._-])");
+        Matcher m = pat.matcher(html);
+        String bestVer = "";
+        while (m.find()) {
+            String v = m.group(1);
+            if (v != null && !v.isEmpty() && !isPrereleaseVersion(v)) {
+                if (bestVer.isEmpty() || compareSemver(v, bestVer) > 0) {
+                    bestVer = v;
+                }
+            }
+        }
+        if (bestVer.isEmpty()) {
+            return new ReleaseInfo(false, CURRENT_VERSION, "", webUrl);
+        }
+        String sha = extractAndroidSha256FromBody(html, bestVer);
+        if (sha.isEmpty()) {
+            sha = fetchAndroidSha256WithMirrorFallback(bestVer, safeEdition, "", mirrorBase);
+        }
+        String apkUrl = defaultGithubApkUrl(safeEdition, bestVer);
+        String tagUrl = buildMirrorTagPageUrl(mirrorBase, safeEdition, bestVer);
+        boolean newer = compareSemver(bestVer, CURRENT_VERSION) > 0;
+        return new ReleaseInfo(newer, bestVer, apkUrl, !tagUrl.isEmpty() ? tagUrl : webUrl, sha, Collections.<String>emptyList());
     }
 
     public static void checkForUpdates(final boolean safeEdition, final CheckCallback cb) {
@@ -684,6 +790,7 @@ public final class AppUpdateManager {
 
     public static void checkForUpdates(final Context context, final boolean safeEdition, final CheckCallback cb) {
         final Context appCtx = context != null ? context.getApplicationContext() : null;
+        final String mirrorBase = getConfiguredDomesticMirrorBaseUrl(appCtx);
         final long reqEpoch = CHECK_EPOCH.get();
         final Handler main = new Handler(Looper.getMainLooper());
         Thread checkThread = new Thread(new Runnable() {
@@ -696,9 +803,16 @@ public final class AppUpdateManager {
                 } catch (Throwable ghErr) {
                     lastErr = ghErr;
                     try {
-                        cloudInfo = tryCheckJsDelivrMirror(safeEdition);
+                        cloudInfo = tryCheckJsDelivrMirror(safeEdition, mirrorBase);
                     } catch (Throwable jsdErr) {
                         lastErr = jsdErr;
+                        if (!mirrorBase.isEmpty()) {
+                            try {
+                                cloudInfo = tryCheckDomesticMirrorWeb(mirrorBase, safeEdition);
+                            } catch (Throwable cnbErr) {
+                                lastErr = cnbErr;
+                            }
+                        }
                     }
                 }
 

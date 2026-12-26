@@ -1761,7 +1761,7 @@ enum OtaIpaValidator {
         _ data: Data,
         expectedBundleId: String = "com.pockethud.voice.ios",
         expectedMarketingVersion: String = "1.7.4",
-        expectedBuildNumber: Int = 10704903
+        expectedBuildNumber: Int = 10704904
     ) -> (version: String, buildNumber: Int)? {
         guard data.count >= 22, data.count <= maxIpaBytes else { return nil }
         let searchMin = max(0, data.count - 65557)
@@ -2642,7 +2642,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { marketing = clean }
         }
-        var buildNum = 10704903
+        var buildNum = 10704904
         if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
            let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed > 0 {
@@ -7315,7 +7315,7 @@ func runSelfTest() -> Int32 {
         }
     }
 
-    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (Candidate #3 build 10704903; rejects 107049 & 10704902)
+    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (Candidate #4 build 10704904; rejects 107049, 10704902 & 10704903)
     let validPlistXml = """
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -7326,18 +7326,18 @@ func runSelfTest() -> Int32 {
         <key>CFBundleShortVersionString</key>
         <string>1.7.4</string>
         <key>CFBundleVersion</key>
-        <string>10704903</string>
+        <string>10704904</string>
     </dict>
     </plist>
     """
-    let staleC2PlistXml = validPlistXml.replacingOccurrences(of: "10704903", with: "10704902")
+    let staleC3PlistXml = validPlistXml.replacingOccurrences(of: "10704904", with: "10704903")
     let validZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
         content: Data(validPlistXml.utf8)
     )
-    let staleC2Zip = buildMinimalStoredZipForSelfTest(
+    let staleC3Zip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
-        content: Data(staleC2PlistXml.utf8)
+        content: Data(staleC3PlistXml.utf8)
     )
     let traversalZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/../PocketHUDVoiceiOS.app/Info.plist",
@@ -7346,17 +7346,18 @@ func runSelfTest() -> Int32 {
     let otaMac = PhdvWireCodec.computeOtaManifestHmacHex(
         authHex: authHex,
         version: "1.7.4",
-        build: 10704903,
+        build: 10704904,
         size: validZip.count,
         sha256Hex: String(repeating: "a", count: 64)
     )
-    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704903),
+    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704904),
           parsedIpa.version == "1.7.4",
-          parsedIpa.buildNumber == 10704903,
+          parsedIpa.buildNumber == 10704904,
           OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 107049) == nil,
           OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704902) == nil,
-          OtaIpaValidator.validateIpaArchive(staleC2Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704903) == nil,
-          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704903) == nil,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704903) == nil,
+          OtaIpaValidator.validateIpaArchive(staleC3Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704904) == nil,
+          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.7.4", expectedBuildNumber: 10704904) == nil,
           otaMac.count == 64 else {
         fputs("[FAIL] OtaIpaValidator / OTA HMAC self-test failed\n", stderr)
         return 1

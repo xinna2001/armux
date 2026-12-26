@@ -551,7 +551,11 @@ jobs:
       - name: Emit Read-Only Promotion Rehearsal Summary
         run: |
           set -euo pipefail
-          echo "=== READ-ONLY PROMOTION REHEARSAL SUCCEEDED (ZERO TAGS OR RELEASES CREATED) ==="
+          REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
+          python3 "$REPO_ROOT_DIR/scripts/sync_cnb_release.py" \
+            --mode check \
+            --plan voice-release/promotion-upload-plan.json
+          echo "=== READ-ONLY PROMOTION REHEARSAL SUCCEEDED (ZERO TAGS OR RELEASES CREATED ON GITHUB OR CNB) ==="
           cat voice-release/promotion-upload-plan.json
 
   publish-voice-release:
@@ -563,6 +567,8 @@ jobs:
       actions: read
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Setup JDK 21 for Release APK Cert Re-Verification
         uses: actions/setup-java@v5
@@ -580,11 +586,13 @@ jobs:
           REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
           bash "$REPO_ROOT_DIR/scripts/stage_and_verify_promotion.sh"
 
-      - name: Publish Immutable GitHub Release from Verified Candidate
+      - name: Publish Immutable CNB Domestic Mirror & GitHub Release from Verified Candidate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CNB_TOKEN: ${{ secrets.ARMUX_CN_MIRROR_TOKEN }}
         run: |
           set -euo pipefail
+          REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
           eval "$(python3 - "voice-release/promotion-upload-plan.json" <<'PY'
           import json, pathlib, shlex, sys
           plan = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
@@ -600,6 +608,14 @@ jobs:
             echo "::error::GitHub Release '${TAG}' already exists! Same-tag release overwrite is strictly forbidden." >&2
             exit 1
           fi
+
+          # Sync verified assets & git tag to CNB domestic mirror FIRST and verify anonymous SHA-256 readback,
+          # guaranteeing zero 404 window when clients discover the new version on GitHub!
+          python3 "$REPO_ROOT_DIR/scripts/sync_cnb_release.py" \
+            --mode publish \
+            --plan voice-release/promotion-upload-plan.json \
+            --notes /tmp/voice-notes.md \
+            --repo-root "$REPO_ROOT_DIR"
 
           CREATE_ARGS=(
             "$TAG"

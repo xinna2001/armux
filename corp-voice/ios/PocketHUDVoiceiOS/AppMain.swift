@@ -6880,7 +6880,7 @@ final class IOSGitHubUpdater: ObservableObject {
         let releasePageUrl: String
     }
 
-    private enum RouteSourceKind: String {
+    enum RouteSourceKind: String {
         case officialGitHub
         case verifiedDomesticMirror
         case pairedMacIntranet
@@ -6899,11 +6899,42 @@ final class IOSGitHubUpdater: ObservableObject {
     }
 
     static let fallbackVersion = "1.7.4"
-    static let fallbackBuildNumber: Int = 10704903
+    static let fallbackBuildNumber: Int = 10704904
 
-    /// Empty tonight per architecture contract: when unconfigured, UI honestly shows Official GitHub (`国内镜像未配置`).
-    /// Once a verified Gitee / GitCode release mirror URL base is configured, bounded `Range: bytes=0-65535` probing activates automatically.
-    static let configuredDomesticMirrorBaseUrl: String = ""
+    /// Official verified first-party CNB domestic release mirror (`https://cnb.cool/xinna2001/armux`),
+    /// synced atomically by `publish-voice-release` with identical SHA-256 verification.
+    /// Policy: Prefer Official GitHub whenever GitHub is healthy (`>= 100 KB/s`, `TTFB <= 2.8s`);
+    /// automatically fall back to CNB Domestic Mirror when GitHub fails, times out, or stalls!
+    static let configuredDomesticMirrorBaseUrl: String = "https://cnb.cool/xinna2001/armux/-/releases/download"
+    static let configuredDomesticMirrorWebBaseUrl: String = "https://cnb.cool/xinna2001/armux/-"
+
+    static func selectPreferredRouteKind(
+        ghOk: Bool,
+        ghBps: Double,
+        ghTtfbSec: Double,
+        canProbeMirror: Bool,
+        mirrorOk: Bool,
+        mirrorBps: Double,
+        sizesConsistent: Bool,
+        canProbeMac: Bool,
+        macOk: Bool
+    ) -> RouteSourceKind {
+        let ghHealthy = ghOk && ghBps >= 100_000.0 && ghTtfbSec <= 2.8
+        if ghHealthy {
+            return .officialGitHub
+        }
+        if canProbeMirror && mirrorOk && sizesConsistent &&
+            (!ghOk || mirrorBps > max(ghBps * 1.25, 100_000.0)) {
+            return .verifiedDomesticMirror
+        }
+        if ghOk {
+            return .officialGitHub
+        }
+        if canProbeMac && macOk {
+            return .pairedMacIntranet
+        }
+        return .officialGitHub
+    }
 
     static let currentVersion: String = {
         if let disp = Bundle.main.infoDictionary?["ARMuxDisplayVersion"] as? String,
@@ -6934,7 +6965,7 @@ final class IOSGitHubUpdater: ObservableObject {
         let mirrorBase = configuredDomesticMirrorBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         return mirrorBase.isEmpty
             ? "当前使用 GitHub 官方源（国内镜像未配置）"
-            : "已启用 GitHub 官方源 ⇄ 国内镜像受限测速选路"
+            : "优先 GitHub 官方源（不通或过慢自动切 CNB 国内镜像）"
     }
 
     @Published var hasUpdate = false
@@ -7704,10 +7735,83 @@ final class IOSGitHubUpdater: ObservableObject {
 
         fbGroup.notify(queue: .main) { [weak self] in
             guard let self = self else { return }
-            if userInitiated && !hasAnyResult() {
-                self.manualCheckFeedback = "检查受限（\(fallbackError)），可点下方打开 GitHub 发布页直接下载覆盖安装"
+            if !hasAnyResult() {
+                self.fallbackCheckViaDomesticMirrorWeb(
+                    safeEdition: safeEdition,
+                    userInitiated: userInitiated,
+                    expectedCheckGen: expectedCheckGen,
+                    expectedConfigGen: expectedConfigGen,
+                    fallbackError: fallbackError,
+                    hasAnyResult: hasAnyResult,
+                    markFound: markFound
+                )
             }
         }
+    }
+
+    /// Source 4 (Pure Domestic Bare-Network Fallback): queried ONLY when GitHub API, jsDelivr, and GitHub HTML all fail.
+    /// Strictly restricts to stable `voice-vX.Y.Z` tags (`(?![0-9A-Za-z._-])`, rejecting `-alpha/-beta/-rc`) on `cnb.cool/xinna2001/armux`.
+    private func fallbackCheckViaDomesticMirrorWeb(
+        safeEdition: Bool,
+        userInitiated: Bool,
+        expectedCheckGen: UInt64,
+        expectedConfigGen: UInt64,
+        fallbackError: String,
+        hasAnyResult: @escaping () -> Bool,
+        markFound: @escaping () -> Void
+    ) {
+        let webBase = Self.configuredDomesticMirrorWebBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard safeEdition,
+              !webBase.isEmpty,
+              webBase.lowercased().hasPrefix("https://"),
+              let cnbUrl = URL(string: "\(webBase.hasSuffix("/") ? String(webBase.dropLast()) : webBase)/releases") else {
+            if userInitiated && !hasAnyResult() {
+                manualCheckFeedback = "检查受限（\(fallbackError)），可点下方打开版本发布页直接下载覆盖安装"
+            }
+            return
+        }
+        var req = URLRequest(url: cnbUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5.5)
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+            guard let self = self else { return }
+            if (resp as? HTTPURLResponse)?.statusCode == 200,
+               let d = data,
+               let html = String(data: d, encoding: .utf8),
+               let rx = try? NSRegularExpression(pattern: #"voice-v(\d+\.\d+\.\d+)(?![0-9A-Za-z._-])"#) {
+                let ns = html as NSString
+                let matches = rx.matches(in: html, options: [], range: NSRange(location: 0, length: ns.length))
+                var bestVer = ""
+                for m in matches where m.numberOfRanges >= 2 {
+                    let v = ns.substring(with: m.range(at: 1))
+                    if bestVer.isEmpty || Self.compareSemver(v, bestVer) > 0 {
+                        bestVer = v
+                    }
+                }
+                if !bestVer.isEmpty {
+                    let tag = "voice-v\(bestVer)"
+                    let sha = Self.extractSha256FromText(html, exactVersion: bestVer)
+                    let trimmedWebBase = webBase.hasSuffix("/") ? String(webBase.dropLast()) : webBase
+                    markFound()
+                    self.applyDiscoveredCandidate(
+                        version: bestVer,
+                        officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/ARMux-Safe-\(bestVer)-ios-arm64.ipa",
+                        htmlPage: "\(trimmedWebBase)/releases/tag/\(tag)",
+                        sha256: sha,
+                        isAuthoritativeHttps: true,
+                        expectedCheckGen: expectedCheckGen,
+                        expectedConfigGen: expectedConfigGen,
+                        userInitiated: userInitiated
+                    )
+                    return
+                }
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if userInitiated && !hasAnyResult() {
+                    self.manualCheckFeedback = "检查受限（\(fallbackError)），可点下方打开版本发布页直接下载覆盖安装"
+                }
+            }
+        }.resume()
     }
 
     private func runBoundedRangeProbe(
@@ -7772,55 +7876,81 @@ final class IOSGitHubUpdater: ObservableObject {
             completion(snapshot, expectedUpdateEpoch)
             return
         }
-        guard let tagUrl = URL(string: "https://github.com/xinna2001/armux/releases/tag/voice-v\(snapshot.version)") else {
+        let ver = snapshot.version
+        let trimmedWebBase = Self.configuredDomesticMirrorWebBaseUrl
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+        let trimmedDlBase = Self.configuredDomesticMirrorBaseUrl
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "/+$", with: "", options: .regularExpression)
+
+        var candidateUrls: [URL] = []
+        if let ghTagUrl = URL(string: "https://github.com/xinna2001/armux/releases/tag/voice-v\(ver)") {
+            candidateUrls.append(ghTagUrl)
+        }
+        if !trimmedDlBase.isEmpty, trimmedDlBase.lowercased().hasPrefix("https://"),
+           let cnbSumsUrl = URL(string: "\(trimmedDlBase)/voice-v\(ver)/SHA256SUMS.txt") {
+            candidateUrls.append(cnbSumsUrl)
+        }
+        if !trimmedWebBase.isEmpty, trimmedWebBase.lowercased().hasPrefix("https://"),
+           let cnbTagUrl = URL(string: "\(trimmedWebBase)/releases/tag/voice-v\(ver)") {
+            candidateUrls.append(cnbTagUrl)
+        }
+        guard !candidateUrls.isEmpty else {
             completion(snapshot, expectedUpdateEpoch)
             return
         }
-        var req = URLRequest(url: tagUrl, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.5)
-        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
-            guard let self = self,
-                  SharedVoiceDesktopHub.shared.currentConfigGeneration() == expectedPairingEpoch else {
-                completion(nil, expectedUpdateEpoch)
-                return
-            }
-            guard (resp as? HTTPURLResponse)?.statusCode == 200,
-                  let d = data,
-                  let html = String(data: d, encoding: .utf8) else {
+
+        func tryFetch(at idx: Int) {
+            if idx >= candidateUrls.count {
                 self.updaterLock.lock()
                 let stillValid = (self.updateEpoch == expectedUpdateEpoch) && (self.activeSnapshot == snapshot)
                 self.updaterLock.unlock()
                 completion(stillValid ? snapshot : nil, expectedUpdateEpoch)
                 return
             }
-            let sha = Self.extractSha256FromText(html, exactVersion: snapshot.version)
-            self.updaterLock.lock()
-            guard self.updateEpoch == expectedUpdateEpoch, self.activeSnapshot == snapshot else {
-                self.updaterLock.unlock()
-                completion(nil, expectedUpdateEpoch)
-                return
-            }
-            guard sha.count == 64 else {
-                self.updaterLock.unlock()
-                completion(snapshot, expectedUpdateEpoch)
-                return
-            }
-            let enriched = ReleaseAssetSnapshot(
-                version: snapshot.version,
-                buildNumber: snapshot.buildNumber,
-                expectedSize: snapshot.expectedSize,
-                expectedSha256: sha,
-                officialIpaUrl: snapshot.officialIpaUrl,
-                domesticMirrorIpaUrl: snapshot.domesticMirrorIpaUrl,
-                macIntranetIpaUrl: snapshot.macIntranetIpaUrl,
-                releasePageUrl: snapshot.releasePageUrl
-            )
-            self.activeSnapshot = enriched
-            self.updateEpoch &+= 1
-            let nextUpdEpoch = self.updateEpoch
-            self.updaterLock.unlock()
-            completion(enriched, nextUpdEpoch)
-        }.resume()
+            var req = URLRequest(url: candidateUrls[idx], cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3.5)
+            req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            URLSession.shared.dataTask(with: req) { [weak self] data, resp, _ in
+                guard let self = self,
+                      SharedVoiceDesktopHub.shared.currentConfigGeneration() == expectedPairingEpoch else {
+                    completion(nil, expectedUpdateEpoch)
+                    return
+                }
+                if (resp as? HTTPURLResponse)?.statusCode == 200,
+                   let d = data,
+                   let text = String(data: d, encoding: .utf8) {
+                    let sha = Self.extractSha256FromText(text, exactVersion: ver)
+                    if sha.count == 64 {
+                        self.updaterLock.lock()
+                        guard self.updateEpoch == expectedUpdateEpoch, self.activeSnapshot == snapshot else {
+                            self.updaterLock.unlock()
+                            completion(nil, expectedUpdateEpoch)
+                            return
+                        }
+                        let enriched = ReleaseAssetSnapshot(
+                            version: snapshot.version,
+                            buildNumber: snapshot.buildNumber,
+                            expectedSize: snapshot.expectedSize,
+                            expectedSha256: sha,
+                            officialIpaUrl: snapshot.officialIpaUrl,
+                            domesticMirrorIpaUrl: snapshot.domesticMirrorIpaUrl,
+                            macIntranetIpaUrl: snapshot.macIntranetIpaUrl,
+                            releasePageUrl: snapshot.releasePageUrl
+                        )
+                        self.activeSnapshot = enriched
+                        self.updateEpoch &+= 1
+                        let nextUpdEpoch = self.updateEpoch
+                        self.updaterLock.unlock()
+                        completion(enriched, nextUpdEpoch)
+                        return
+                    }
+                }
+                tryFetch(at: idx + 1)
+            }.resume()
+        }
+
+        tryFetch(at: 0)
     }
 
     func openOneTapUpdate() {
@@ -8013,20 +8143,24 @@ final class IOSGitHubUpdater: ObservableObject {
                                         ghResult.totalObjectSize > 0 && mirrorResult.totalObjectSize > 0 &&
                                         ghResult.totalObjectSize != mirrorResult.totalObjectSize)
 
-                let chosenKind: RouteSourceKind
+                let chosenKind = Self.selectPreferredRouteKind(
+                    ghOk: ghResult.ok,
+                    ghBps: ghResult.throughputBps,
+                    ghTtfbSec: ghResult.ttfbSec,
+                    canProbeMirror: canProbeMirror,
+                    mirrorOk: mirrorResult.ok,
+                    mirrorBps: mirrorResult.throughputBps,
+                    sizesConsistent: sizesConsistent,
+                    canProbeMac: canProbeMac,
+                    macOk: macResult.ok
+                )
                 let chosenUrl: String
-                if canProbeMirror && mirrorResult.ok && sizesConsistent &&
-                   (!ghResult.ok || ghResult.throughputBps < 80_000 || (mirrorResult.throughputBps > ghResult.throughputBps * 1.35 && mirrorResult.throughputBps >= 150_000)) {
-                    chosenKind = .verifiedDomesticMirror
+                switch chosenKind {
+                case .verifiedDomesticMirror:
                     chosenUrl = lockedSnapshot.domesticMirrorIpaUrl
-                } else if ghResult.ok {
-                    chosenKind = .officialGitHub
-                    chosenUrl = lockedSnapshot.officialIpaUrl
-                } else if canProbeMac && macResult.ok {
-                    chosenKind = .pairedMacIntranet
+                case .pairedMacIntranet:
                     chosenUrl = lockedSnapshot.macIntranetIpaUrl
-                } else {
-                    chosenKind = .officialGitHub
+                case .officialGitHub:
                     chosenUrl = lockedSnapshot.officialIpaUrl
                 }
 
@@ -8126,7 +8260,17 @@ final class IOSGitHubUpdater: ObservableObject {
             }
         }
         manualCheckFeedback = "未检测到 SideStore，已为您打开版本发布页下载 v\(version)"
-        if let u = URL(string: releaseUrl) {
+        let fallbackPage: String = {
+            if kind == .verifiedDomesticMirror {
+                let wb = Self.configuredDomesticMirrorWebBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                if wb.lowercased().hasPrefix("https://") {
+                    let cleanWb = wb.hasSuffix("/") ? String(wb.dropLast()) : wb
+                    return "\(cleanWb)/releases/tag/voice-v\(version)"
+                }
+            }
+            return releaseUrl
+        }()
+        if let u = URL(string: fallbackPage) {
             UIApplication.shared.open(u)
         }
     }
