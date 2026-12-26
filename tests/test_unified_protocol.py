@@ -84,15 +84,15 @@ class UnifiedProtocolAndBuildTest(unittest.TestCase):
 
         ver_meta = json.loads(
             subprocess.check_output(
-                [sys.executable, str(REPO_ROOT / "scripts/compute_build_version.py"), "1.8.0"],
+                [sys.executable, str(REPO_ROOT / "scripts/compute_build_version.py"), "1.8.1"],
                 text=True,
             )
         )
         exp_display_ver = ver_meta["display_version"]
         exp_marketing_ver = ver_meta["marketing_version"]
         exp_build_num = str(ver_meta["build_number"])
-        self.assertEqual(exp_display_ver, "1.8.0")
-        self.assertEqual(exp_build_num, "10800903")
+        self.assertEqual(exp_display_ver, "1.8.1")
+        self.assertEqual(exp_build_num, "10801900")
 
         for plist_rel, exp_ver, exp_bnum in (
             ("unified/macos/PocketHUDApp/Info.plist", "1.6.3", None),

@@ -10,7 +10,7 @@ if [[ "${CANDIDATE_RUN_ID}" == "${GITHUB_RUN_ID:-}" ]]; then
   exit 1
 fi
 
-RAW_VER="${REQUESTED_VERSION:-1.8.0}"
+RAW_VER="${REQUESTED_VERSION:-1.8.1}"
 REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
 eval "$(python3 - "$REPO_ROOT_DIR/scripts/compute_build_version.py" "$RAW_VER" <<'PY'
 import json, shlex, subprocess, sys

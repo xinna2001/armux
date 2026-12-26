@@ -1171,7 +1171,10 @@ final class MacSessionLockController {
         }
     }
 
+    static var testOverrideLockedState: Bool? = nil
+
     static func isScreenLocked() -> Bool {
+        if let ov = testOverrideLockedState { return ov }
         guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
         if let b = dict["CGSSessionScreenIsLocked"] as? Bool { return b }
         if let n = dict["CGSSessionScreenIsLocked"] as? NSNumber { return n.boolValue }
@@ -1369,6 +1372,7 @@ struct BridgeCommandEvent {
     var sessionId: UInt64
     var peerIp: String = ""
     var clientSessionToken: String = ""
+    var disconnectReason: String = ""
 }
 
 struct BridgeSessionSnapshot {
@@ -1378,6 +1382,7 @@ struct BridgeSessionSnapshot {
     var clientSessionToken: String = ""
     var bridgePid: Int32 = 0
     var cmd: String = ""
+    var disconnectReason: String = ""
     var cmdSeq: UInt64 = 0
     var events: [BridgeCommandEvent] = []
 }
@@ -1608,6 +1613,8 @@ final class VoiceBridgeSupervisor {
         let topTok = CrossChannelSessionOwnershipTracker.normalizeValidToken(rawTopTok) ?? ""
         let bpid = (obj["bridge_pid"] as? NSNumber)?.int32Value ?? 0
         let cmd = (obj["cmd"] as? String) ?? ""
+        let rawTopReason = (obj["disconnect_reason"] as? String) ?? ""
+        let topReason = PhdvWireCodec.sanitizeDisconnectReason(Array(rawTopReason.utf8))
         let cseq = (obj["cmdSeq"] as? NSNumber)?.uint64Value
             ?? (obj["cmd_seq"] as? NSNumber)?.uint64Value
             ?? 0
@@ -1625,11 +1632,27 @@ final class VoiceBridgeSupervisor {
                 let epip = (item["peer_ip"] as? String) ?? sip
                 let rawEvTok = (item["client_session_token"] as? String) ?? ""
                 let evTok = CrossChannelSessionOwnershipTracker.normalizeValidToken(rawEvTok) ?? ""
-                parsedEvents.append(BridgeCommandEvent(seq: eseq, cmd: ecmd, sessionId: esid, peerIp: epip, clientSessionToken: evTok))
+                let rawEvReason = (item["disconnect_reason"] as? String) ?? ""
+                let evReason = PhdvWireCodec.sanitizeDisconnectReason(Array(rawEvReason.utf8))
+                parsedEvents.append(BridgeCommandEvent(
+                    seq: eseq,
+                    cmd: ecmd,
+                    sessionId: esid,
+                    peerIp: epip,
+                    clientSessionToken: evTok,
+                    disconnectReason: evReason
+                ))
             }
             parsedEvents.sort { $0.seq < $1.seq }
         } else if cseq > 0 && !cmd.isEmpty {
-            parsedEvents.append(BridgeCommandEvent(seq: cseq, cmd: cmd, sessionId: sid, peerIp: sip, clientSessionToken: topTok))
+            parsedEvents.append(BridgeCommandEvent(
+                seq: cseq,
+                cmd: cmd,
+                sessionId: sid,
+                peerIp: sip,
+                clientSessionToken: topTok,
+                disconnectReason: topReason
+            ))
         }
 
         return BridgeSessionSnapshot(
@@ -1639,6 +1662,7 @@ final class VoiceBridgeSupervisor {
             clientSessionToken: topTok,
             bridgePid: bpid,
             cmd: cmd,
+            disconnectReason: topReason,
             cmdSeq: cseq,
             events: parsedEvents
         )
@@ -1738,12 +1762,44 @@ enum PhdvWireCodec {
     static let typeKeyCmd: UInt8 = 0x16
     static let typeSuperseded: UInt8 = 0x16 // Server -> Client preemption notification ("SUPERSEDED")
     static let typeIdleHeartbeat: UInt8 = 0x17 // Server -> Client ~1.0s keepalive when video pipeline is healthy & idle
-    static let typeLockState: UInt8 = 0x18 // Server -> Client explicit lock confirmation state ("LOCK_STATE:PENDING|LOCKED|DISABLED")
+    static let typeLockState: UInt8 = 0x18 // Server -> Client explicit lock confirmation state ("LOCK_STATE:PENDING|LOCKED|UNLOCKED|DISABLED")
     static let typeClientSession: UInt8 = 0x19 // Client -> Server logical cross-channel session token (16..64 ASCII hex/alnum)
+    static let typeLockSync: UInt8 = 0x1A // Server -> Client 17-byte monotonic lock sync [stateByte(1), lockSeq_u64_be(8), minEncodeEpoch_u64_be(8)]
 
     static func sanitizeSessionToken(_ payload: [UInt8]) -> String? {
         guard let str = String(bytes: payload, encoding: .utf8) else { return nil }
         return CrossChannelSessionOwnershipTracker.normalizeValidToken(str)
+    }
+
+    static func sanitizeDisconnectReason(_ payload: [UInt8]) -> String {
+        guard !payload.isEmpty, let raw = String(bytes: payload, encoding: .utf8) else { return "" }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !trimmed.isEmpty else { return "" }
+        var out = ""
+        out.reserveCapacity(min(32, trimmed.count))
+        for scalar in trimmed.unicodeScalars {
+            if out.count >= 32 { break }
+            let v = scalar.value
+            let ok = (v >= 0x41 && v <= 0x5A) || (v >= 0x30 && v <= 0x39) || v == 0x5F || v == 0x2D
+            if ok {
+                out.unicodeScalars.append(scalar)
+            } else {
+                break
+            }
+        }
+        return out
+    }
+
+    static func buildLockSyncPayload(stateByte: UInt8, lockSeq: UInt64, encodeEpoch: UInt64) -> Data {
+        var out = Data(capacity: 17)
+        out.append(stateByte)
+        for shift in stride(from: 56, through: 0, by: -8) {
+            out.append(UInt8((lockSeq >> UInt64(shift)) & 0xFF))
+        }
+        for shift in stride(from: 56, through: 0, by: -8) {
+            out.append(UInt8((encodeEpoch >> UInt64(shift)) & 0xFF))
+        }
+        return out
     }
 
     static func constantTimeEqual(_ a: String, _ b: String) -> Bool {
@@ -1795,11 +1851,13 @@ enum PhdvWireCodec {
         logicalW: UInt16,
         logicalH: UInt16,
         sps: Data,
-        pps: Data
+        pps: Data,
+        encodeEpoch: UInt64? = nil
     ) -> Data {
         let spsLen = UInt16(clamping: sps.count)
         let ppsLen = UInt16(clamping: pps.count)
-        var out = Data(capacity: 12 + sps.count + pps.count)
+        let extra = (encodeEpoch != nil) ? 8 : 0
+        var out = Data(capacity: 12 + sps.count + pps.count + extra)
         for v in [encW, encH, logicalW, logicalH, spsLen] {
             out.append(UInt8((v >> 8) & 0xFF))
             out.append(UInt8(v & 0xFF))
@@ -1808,6 +1866,11 @@ enum PhdvWireCodec {
         out.append(UInt8((ppsLen >> 8) & 0xFF))
         out.append(UInt8(ppsLen & 0xFF))
         out.append(pps)
+        if let ep = encodeEpoch {
+            for shift in stride(from: 56, through: 0, by: -8) {
+                out.append(UInt8((ep >> UInt64(shift)) & 0xFF))
+            }
+        }
         return out
     }
 }
@@ -1864,8 +1927,8 @@ enum OtaIpaValidator {
     static func validateIpaArchive(
         _ data: Data,
         expectedBundleId: String = "com.pockethud.voice.ios",
-        expectedMarketingVersion: String = "1.8.0",
-        expectedBuildNumber: Int = 10800903
+        expectedMarketingVersion: String = "1.8.1",
+        expectedBuildNumber: Int = 10801900
     ) -> (version: String, buildNumber: Int)? {
         guard data.count >= 22, data.count <= maxIpaBytes else { return nil }
         let searchMin = max(0, data.count - 65557)
@@ -2176,7 +2239,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     ]
     static let maxConsecutiveVtRebuilds = 3
 
-    var onExplicitEndSession: ((UUID) -> Void)?
+    var onExplicitEndSession: ((UUID, String) -> Void)?
     var onClientBecameActive: ((UUID) -> Void)?
     var onClientSessionTokenUpdated: ((UUID, String) -> Void)?
     var onWakeAiRequested: (() -> Void)?
@@ -2193,6 +2256,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var handledEndSessionOrigins: [UUID] = []
     private var currentClientEpoch: UInt64 = 0
     private var currentEncodeEpoch: UInt64 = 0
+    private var lockStateSeq: UInt64 = 0
     private var currentClientIsRouted: Bool = false
     private var preAuthHandshakesInFlight: Int = 0
     private var otaTransfersInFlight: Int = 0
@@ -2741,12 +2805,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     private static func expectedOtaBuildAndMarketingVersion() -> (marketingVersion: String, buildNumber: Int) {
-        var marketing = "1.8.0"
+        var marketing = "1.8.1"
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
             let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { marketing = clean }
         }
-        var buildNum = 10800903
+        var buildNum = 10801900
         if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
            let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed > 0 {
@@ -3193,7 +3257,9 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         switch type {
         case PhdvWireCodec.typeReqIdr:
             captureQueue.async { [weak self] in
-                guard let self = self, self.isCurrentClient(origin) else { return }
+                guard let self = self,
+                      self.isCurrentClient(origin),
+                      !MacSessionLockController.isScreenLocked() else { return }
                 let now = CFAbsoluteTimeGetCurrent()
                 guard now - self.lastIdrReqTime >= 0.16 else { return }
                 self.lastIdrReqTime = now
@@ -3202,17 +3268,23 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             }
         case PhdvWireCodec.typeEndSession:
             guard consumeExplicitEndSessionIfValid(origin) else { return }
+            let cleanReason = PhdvWireCodec.sanitizeDisconnectReason(payload)
+            let effReason = cleanReason.isEmpty ? "VIDEO_END_SESSION" : cleanReason
             DispatchQueue.main.async { [weak self] in
-                self?.onExplicitEndSession?(origin)
+                self?.onExplicitEndSession?(origin, effReason)
             }
         case PhdvWireCodec.typeWakeAi:
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.isCurrentClient(origin) else { return }
+                guard let self = self,
+                      self.isCurrentClient(origin),
+                      !MacSessionLockController.isScreenLocked() else { return }
                 self.onWakeAiRequested?()
             }
         case PhdvWireCodec.typeStopAi:
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.isCurrentClient(origin) else { return }
+                guard let self = self,
+                      self.isCurrentClient(origin),
+                      !MacSessionLockController.isScreenLocked() else { return }
                 self.onStopAiRequested?()
             }
         case PhdvWireCodec.typeTouchActive:
@@ -3291,7 +3363,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     private func handleKeyCmdOnHidQueue(_ cmd: String, origin: UUID) {
-        guard isCurrentClient(origin), AXIsProcessTrusted() else { return }
+        guard isCurrentClient(origin), !MacSessionLockController.isScreenLocked(), AXIsProcessTrusted() else { return }
         if cmd.hasPrefix("KEY_SPECIAL:") {
             let k = String(cmd.dropFirst("KEY_SPECIAL:".count))
             var kc: CGKeyCode = 0xFFFF
@@ -3359,7 +3431,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             let utf16 = Array(txt.utf16)
             var idx = 0
             while idx < utf16.count {
-                guard isCurrentClient(origin) else { return }
+                guard isCurrentClient(origin), !MacSessionLockController.isScreenLocked() else { return }
                 let end = min(idx + 64, utf16.count)
                 var slice = Array(utf16[idx..<end])
                 let d = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true)
@@ -3377,6 +3449,16 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
 
     private func handlePointerOpOnHidQueue(op: UInt8, arg: UInt8, normX: UInt16, normY: UInt16, origin: UUID) {
         guard isCurrentClient(origin) else { return }
+        if MacSessionLockController.isScreenLocked() {
+            if isLeftDragging {
+                isLeftDragging = false
+                hidDraggingOrigin = nil
+                if let up = CGEvent(mouseEventSource: nil, mouseType: .leftMouseUp, mouseCursorPosition: lastPointerPt, mouseButton: .left) {
+                    up.post(tap: .cghidEventTap)
+                }
+            }
+            return
+        }
         stateLock.lock()
         let dispId = currentDisplayId
         stateLock.unlock()
@@ -3516,10 +3598,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         lastOutboundPacketUptime = nowUp
 
         let initialTier = wantRouted ? 1 : 0
+        if MacSessionLockController.isScreenLocked(), scStream != nil {
+            teardownCaptureOnCaptureQueue()
+        }
         pushPermStateIfChangedOnCaptureQueue()
         startPollTimerOnCaptureQueue()
 
-        if scStream != nil {
+        if scStream != nil && !MacSessionLockController.isScreenLocked() {
             if activeStreamIsRouted != wantRouted || wasDownshifted {
                 teardownCaptureOnCaptureQueue()
                 attemptStartCaptureOrNotifyPermOnCaptureQueue()
@@ -3528,7 +3613,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 setForceNextKeyframe(true)
                 reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
             }
-        } else {
+        } else if !MacSessionLockController.isScreenLocked() {
             attemptStartCaptureOrNotifyPermOnCaptureQueue()
         }
     }
@@ -4183,8 +4268,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
 
         pollTickCounter &+= 1
-        if pollTickCounter % 30 == 0 {
+        if MacSessionLockController.isScreenLocked() && (scStream != nil || isStartingCapture || (lastSentPermBits != 0xFF && (lastSentPermBits & 0x04) == 0)) {
             pushPermStateIfChangedOnCaptureQueue()
+        } else if pollTickCounter % 8 == 0 {
+            pushPermStateIfChangedOnCaptureQueue()
+        }
+        if pollTickCounter % 30 == 0 {
             if scStream != nil {
                 if MacSessionLockController.isScreenLocked() {
                     teardownCaptureOnCaptureQueue()
@@ -4204,12 +4293,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 }
             }
         }
-        if scStream == nil && !isStartingCapture && (pollTickCounter % 30 == 0) {
+        if scStream == nil && !isStartingCapture && (pollTickCounter % 15 == 0) && !MacSessionLockController.isScreenLocked() {
             attemptStartCaptureOrNotifyPermOnCaptureQueue()
         }
 
-        // Poll Mac cursor at ~30Hz for OpenAI Skydive real-time tracking when user is not touching phone pad
-        if !isPhoneTouchActiveNow() {
+        // Poll Mac cursor at ~30Hz for OpenAI Skydive real-time tracking when user is not touching phone pad (only while unlocked!)
+        if !isPhoneTouchActiveNow() && !MacSessionLockController.isScreenLocked() {
             let b = CGDisplayBounds(currentDisplayId)
             if b.width > 1.0, b.height > 1.0, let loc = CGEvent(source: nil)?.location {
                 let nx = max(0.0, min(1.0, Double((loc.x - b.minX) / b.width)))
@@ -4253,6 +4342,38 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
     }
 
+    private func purgeQueuedVideoForScreenLock() -> (seq: UInt64, encodeEpoch: UInt64) {
+        stateLock.lock()
+        currentEncodeEpoch &+= 1
+        lockStateSeq &+= 1
+        let nextEncEpoch = currentEncodeEpoch
+        let nextLockSeq = lockStateSeq
+        let curActive = activeClient
+        sendSlotLock.lock()
+        if sendSlotTargetClient === curActive {
+            sendSlotEncodeEpoch = nextEncEpoch
+            awaitingFirstKeyframe = true
+            forceNextKeyframe = true
+            pendingVideoFrames.removeAll(keepingCapacity: true)
+            pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
+            pendingVideoBytes = 0
+            pendingCursorPacket = nil
+            droppedReferenceFrame = false
+        }
+        sendSlotLock.unlock()
+        stateLock.unlock()
+        return (nextLockSeq, nextEncEpoch)
+    }
+
+    private func nextUnlockedSyncMetadataOnCaptureQueue() -> (seq: UInt64, minEncodeEpoch: UInt64) {
+        stateLock.lock()
+        lockStateSeq &+= 1
+        let nextLockSeq = lockStateSeq
+        let minEpoch = (scStream != nil) ? currentEncodeEpoch : (currentEncodeEpoch &+ 1)
+        stateLock.unlock()
+        return (nextLockSeq, minEpoch)
+    }
+
     private func pushPermStateIfChangedOnCaptureQueue() {
         guard hasActiveClient else { return }
         let scMissing = !CGPreflightScreenCaptureAccess()
@@ -4260,11 +4381,33 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         let macLocked = MacSessionLockController.isScreenLocked()
         let bits: UInt8 = (scMissing ? 0x01 : 0x00) | (axMissing ? 0x02 : 0x00) | (macLocked ? 0x04 : 0x00)
         if bits != lastSentPermBits {
-            let prevLocked = (lastSentPermBits != 0xFF) && ((lastSentPermBits & 0x04) != 0)
+            let wasInitial = (lastSentPermBits == 0xFF)
+            let prevLocked = !wasInitial && ((lastSentPermBits & 0x04) != 0)
             lastSentPermBits = bits
-            enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typePermState, flags: bits))
-            if macLocked && !prevLocked {
+
+            if macLocked && (wasInitial || !prevLocked) {
+                // Strict lock order: 1) release held HID drag -> 2) stop capture & clear cached pixel buffer -> 3) purge outbound video queue & bump encodeEpoch -> 4) emit 0x05 + 0x18 + 0x1A!
+                releaseHeldInputOnHidQueue(forOrigin: nil, forceBeforeNewOrigin: nil)
+                if scStream != nil || isStartingCapture {
+                    teardownCaptureOnCaptureQueue()
+                }
+                let syncMeta = purgeQueuedVideoForScreenLock()
+                enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typePermState, flags: bits))
                 enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeLockState, payload: Data("LOCK_STATE:LOCKED".utf8)))
+                enqueueControlPacket(PhdvWireCodec.buildFrame(
+                    type: PhdvWireCodec.typeLockSync,
+                    payload: PhdvWireCodec.buildLockSyncPayload(stateByte: 1, lockSeq: syncMeta.seq, encodeEpoch: syncMeta.encodeEpoch)
+                ))
+            } else if !macLocked && (wasInitial || prevLocked) {
+                let syncMeta = nextUnlockedSyncMetadataOnCaptureQueue()
+                enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typePermState, flags: bits))
+                enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeLockState, payload: Data("LOCK_STATE:UNLOCKED".utf8)))
+                enqueueControlPacket(PhdvWireCodec.buildFrame(
+                    type: PhdvWireCodec.typeLockSync,
+                    payload: PhdvWireCodec.buildLockSyncPayload(stateByte: 0, lockSeq: syncMeta.seq, encodeEpoch: syncMeta.minEncodeEpoch)
+                ))
+            } else {
+                enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typePermState, flags: bits))
             }
         }
     }
@@ -4591,7 +4734,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         if type == .audio {
+            guard !MacSessionLockController.isScreenLocked() else { return }
             handleSckAudioSampleBufferOnAudioQueue(sampleBuffer)
+            return
+        }
+        if MacSessionLockController.isScreenLocked() {
+            pushPermStateIfChangedOnCaptureQueue()
             return
         }
         guard type == .screen,
@@ -4993,7 +5141,8 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 logicalW: UInt16(clamping: curLogW),
                 logicalH: UInt16(clamping: curLogH),
                 sps: Data(bytes: sp, count: spsLen),
-                pps: Data(bytes: pp, count: ppsLen)
+                pps: Data(bytes: pp, count: ppsLen),
+                encodeEpoch: frameEpoch
             )
             let cfgFrame = PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeVideoConfig, flags: 0, payload: cfgPayload)
             bundle.reserveCapacity(cfgFrame.count + 10 + auLen)
@@ -5064,6 +5213,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         var triggerImmediateIdr = false
         let nowUptime = ProcessInfo.processInfo.systemUptime
 
+        guard !MacSessionLockController.isScreenLocked() else { return }
         stateLock.lock()
         let curActive = activeClient
         let curEncEpoch = currentEncodeEpoch
@@ -5155,14 +5305,28 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             if !pendingControlPackets.isEmpty {
                 nextControl = pendingControlPackets.removeFirst()
             } else if let cur = pendingCursorPacket {
-                nextCursor = cur
                 pendingCursorPacket = nil
+                if !MacSessionLockController.isScreenLocked() {
+                    nextCursor = cur
+                } else {
+                    sendSlotLock.unlock()
+                    continue
+                }
             } else if !pendingVideoFrames.isEmpty {
                 let vf = pendingVideoFrames.removeFirst()
                 let enqT = pendingVideoFrameEnqueuedUptime.isEmpty
                     ? ProcessInfo.processInfo.systemUptime
                     : pendingVideoFrameEnqueuedUptime.removeFirst()
                 pendingVideoBytes = max(0, pendingVideoBytes - vf.count)
+                if MacSessionLockController.isScreenLocked() {
+                    pendingVideoFrames.removeAll(keepingCapacity: true)
+                    pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
+                    pendingVideoBytes = 0
+                    awaitingFirstKeyframe = true
+                    forceNextKeyframe = true
+                    sendSlotLock.unlock()
+                    continue
+                }
                 nextVideo = vf
                 isWritingVideoNow = true
                 inFlightWriteClient = targetCli
@@ -5361,6 +5525,7 @@ final class SkydiveVoiceController {
     }
 
     private func wakeVoiceSync(allowFallbackShortcut: Bool) {
+        guard !MacSessionLockController.isScreenLocked() else { return }
         let now = CFAbsoluteTimeGetCurrent()
         if now - lastWakeTime < 0.35 { return }
         lastWakeTime = now
@@ -5368,14 +5533,15 @@ final class SkydiveVoiceController {
         Self.ensurePureVoiceLauncherPreference()
 
         guard ensureAxTrustPromptedOnce() else {
-            if allowFallbackShortcut { Self.postRightOptionTap() }
+            if allowFallbackShortcut && !MacSessionLockController.isScreenLocked() { Self.postRightOptionTap() }
             return
         }
         guard let skydive = findOrLaunchSkydive(launchIfNeeded: true) else {
-            if allowFallbackShortcut { Self.postRightOptionTap() }
+            if allowFallbackShortcut && !MacSessionLockController.isScreenLocked() { Self.postRightOptionTap() }
             return
         }
 
+        guard !MacSessionLockController.isScreenLocked() else { return }
         let appEl = AXUIElementCreateApplication(skydive.processIdentifier)
         let items = Self.sessionMenuItems(appEl: appEl)
         for item in items where Self.axBool(item, kAXEnabledAttribute, default: true) {
@@ -5390,6 +5556,7 @@ final class SkydiveVoiceController {
     }
 
     private func dismissToIdleSync() {
+        guard !MacSessionLockController.isScreenLocked() else { return }
         let now = CFAbsoluteTimeGetCurrent()
         if now - lastDismissTime < 0.25 { return }
         lastDismissTime = now
@@ -5547,7 +5714,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 return clean
             }
         }
-        return "1.8.0"
+        return "1.8.1"
     }
 
     private static let menuBarIdleImage: NSImage = buildMenuBarBrandImage(connected: false)
@@ -5650,6 +5817,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var sessionOwnership = CrossChannelSessionOwnershipTracker()
     private var sessionEndingCooldownUntil: CFAbsoluteTime = 0
     private var lockSequenceId: UInt64 = 0
+    private var lockSequenceStartUptime: TimeInterval = 0
+    private var didMidSequenceLockRetry: Bool = false
     private var awaitingLockConfirmation: Bool = false
     private var awaitingLockForceRequired: Bool = false
     private var lastLockRetryUptime: TimeInterval = 0
@@ -5666,6 +5835,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var pendingSignalExitAfterLock: Bool = false
     private var pendingRelaunchBundlePath: String? = nil
     private var terminationWatchTimer: Timer? = nil
+    private var lastDisconnectReason: String = ""
+    private var lastDisconnectReasonKey: String = ""
 
     private var statusItem: NSStatusItem!
     private var settingsMenu: NSMenu!
@@ -5748,16 +5919,24 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 )
             }
         }
-        videoServer.onExplicitEndSession = { [weak self] origin in
-            self?.executeImmediateEndSessionLock(videoOrigin: origin)
+        videoServer.onExplicitEndSession = { [weak self] origin, reason in
+            guard let self = self else { return }
+            let vidTok = self.videoServer.activeClientSessionToken(forOrigin: origin)
+            let dedupKey = !vidTok.isEmpty ? "tok:\(vidTok)" : "vid:\(origin.uuidString)"
+            if self.lastDisconnectReasonKey != dedupKey || self.lastDisconnectReason.isEmpty || self.lastDisconnectReason == "VIDEO_END_SESSION" {
+                self.lastDisconnectReasonKey = dedupKey
+                self.lastDisconnectReason = reason
+            }
+            self.executeImmediateEndSessionLock(videoOrigin: origin)
         }
         videoServer.onWakeAiRequested = { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, !MacSessionLockController.isScreenLocked() else { return }
             self.requestAudioIsolationSerial(isolated: true)
             self.skydiveController.wakeVoice(allowFallbackShortcut: true)
         }
         videoServer.onStopAiRequested = { [weak self] in
-            self?.skydiveController.sleepVoice()
+            guard let self = self, !MacSessionLockController.isScreenLocked() else { return }
+            self.skydiveController.sleepVoice()
         }
 
         caffeinate.setEnabled(config.isKeepAwakeEnabled)
@@ -5857,9 +6036,11 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let graceActive = (pendingAutoRelockUptime != nil || pendingBrightnessRestoreUptime != nil) && !lockedNow
         let bundlePath = Bundle.main.bundleURL.standardizedFileURL.path
         let execPath = (Bundle.main.executableURL ?? Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/ARMuxSafe")).standardizedFileURL.path
+        let inEndingWindow = CFAbsoluteTimeGetCurrent() < sessionEndingCooldownUntil
         let payload: [String: Any] = [
             "running": running,
             "terminating": terminating || pendingAppTerminateReply || pendingSignalExitAfterLock,
+            "session_ending": inEndingWindow,
             "pid": Int(ProcessInfo.processInfo.processIdentifier),
             "owner_uid": Int(Darwin.getuid()),
             "bundle_path": bundlePath,
@@ -5873,6 +6054,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             "screen_locked": lockedNow,
             "auto_lock_enabled": config?.isAutoLockOnDisconnectEnabled ?? true,
             "lock_state": computeCurrentLockStateTag(lockedNow: lockedNow),
+            "last_disconnect_reason": lastDisconnectReason,
             "ts": Int(Date().timeIntervalSince1970)
         ]
         _ = RuntimeIpcDirectory.ensureOwned0700Directory(supervisor.runDir)
@@ -6122,9 +6304,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private func lockAndIlluminateLockScreen(forceLock: Bool = false) {
         lockSequenceId &+= 1
         let mySeq = lockSequenceId
+        let nowUp = ProcessInfo.processInfo.systemUptime
         awaitingLockConfirmation = true
         awaitingLockForceRequired = forceLock
-        lastLockRetryUptime = ProcessInfo.processInfo.systemUptime
+        lockSequenceStartUptime = nowUp
+        didMidSequenceLockRetry = false
+        lastLockRetryUptime = nowUp
 
         if !MacSessionLockController.isScreenLocked() {
             privacyShield.show(interactiveLockRetry: false)
@@ -6141,6 +6326,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if MacSessionLockController.isScreenLocked() {
             awaitingLockConfirmation = false
             awaitingLockForceRequired = false
+            lockSequenceStartUptime = 0
+            didMidSequenceLockRetry = false
             lastLockRetryUptime = 0
             brightnessBlocker.setEnforced(false)
             lockController.wakeDisplayForLockScreenConfirmation()
@@ -6156,6 +6343,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         if !awaitingLockForceRequired && !config.isAutoLockOnDisconnectEnabled {
             awaitingLockConfirmation = false
+            lockSequenceStartUptime = 0
+            didMidSequenceLockRetry = false
             lastLockRetryUptime = 0
             brightnessBlocker.setEnforced(false)
             privacyShield.hide()
@@ -6164,21 +6353,25 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             return
         }
 
-        if attempt == 8 {
-            lastLockRetryUptime = ProcessInfo.processInfo.systemUptime
+        let nowUptime = ProcessInfo.processInfo.systemUptime
+        let seqElapsed = (lockSequenceStartUptime > 0) ? (nowUptime - lockSequenceStartUptime) : 0
+
+        if !didMidSequenceLockRetry && (attempt == 8 || (lockSequenceStartUptime > 0 && seqElapsed >= 0.36)) {
+            didMidSequenceLockRetry = true
+            lastLockRetryUptime = nowUptime
             lockController.lockScreenImmediateOnly()
         }
 
-        if attempt >= 22 {
-            // > 1.0s without lock confirmation: restore hardware brightness BEHIND the opaque black LocalPrivacyShield,
-            // expose emergency retry UI / 5x Esc, and retry SACLockScreenImmediate every 1.5s — NEVER dismiss shield while unlocked!
+        if attempt >= 22 || (lockSequenceStartUptime > 0 && seqElapsed >= 1.0) {
+            // > 1.0s monotonic uptime without lock confirmation (even under locked-host timer coalescing):
+            // restore hardware brightness BEHIND the opaque black LocalPrivacyShield, expose emergency retry UI / 5x Esc,
+            // and retry SACLockScreenImmediate every 1.5s — NEVER dismiss shield while unlocked!
             brightnessBlocker.setEnforced(false)
             privacyShield.show(interactiveLockRetry: true)
             if attempt == 22 || backlight.isDimmedByApp {
                 lockController.wakeDisplayForLockScreenConfirmation()
                 backlight.restoreOriginal()
             }
-            let nowUptime = ProcessInfo.processInfo.systemUptime
             if (nowUptime - lastLockRetryUptime) >= 1.5 {
                 lastLockRetryUptime = nowUptime
                 lockController.lockScreenImmediateOnly()
@@ -6315,12 +6508,15 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                         videoServer.notifyScreenLockStateChanged()
                     }
                 case "AI_AUTO_WAKE":
+                    guard !MacSessionLockController.isScreenLocked() else { break }
                     requestAudioIsolationSerial(isolated: true)
                     skydiveController.wakeVoice(allowFallbackShortcut: false)
                 case "AI_MANUAL_WAKE":
+                    guard !MacSessionLockController.isScreenLocked() else { break }
                     requestAudioIsolationSerial(isolated: true)
                     skydiveController.wakeVoice(allowFallbackShortcut: true)
                 case "AI_AUTO_SLEEP", "AI_STOP_SKYDIVE":
+                    guard !MacSessionLockController.isScreenLocked() else { break }
                     skydiveController.sleepVoice()
                 case "END_SESSION":
                     // Strict token-bound cross-channel ownership gate:
@@ -6333,12 +6529,29 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                         activeVideo: activeVidSnap
                     )
                     if voicePerm.allowLockMac {
+                        let evTok = !ev.clientSessionToken.isEmpty ? ev.clientSessionToken : snap.clientSessionToken
+                        let dedupKey = !evTok.isEmpty ? "tok:\(evTok)" : "sid:\(ev.sessionId)"
+                        let cleanEvReason = !ev.disconnectReason.isEmpty ? ev.disconnectReason : snap.disconnectReason
+                        if !cleanEvReason.isEmpty && (lastDisconnectReasonKey != dedupKey || lastDisconnectReason.isEmpty || lastDisconnectReason == "VIDEO_END_SESSION") {
+                            lastDisconnectReasonKey = dedupKey
+                            lastDisconnectReason = cleanEvReason
+                        }
                         explicitEndRequested = true
                         executeImmediateEndSessionLock(voiceSessionOrigin: ev.sessionId)
                         return
                     } else if ev.sessionId > 0 {
                         ignoredVoiceSessionId = ev.sessionId
                         ignoredVoiceBridgePid = snap.bridgePid
+                    }
+                case "DISCONNECTED":
+                    let cleanDropReason = !ev.disconnectReason.isEmpty ? ev.disconnectReason : snap.disconnectReason
+                    if !cleanDropReason.isEmpty {
+                        let evTok = !ev.clientSessionToken.isEmpty ? ev.clientSessionToken : snap.clientSessionToken
+                        let dedupKey = !evTok.isEmpty ? "tok:\(evTok)" : "sid:\(ev.sessionId)"
+                        if lastDisconnectReasonKey != dedupKey || lastDisconnectReason.isEmpty {
+                            lastDisconnectReasonKey = dedupKey
+                            lastDisconnectReason = cleanDropReason
+                        }
                     }
                 default:
                     break
@@ -7437,14 +7650,30 @@ func runSelfTest() -> Int32 {
     let supFrame = PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeSuperseded, payload: Data("SUPERSEDED".utf8))
     let hbFrame = PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeIdleHeartbeat, flags: 0x03)
     let lockPendingFrame = PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeLockState, payload: Data("LOCK_STATE:PENDING".utf8))
+    let phdvCfgWithEpoch = PhdvWireCodec.buildVideoConfigPayload(
+        encW: 1920,
+        encH: 1080,
+        logicalW: 1440,
+        logicalH: 900,
+        sps: Data([0x67, 0x64, 0x00, 0x2A]),
+        pps: Data([0x68, 0xEE, 0x3C, 0x80]),
+        encodeEpoch: 0x0102030405060708
+    )
+    let lockSyncPayload = PhdvWireCodec.buildLockSyncPayload(stateByte: 1, lockSeq: 7, encodeEpoch: 19)
+    let lockSyncFrame = PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeLockSync, payload: lockSyncPayload)
     guard phdvCfg.count == 20,
+          phdvCfgWithEpoch.count == 28,
+          phdvCfgWithEpoch[20] == 0x01, phdvCfgWithEpoch[27] == 0x08,
           phdvFrame.count == 30,
           phdvFrame[0] == 0x50, phdvFrame[1] == 0x48, phdvFrame[2] == 0x44, phdvFrame[3] == 0x56,
           phdvFrame[4] == 0x02, phdvFrame[9] == 20,
           supFrame.count == 20, supFrame[4] == 0x16, supFrame[9] == 10,
           hbFrame.count == 10, hbFrame[4] == 0x17, hbFrame[5] == 0x03, hbFrame[9] == 0,
-          lockPendingFrame[4] == 0x18 else {
-        fputs("[FAIL] PHDV 10-byte framing / SUPERSEDED / IDLE_HEARTBEAT / LOCK_STATE self-test failed\n", stderr)
+          lockPendingFrame[4] == 0x18,
+          lockSyncPayload.count == 17, lockSyncFrame[4] == 0x1A, lockSyncPayload[0] == 1, lockSyncPayload[8] == 7, lockSyncPayload[16] == 19,
+          PhdvWireCodec.sanitizeDisconnectReason(Array("glasses_unplug\n".utf8)) == "GLASSES_UNPLUG",
+          PhdvWireCodec.sanitizeDisconnectReason(Array("user_btn\"bad".utf8)) == "USER_BTN" else {
+        fputs("[FAIL] PHDV 10-byte framing / SUPERSEDED / IDLE_HEARTBEAT / LOCK_STATE / LOCK_SYNC self-test failed\n", stderr)
         return 1
     }
 
@@ -7580,7 +7809,7 @@ func runSelfTest() -> Int32 {
         }
     }
 
-    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.0 Candidate #3 build 10800903; rejects <= 10800902 & 10704907)
+    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.1 build 10801900; rejects <= 10800903 & 10704907)
     let validPlistXml = """
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -7589,16 +7818,18 @@ func runSelfTest() -> Int32 {
         <key>CFBundleIdentifier</key>
         <string>com.pockethud.voice.ios</string>
         <key>CFBundleShortVersionString</key>
-        <string>1.8.0</string>
+        <string>1.8.1</string>
         <key>CFBundleVersion</key>
-        <string>10800903</string>
+        <string>10801900</string>
     </dict>
     </plist>
     """
-    let staleC1PlistXml = validPlistXml.replacingOccurrences(of: "<string>10800903</string>", with: "<string>10800902</string>")
+    let staleC1PlistXml = validPlistXml
+        .replacingOccurrences(of: "<string>1.8.1</string>", with: "<string>1.8.0</string>")
+        .replacingOccurrences(of: "<string>10801900</string>", with: "<string>10800903</string>")
     let stale174PlistXml = validPlistXml
-        .replacingOccurrences(of: "<string>1.8.0</string>", with: "<string>1.7.4</string>")
-        .replacingOccurrences(of: "<string>10800903</string>", with: "<string>10704907</string>")
+        .replacingOccurrences(of: "<string>1.8.1</string>", with: "<string>1.7.4</string>")
+        .replacingOccurrences(of: "<string>10801900</string>", with: "<string>10704907</string>")
     let validZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
         content: Data(validPlistXml.utf8)
@@ -7617,19 +7848,19 @@ func runSelfTest() -> Int32 {
     )
     let otaMac = PhdvWireCodec.computeOtaManifestHmacHex(
         authHex: authHex,
-        version: "1.8.0",
-        build: 10800903,
+        version: "1.8.1",
+        build: 10801900,
         size: validZip.count,
         sha256Hex: String(repeating: "a", count: 64)
     )
-    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800903),
-          parsedIpa.version == "1.8.0",
-          parsedIpa.buildNumber == 10800903,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800902) == nil,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10704907) == nil,
-          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800903) == nil,
-          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800903) == nil,
-          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800903) == nil,
+    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10801900),
+          parsedIpa.version == "1.8.1",
+          parsedIpa.buildNumber == 10801900,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10800903) == nil,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10704907) == nil,
+          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10801900) == nil,
+          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10801900) == nil,
+          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10801900) == nil,
           otaMac.count == 64 else {
         fputs("[FAIL] OtaIpaValidator / OTA HMAC self-test failed\n", stderr)
         return 1

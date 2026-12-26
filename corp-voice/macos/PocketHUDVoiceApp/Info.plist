@@ -19,9 +19,9 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.8.0</string>
+    <string>1.8.1</string>
     <key>CFBundleVersion</key>
-    <string>10800903</string>
+    <string>10801900</string>
     <key>LSHasLocalizedDisplayName</key>
     <true/>
     <key>LSMinimumSystemVersion</key>

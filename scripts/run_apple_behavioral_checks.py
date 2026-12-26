@@ -155,6 +155,8 @@ let armuxTestIpaCandidates: [URL] = armuxTestIpaPath.isEmpty ? [] : [URL(fileURL
 
 extension IntranetH264DesktopServer {{
     func runMkcasesAndHandoffChecks() throws {{
+        MacSessionLockController.testOverrideLockedState = false
+        defer {{ MacSessionLockController.testOverrideLockedState = nil }}
         guard runHandoverAndClaritySelfTest() else {{
             fatalError("runHandoverAndClaritySelfTest() returned false")
         }}
@@ -290,6 +292,75 @@ extension IntranetH264DesktopServer {{
             let n = Darwin.recv(bf[1], &bytes, 2, Int32(MSG_DONTWAIT))
             print("matching epochs B output", n, bytes)
             precondition(n == 2 && bytes == [2, 3], "Expected B to receive [2, 3] after A write failure")
+        }}
+
+        do {{
+            var fds = [Int32](repeating: -1, count: 2)
+            precondition(Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &fds) == 0)
+            defer {{
+                Darwin.close(fds[0])
+                Darwin.close(fds[1])
+            }}
+            let c = VideoClientConn(fd: fds[0], peerIp: "10.79.241.99")
+            stateLock.lock()
+            activeClient = c
+            currentEncodeEpoch = 10
+            sendSlotLock.lock()
+            resetSendSlotLocked(for: c, encodeEpoch: 10)
+            isDrainingSendQueue = true
+            sendSlotLock.unlock()
+            stateLock.unlock()
+
+            enqueueEncodedVideoBundle(Data([9, 9, 9]), isKeyframe: true, frameEpoch: 10)
+            sendSlotLock.lock()
+            pendingCursorPacket = Data([7, 7])
+            let queuedBeforeLock = pendingVideoFrames.count
+            sendSlotLock.unlock()
+            precondition(queuedBeforeLock == 1, "Expected 1 pre-lock frame queued")
+
+            MacSessionLockController.testOverrideLockedState = true
+            let lockSyncMeta = purgeQueuedVideoForScreenLock()
+            precondition(lockSyncMeta.encodeEpoch == 11, "Expected lock purge to bump encodeEpoch 10 -> 11")
+
+            enqueueEncodedVideoBundle(Data([8, 8, 8]), isKeyframe: true, frameEpoch: 11)
+            sendSlotLock.lock()
+            let queuedDuringLock = pendingVideoFrames.count
+            let curDuringLock = pendingCursorPacket
+            isDrainingSendQueue = false
+            sendSlotLock.unlock()
+            precondition(queuedDuringLock == 0 && curDuringLock == nil, "Must drop video & cursor packets while Mac is locked")
+
+            let syncPayload = PhdvWireCodec.buildLockSyncPayload(stateByte: 1, lockSeq: lockSyncMeta.seq, encodeEpoch: lockSyncMeta.encodeEpoch)
+            precondition(syncPayload.count == 17 && syncPayload[0] == 1, "0x1A LOCK_SYNC payload layout mismatch")
+            let vcfg = PhdvWireCodec.buildVideoConfigPayload(
+                encW: 1920,
+                encH: 1080,
+                logicalW: 1440,
+                logicalH: 900,
+                sps: Data([0x67, 0x42]),
+                pps: Data([0x68, 0xCE]),
+                encodeEpoch: lockSyncMeta.encodeEpoch
+            )
+            precondition(vcfg.count == 12 + 4 + 8, "0x02 VIDEO_CONFIG trailing 8-byte encodeEpoch mismatch")
+
+            MacSessionLockController.testOverrideLockedState = false
+            sendSlotLock.lock()
+            isDrainingSendQueue = true
+            sendSlotLock.unlock()
+            enqueueEncodedVideoBundle(Data([4, 5, 6]), isKeyframe: true, frameEpoch: 11)
+            sendSlotLock.lock()
+            let queuedAfterUnlock = pendingVideoFrames.count
+            pendingVideoFrames.removeAll()
+            pendingVideoFrameEnqueuedUptime.removeAll()
+            pendingVideoBytes = 0
+            isDrainingSendQueue = false
+            resetSendSlotLocked(for: nil, encodeEpoch: currentEncodeEpoch)
+            sendSlotLock.unlock()
+            stateLock.lock()
+            activeClient = nil
+            stateLock.unlock()
+            print("v1.8.1 Mac lock purge & post-unlock IDR:", queuedBeforeLock, queuedDuringLock, queuedAfterUnlock, lockSyncMeta.encodeEpoch)
+            precondition(queuedAfterUnlock == 1, "Post-unlock IDR with bumped encodeEpoch must be accepted")
         }}
 
         if !armuxTestIpaPath.isEmpty {{
@@ -432,9 +503,9 @@ enum UpdaterRoutePolicyCheck {{
 
 {vault_block}
 
-let builtMirrorUrl = UpdaterRoutePolicyCheck.buildConfiguredDomesticMirrorIpaUrl(version: "1.8.0")
+let builtMirrorUrl = UpdaterRoutePolicyCheck.buildConfiguredDomesticMirrorIpaUrl(version: "1.8.1")
 precondition(
-    builtMirrorUrl == "https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.8.0/ARMux-Safe-1.8.0-ios-arm64.ipa",
+    builtMirrorUrl == "https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.8.1/ARMux-Safe-1.8.1-ios-arm64.ipa",
     "Unexpected built-in iOS CNB mirror URL: \\(builtMirrorUrl)"
 )
 precondition(
@@ -728,6 +799,22 @@ def build_repro_swift(ios_src: str, mac_src: str) -> str:
     kb_layout = extract_swift_block(ios_src, r"^    var activeKeyboardLayoutMode: DesktopCornerKeyboardSpec\.LayoutMode \{")
 
     kb_methods = [
+        extract_swift_block(ios_src, r"^    var isCanvasDecodeBlockedByLock: Bool \{"),
+        extract_swift_block(ios_src, r"^    var isDesktopInputBlockedByLock: Bool \{"),
+        extract_swift_block(ios_src, r"^    func atomicLockGateSnapshot\("),
+        extract_swift_block(ios_src, r"^    func latchManualMacLockForCurrentEpoch\("),
+        extract_swift_block(ios_src, r"^    func clearManualMacLockLatch\("),
+        extract_swift_block(ios_src, r"^    func isManualMacLockLatched\("),
+        extract_swift_block(ios_src, r"^    func confirmPostUnlockKeyframeDisplayed\("),
+        extract_swift_block(ios_src, r"^    func recoverSingleCanvas\(").replace("DesktopCanvasUIView", "Channel"),
+        extract_swift_block(ios_src, r"^    func registerCanvas\(").replace("DesktopCanvasUIView", "Channel"),
+        extract_swift_block(ios_src, r"^    func deliverHardwareVideoSampleBuffer\(").replace("CMSampleBuffer", "Int"),
+        extract_swift_block(ios_src, r"^    func deliverVncFrame\(").replace("CGImage", "Int"),
+        extract_swift_block(ios_src, r"^    private func reconcileDualChannelLockTransition\("),
+        extract_swift_block(ios_src, r"^    func onVoiceReportedMacLockState\("),
+        extract_swift_block(ios_src, r"^    func onVideoReportedMacLockState\("),
+        extract_swift_block(ios_src, r"^    func closeFloatingKeyboardAndReleaseFocus\("),
+        extract_swift_block(ios_src, r"^    func handleGlassesUnplugged\("),
         extract_swift_block(ios_src, r"^    private func computeOverlayNorm\("),
         extract_swift_block(ios_src, r"^    private func syncAuthoritativeKeyboardOverlayCoordinate\("),
         extract_swift_block(ios_src, r"^    func onServerNormalizedCursor\("),
@@ -739,6 +826,17 @@ def build_repro_swift(ios_src: str, mac_src: str) -> str:
         extract_swift_block(ios_src, r"^    func routeMouseClick\("),
     ]
     fps_fn = extract_swift_block(ios_src, r"^    private func recordRenderedVideoFramePts\(")
+
+    glasses_view_blk = extract_swift_block(ios_src, r"^struct ExternalGlassesDesktopView: View \{")
+    root_view_blk = extract_swift_block(ios_src, r"^struct PocketHUDVoiceRootView: View \{|^private struct PocketHUDVoiceRootView: View \{")
+    m_glasses_show = re.search(r"DesktopCanvasRepresentable\([\s\S]*?showImage:\s*([^\n,]+)", glasses_view_blk)
+    m_phone_show = re.search(r"DesktopCanvasRepresentable\([\s\S]*?showImage:\s*([^\n,]+)", root_view_blk)
+    m_blackout_prop = re.search(r"private\s+var\s+useBlackoutTrackpad:\s*Bool\s*\{\s*([^\}]+)\}", root_view_blk)
+    if not (m_glasses_show and m_phone_show and m_blackout_prop):
+        raise ValueError("Failed to extract real SwiftUI showImage bindings from ExternalGlassesDesktopView / PocketHUDVoiceRootView")
+    glasses_show_expr = m_glasses_show.group(1).strip()
+    phone_show_expr = m_phone_show.group(1).strip()
+    blackout_expr = m_blackout_prop.group(1).strip()
 
     joined_kb = "\n\n".join(kb_methods)
 
@@ -815,10 +913,37 @@ struct UIImpactFeedbackGenerator {{
 }}
 final class Channel {{
     var connected = false
+    var connecting = false
     var hasFirstFrame = false
+    var errorMessage = ""
+    var showImage = false
+    var isBackgroundSuspended = false
+    var streamEpoch: UInt64 = 0
+    var formatVersion: UInt64 = 0
+    var authoritativeStreamEpoch: UInt64 = 1
+    var authoritativeFormatVersion: UInt64 = 1
+    var cachedSample: Int? = nil
+    var cachedStreamEpoch: UInt64 = 0
+    var cachedFormatVersion: UInt64 = 0
+    var cachedServerEncodeEpoch: UInt64 = 0
+    var logicalSize = CGSize(width: 1920, height: 1080)
+    var fbSize = CGSize(width: 1920, height: 1080)
+    var latestDesktopImage: Int? = nil
     var clicks = 0
     var moves = 0
     var touch = false
+    var unlockTriggers = 0
+    var idrRequests = 0
+    var purgedMinEpoch: UInt64 = 0
+    var clearedVideo = 0
+    var clearedVnc = 0
+    var displayedKeyframes = 0
+    var disconnectReasons: [String] = []
+    var onNeedVideoKeyframe: (() -> Void)?
+    var onDecoderFailedNeedKeyframe: (() -> Void)?
+    var onVideoFrameEnqueuedForDisplay: ((CMTime, UInt64) -> Void)?
+    var onPostUnlockKeyframeDisplayed: ((UInt64) -> Void)?
+    var onBoundsChanged: ((CGSize) -> Void)?
     func sendPointerOp(op: Int, arg: Int, normX: CGFloat, normY: CGFloat) {{
         if op == 1 {{ clicks += 1 }}
         if op == 0 {{ moves += 1 }}
@@ -829,12 +954,125 @@ final class Channel {{
     func moveNormalized(nx: CGFloat, ny: CGFloat) {{ moves += 1 }}
     func sendCommand(_ msg: String, haptic: Bool) {{}}
     func updateCursorState(normCursor: CGPoint, logicalSize: CGSize, userTouching: Bool) {{}}
+    func currentAuthoritativeStreamFormat() -> (streamEpoch: UInt64, formatVersion: UInt64) {{
+        return (authoritativeStreamEpoch, authoritativeFormatVersion)
+    }}
+    func currentCachedKeyframeSnapshot() -> (sample: Int?, streamEpoch: UInt64, formatVersion: UInt64, serverEncodeEpoch: UInt64) {{
+        return (cachedSample, cachedStreamEpoch, cachedFormatVersion, cachedSample != nil ? cachedServerEncodeEpoch : 0)
+    }}
+    @discardableResult
+    func configureStreamFormat(streamEpoch newEpoch: UInt64, formatVersion newFormatVer: UInt64) -> Bool {{
+        guard newEpoch != 0, newFormatVer != 0 else {{ return false }}
+        let isNewer = (newEpoch > streamEpoch) || (newEpoch == streamEpoch && newFormatVer > formatVersion)
+        if isNewer {{
+            streamEpoch = newEpoch
+            formatVersion = newFormatVer
+        }}
+        return isNewer
+    }}
+    func recoverVideoPresentationIfNeeded(
+        streamEpoch targetEpoch: UInt64,
+        formatVersion targetFormatVer: UInt64,
+        logicalSize newLogicalSize: CGSize,
+        normCursor newNormCursor: CGPoint,
+        userTouching: Bool,
+        cachedKeyframe: Int?,
+        cachedEpoch: UInt64,
+        cachedFormatVer: UInt64,
+        cachedServerEncodeEpoch: UInt64 = 0,
+        forceFlush: Bool
+    ) {{
+        guard targetEpoch != 0, targetFormatVer != 0 else {{ return }}
+        streamEpoch = targetEpoch
+        formatVersion = targetFormatVer
+        if showImage && !isBackgroundSuspended, let kf = cachedKeyframe, cachedEpoch == targetEpoch, cachedFormatVer == targetFormatVer {{
+            enqueueVideoSampleBuffer(
+                kf,
+                isKeyframe: true,
+                streamEpoch: cachedEpoch,
+                formatVersion: cachedFormatVer,
+                serverEncodeEpoch: cachedServerEncodeEpoch,
+                logicalSize: newLogicalSize,
+                normCursor: newNormCursor,
+                userTouching: userTouching
+            )
+        }}
+        if showImage && !isBackgroundSuspended {{
+            onNeedVideoKeyframe?()
+        }}
+    }}
+    func purgeDecoderForMacLock(minNextServerEncodeEpoch: UInt64) {{
+        hasFirstFrame = false
+        purgedMinEpoch = minNextServerEncodeEpoch
+        authoritativeStreamEpoch &+= 1
+        authoritativeFormatVersion &+= 1
+        cachedSample = nil
+        cachedStreamEpoch = 0
+        cachedFormatVersion = 0
+        cachedServerEncodeEpoch = 0
+    }}
+    func purgeFrameForMacLock() {{ hasFirstFrame = false; latestDesktopImage = nil }}
+    func stop() {{ connected = false; connecting = false }}
+    func markVideoUnlockedOnHubApproval(minNextServerEncodeEpoch: UInt64) {{}}
+    func requestImmediateKeyframe() {{ idrRequests += 1 }}
+    func onCanvasDecoderFailedNeedKeyframe() {{ idrRequests += 1 }}
+    func triggerEncryptedUnlock(overridePassword: String? = nil, force: Bool = false, userInitiated: Bool = false, hub: Hub? = nil) {{
+        if let h = hub {{
+            if userInitiated {{
+                h.clearManualMacLockLatch()
+            }} else if h.isManualMacLockLatched(forEpoch: h.currentLogicalSessionEpoch()) {{
+                return
+            }}
+        }}
+        unlockTriggers += 1
+    }}
+    func enqueueVideoSampleBuffer(
+        _ sbuf: Int,
+        isKeyframe: Bool = false,
+        streamEpoch sampleStreamEpoch: UInt64,
+        formatVersion sampleFormatVersion: UInt64,
+        serverEncodeEpoch: UInt64 = 0,
+        logicalSize: CGSize,
+        normCursor: CGPoint,
+        userTouching: Bool
+    ) {{
+        guard showImage &&
+              !isBackgroundSuspended &&
+              sampleStreamEpoch != 0 &&
+              sampleFormatVersion != 0 &&
+              self.streamEpoch == sampleStreamEpoch &&
+              self.formatVersion == sampleFormatVersion else {{ return }}
+        if isKeyframe {{
+            displayedKeyframes += 1
+            onPostUnlockKeyframeDisplayed?(serverEncodeEpoch)
+        }}
+    }}
+    @discardableResult
+    func renderVncFrame(_ cgImg: Int, logicalSize: CGSize, normCursor: CGPoint, userTouching: Bool) -> Bool {{
+        return showImage && !isBackgroundSuspended
+    }}
+    func clearVideoFrame() {{
+        streamEpoch = 0
+        formatVersion = 0
+        clearedVideo += 1
+    }}
+    func clearVncFrame() {{ clearedVnc += 1 }}
+    func userDisconnect(reason: String = "", contextPrefix: String = "", reasonCode: String = "USER_BTN") {{
+        disconnectReasons.append(reasonCode)
+    }}
+}}
+final class CanvasTable {{
+    var allObjects: [Channel] = []
+    func contains(_ c: Channel) -> Bool {{ allObjects.contains(where: {{ $0 === c }}) }}
+    func add(_ c: Channel) {{ if !contains(c) {{ allObjects.append(c) }} }}
 }}
 final class Hub {{
     let video = Channel()
     let vnc = Channel()
     let voice = Channel()
     var externalGlassesConnected = true
+    var hadVerifiedExternalGlassesInSession = false
+    var externalResolutionLabel = ""
     var desktopKeyboardVisible = true
     var keyboardShifted = false
     var keyboardHasFocus = false
@@ -842,20 +1080,42 @@ final class Hub {{
     var userTouchingCursor = false
     var phoneManualBlackout = false
     var phonePocketLocked = false
+    var macReportedLocked = false
+    var awaitingUnlockedDesktopFrame = false
+    let lockGateLock = NSLock()
+    var voiceChannelLocked = false
+    var voiceHighestLockSeq: UInt64 = 0
+    var videoChannelLocked = false
+    var videoHighestLockSeq: UInt64 = 0
+    var effectiveLockEngagedAtomic = false
+    var awaitingPostUnlockKeyframeAtomic = false
+    var minPostUnlockServerEncodeEpoch: UInt64 = 0
+    var manualLockLatchedEpoch: UInt64 = 0
+    var pendingVncFallbackWorkItem: DispatchWorkItem?
+    var lastKnownHosts: [String] = []
+    var lastMacUser = "bytedance"
+    var lastMacPassword = ""
     var hudCursorNorm = CGPoint.zero
     var normCursor = CGPoint.zero
     var phoneCanvasBounds = CGSize.zero
     var phoneScreen: UIScreen?
     var desktopZoomScale: CGFloat = 1.0
     let activeLogicalSize = CGSize(width: 1920, height: 1080)
-    let canvases = (allObjects: [Channel](), id: 0)
+    var canvases = CanvasTable()
     var touchReleaseWorkItem: DispatchWorkItem?
     var keys: [String] = []
+    var isAnySessionActive: Bool {{ voice.connected || video.connected || vnc.connected }}
     func executeCornerVirtualKey(_ key: CornerVirtualKey) {{ keys.append(key.id) }}
     func toggleDesktopKeyboard() {{ desktopKeyboardVisible.toggle() }}
     func currentLogicalSessionEpoch() -> UInt64 {{ 1 }}
     func isEpochActive(_ epoch: UInt64) -> Bool {{ epoch == 1 }}
     func phoneDisplayedContentRect(fallbackBounds: CGSize) -> CGRect {{ CGRect(origin: .zero, size: fallbackBounds) }}
+    func cancelAllTrackpadInteractions(endActiveDrag: Bool = true) {{}}
+    func syncOffMainCanvasSnapshot() {{}}
+    func resetMeasuredFps() {{}}
+    func recordRenderedVideoFramePts(_ pts: CMTime, streamEpoch: UInt64) {{}}
+    func reapplyPhonePowerAndBrightnessPolicy() {{}}
+    func scheduleDelayedVncFallback(hosts: [String], username: String, password: String, logicalEpoch: UInt64) {{}}
 
 {overlay_vis}
 {kb_focus}
@@ -908,6 +1168,173 @@ final class FpsMeter {{
     }}
 }}
 FpsMeter().simulate()
+
+do {{
+    let hub = Hub()
+    let phoneCanvas = Channel()
+    let glassesCanvas = Channel()
+    var manualBlackoutPad = false
+
+    // Exact SwiftUI `DesktopCanvasRepresentable.updateUIView` binding replica extracted from AppMain.swift!
+    func syncRealUiBindings() {{
+        let useBlackoutTrackpad: Bool = ({blackout_expr})
+        phoneCanvas.showImage = ({phone_show_expr})
+        hub.registerCanvas(phoneCanvas)
+        if hub.externalGlassesConnected {{
+            glassesCanvas.showImage = ({glasses_show_expr})
+            hub.registerCanvas(glassesCanvas)
+        }}
+    }}
+
+    hub.voice.connected = true
+    hub.video.connected = true
+    hub.video.hasFirstFrame = true
+    hub.desktopKeyboardVisible = false
+    hub.externalGlassesConnected = true
+    syncRealUiBindings()
+    // Reset initial mount clear counters before lock-transition check
+    phoneCanvas.clearedVideo = 0
+    glassesCanvas.clearedVideo = 0
+
+    // 1) Dual-channel out-of-order lock gate: :48021 reports LOCKED (seq=2, minEncodeEpoch=9) while :48020 sends stale UNLOCKED (seq=1)
+    hub.onVideoReportedMacLockState(true, lockSeq: 2, minEncodeEpoch: 9, epoch: 1)
+    hub.onVoiceReportedMacLockState(false, lockSeq: 1, epoch: 1)
+    let clearsFromTransition = (phoneCanvas.clearedVideo, glassesCanvas.clearedVideo)
+    syncRealUiBindings()
+    hub.routePointerDelta(rawDx: 12, rawDy: 8, surfaceWidth: 390)
+    hub.routeMouseClick(rightButton: false)
+    print(
+        "dual-channel lock gate:",
+        hub.macReportedLocked,
+        hub.isDesktopInputBlockedByLock,
+        "decodeBlocked:",
+        hub.isCanvasDecodeBlockedByLock,
+        "purgedMinEpoch:",
+        hub.video.purgedMinEpoch,
+        "transitionClears:",
+        clearsFromTransition.0,
+        clearsFromTransition.1,
+        "showImage(phone,glasses):",
+        phoneCanvas.showImage,
+        glassesCanvas.showImage,
+        "unlockTriggers:",
+        hub.voice.unlockTriggers,
+        "clicks:",
+        hub.video.clicks
+    )
+    precondition(
+        hub.macReportedLocked &&
+        hub.isDesktopInputBlockedByLock &&
+        hub.isCanvasDecodeBlockedByLock &&
+        !phoneCanvas.showImage &&
+        !glassesCanvas.showImage &&
+        hub.video.purgedMinEpoch == 9 &&
+        clearsFromTransition.0 == 1 &&
+        clearsFromTransition.1 == 1 &&
+        hub.video.clicks == 0 &&
+        hub.video.moves == 0 &&
+        hub.voice.unlockTriggers == 1,
+        "Dual-channel lock gate failed single-shot canvas clear / unlock trigger or leaked input"
+    )
+
+    // 2) Both channels report UNLOCKED: verify 0-canvas delivery, serverEncodeEpoch=0, serverEncodeEpoch=8, and stray VNC frame CANNOT open gate!
+    hub.onVideoReportedMacLockState(false, lockSeq: 3, minEncodeEpoch: 9, epoch: 1)
+    let authFmt = hub.video.currentAuthoritativeStreamFormat()
+    hub.canvases.allObjects = []
+    hub.deliverHardwareVideoSampleBuffer(1, isKeyframe: true, streamEpoch: authFmt.streamEpoch, formatVersion: authFmt.formatVersion, serverEncodeEpoch: 9, logicalSize: hub.activeLogicalSize, isFirstFrame: true)
+    hub.deliverVncFrame(1, logicalSize: hub.activeLogicalSize)
+    precondition(hub.isDesktopInputBlockedByLock, "0 attached canvases must NOT lift post-unlock input gate")
+
+    // Re-attach with REAL SwiftUI bindings (`updateUIView` -> `registerCanvas`) while `awaitingUnlockedDesktopFrame` is still true!
+    hub.canvases.allObjects = [phoneCanvas, glassesCanvas]
+    syncRealUiBindings()
+    precondition(
+        !hub.isCanvasDecodeBlockedByLock &&
+        glassesCanvas.showImage &&
+        !phoneCanvas.showImage &&
+        glassesCanvas.streamEpoch == authFmt.streamEpoch &&
+        glassesCanvas.formatVersion == authFmt.formatVersion &&
+        hub.isDesktopInputBlockedByLock,
+        "Post-unlock real UI binding must allow glasses decode & preserve stream format while keeping input blocked"
+    )
+
+    hub.deliverHardwareVideoSampleBuffer(2, isKeyframe: true, streamEpoch: authFmt.streamEpoch, formatVersion: authFmt.formatVersion, serverEncodeEpoch: 0, logicalSize: hub.activeLogicalSize, isFirstFrame: true)
+    hub.deliverHardwareVideoSampleBuffer(3, isKeyframe: true, streamEpoch: authFmt.streamEpoch, formatVersion: authFmt.formatVersion, serverEncodeEpoch: 8, logicalSize: hub.activeLogicalSize, isFirstFrame: true)
+    hub.deliverVncFrame(2, logicalSize: hub.activeLogicalSize)
+    hub.routeMouseClick(rightButton: false)
+    print("unlocked before epoch>=9 keyframe -> macLocked:", hub.macReportedLocked, "inputBlocked:", hub.isDesktopInputBlockedByLock, "clicks:", hub.video.clicks)
+    precondition(!hub.macReportedLocked && hub.isDesktopInputBlockedByLock && hub.video.clicks == 0, "Stale/0 encodeEpoch or stray VNC frame must NOT open input gate")
+
+    // 3) Once post-unlock keyframe (serverEncodeEpoch >= 9) arrives under real UI binding -> decodes on 1st frame, fires callback, and opens gate!
+    let prevDisplayedGlasses = glassesCanvas.displayedKeyframes
+    hub.deliverHardwareVideoSampleBuffer(4, isKeyframe: true, streamEpoch: authFmt.streamEpoch, formatVersion: authFmt.formatVersion, serverEncodeEpoch: 9, logicalSize: hub.activeLogicalSize, isFirstFrame: true)
+    syncRealUiBindings()
+    hub.routeMouseClick(rightButton: false)
+    print("after fresh post-unlock keyframe (epoch=9) -> displayed:", glassesCanvas.displayedKeyframes - prevDisplayedGlasses, "inputBlocked:", hub.isDesktopInputBlockedByLock, "clicks:", hub.video.clicks)
+    precondition(
+        glassesCanvas.displayedKeyframes == prevDisplayedGlasses + 1 &&
+        !hub.isDesktopInputBlockedByLock &&
+        hub.video.clicks == 1,
+        "Input gate must open on the very 1st post-unlock keyframe>=9 with real UI canvas binding"
+    )
+
+    // 3b) Phone-only desktop mode (`externalGlassesConnected = false, manualBlackoutPad = false`) real UI binding check
+    hub.externalGlassesConnected = false
+    manualBlackoutPad = false
+    hub.phoneManualBlackout = false
+    hub.canvases.allObjects = [phoneCanvas]
+    hub.onVideoReportedMacLockState(true, lockSeq: 4, minEncodeEpoch: 10, epoch: 1)
+    syncRealUiBindings()
+    precondition(!phoneCanvas.showImage && hub.isDesktopInputBlockedByLock, "Phone canvas must hide on lock")
+    hub.onVideoReportedMacLockState(false, lockSeq: 5, minEncodeEpoch: 10, epoch: 1)
+    syncRealUiBindings()
+    let authFmtPhone = hub.video.currentAuthoritativeStreamFormat()
+    precondition(
+        phoneCanvas.showImage &&
+        phoneCanvas.streamEpoch == authFmtPhone.streamEpoch &&
+        phoneCanvas.formatVersion == authFmtPhone.formatVersion &&
+        hub.isDesktopInputBlockedByLock,
+        "Phone canvas must allow decode & preserve format while awaiting post-unlock keyframe"
+    )
+    let prevDisplayedPhone = phoneCanvas.displayedKeyframes
+    hub.deliverHardwareVideoSampleBuffer(5, isKeyframe: true, streamEpoch: authFmtPhone.streamEpoch, formatVersion: authFmtPhone.formatVersion, serverEncodeEpoch: 10, logicalSize: hub.activeLogicalSize, isFirstFrame: true)
+    syncRealUiBindings()
+    precondition(phoneCanvas.displayedKeyframes == prevDisplayedPhone + 1 && !hub.isDesktopInputBlockedByLock, "Phone-only real UI binding must open gate on 1st epoch>=10 keyframe")
+
+    // 3c) Phone-only pure-black blind OLED trackpad mode (`externalGlassesConnected = false, manualBlackoutPad = true`)
+    manualBlackoutPad = true
+    hub.phoneManualBlackout = true
+    hub.onVideoReportedMacLockState(true, lockSeq: 6, minEncodeEpoch: 11, epoch: 1)
+    syncRealUiBindings()
+    hub.onVideoReportedMacLockState(false, lockSeq: 7, minEncodeEpoch: 11, epoch: 1)
+    syncRealUiBindings()
+    let authFmtBlind = hub.video.currentAuthoritativeStreamFormat()
+    precondition(!phoneCanvas.showImage && hub.isDesktopInputBlockedByLock, "Blind trackpad mode must keep showImage false and block input before epoch>=11")
+    hub.deliverHardwareVideoSampleBuffer(6, isKeyframe: true, streamEpoch: authFmtBlind.streamEpoch, formatVersion: authFmtBlind.formatVersion, serverEncodeEpoch: 10, logicalSize: hub.activeLogicalSize, isFirstFrame: true)
+    precondition(hub.isDesktopInputBlockedByLock, "Stale epoch=10 must NOT lift blind trackpad lock gate")
+    hub.deliverHardwareVideoSampleBuffer(7, isKeyframe: true, streamEpoch: authFmtBlind.streamEpoch, formatVersion: authFmtBlind.formatVersion, serverEncodeEpoch: 11, logicalSize: hub.activeLogicalSize, isFirstFrame: true)
+    precondition(!phoneCanvas.showImage && !hub.isDesktopInputBlockedByLock, "Blind trackpad mode must lift lock gate on verified epoch>=11 IDR without turning on OLED display")
+
+    // 4) Manual LOCK_MAC_NOW latch -> survives automatic reconnect (force=true, userInitiated=false), clears ONLY on explicit userInitiated=true!
+    let prevUnlocks = hub.voice.unlockTriggers
+    hub.latchManualMacLockForCurrentEpoch()
+    hub.onVideoReportedMacLockState(true, lockSeq: 8, minEncodeEpoch: 12, epoch: 1)
+    hub.voice.triggerEncryptedUnlock(force: true, userInitiated: false, hub: hub)
+    print("manual lock latch after auto-reconnect -> latched:", hub.isManualMacLockLatched(forEpoch: 1), "unlockTriggers:", hub.voice.unlockTriggers)
+    precondition(hub.isManualMacLockLatched(forEpoch: 1) && hub.voice.unlockTriggers == prevUnlocks, "Auto-reconnect must NOT clear manual LOCK_MAC_NOW latch")
+    hub.voice.triggerEncryptedUnlock(force: true, userInitiated: true, hub: hub)
+    precondition(!hub.isManualMacLockLatched(forEpoch: 1) && hub.voice.unlockTriggers == prevUnlocks + 1, "Explicit userInitiated unlock must clear manual lock latch")
+
+    // 5) Spurious glasses unplug guard when no external glasses were attached in session -> ZERO userDisconnect!
+    hub.externalGlassesConnected = false
+    hub.hadVerifiedExternalGlassesInSession = false
+    hub.handleGlassesUnplugged(expectedEpoch: 1)
+    precondition(hub.voice.disconnectReasons.isEmpty, "Spurious unplug without verified external glasses must NEVER disconnect session")
+    hub.hadVerifiedExternalGlassesInSession = true
+    hub.handleGlassesUnplugged(expectedEpoch: 1)
+    print("verified glasses unplug -> reasons:", hub.voice.disconnectReasons)
+    precondition(hub.voice.disconnectReasons == ["GLASSES_UNPLUG"], "Verified external glasses unplug must emit GLASSES_UNPLUG")
+}}
 """
 
 
@@ -1400,6 +1827,7 @@ final class CanvasHarness {{
     var onNeedVideoKeyframe: (() -> Void)?
     var onDecoderFailedNeedKeyframe: (() -> Void)?
     var onVideoFrameEnqueuedForDisplay: ((CMTime, UInt64) -> Void)?
+    var onPostUnlockKeyframeDisplayed: ((UInt64) -> Void)?
 
     func applyGeometryNoTransaction() {{}}
     func applyCursorPositionNoTransaction() {{}}
@@ -1589,7 +2017,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path, help="Path to pocket-mac-hud repository root")
     parser.add_argument("--ipa", type=Path, default=None, help="Optional built iOS IPA for OTA HTTP verification")
-    parser.add_argument("--version", default="1.8.0", help="Expected marketing version string")
+    parser.add_argument("--version", default="1.8.1", help="Expected marketing version string")
     parser.add_argument("--emit-only", type=Path, default=None, help="Emit generated sources to directory without running swiftc")
     parser.add_argument("--out", type=Path, default=None, help="Optional output log path")
     args = parser.parse_args()

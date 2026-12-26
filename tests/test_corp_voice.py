@@ -1277,15 +1277,15 @@ class CorpVoiceEditionTest(unittest.TestCase):
 
         ver_meta = json.loads(
             subprocess.check_output(
-                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.0"],
+                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.1"],
                 text=True,
             )
         )
         exp_ver = ver_meta["display_version"]
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
-        self.assertEqual(exp_ver, "1.8.0")
-        self.assertEqual(exp_build, "10800903")
+        self.assertEqual(exp_ver, "1.8.1")
+        self.assertEqual(exp_build, "10801900")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1549,24 +1549,24 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.0 Candidate #3 (10800903)
-        for cli_args in ([], ["1.8.0"], ["--version", "1.8.0"]):
+        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.1 (10801900)
+        for cli_args in ([], ["1.8.1"], ["--version", "1.8.1"]):
             meta = json.loads(
                 subprocess.check_output(
                     [sys.executable, str(COMPUTE_VERSION_SCRIPT), *cli_args],
                     text=True,
                 )
             )
-            self.assertEqual(meta["version"], "1.8.0")
-            self.assertEqual(meta["display_version"], "1.8.0")
-            self.assertEqual(meta["marketing_version"], "1.8.0")
-            self.assertEqual(meta["voice_tag"], "voice-v1.8.0")
+            self.assertEqual(meta["version"], "1.8.1")
+            self.assertEqual(meta["display_version"], "1.8.1")
+            self.assertEqual(meta["marketing_version"], "1.8.1")
+            self.assertEqual(meta["voice_tag"], "voice-v1.8.1")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10800903)
+            self.assertEqual(meta["build_number"], 10801900)
 
-        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902 < 10800903
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900
         self.assertTrue(
-            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902 < 10800903
+            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900
         )
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
@@ -1603,6 +1603,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
             ("1.8.0", 0, 10800900),
             ("1.8.0", 2, 10800902),
             ("1.8.0", None, 10800903),
+            ("1.8.1-beta1", None, 10801100),
+            ("1.8.1", None, 10801900),
         ]
         for ver, rev, expected_bnum in progression_specs:
             cmd = [sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", ver]
@@ -2649,7 +2651,7 @@ public final class AndroidV174BehavioralDriver {
         )
 
         ver_meta = json.loads(
-            subprocess.check_output([sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", "1.8.0"], text=True)
+            subprocess.check_output([sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", "1.8.1"], text=True)
         )
         ver = ver_meta["display_version"]
         mkt_ver = ver_meta["marketing_version"]
@@ -2665,10 +2667,10 @@ public final class AndroidV174BehavioralDriver {
             (artifact_store / "armux-safe-android-apk").mkdir(parents=True)
             (artifact_store / "armux-safe-apple").mkdir(parents=True)
 
-            pkg_bytes = b"xar!\x00\x1cARMux-Safe-1.8.0-macos-arm64.pkg-payload" * 40
-            ipa_bytes = b"PK\x03\x04ARMux-Safe-1.8.0-ios-arm64.ipa-payload" * 40
-            apk_bytes = b"PK\x03\x04ARMux-Safe-1.8.0-android-arm64.apk-payload" * 40
-            zip_bytes = b"PK\x03\x04ARMux-Safe-1.8.0-macos-app.zip-payload" * 40
+            pkg_bytes = b"xar!\x00\x1cARMux-Safe-1.8.1-macos-arm64.pkg-payload" * 40
+            ipa_bytes = b"PK\x03\x04ARMux-Safe-1.8.1-ios-arm64.ipa-payload" * 40
+            apk_bytes = b"PK\x03\x04ARMux-Safe-1.8.1-android-arm64.apk-payload" * 40
+            zip_bytes = b"PK\x03\x04ARMux-Safe-1.8.1-macos-app.zip-payload" * 40
 
             pkg_name = f"ARMux-Safe-{ver}-macos-arm64.pkg"
             ipa_name = f"ARMux-Safe-{ver}-ios-arm64.ipa"
@@ -2809,7 +2811,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 "CANDIDATE_RUN_ID": cand_run_id,
                 "GITHUB_RUN_ID": "51841859999",
                 "GITHUB_REPOSITORY": "xinna2001/armux",
-                "REQUESTED_VERSION": "1.8.0",
+                "REQUESTED_VERSION": "1.8.1",
                 "EXPECTED_ANDROID_CERT_SHA256": PINNED_ANDROID_CERT_SHA256,
                 "ARMUX_REPO_ROOT_OVERRIDE": str(REPO_ROOT),
                 "MOCK_ARTIFACT_STORE": str(artifact_store),
@@ -2828,7 +2830,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 self.assertEqual(res.returncode, 0, f"Gate failed in mode {combined_mode}:\n{res.stderr}\n{res.stdout}")
 
                 plan = json.loads((work_dir / "voice-release/promotion-upload-plan.json").read_text(encoding="utf-8"))
-                self.assertEqual(plan["build_number"], 10800903)
+                self.assertEqual(plan["build_number"], 10801900)
                 self.assertEqual(plan["target_git_sha"], cand_sha)
                 uploaded_names = [a["name"] for a in plan["upload_assets"]]
                 self.assertEqual(
@@ -3820,6 +3822,258 @@ sleep 30
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_v181_unlock_lease_and_lock_frame_purge_and_disconnect_reason(self) -> None:
+        import socket
+        import struct
+        import threading
+        import time
+
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        self.assertIsNotNone(cc)
+        assert cc is not None
+
+        # 1) Compile C11 pockethud-voice-bridge + phud_rfb_ard under -Wall -Wextra -Werror and run --self-test
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            bridge_bin = tmp_path / "pockethud-voice-bridge"
+            compile_cmd = [
+                cc,
+                "-O2",
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                '-DPHUD_BRIDGE_VERSION="1.8.1"',
+                str(CORP_VOICE_DIR / "macos/VoiceBridge/pockethud_voice_bridge.c"),
+                str(CORP_VOICE_DIR / "common/phud_rfb_ard.c"),
+                "-lpthread",
+                "-lm",
+                "-lz",
+                "-o",
+                str(bridge_bin),
+            ]
+            if sys.platform == "darwin":
+                compile_cmd[6:6] = [
+                    "-framework",
+                    "CoreAudio",
+                    "-framework",
+                    "AudioToolbox",
+                    "-framework",
+                    "CoreFoundation",
+                    "-framework",
+                    "ApplicationServices",
+                ]
+            cres = subprocess.run(compile_cmd, capture_output=True, text=True)
+            self.assertEqual(cres.returncode, 0, f"Bridge compile failed:\n{cres.stderr}")
+            sres = subprocess.run([str(bridge_bin), "--self-test"], capture_output=True, text=True)
+            self.assertEqual(sres.returncode, 0, f"Bridge self-test failed:\n{sres.stderr}\n{sres.stdout}")
+            self.assertIn("v1.8.1", sres.stdout)
+
+            # 2) Compile phud_rfb_ard shared library and test non-continuous :5900 unlock lease against mock RFB server
+            so_ext = ".dylib" if sys.platform == "darwin" else ".so"
+            rfb_so = tmp_path / f"libphud_rfb{so_ext}"
+            so_res = subprocess.run(
+                [
+                    cc,
+                    "-O2",
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-shared",
+                    "-fPIC",
+                    str(CORP_VOICE_DIR / "common/phud_rfb_ard.c"),
+                    "-lz",
+                    "-o",
+                    str(rfb_so),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(so_res.returncode, 0, f"RFB shared lib compile failed:\n{so_res.stderr}")
+
+            lib = ctypes.CDLL(str(rfb_so))
+            lib.phud_rfb_create.restype = ctypes.c_void_p
+            lib.phud_rfb_connect_unlock_lease.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.c_uint16,
+                ctypes.c_char_p,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+            ]
+            lib.phud_rfb_connect_unlock_lease.restype = ctypes.c_int
+            lib.phud_rfb_poll_lease_alive.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            lib.phud_rfb_poll_lease_alive.restype = ctypes.c_int
+            lib.phud_rfb_close.argtypes = [ctypes.c_void_p]
+            lib.phud_rfb_destroy.argtypes = [ctypes.c_void_p]
+
+            srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv_sock.bind(("127.0.0.1", 0))
+            srv_sock.listen(1)
+            port = srv_sock.getsockname()[1]
+
+            observed: dict[str, object] = {
+                "encodings": [],
+                "fur_requests": [],
+                "sent_non_visual": False,
+            }
+
+            def recv_exact(conn: socket.socket, n: int) -> bytes:
+                buf = bytearray()
+                while len(buf) < n:
+                    chunk = conn.recv(n - len(buf))
+                    if not chunk:
+                        raise EOFError("short read")
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            def mock_rfb_server() -> None:
+                conn, _ = srv_sock.accept()
+                conn.settimeout(3.0)
+                try:
+                    conn.sendall(b"RFB 003.889\n")
+                    _ = recv_exact(conn, 12)
+                    # SecurityType 1 (None) for protocol lease behavior test
+                    conn.sendall(struct.pack("!BB", 1, 1))
+                    sec_choice = recv_exact(conn, 1)[0]
+                    assert sec_choice == 1
+                    conn.sendall(struct.pack("!I", 0))  # SecurityResult OK
+                    _ = recv_exact(conn, 1)  # ClientInit
+                    # ServerInit: 1440x900, 32bpp, depth 24, LE, truecolor, name "MockMac"
+                    pf = struct.pack("!BBBBHHHBBBxxx", 32, 24, 0, 1, 255, 255, 255, 16, 8, 0)
+                    name = b"MockMac"
+                    conn.sendall(struct.pack("!HH", 1440, 900) + pf + struct.pack("!I", len(name)) + name)
+
+                    # Read SetPixelFormat (0), SetEncodings (2), and initial 1x1 FUR (3)
+                    px_bytes = 4
+                    while len(observed["fur_requests"]) < 1:  # type: ignore[arg-type]
+                        mtype = recv_exact(conn, 1)[0]
+                        if mtype == 0:
+                            spf_body = recv_exact(conn, 19)
+                            px_bytes = max(1, spf_body[3] // 8)
+                        elif mtype == 2:
+                            _, n_enc = struct.unpack("!BH", recv_exact(conn, 3))
+                            encs = list(struct.unpack(f"!{n_enc}i", recv_exact(conn, 4 * n_enc)))
+                            observed["encodings"] = encs
+                        elif mtype == 3:
+                            inc, x, y, w, h = struct.unpack("!BHHHH", recv_exact(conn, 9))
+                            observed["fur_requests"].append((inc, x, y, w, h))  # type: ignore[union-attr]
+
+                    # Reply with 1x1 Raw FramebufferUpdate + RFC 6143 Bell (2) + ServerCutText (3)
+                    conn.sendall(struct.pack("!BxH", 0, 1) + struct.pack("!HHHHi", 0, 0, 1, 1, 0) + (b"\x00" * px_bytes))
+                    conn.sendall(b"\x02")  # Bell
+                    cut = b"clipboard-ping"
+                    conn.sendall(struct.pack("!BxxxI", 3, len(cut)) + cut)
+                    observed["sent_non_visual"] = True
+
+                    # Ensure lease client NEVER sends any follow-up FramebufferUpdateRequest or ContinuousUpdates!
+                    conn.settimeout(0.25)
+                    try:
+                        extra = conn.recv(64)
+                        if extra:
+                            observed["unexpected_client_bytes"] = extra
+                    except socket.timeout:
+                        pass
+                    time.sleep(0.5)
+                finally:
+                    conn.close()
+
+            th = threading.Thread(target=mock_rfb_server, daemon=True)
+            th.start()
+            cli = lib.phud_rfb_create()
+            self.assertTrue(bool(cli))
+            try:
+                err_buf = ctypes.create_string_buffer(256)
+                rc = lib.phud_rfb_connect_unlock_lease(
+                    cli, b"127.0.0.1", port, b"user", b"pass", 1500, err_buf, 256
+                )
+                self.assertEqual(rc, 0, f"Lease connect failed: {err_buf.value!r}")
+                # Drain initial 1x1 update + Bell + ServerCutText without error or follow-up FUR
+                for _ in range(4):
+                    prc = lib.phud_rfb_poll_lease_alive(cli, 80)
+                    self.assertGreaterEqual(prc, 0)
+
+                # Verify instant wakeup (< 250ms) when phud_rfb_close is triggered from another thread while polling 2000ms
+                t0 = time.monotonic()
+                threading.Timer(0.05, lambda: lib.phud_rfb_close(cli)).start()
+                prc_closed = lib.phud_rfb_poll_lease_alive(cli, 2000)
+                elapsed = time.monotonic() - t0
+                self.assertLess(prc_closed, 0)
+                self.assertLess(elapsed, 0.45, f"Lease cancel took too long: {elapsed:.3f}s")
+            finally:
+                lib.phud_rfb_close(cli)
+                lib.phud_rfb_destroy(cli)
+                srv_sock.close()
+                th.join(timeout=2.0)
+
+            self.assertNotIn(-313, observed["encodings"], "Unlock lease MUST NOT advertise -313 ContinuousUpdates")
+            self.assertEqual(observed["fur_requests"], [(0, 0, 0, 1, 1)], "Unlock lease must only request single 1x1 bootstrap FUR")
+            self.assertTrue(observed["sent_non_visual"])
+            self.assertNotIn("unexpected_client_bytes", observed)
+
+            # 3) Emit all Swift behavioral check harnesses for v1.8.1 and run C11 audio_switch check
+            emit_dir = tmp_path / "emitted-swift"
+            emit_res = subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"),
+                    str(REPO_ROOT),
+                    "--version",
+                    "1.8.1",
+                    "--emit-only",
+                    str(emit_dir),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(emit_res.returncode, 0, emit_res.stderr)
+            for req_swift in (
+                "handoff_and_mkcases.swift",
+                "pair.swift",
+                "repro.swift",
+                "canvas.swift",
+                "round2_macos_lifecycle_and_vt.swift",
+            ):
+                self.assertTrue((emit_dir / req_swift).is_file(), f"Missing emitted {req_swift}")
+
+            c_chk = subprocess.run(
+                [sys.executable, str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"), str(REPO_ROOT), "--version", "1.8.1"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(c_chk.returncode, 0, f"Behavioral check runner failed:\n{c_chk.stderr}\n{c_chk.stdout}")
+
+        # 4) Verify cross-file v1.8.1 protocol & safety invariants
+        mac_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
+        ios_src = (CORP_VOICE_DIR / "ios/PocketHUDVoiceiOS/AppMain.swift").read_text(encoding="utf-8")
+        bridge_src = (CORP_VOICE_DIR / "macos/VoiceBridge/pockethud_voice_bridge.c").read_text(encoding="utf-8")
+
+        for code in ("USER_BTN", "CANCEL_CONNECT", "GLASSES_UNPLUG", "SECRET_SWITCH", "DEEP_LINK_SWITCH", "PURGE"):
+            self.assertIn(f'"{code}"', ios_src, f"Missing iOS disconnect reason code {code}")
+        self.assertIn('"END_REASON:PURGE"', ios_src)
+        self.assertIn(r'"END_REASON:\(cleanCode.isEmpty ? "USER_BTN" : cleanCode)"', ios_src)
+        self.assertIn('Array("END_SESSION".utf8)', ios_src, "Must preserve bare END_SESSION for older bridges")
+        self.assertIn('strncmp(cmd_str, "END_REASON:", 11)', bridge_src)
+        self.assertIn("typeLockSync: UInt8 = 0x1A", mac_src)
+        self.assertIn("case 0x1A:", ios_src)
+        self.assertIn("hadVerifiedExternalGlassesInSession", ios_src)
+        self.assertIn("manualLockLatchedEpoch", ios_src)
+        self.assertIn('"USER_UNLOCK_INTENT"', ios_src)
+        self.assertIn('"USER_UNLOCK_INTENT"', bridge_src)
+        self.assertIn("unlock_lease_handle_release_ref", bridge_src)
+        self.assertIn("g_test_fail_next_lease_thread_create", bridge_src)
+        self.assertIn("selftest_lease_cancel_race_fn", bridge_src)
+        self.assertIn("manual_lock_latched", bridge_src)
+        self.assertIn("var isCanvasDecodeBlockedByLock: Bool", ios_src)
+        self.assertIn("showImage: !hub.isCanvasDecodeBlockedByLock", ios_src)
+        self.assertIn("showImage: !useBlackoutTrackpad && !hub.isCanvasDecodeBlockedByLock", ios_src)
+        self.assertNotIn("if gateSnap.locked || gateSnap.awaitingPostUnlockKeyframe {\n            view.clearVideoFrame()", ios_src)
+        self.assertIn("(scMissing ? 0x01 : 0x00) | (axMissing ? 0x02 : 0x00) | (macLocked ? 0x04 : 0x00)", mac_src)
 
 
 

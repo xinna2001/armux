@@ -546,6 +546,7 @@ struct phud_rfb_client {
     int height;
     int wire_bpp;
     int continuous_active;
+    int lease_only;
     uint8_t *fb_bgra;
     uint64_t frame_seq;
     int server_cursor_x;
@@ -843,7 +844,7 @@ void phud_rfb_destroy(phud_rfb_client_t *cli) {
     free(cli);
 }
 
-int phud_rfb_connect_ex(
+static int phud_rfb_connect_internal(
     phud_rfb_client_t *cli,
     const char *host,
     uint16_t port,
@@ -851,6 +852,7 @@ int phud_rfb_connect_ex(
     const char *password,
     int prefer_16bpp,
     int connect_timeout_ms,
+    int lease_only,
     char *err_buf,
     size_t err_cap
 ) {
@@ -1000,13 +1002,14 @@ int phud_rfb_connect_ex(
     cli->height = h;
     cli->wire_bpp = prefer_16bpp ? 16 : 32;
     cli->continuous_active = 0;
-    cli->fb_bgra = (uint8_t *)calloc((size_t)w * (size_t)h, 4);
+    cli->lease_only = lease_only ? 1 : 0;
+    cli->fb_bgra = lease_only ? NULL : (uint8_t *)calloc((size_t)w * (size_t)h, 4);
     cli->frame_seq = 0;
     cli->server_cursor_x = w / 2;
     cli->server_cursor_y = h / 2;
     cli->server_cursor_seq = 0;
     pthread_mutex_unlock(&cli->fb_mu);
-    if (!cli->fb_bgra) {
+    if (!lease_only && !cli->fb_bgra) {
         close(fd);
         set_err(err_buf, err_cap, "分配桌面画布内存失败");
         return -1;
@@ -1030,11 +1033,18 @@ int phud_rfb_connect_ex(
     }
     cli->zlib_zrle_inited = 1;
 
-    /* Relax socket read timeout for streaming */
+    /* Socket timeouts: bounded 1.5s in lease_only mode (instant 0ms wakeup on shutdown(SHUT_RDWR)), 60s for full VNC viewer */
     struct timeval st_tv;
-    st_tv.tv_sec = 60;
-    st_tv.tv_usec = 0;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &st_tv, sizeof(st_tv));
+    if (lease_only) {
+        st_tv.tv_sec = 1;
+        st_tv.tv_usec = 500000;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &st_tv, sizeof(st_tv));
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &st_tv, sizeof(st_tv));
+    } else {
+        st_tv.tv_sec = 60;
+        st_tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &st_tv, sizeof(st_tv));
+    }
 
     pthread_mutex_lock(&cli->write_mu);
     cli->fd = fd;
@@ -1070,38 +1080,89 @@ int phud_rfb_connect_ex(
         spf[16] = 0;
     }
 
-    /* SetEncodings: ZRLE(16), Zlib(6), CopyRect(1), Raw(0), DesktopSize(-223), PointerPos(-232), ContinuousUpdates(-313) */
-    uint8_t enc[4 + 7 * 4];
-    enc[0] = 2; enc[1] = 0; wr_u16(enc + 2, 7);
-    wr_u32(enc + 4, 16U);
-    wr_u32(enc + 8, 6U);
-    wr_u32(enc + 12, 1U);
-    wr_u32(enc + 16, 0U);
-    wr_u32(enc + 20, (uint32_t)(-223));
-    wr_u32(enc + 24, (uint32_t)(-232));
-    wr_u32(enc + 28, (uint32_t)(-313));
+    int send_ok = -1;
+    if (lease_only) {
+        /* Lease-only mode: omit ContinuousUpdates (-313) so screensharingd never streams unsolicited frames,
+         * and send a single 1x1 bootstrap FramebufferUpdateRequest so loginwindow/ScreensharingAgent binds the console session. */
+        uint8_t enc_lease[4 + 2 * 4];
+        enc_lease[0] = 2; enc_lease[1] = 0; wr_u16(enc_lease + 2, 2);
+        wr_u32(enc_lease + 4, 0U);                 /* Raw(0) */
+        wr_u32(enc_lease + 8, (uint32_t)(-223));   /* DesktopSize(-223) */
 
-    /* Initial full FramebufferUpdateRequest (incremental = 0) */
-    uint8_t fur[10];
-    fur[0] = 3; fur[1] = 0;
-    wr_u16(fur + 2, 0); wr_u16(fur + 4, 0);
-    wr_u16(fur + 6, (uint16_t)w); wr_u16(fur + 8, (uint16_t)h);
+        uint8_t fur_min[10];
+        fur_min[0] = 3; fur_min[1] = 0;
+        wr_u16(fur_min + 2, 0); wr_u16(fur_min + 4, 0);
+        wr_u16(fur_min + 6, 1); wr_u16(fur_min + 8, 1);
 
-    /* Combine SPF + SetEncodings + Initial FUR into one atomic TCP write (1 packet, zero Nagle/syscall split) */
-    uint8_t init_batch[sizeof(spf) + sizeof(enc) + sizeof(fur)];
-    memcpy(init_batch, spf, sizeof(spf));
-    memcpy(init_batch + sizeof(spf), enc, sizeof(enc));
-    memcpy(init_batch + sizeof(spf) + sizeof(enc), fur, sizeof(fur));
+        uint8_t lease_batch[sizeof(spf) + sizeof(enc_lease) + sizeof(fur_min)];
+        memcpy(lease_batch, spf, sizeof(spf));
+        memcpy(lease_batch + sizeof(spf), enc_lease, sizeof(enc_lease));
+        memcpy(lease_batch + sizeof(spf) + sizeof(enc_lease), fur_min, sizeof(fur_min));
 
-    pthread_mutex_lock(&cli->write_mu);
-    int send_ok = (!cli->closed && cli->fd >= 0) ? sock_send_all(cli->fd, init_batch, sizeof(init_batch)) : -1;
-    pthread_mutex_unlock(&cli->write_mu);
+        pthread_mutex_lock(&cli->write_mu);
+        send_ok = (!cli->closed && cli->fd >= 0) ? sock_send_all(cli->fd, lease_batch, sizeof(lease_batch)) : -1;
+        pthread_mutex_unlock(&cli->write_mu);
+    } else {
+        /* SetEncodings: ZRLE(16), Zlib(6), CopyRect(1), Raw(0), DesktopSize(-223), PointerPos(-232), ContinuousUpdates(-313) */
+        uint8_t enc[4 + 7 * 4];
+        enc[0] = 2; enc[1] = 0; wr_u16(enc + 2, 7);
+        wr_u32(enc + 4, 16U);
+        wr_u32(enc + 8, 6U);
+        wr_u32(enc + 12, 1U);
+        wr_u32(enc + 16, 0U);
+        wr_u32(enc + 20, (uint32_t)(-223));
+        wr_u32(enc + 24, (uint32_t)(-232));
+        wr_u32(enc + 28, (uint32_t)(-313));
+
+        /* Initial full FramebufferUpdateRequest (incremental = 0) */
+        uint8_t fur[10];
+        fur[0] = 3; fur[1] = 0;
+        wr_u16(fur + 2, 0); wr_u16(fur + 4, 0);
+        wr_u16(fur + 6, (uint16_t)w); wr_u16(fur + 8, (uint16_t)h);
+
+        /* Combine SPF + SetEncodings + Initial FUR into one atomic TCP write (1 packet, zero Nagle/syscall split) */
+        uint8_t init_batch[sizeof(spf) + sizeof(enc) + sizeof(fur)];
+        memcpy(init_batch, spf, sizeof(spf));
+        memcpy(init_batch + sizeof(spf), enc, sizeof(enc));
+        memcpy(init_batch + sizeof(spf) + sizeof(enc), fur, sizeof(fur));
+
+        pthread_mutex_lock(&cli->write_mu);
+        send_ok = (!cli->closed && cli->fd >= 0) ? sock_send_all(cli->fd, init_batch, sizeof(init_batch)) : -1;
+        pthread_mutex_unlock(&cli->write_mu);
+    }
     if (send_ok != 0) {
         rfb_release_session_resources_unshared(cli);
         set_err(err_buf, err_cap, "初始化桌面编码请求失败");
         return -1;
     }
     return 0;
+}
+
+int phud_rfb_connect_ex(
+    phud_rfb_client_t *cli,
+    const char *host,
+    uint16_t port,
+    const char *username,
+    const char *password,
+    int prefer_16bpp,
+    int connect_timeout_ms,
+    char *err_buf,
+    size_t err_cap
+) {
+    return phud_rfb_connect_internal(cli, host, port, username, password, prefer_16bpp, connect_timeout_ms, 0, err_buf, err_cap);
+}
+
+int phud_rfb_connect_unlock_lease(
+    phud_rfb_client_t *cli,
+    const char *host,
+    uint16_t port,
+    const char *username,
+    const char *password,
+    int connect_timeout_ms,
+    char *err_buf,
+    size_t err_cap
+) {
+    return phud_rfb_connect_internal(cli, host, port, username, password, 1, connect_timeout_ms, 1, err_buf, err_cap);
 }
 
 int phud_rfb_connect(
@@ -1433,9 +1494,14 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
         if (sock_recv_all(fd, hdr, 3) != 0) return -1;
         uint16_t nrects = rd_u16(hdr + 1);
 
-        /* Pipeline the next incremental FramebufferUpdateRequest IMMEDIATELY before inflating/decoding rects!
-         * Eliminates the full stop-and-wait RTT + decode idle gap between frames on macOS screensharingd. */
-        (void)phud_rfb_request_update(cli, 1);
+        pthread_mutex_lock(&cli->fb_mu);
+        int is_lease_only = cli->lease_only;
+        pthread_mutex_unlock(&cli->fb_mu);
+
+        /* Pipeline the next incremental FramebufferUpdateRequest ONLY for active desktop viewers (NEVER in lease_only mode!). */
+        if (!is_lease_only) {
+            (void)phud_rfb_request_update(cli, 1);
+        }
 
         int resized = 0;
         int had_pixel_rect = 0;
@@ -1453,14 +1519,19 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
                 /* DesktopSize pseudo-encoding */
                 if (rw > 0 && rh > 0 && rw <= 8192 && rh <= 8192) {
                     pthread_mutex_lock(&cli->fb_mu);
-                    uint8_t *nfb = (uint8_t *)calloc((size_t)rw * (size_t)rh, 4);
-                    if (nfb) {
-                        free(cli->fb_bgra);
-                        cli->fb_bgra = nfb;
+                    if (cli->lease_only) {
                         cli->width = rw;
                         cli->height = rh;
-                        resized = 1;
-                        had_pixel_rect = 1;
+                    } else {
+                        uint8_t *nfb = (uint8_t *)calloc((size_t)rw * (size_t)rh, 4);
+                        if (nfb) {
+                            free(cli->fb_bgra);
+                            cli->fb_bgra = nfb;
+                            cli->width = rw;
+                            cli->height = rh;
+                            resized = 1;
+                            had_pixel_rect = 1;
+                        }
                     }
                     pthread_mutex_unlock(&cli->fb_mu);
                 }
@@ -1597,26 +1668,27 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
             pthread_mutex_unlock(&cli->fb_mu);
         }
 
-        if (resized) {
+        if (resized && !is_lease_only) {
             (void)phud_rfb_request_update(cli, 0);
         }
         if (had_pixel_rect) return 1;
         return had_pointer_pos ? 2 : 0;
     } else if (msg_type == 150) {
-        /* EndOfContinuousUpdates: Server supports push streaming! Enable full-desktop continuous updates. */
+        /* EndOfContinuousUpdates: Enable continuous push ONLY for active viewers; explicitly keep disabled in lease_only mode. */
         pthread_mutex_lock(&cli->fb_mu);
         int w = cli->width;
         int h = cli->height;
-        cli->continuous_active = 1;
+        int is_lease_only = cli->lease_only;
+        cli->continuous_active = is_lease_only ? 0 : 1;
         pthread_mutex_unlock(&cli->fb_mu);
         if (w > 0 && h > 0) {
             uint8_t ecu[10];
             ecu[0] = 150;
-            ecu[1] = 1;
+            ecu[1] = is_lease_only ? 0 : 1;
             wr_u16(ecu + 2, 0);
             wr_u16(ecu + 4, 0);
-            wr_u16(ecu + 6, (uint16_t)w);
-            wr_u16(ecu + 8, (uint16_t)h);
+            wr_u16(ecu + 6, (uint16_t)(is_lease_only ? 1 : w));
+            wr_u16(ecu + 8, (uint16_t)(is_lease_only ? 1 : h));
             pthread_mutex_lock(&cli->write_mu);
             if (!cli->closed && cli->fd >= 0) (void)sock_send_all(cli->fd, ecu, sizeof(ecu));
             pthread_mutex_unlock(&cli->write_mu);
@@ -1652,6 +1724,64 @@ int phud_rfb_step(phud_rfb_client_t *cli) {
         return 0;
     }
     return -1;
+}
+
+int phud_rfb_poll_lease_alive(phud_rfb_client_t *cli, int timeout_ms) {
+    if (!cli || atomic_load_explicit(&cli->closed_flag, memory_order_acquire) != 0) return -1;
+    int fd = atomic_load_explicit(&cli->active_fd, memory_order_acquire);
+    if (fd < 0) return -1;
+
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    pfd.revents = 0;
+    int wait_ms = (timeout_ms < 0) ? 0 : timeout_ms;
+    int pr = poll(&pfd, 1, wait_ms);
+    if (atomic_load_explicit(&cli->closed_flag, memory_order_acquire) != 0) return -1;
+    if (pr < 0) {
+        return (errno == EINTR) ? 0 : -1;
+    }
+    if (pr == 0) {
+        return 0;
+    }
+    if (pfd.revents & POLLNVAL) {
+        return -1;
+    }
+    if (pfd.revents & POLLIN) {
+        uint8_t peek_b = 0;
+#ifdef MSG_DONTWAIT
+        ssize_t pk = recv(fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
+#else
+        ssize_t pk = recv(fd, &peek_b, 1, MSG_PEEK);
+#endif
+        if (pk == 0) {
+            return -1; /* Clean EOF from screensharingd */
+        }
+        if (pk < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) {
+            return -1;
+        }
+        for (int iter = 0; iter < 8 && phud_rfb_has_pending_data(cli) == 1; iter++) {
+            if (phud_rfb_step(cli) < 0) {
+                return -1;
+            }
+        }
+        if (pfd.revents & (POLLERR | POLLHUP)) {
+            /* Re-peek after draining to see whether peer closed after sending final packet */
+#ifdef MSG_DONTWAIT
+            ssize_t pk2 = recv(fd, &peek_b, 1, MSG_PEEK | MSG_DONTWAIT);
+#else
+            ssize_t pk2 = recv(fd, &peek_b, 1, MSG_PEEK);
+#endif
+            if (pk2 == 0 || (pk2 < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)) {
+                return -1;
+            }
+        }
+        return 0;
+    }
+    if (pfd.revents & (POLLERR | POLLHUP)) {
+        return -1;
+    }
+    return 0;
 }
 
 uint64_t phud_rfb_frame_seq(phud_rfb_client_t *cli) {

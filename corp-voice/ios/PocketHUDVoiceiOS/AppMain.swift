@@ -1188,6 +1188,7 @@ final class DesktopCanvasUIView: UIView {
     var onNeedVideoKeyframe: (() -> Void)?
     var onDecoderFailedNeedKeyframe: (() -> Void)?
     var onVideoFrameEnqueuedForDisplay: ((CMTime, UInt64) -> Void)?
+    var onPostUnlockKeyframeDisplayed: ((UInt64) -> Void)?
     var onBoundsChanged: ((CGSize) -> Void)?
 
     var acceptsVisibleLiveVideo: Bool {
@@ -1442,6 +1443,13 @@ final class DesktopCanvasUIView: UIView {
         }
     }
 
+    var isBackgroundSuspended: Bool {
+        renderStateLock.lock()
+        let v = phoneBackgroundPaused
+        renderStateLock.unlock()
+        return v
+    }
+
     /// Authoritative thread-safe stream & format advancement gate:
     /// - ONLY advances `(streamEpoch, formatVersion)` when strictly newer;
     /// - Atomically bumps `renderEpoch` under `renderStateLock` and flushes queued decoder state so no stale
@@ -1493,6 +1501,7 @@ final class DesktopCanvasUIView: UIView {
         cachedKeyframe: CMSampleBuffer?,
         cachedEpoch: UInt64,
         cachedFormatVer: UInt64,
+        cachedServerEncodeEpoch: UInt64 = 0,
         forceFlush: Bool
     ) {
         CATransaction.begin()
@@ -1568,7 +1577,8 @@ final class DesktopCanvasUIView: UIView {
                 isKeyframe: true,
                 isStaticPreview: true,
                 sampleStreamEpoch: cachedEpoch,
-                sampleFormatVersion: cachedFormatVer
+                sampleFormatVersion: cachedFormatVer,
+                sampleServerEncodeEpoch: cachedServerEncodeEpoch
             )
         }
         if canOffMain {
@@ -1610,7 +1620,8 @@ final class DesktopCanvasUIView: UIView {
         isKeyframe: Bool,
         isStaticPreview: Bool,
         sampleStreamEpoch: UInt64,
-        sampleFormatVersion: UInt64
+        sampleFormatVersion: UInt64,
+        sampleServerEncodeEpoch: UInt64 = 0
     ) {
         renderStateLock.lock()
         let epoch = renderEpoch
@@ -1680,23 +1691,31 @@ final class DesktopCanvasUIView: UIView {
 
                 renderer.enqueue(sbuf)
                 var acceptedLive = false
-                if !isStaticPreview {
-                    self.renderStateLock.lock()
-                    if self.renderEpoch == epoch &&
-                       !self.phoneBackgroundPaused &&
-                       self.streamEpoch == sampleStreamEpoch &&
-                       self.formatVersion == sampleFormatVersion {
+                var acceptedPreviewKeyframe = false
+                self.renderStateLock.lock()
+                if self.renderEpoch == epoch &&
+                   !self.phoneBackgroundPaused &&
+                   self.streamEpoch == sampleStreamEpoch &&
+                   self.formatVersion == sampleFormatVersion {
+                    if !isStaticPreview {
                         if isKeyframe {
                             self.needsLiveKeyframe = false
                             self.isActivelyPlayingLive = true
                         }
                         acceptedLive = true
+                    } else if isKeyframe && sampleServerEncodeEpoch > 0 {
+                        acceptedPreviewKeyframe = true
                     }
-                    self.renderStateLock.unlock()
                 }
+                self.renderStateLock.unlock()
                 if acceptedLive {
                     let pts = CMSampleBufferGetPresentationTimeStamp(sbuf)
                     self.onVideoFrameEnqueuedForDisplay?(pts, sampleStreamEpoch)
+                    if isKeyframe {
+                        self.onPostUnlockKeyframeDisplayed?(sampleServerEncodeEpoch)
+                    }
+                } else if acceptedPreviewKeyframe {
+                    self.onPostUnlockKeyframeDisplayed?(sampleServerEncodeEpoch)
                 }
             }
             return
@@ -1752,23 +1771,31 @@ final class DesktopCanvasUIView: UIView {
 
             self.videoLayer.enqueue(sbuf)
             var acceptedLive = false
-            if !isStaticPreview {
-                self.renderStateLock.lock()
-                if self.renderEpoch == epoch &&
-                   !self.phoneBackgroundPaused &&
-                   self.streamEpoch == sampleStreamEpoch &&
-                   self.formatVersion == sampleFormatVersion {
+            var acceptedPreviewKeyframe = false
+            self.renderStateLock.lock()
+            if self.renderEpoch == epoch &&
+               !self.phoneBackgroundPaused &&
+               self.streamEpoch == sampleStreamEpoch &&
+               self.formatVersion == sampleFormatVersion {
+                if !isStaticPreview {
                     if isKeyframe {
                         self.needsLiveKeyframe = false
                         self.isActivelyPlayingLive = true
                     }
                     acceptedLive = true
+                } else if isKeyframe && sampleServerEncodeEpoch > 0 {
+                    acceptedPreviewKeyframe = true
                 }
-                self.renderStateLock.unlock()
             }
+            self.renderStateLock.unlock()
             if acceptedLive {
                 let pts = CMSampleBufferGetPresentationTimeStamp(sbuf)
                 self.onVideoFrameEnqueuedForDisplay?(pts, sampleStreamEpoch)
+                if isKeyframe {
+                    self.onPostUnlockKeyframeDisplayed?(sampleServerEncodeEpoch)
+                }
+            } else if acceptedPreviewKeyframe {
+                self.onPostUnlockKeyframeDisplayed?(sampleServerEncodeEpoch)
             }
         }
 
@@ -1836,6 +1863,7 @@ final class DesktopCanvasUIView: UIView {
         isKeyframe: Bool = false,
         streamEpoch sampleStreamEpoch: UInt64,
         formatVersion sampleFormatVersion: UInt64,
+        serverEncodeEpoch sampleServerEncodeEpoch: UInt64 = 0,
         logicalSize: CGSize,
         normCursor: CGPoint,
         userTouching: Bool
@@ -1869,16 +1897,18 @@ final class DesktopCanvasUIView: UIView {
             isKeyframe: isKeyframe,
             isStaticPreview: false,
             sampleStreamEpoch: sampleStreamEpoch,
-            sampleFormatVersion: sampleFormatVersion
+            sampleFormatVersion: sampleFormatVersion,
+            sampleServerEncodeEpoch: sampleServerEncodeEpoch
         )
     }
 
+    @discardableResult
     func renderVncFrame(
         _ cgImg: CGImage,
         logicalSize: CGSize,
         normCursor: CGPoint,
         userTouching: Bool
-    ) {
+    ) -> Bool {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         imageLayer.contents = cgImg
@@ -1894,6 +1924,10 @@ final class DesktopCanvasUIView: UIView {
         }
         updateLayerVisibilityNoTransaction()
         CATransaction.commit()
+        renderStateLock.lock()
+        let visibleNow = showImage && !phoneBackgroundPaused
+        renderStateLock.unlock()
+        return visibleNow
     }
 
     func updateCursorState(normCursor: CGPoint, logicalSize: CGSize, userTouching: Bool) {
@@ -2830,6 +2864,11 @@ final class IOSHardwareVideoEngine: ObservableObject {
     private var latestKeyframeSample: CMSampleBuffer?
     private var latestKeyframeStreamEpoch: UInt64 = 0
     private var latestKeyframeFormatVersion: UInt64 = 0
+    private var latestKeyframeServerEncodeEpoch: UInt64 = 0
+    private var latestServerEncodeEpoch: UInt64 = 0
+    private var minUnlockedServerEncodeEpoch: UInt64 = 0
+    private var highestVideoLockSeq: UInt64 = 0
+    private var videoLockedAtomic: Bool = false
     private var streamEpoch: UInt64 = 0
     private var formatVersion: UInt64 = 0
     private var waitingForKeyframe = true
@@ -2902,6 +2941,10 @@ final class IOSHardwareVideoEngine: ObservableObject {
         latestKeyframeSample = nil
         latestKeyframeStreamEpoch = 0
         latestKeyframeFormatVersion = 0
+        latestServerEncodeEpoch = 0
+        minUnlockedServerEncodeEpoch = 0
+        highestVideoLockSeq = 0
+        videoLockedAtomic = false
         waitingForKeyframe = true
         rxDeliveredFirstFrame = false
         trailingKeyframeWorkItem?.cancel()
@@ -3156,6 +3199,10 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     self.decoderLock.lock()
                     self.streamEpoch &+= 1
                     self.formatVersion = 0
+                    self.latestServerEncodeEpoch = 0
+                    self.minUnlockedServerEncodeEpoch = 0
+                    self.highestVideoLockSeq = 0
+                    self.videoLockedAtomic = false
                     self.currentFormatDesc = nil
                     self.latestKeyframeSample = nil
                     self.latestKeyframeStreamEpoch = 0
@@ -3356,7 +3403,22 @@ final class IOSHardwareVideoEngine: ObservableObject {
             if plen == 0 {
                 rxStreamBuf.removeFirst(10)
                 if ptype == 0x17 {
-                    // `0x17 IDLE_HEARTBEAT` (0-byte payload): static desktop keepalive already recorded above.
+                    // `0x17 IDLE_HEARTBEAT` (0-byte payload): static desktop keepalive + authoritative bit 0x04 Mac lock flag!
+                    let macLocked = (pflags & 0x04) != 0
+                    if macLocked {
+                        decoderLock.lock()
+                        videoLockedAtomic = true
+                        decoderLock.unlock()
+                    }
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                        SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(
+                            macLocked,
+                            lockSeq: 0,
+                            minEncodeEpoch: 0,
+                            epoch: logicalEpoch
+                        )
+                    }
                     continue
                 } else if ptype == 0x16 {
                     DispatchQueue.main.async {
@@ -3376,11 +3438,21 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     let scNeed = (pflags & 0x01) != 0
                     let axNeed = (pflags & 0x02) != 0
                     let macLocked = (pflags & 0x04) != 0
+                    if macLocked {
+                        decoderLock.lock()
+                        videoLockedAtomic = true
+                        decoderLock.unlock()
+                    }
                     DispatchQueue.main.async { [weak self] in
                         guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
                         self.permissionNeeded = scNeed
                         self.axPermissionNeeded = axNeed
-                        SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(macLocked, epoch: logicalEpoch)
+                        SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(
+                            macLocked,
+                            lockSeq: 0,
+                            minEncodeEpoch: 0,
+                            epoch: logicalEpoch
+                        )
                         if scNeed {
                             SharedVoiceDesktopHub.shared.onVideoPermissionNeeded(epoch: logicalEpoch)
                         }
@@ -3461,11 +3533,121 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     )
                 }
             }
-        case 0x17: // IDLE_HEARTBEAT (optional timestamp/metrics payload)
-            break
+        case 0x17: // IDLE_HEARTBEAT (optional timestamp/metrics payload + bit 0x04 lock flag)
+            let macLocked = (flags & 0x04) != 0
+            if macLocked {
+                decoderLock.lock()
+                videoLockedAtomic = true
+                decoderLock.unlock()
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(
+                    macLocked,
+                    lockSeq: 0,
+                    minEncodeEpoch: 0,
+                    epoch: logicalEpoch
+                )
+            }
+        case 0x18: // LOCK_STATE ("LOCK_STATE:LOCKED|UNLOCKED|PENDING|DISABLED")
+            guard payload.count <= 96,
+                  let text = String(data: payload, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() else { return }
+            if text == "LOCK_STATE:LOCKED" {
+                decoderLock.lock()
+                videoLockedAtomic = true
+                decoderLock.unlock()
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                    SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(true, lockSeq: 0, minEncodeEpoch: 0, epoch: logicalEpoch)
+                }
+            } else if text == "LOCK_STATE:UNLOCKED" {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                    SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(false, lockSeq: 0, minEncodeEpoch: 0, epoch: logicalEpoch)
+                }
+            }
+        case 0x1A: // LOCK_SYNC (17 bytes: [stateByte(1), lockSeq_u64_be(8), encodeEpoch_u64_be(8)])
+            guard payload.count >= 17 else { return }
+            let b = [UInt8](payload)
+            let stateByte = b[0]
+            var seq: UInt64 = 0
+            var epVal: UInt64 = 0
+            for i in 1...8 { seq = (seq << 8) | UInt64(b[i]) }
+            for i in 9...16 { epVal = (epVal << 8) | UInt64(b[i]) }
+            decoderLock.lock()
+            if seq < highestVideoLockSeq {
+                decoderLock.unlock()
+                return
+            }
+            highestVideoLockSeq = seq
+            if stateByte == 1 {
+                videoLockedAtomic = true
+                let nextMin = epVal &+ 1
+                if nextMin > minUnlockedServerEncodeEpoch {
+                    minUnlockedServerEncodeEpoch = nextMin
+                }
+            } else if stateByte == 0 {
+                if epVal > minUnlockedServerEncodeEpoch {
+                    minUnlockedServerEncodeEpoch = epVal
+                }
+            }
+            let minReq = minUnlockedServerEncodeEpoch
+            decoderLock.unlock()
+            if stateByte == 1 || stateByte == 0 {
+                let isLocked = (stateByte == 1)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                    SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(
+                        isLocked,
+                        lockSeq: seq,
+                        minEncodeEpoch: minReq,
+                        epoch: logicalEpoch
+                    )
+                }
+            }
         default:
             break
         }
+    }
+
+    func purgeDecoderForMacLock(minNextServerEncodeEpoch: UInt64 = 0) {
+        decoderLock.lock()
+        videoLockedAtomic = true
+        streamEpoch &+= 1
+        formatVersion &+= 1
+        if minNextServerEncodeEpoch > minUnlockedServerEncodeEpoch {
+            minUnlockedServerEncodeEpoch = minNextServerEncodeEpoch
+        } else if latestServerEncodeEpoch > 0 && (latestServerEncodeEpoch &+ 1) > minUnlockedServerEncodeEpoch {
+            minUnlockedServerEncodeEpoch = latestServerEncodeEpoch &+ 1
+        }
+        latestKeyframeSample = nil
+        latestKeyframeStreamEpoch = 0
+        latestKeyframeFormatVersion = 0
+        waitingForKeyframe = true
+        rxDeliveredFirstFrame = false
+        let newStreamEp = streamEpoch
+        let newFmtVer = formatVersion
+        decoderLock.unlock()
+
+        if hasFirstFrame { hasFirstFrame = false }
+        SharedVoiceDesktopHub.shared.advanceCanvasStreamFormatImmediately(
+            streamEpoch: newStreamEp,
+            formatVersion: newFmtVer
+        )
+    }
+
+    func markVideoUnlockedOnHubApproval(minNextServerEncodeEpoch: UInt64 = 0) {
+        decoderLock.lock()
+        videoLockedAtomic = false
+        if minNextServerEncodeEpoch > minUnlockedServerEncodeEpoch {
+            minUnlockedServerEncodeEpoch = minNextServerEncodeEpoch
+        }
+        if latestServerEncodeEpoch > 0 && minUnlockedServerEncodeEpoch > 0 && latestServerEncodeEpoch < minUnlockedServerEncodeEpoch {
+            latestKeyframeSample = nil
+            waitingForKeyframe = true
+            rxDeliveredFirstFrame = false
+        }
+        decoderLock.unlock()
     }
 
     private func handleVideoConfigPayload(_ payload: Data, attempt: UInt64, logicalEpoch: UInt64) {
@@ -3482,6 +3664,13 @@ final class IOSHardwareVideoEngine: ObservableObject {
         let ppsLen = (Int(bytes[ppsOff]) << 8) | Int(bytes[ppsOff + 1])
         guard ppsLen > 0, ppsOff + 2 + ppsLen <= bytes.count else { return }
         let pps = Array(bytes[(ppsOff + 2)..<(ppsOff + 2 + ppsLen)])
+        var parsedServerEncodeEpoch: UInt64 = 0
+        let epochOff = ppsOff + 2 + ppsLen
+        if bytes.count >= epochOff + 8 {
+            for i in 0..<8 {
+                parsedServerEncodeEpoch = (parsedServerEncodeEpoch << 8) | UInt64(bytes[epochOff + i])
+            }
+        }
 
         var fmtOut: CMFormatDescription?
         let st: OSStatus = sps.withUnsafeBufferPointer { spsBuf in
@@ -3506,8 +3695,16 @@ final class IOSHardwareVideoEngine: ObservableObject {
         guard st == noErr, let desc = fmtOut else { return }
 
         decoderLock.lock()
+        if parsedServerEncodeEpoch > 0 && minUnlockedServerEncodeEpoch > 0 && parsedServerEncodeEpoch < minUnlockedServerEncodeEpoch {
+            decoderLock.unlock()
+            return
+        }
         let prevDesc = currentFormatDesc
-        let formatChanged = (prevDesc == nil) || !CMFormatDescriptionEqual(prevDesc, otherFormatDescription: desc)
+        let serverEpochChanged = (parsedServerEncodeEpoch > 0 && parsedServerEncodeEpoch != latestServerEncodeEpoch)
+        if parsedServerEncodeEpoch > 0 {
+            latestServerEncodeEpoch = parsedServerEncodeEpoch
+        }
+        let formatChanged = (prevDesc == nil) || !CMFormatDescriptionEqual(prevDesc, otherFormatDescription: desc) || serverEpochChanged
         let hadPreviousDesc = (prevDesc != nil)
         if formatChanged {
             currentFormatDesc = desc
@@ -3553,9 +3750,14 @@ final class IOSHardwareVideoEngine: ObservableObject {
         }
     }
 
-    func currentCachedKeyframeSnapshot() -> (sample: CMSampleBuffer?, streamEpoch: UInt64, formatVersion: UInt64) {
+    func currentCachedKeyframeSnapshot() -> (sample: CMSampleBuffer?, streamEpoch: UInt64, formatVersion: UInt64, serverEncodeEpoch: UInt64) {
         decoderLock.lock()
-        let snap = (latestKeyframeSample, latestKeyframeStreamEpoch, latestKeyframeFormatVersion)
+        let snap = (
+            latestKeyframeSample,
+            latestKeyframeStreamEpoch,
+            latestKeyframeFormatVersion,
+            latestKeyframeSample != nil ? latestKeyframeServerEncodeEpoch : 0
+        )
         decoderLock.unlock()
         return snap
     }
@@ -3576,10 +3778,31 @@ final class IOSHardwareVideoEngine: ObservableObject {
         let auLen = payload.count
         guard auLen > 4 else { return }
 
+        let lockSnap = SharedVoiceDesktopHub.shared.atomicLockGateSnapshot()
+        if lockSnap.locked {
+            return
+        }
+
         decoderLock.lock()
+        if videoLockedAtomic {
+            decoderLock.unlock()
+            return
+        }
+        if minUnlockedServerEncodeEpoch > 0 && latestServerEncodeEpoch > 0 && latestServerEncodeEpoch < minUnlockedServerEncodeEpoch {
+            decoderLock.unlock()
+            requestImmediateKeyframe()
+            return
+        }
+        if lockSnap.awaitingPostUnlockKeyframe && !isKeyframe {
+            waitingForKeyframe = true
+            decoderLock.unlock()
+            requestImmediateKeyframe()
+            return
+        }
         let fmtDesc = currentFormatDesc
         let curStreamEpoch = streamEpoch
         let curFormatVer = formatVersion
+        let curSrvEncodeEpoch = latestServerEncodeEpoch
         if isKeyframe && fmtDesc != nil {
             waitingForKeyframe = false
         }
@@ -3658,6 +3881,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
             latestKeyframeSample = sbuf
             latestKeyframeStreamEpoch = curStreamEpoch
             latestKeyframeFormatVersion = curFormatVer
+            latestKeyframeServerEncodeEpoch = curSrvEncodeEpoch
         }
         let firstRxFrame = !rxDeliveredFirstFrame
         if firstRxFrame {
@@ -3667,7 +3891,12 @@ final class IOSHardwareVideoEngine: ObservableObject {
 
         // iOS 17+ zero-main-thread fast path: steady-state frames enqueue directly onto AVSampleBufferVideoRenderer
         // without contending with 120Hz finger tracking on DispatchQueue.main!
-        if !firstRxFrame, #available(iOS 17.0, *) {
+        // While awaiting a verified post-unlock keyframe, force main-thread verification so stale frames never bypass the lock shield!
+        let liveGate = SharedVoiceDesktopHub.shared.atomicLockGateSnapshot()
+        if liveGate.locked {
+            return
+        }
+        if !firstRxFrame, !liveGate.awaitingPostUnlockKeyframe, #available(iOS 17.0, *) {
             SharedVoiceDesktopHub.shared.fastDeliverHardwareVideoSampleOffMain(
                 sbuf,
                 isKeyframe: isKeyframe,
@@ -3682,6 +3911,14 @@ final class IOSHardwareVideoEngine: ObservableObject {
                   self.connected,
                   self.attemptId == attempt,
                   self.boundLogicalEpoch == logicalEpoch else { return }
+            let gateNow = SharedVoiceDesktopHub.shared.atomicLockGateSnapshot()
+            guard !SharedVoiceDesktopHub.shared.macReportedLocked && !gateNow.locked else { return }
+            if gateNow.awaitingPostUnlockKeyframe {
+                guard isKeyframe && (gateNow.minEncodeEpoch == 0 || curSrvEncodeEpoch >= gateNow.minEncodeEpoch) else {
+                    self.requestImmediateKeyframe()
+                    return
+                }
+            }
             if self.permissionNeeded { self.permissionNeeded = false }
             if self.decoderStalled { self.decoderStalled = false }
             let firstNow = !self.hasFirstFrame
@@ -3694,6 +3931,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
                 isKeyframe: isKeyframe,
                 streamEpoch: curStreamEpoch,
                 formatVersion: curFormatVer,
+                serverEncodeEpoch: curSrvEncodeEpoch,
                 logicalSize: self.logicalSize,
                 isFirstFrame: firstNow
             )
@@ -3864,6 +4102,10 @@ final class IOSHardwareVideoEngine: ObservableObject {
         latestKeyframeSample = nil
         latestKeyframeStreamEpoch = 0
         latestKeyframeFormatVersion = 0
+        latestServerEncodeEpoch = 0
+        minUnlockedServerEncodeEpoch = 0
+        highestVideoLockSeq = 0
+        videoLockedAtomic = false
         waitingForKeyframe = true
         rxDeliveredFirstFrame = false
         trailingKeyframeWorkItem?.cancel()
@@ -3965,7 +4207,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
         conn.send(content: pkt, completion: .contentProcessed { _ in })
     }
 
-    func sendEndSessionAndStop() {
+    func sendEndSessionAndStop(reasonCode: String = "USER_BTN") {
         sessionDesired = false
         attemptId &+= 1
         reconnectWorkItem?.cancel()
@@ -3995,6 +4237,10 @@ final class IOSHardwareVideoEngine: ObservableObject {
         latestKeyframeSample = nil
         latestKeyframeStreamEpoch = 0
         latestKeyframeFormatVersion = 0
+        latestServerEncodeEpoch = 0
+        minUnlockedServerEncodeEpoch = 0
+        highestVideoLockSeq = 0
+        videoLockedAtomic = false
         waitingForKeyframe = true
         rxDeliveredFirstFrame = false
         trailingKeyframeWorkItem?.cancel()
@@ -4011,7 +4257,19 @@ final class IOSHardwareVideoEngine: ObservableObject {
         SharedVoiceDesktopHub.shared.onHardwareVideoStopped()
 
         if let conn = activeConn {
-            let pkt = Data([0x50, 0x48, 0x44, 0x56, 0x13, 0x00, 0x00, 0x00, 0x00, 0x00])
+            let cleanReason = Array(reasonCode.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32).utf8)
+            let plen = cleanReason.count
+            var pkt = Data([
+                0x50, 0x48, 0x44, 0x56,
+                0x13, 0x00,
+                UInt8((plen >> 24) & 0xFF),
+                UInt8((plen >> 16) & 0xFF),
+                UInt8((plen >> 8) & 0xFF),
+                UInt8(plen & 0xFF)
+            ])
+            if !cleanReason.isEmpty {
+                pkt.append(contentsOf: cleanReason)
+            }
             conn.send(content: pkt, completion: .contentProcessed { _ in
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.16) {
                     conn.cancel()
@@ -4031,6 +4289,10 @@ final class IOSHardwareVideoEngine: ObservableObject {
         latestKeyframeSample = nil
         latestKeyframeStreamEpoch = 0
         latestKeyframeFormatVersion = 0
+        latestServerEncodeEpoch = 0
+        minUnlockedServerEncodeEpoch = 0
+        highestVideoLockSeq = 0
+        videoLockedAtomic = false
         waitingForKeyframe = true
         rxDeliveredFirstFrame = false
         trailingKeyframeWorkItem?.cancel()
@@ -4163,7 +4425,16 @@ final class IOSBuiltinVncEngine: ObservableObject {
     private var pendingImage: CGImage?
     private var pendingLogicalSize = CGSize(width: 1280, height: 800)
     private var pendingFrameAttemptId: UInt64 = 0
+    private var pendingFrameLockGen: UInt64 = 0
+    private var vncLockPurgeGen: UInt64 = 0
     private var framePushScheduled = false
+
+    private func currentVncLockPurgeGen() -> UInt64 {
+        frameLock.lock()
+        let gen = vncLockPurgeGen
+        frameLock.unlock()
+        return gen
+    }
 
     private let inputQueue = DispatchQueue(
         label: "com.pockethud.voice.vnc.input",
@@ -4372,6 +4643,7 @@ final class IOSBuiltinVncEngine: ObservableObject {
                     return
                 }
 
+                let stepLockGen = currentVncLockPurgeGen()
                 let stepRc = phud_rfb_step(cli)
                 if stepRc < 0 {
                     shouldBreak = true
@@ -4443,7 +4715,8 @@ final class IOSBuiltinVncEngine: ObservableObject {
                                         cgImg,
                                         logicalSize: CGSize(width: CGFloat(lw), height: CGFloat(lh)),
                                         attemptId: attemptId,
-                                        logicalEpoch: logicalEpoch
+                                        logicalEpoch: logicalEpoch,
+                                        lockGen: stepLockGen
                                     )
                                 }
                             }
@@ -4473,11 +4746,26 @@ final class IOSBuiltinVncEngine: ObservableObject {
         }
     }
 
-    private func scheduleFramePush(_ cgImg: CGImage, logicalSize: CGSize, attemptId: UInt64, logicalEpoch: UInt64) {
+    func purgeFrameForMacLock() {
         frameLock.lock()
+        pendingImage = nil
+        framePushScheduled = false
+        vncLockPurgeGen &+= 1
+        frameLock.unlock()
+        hasFirstFrame = false
+        latestDesktopImage = nil
+    }
+
+    private func scheduleFramePush(_ cgImg: CGImage, logicalSize: CGSize, attemptId: UInt64, logicalEpoch: UInt64, lockGen: UInt64) {
+        frameLock.lock()
+        guard lockGen == vncLockPurgeGen else {
+            frameLock.unlock()
+            return
+        }
         pendingImage = cgImg
         pendingLogicalSize = logicalSize
         pendingFrameAttemptId = attemptId
+        pendingFrameLockGen = lockGen
         let needSchedule = !framePushScheduled
         framePushScheduled = true
         frameLock.unlock()
@@ -4494,9 +4782,13 @@ final class IOSBuiltinVncEngine: ObservableObject {
         let img = pendingImage
         let sz = pendingLogicalSize
         let frameAttempt = pendingFrameAttemptId
+        let frameLockGen = pendingFrameLockGen
+        let curLockGen = vncLockPurgeGen
         pendingImage = nil
         framePushScheduled = false
         frameLock.unlock()
+
+        guard frameLockGen == curLockGen else { return }
 
         ptrLock.lock()
         let stillMatching = running && (connectAttemptId == frameAttempt) && (boundLogicalEpoch == expectedEpoch)
@@ -5047,6 +5339,17 @@ final class SharedVoiceDesktopHub: ObservableObject {
     private var currentSessionToken: String = ""
     private var pendingPairing: PendingPairingCandidate? = nil
 
+    private let lockGateLock = NSLock()
+    private var voiceChannelLocked: Bool = false
+    private var voiceHighestLockSeq: UInt64 = 0
+    private var videoChannelLocked: Bool = false
+    private var videoHighestLockSeq: UInt64 = 0
+    private var effectiveLockEngagedAtomic: Bool = false
+    private var awaitingPostUnlockKeyframeAtomic: Bool = false
+    private var minPostUnlockServerEncodeEpoch: UInt64 = 0
+    private var manualLockLatchedEpoch: UInt64 = 0
+    private var hadVerifiedExternalGlassesInSession: Bool = (UIScreen.screens.count > 1)
+
     private let fpsLock = NSLock()
     private var maxCountedRenderedPts: CMTime = .invalid
     private var fpsStreamEpoch: UInt64 = 0
@@ -5120,6 +5423,10 @@ final class SharedVoiceDesktopHub: ObservableObject {
         let ep = logicalSessionEpoch
         let gen = configGeneration
         sessionStateLock.unlock()
+        pendingUnplugWorkItem?.cancel()
+        pendingUnplugWorkItem = nil
+        hadVerifiedExternalGlassesInSession = externalGlassesConnected
+        resetLockGateStateOnSessionEnd()
         resetMeasuredFps()
         cancelAllTrackpadInteractions(endActiveDrag: false)
         return (ep, gen)
@@ -5279,7 +5586,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         resetMeasuredFps()
 
         if disconnectIfNeeded && isAnySessionActive {
-            stopAllDesktopStreams(explicitEnd: true)
+            stopAllDesktopStreams(explicitEnd: true, reasonCode: "PURGE")
             voice.sendEndAndTeardownForPurge()
         } else {
             stopAllDesktopStreams(explicitEnd: false)
@@ -5297,13 +5604,13 @@ final class SharedVoiceDesktopHub: ObservableObject {
         reapplyPhonePowerAndBrightnessPolicy()
     }
 
-    func resetRuntimeTargetOnSecretSwitch() {
+    func resetRuntimeTargetOnSecretSwitch(reasonCode: String = "SECRET_SWITCH") {
         sessionStateLock.lock()
         configGeneration &+= 1
         pendingPairing = nil
         sessionStateLock.unlock()
         if isAnySessionActive {
-            voice.userDisconnect()
+            voice.userDisconnect(reasonCode: reasonCode)
         }
         confirmedPairingSecret = ""
         lastKnownHosts = []
@@ -5482,6 +5789,38 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func recoverSingleCanvas(_ view: DesktopCanvasUIView, forceFlush: Bool) {
+        let gateSnap = atomicLockGateSnapshot()
+        guard !gateSnap.locked else { return }
+        if gateSnap.awaitingPostUnlockKeyframe {
+            let authFmt = video.currentAuthoritativeStreamFormat()
+            if authFmt.streamEpoch != 0 && authFmt.formatVersion != 0 {
+                _ = view.configureStreamFormat(streamEpoch: authFmt.streamEpoch, formatVersion: authFmt.formatVersion)
+            }
+            let snap = video.currentCachedKeyframeSnapshot()
+            guard video.hasFirstFrame,
+                  snap.sample != nil,
+                  (gateSnap.minEncodeEpoch == 0 || snap.serverEncodeEpoch >= gateSnap.minEncodeEpoch) else {
+                if view.showImage && video.connected {
+                    video.requestImmediateKeyframe()
+                }
+                return
+            }
+            let targetEp = authFmt.streamEpoch != 0 ? authFmt.streamEpoch : snap.streamEpoch
+            let targetVer = authFmt.formatVersion != 0 ? authFmt.formatVersion : snap.formatVersion
+            view.recoverVideoPresentationIfNeeded(
+                streamEpoch: targetEp,
+                formatVersion: targetVer,
+                logicalSize: video.logicalSize,
+                normCursor: normCursor,
+                userTouching: userTouchingCursor || isKeyboardHoldingCursorFocus,
+                cachedKeyframe: snap.sample,
+                cachedEpoch: snap.streamEpoch,
+                cachedFormatVer: snap.formatVersion,
+                cachedServerEncodeEpoch: snap.serverEncodeEpoch,
+                forceFlush: forceFlush
+            )
+            return
+        }
         guard video.hasFirstFrame else { return }
         let snap = video.currentCachedKeyframeSnapshot()
         let authFmt = video.currentAuthoritativeStreamFormat()
@@ -5496,6 +5835,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
             cachedKeyframe: snap.sample,
             cachedEpoch: snap.streamEpoch,
             cachedFormatVer: snap.formatVersion,
+            cachedServerEncodeEpoch: snap.serverEncodeEpoch,
             forceFlush: forceFlush
         )
     }
@@ -5512,6 +5852,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
             view.onVideoFrameEnqueuedForDisplay = { [weak self] pts, ep in
                 self?.recordRenderedVideoFramePts(pts, streamEpoch: ep)
             }
+            view.onPostUnlockKeyframeDisplayed = { [weak self] encEpoch in
+                self?.confirmPostUnlockKeyframeDisplayed(serverEncodeEpoch: encEpoch)
+            }
             view.onBoundsChanged = { [weak self] sz in
                 guard let self = self, sz.width > 1, sz.height > 1 else { return }
                 if abs(self.phoneCanvasBounds.width - sz.width) > 0.5 || abs(self.phoneCanvasBounds.height - sz.height) > 0.5 {
@@ -5524,11 +5867,21 @@ final class SharedVoiceDesktopHub: ObservableObject {
             canvases.add(view)
             syncOffMainCanvasSnapshot()
         }
+        let gateSnap = atomicLockGateSnapshot()
+        if gateSnap.locked {
+            view.clearVideoFrame()
+            view.clearVncFrame()
+            return
+        }
         let authFmt = video.currentAuthoritativeStreamFormat()
         if authFmt.streamEpoch != 0 && authFmt.formatVersion != 0 {
             _ = view.configureStreamFormat(streamEpoch: authFmt.streamEpoch, formatVersion: authFmt.formatVersion)
         }
-        if video.hasFirstFrame {
+        if gateSnap.awaitingPostUnlockKeyframe {
+            // Preserve `configureStreamFormat` while awaiting post-unlock keyframe so the first valid IDR decodes under the shield!
+            view.clearVncFrame()
+            recoverSingleCanvas(view, forceFlush: false)
+        } else if video.hasFirstFrame {
             recoverSingleCanvas(view, forceFlush: false)
         } else if let img = vnc.latestDesktopImage {
             view.renderVncFrame(
@@ -5567,7 +5920,11 @@ final class SharedVoiceDesktopHub: ObservableObject {
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.pendingVncFallbackWorkItem = nil
+            // CRITICAL (macOS 26 ScreensharingAgent): NEVER open a competing remote :5900 VNC viewer while :48021/:48020
+            // are active and Screen Recording TCC is granted — disconnecting a second :5900 viewer triggers loginwindow re-lock!
+            let needVncFallback = self.video.permissionNeeded || (!self.video.connected && !self.video.connecting)
             guard self.isEpochActive(logicalEpoch),
+                  needVncFallback,
                   !self.video.hasFirstFrame,
                   !self.vnc.connected,
                   !self.vnc.connecting,
@@ -5575,7 +5932,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
             self.vnc.start(hosts: cleanHosts, username: username, password: password, logicalEpoch: logicalEpoch)
         }
         pendingVncFallbackWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.45, execute: work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.20, execute: work)
     }
 
     func startDesktopStreams(
@@ -5641,7 +5998,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         }
     }
 
-    func stopAllDesktopStreams(explicitEnd: Bool = false) {
+    func stopAllDesktopStreams(explicitEnd: Bool = false, reasonCode: String = "USER_BTN") {
         touchReleaseWorkItem?.cancel()
         touchReleaseWorkItem = nil
         pendingVncFallbackWorkItem?.cancel()
@@ -5650,8 +6007,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
         cancelAllTrackpadInteractions(endActiveDrag: false)
         closeFloatingKeyboardAndReleaseFocus()
         resetMeasuredFps()
+        resetLockGateStateOnSessionEnd()
         if explicitEnd {
-            video.sendEndSessionAndStop()
+            video.sendEndSessionAndStop(reasonCode: reasonCode)
         } else {
             video.stop()
         }
@@ -5665,6 +6023,8 @@ final class SharedVoiceDesktopHub: ObservableObject {
         streamEpoch: UInt64,
         formatVersion: UInt64
     ) {
+        let gateSnap = atomicLockGateSnapshot()
+        guard !gateSnap.locked && !gateSnap.awaitingPostUnlockKeyframe else { return }
         canvasSnapLock.lock()
         let refs = offMainCanvasRefs
         canvasSnapLock.unlock()
@@ -5683,9 +6043,19 @@ final class SharedVoiceDesktopHub: ObservableObject {
         isKeyframe: Bool,
         streamEpoch: UInt64,
         formatVersion: UInt64,
+        serverEncodeEpoch: UInt64 = 0,
         logicalSize: CGSize,
         isFirstFrame: Bool
     ) {
+        let gateSnap = atomicLockGateSnapshot()
+        guard !gateSnap.locked else { return }
+        if gateSnap.awaitingPostUnlockKeyframe {
+            guard isKeyframe,
+                  (gateSnap.minEncodeEpoch == 0 || serverEncodeEpoch >= gateSnap.minEncodeEpoch) else {
+                video.requestImmediateKeyframe()
+                return
+            }
+        }
         if isFirstFrame {
             pendingVncFallbackWorkItem?.cancel()
             pendingVncFallbackWorkItem = nil
@@ -5696,16 +6066,30 @@ final class SharedVoiceDesktopHub: ObservableObject {
             }
         }
         let localActive = userTouchingCursor || isKeyboardHoldingCursorFocus
-        for canvas in canvases.allObjects {
+        let activeCanvases = canvases.allObjects
+        if gateSnap.awaitingPostUnlockKeyframe && activeCanvases.isEmpty {
+            video.requestImmediateKeyframe()
+            return
+        }
+        for canvas in activeCanvases {
             canvas.enqueueVideoSampleBuffer(
                 sbuf,
                 isKeyframe: isKeyframe,
                 streamEpoch: streamEpoch,
                 formatVersion: formatVersion,
+                serverEncodeEpoch: serverEncodeEpoch,
                 logicalSize: logicalSize,
                 normCursor: normCursor,
                 userTouching: localActive
             )
+        }
+        if gateSnap.awaitingPostUnlockKeyframe &&
+           !isOverlayDesktopVisible &&
+           activeCanvases.contains(where: { !$0.isBackgroundSuspended }) {
+            // Pure-black blind OLED trackpad mode (`!externalGlassesConnected && (phoneManualBlackout || phonePocketLocked)`):
+            // phone canvas intentionally keeps `showImage == false` to preserve pure-black OLED, so confirm post-unlock
+            // once the verified post-unlock IDR (`serverEncodeEpoch >= minEncodeEpoch`) arrives on a foreground canvas.
+            confirmPostUnlockKeyframeDisplayed(serverEncodeEpoch: serverEncodeEpoch)
         }
     }
 
@@ -5739,31 +6123,225 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     @Published var macReportedLocked: Bool = false
+    @Published var awaitingUnlockedDesktopFrame: Bool = false
 
-    func onVideoReportedMacLockState(_ locked: Bool, epoch: UInt64) {
-        guard isEpochActive(epoch) else { return }
-        if macReportedLocked != locked {
-            macReportedLocked = locked
-        }
-        if locked {
-            if voice.connected {
-                voice.triggerEncryptedUnlock()
-            } else if !lastMacPassword.isEmpty && !vnc.connected && !vnc.connecting && !lastKnownHosts.isEmpty {
-                scheduleDelayedVncFallback(hosts: lastKnownHosts, username: lastMacUser, password: lastMacPassword, logicalEpoch: epoch)
+    var isCanvasDecodeBlockedByLock: Bool {
+        let snap = atomicLockGateSnapshot()
+        return macReportedLocked || snap.locked
+    }
+
+    var isDesktopInputBlockedByLock: Bool {
+        let snap = atomicLockGateSnapshot()
+        return macReportedLocked || awaitingUnlockedDesktopFrame || snap.locked || snap.awaitingPostUnlockKeyframe
+    }
+
+    func atomicLockGateSnapshot() -> (locked: Bool, awaitingPostUnlockKeyframe: Bool, minEncodeEpoch: UInt64) {
+        lockGateLock.lock()
+        let locked = voiceChannelLocked || videoChannelLocked
+        let awaitingKf = awaitingPostUnlockKeyframeAtomic
+        let minEp = minPostUnlockServerEncodeEpoch
+        lockGateLock.unlock()
+        return (locked, awaitingKf, minEp)
+    }
+
+    func latchManualMacLockForCurrentEpoch() {
+        let ep = currentLogicalSessionEpoch()
+        lockGateLock.lock()
+        manualLockLatchedEpoch = ep
+        lockGateLock.unlock()
+    }
+
+    func clearManualMacLockLatch() {
+        lockGateLock.lock()
+        manualLockLatchedEpoch = 0
+        lockGateLock.unlock()
+    }
+
+    func isManualMacLockLatched(forEpoch epoch: UInt64) -> Bool {
+        guard epoch != 0 else { return false }
+        lockGateLock.lock()
+        let latched = (manualLockLatchedEpoch == epoch)
+        lockGateLock.unlock()
+        return latched
+    }
+
+    private func resetLockGateStateOnSessionEnd() {
+        lockGateLock.lock()
+        voiceChannelLocked = false
+        voiceHighestLockSeq = 0
+        videoChannelLocked = false
+        videoHighestLockSeq = 0
+        effectiveLockEngagedAtomic = false
+        awaitingPostUnlockKeyframeAtomic = false
+        minPostUnlockServerEncodeEpoch = 0
+        manualLockLatchedEpoch = 0
+        lockGateLock.unlock()
+        if Thread.isMainThread {
+            if macReportedLocked { macReportedLocked = false }
+            if awaitingUnlockedDesktopFrame { awaitingUnlockedDesktopFrame = false }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                let snap = self.atomicLockGateSnapshot()
+                if !snap.locked && self.macReportedLocked { self.macReportedLocked = false }
+                if !snap.awaitingPostUnlockKeyframe && self.awaitingUnlockedDesktopFrame { self.awaitingUnlockedDesktopFrame = false }
             }
         }
     }
 
+    func confirmPostUnlockKeyframeDisplayed(serverEncodeEpoch: UInt64) {
+        lockGateLock.lock()
+        let locked = voiceChannelLocked || videoChannelLocked
+        let minEp = minPostUnlockServerEncodeEpoch
+        guard !locked, (minEp == 0 || serverEncodeEpoch >= minEp) else {
+            lockGateLock.unlock()
+            return
+        }
+        awaitingPostUnlockKeyframeAtomic = false
+        lockGateLock.unlock()
+        if Thread.isMainThread {
+            if awaitingUnlockedDesktopFrame {
+                awaitingUnlockedDesktopFrame = false
+            }
+        } else {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if !self.atomicLockGateSnapshot().awaitingPostUnlockKeyframe && self.awaitingUnlockedDesktopFrame {
+                    self.awaitingUnlockedDesktopFrame = false
+                }
+            }
+        }
+    }
+
+    func clearVoiceLockChannelOnDisconnect() {
+        lockGateLock.lock()
+        voiceChannelLocked = false
+        voiceHighestLockSeq = 0
+        let stillLocked = video.connected && videoChannelLocked
+        effectiveLockEngagedAtomic = stillLocked
+        lockGateLock.unlock()
+        if !stillLocked && macReportedLocked {
+            macReportedLocked = false
+        }
+    }
+
+    private func reconcileDualChannelLockTransition(epoch: UInt64, minEncodeEpoch: UInt64) {
+        guard isEpochActive(epoch) else { return }
+        lockGateLock.lock()
+        if !voice.connected { voiceChannelLocked = false }
+        if !video.connected { videoChannelLocked = false }
+        let effectiveLocked = (voice.connected && voiceChannelLocked) || (video.connected && videoChannelLocked)
+        let newlyEnteredLock = effectiveLocked && !effectiveLockEngagedAtomic
+        effectiveLockEngagedAtomic = effectiveLocked
+        var minEpochAdvanced = false
+        if minEncodeEpoch > minPostUnlockServerEncodeEpoch {
+            minPostUnlockServerEncodeEpoch = minEncodeEpoch
+            minEpochAdvanced = true
+        }
+        let targetMinEp = minPostUnlockServerEncodeEpoch
+        if effectiveLocked {
+            awaitingPostUnlockKeyframeAtomic = true
+        }
+        let awaitingKfNow = awaitingPostUnlockKeyframeAtomic
+        lockGateLock.unlock()
+
+        if effectiveLocked {
+            if !macReportedLocked { macReportedLocked = true }
+            if !awaitingUnlockedDesktopFrame { awaitingUnlockedDesktopFrame = true }
+            userTouchingCursor = false
+            cancelAllTrackpadInteractions(endActiveDrag: true)
+            closeFloatingKeyboardAndReleaseFocus()
+            if newlyEnteredLock || minEpochAdvanced {
+                video.purgeDecoderForMacLock(minNextServerEncodeEpoch: targetMinEp)
+            }
+            if newlyEnteredLock {
+                // Execute canvas clear & auto-unlock strictly ONCE per unlocked -> locked transition!
+                resetMeasuredFps()
+                vnc.purgeFrameForMacLock()
+                for canvas in canvases.allObjects {
+                    canvas.clearVideoFrame()
+                    canvas.clearVncFrame()
+                }
+                if !isManualMacLockLatched(forEpoch: epoch) {
+                    if voice.connected {
+                        voice.triggerEncryptedUnlock(force: false, userInitiated: false)
+                    } else if !lastMacPassword.isEmpty && !vnc.connected && !vnc.connecting && !lastKnownHosts.isEmpty {
+                        scheduleDelayedVncFallback(hosts: lastKnownHosts, username: lastMacUser, password: lastMacPassword, logicalEpoch: epoch)
+                    }
+                }
+            }
+        } else {
+            if macReportedLocked { macReportedLocked = false }
+            if awaitingUnlockedDesktopFrame != awaitingKfNow {
+                awaitingUnlockedDesktopFrame = awaitingKfNow
+            }
+            video.markVideoUnlockedOnHubApproval(minNextServerEncodeEpoch: targetMinEp)
+            if video.connected {
+                video.requestImmediateKeyframe()
+            }
+        }
+    }
+
+    func onVoiceReportedMacLockState(_ locked: Bool, lockSeq: UInt64 = 0, epoch: UInt64) {
+        guard isEpochActive(epoch) else { return }
+        lockGateLock.lock()
+        if lockSeq > 0 {
+            if lockSeq < voiceHighestLockSeq {
+                lockGateLock.unlock()
+                return
+            }
+            voiceHighestLockSeq = lockSeq
+            voiceChannelLocked = locked
+        } else if locked || voiceHighestLockSeq == 0 {
+            voiceChannelLocked = locked
+        } else {
+            lockGateLock.unlock()
+            return
+        }
+        lockGateLock.unlock()
+        reconcileDualChannelLockTransition(epoch: epoch, minEncodeEpoch: 0)
+    }
+
+    func onVideoReportedMacLockState(_ locked: Bool, lockSeq: UInt64 = 0, minEncodeEpoch: UInt64 = 0, epoch: UInt64) {
+        guard isEpochActive(epoch) else { return }
+        lockGateLock.lock()
+        if lockSeq > 0 {
+            if lockSeq < videoHighestLockSeq {
+                lockGateLock.unlock()
+                return
+            }
+            videoHighestLockSeq = lockSeq
+            videoChannelLocked = locked
+        } else if locked || videoHighestLockSeq == 0 {
+            videoChannelLocked = locked
+        } else {
+            lockGateLock.unlock()
+            return
+        }
+        lockGateLock.unlock()
+        reconcileDualChannelLockTransition(epoch: epoch, minEncodeEpoch: minEncodeEpoch)
+    }
+
     func deliverVncFrame(_ cgImg: CGImage, logicalSize: CGSize) {
-        guard !video.hasFirstFrame else { return }
+        let gateSnap = atomicLockGateSnapshot()
+        guard !gateSnap.locked, !video.hasFirstFrame else { return }
+        if gateSnap.awaitingPostUnlockKeyframe && (video.connected || gateSnap.minEncodeEpoch > 0) {
+            return
+        }
         let localActive = userTouchingCursor || isKeyboardHoldingCursorFocus
+        var displayedOnCanvasCount = 0
         for canvas in canvases.allObjects {
-            canvas.renderVncFrame(
+            if canvas.renderVncFrame(
                 cgImg,
                 logicalSize: logicalSize,
                 normCursor: normCursor,
                 userTouching: localActive
-            )
+            ) {
+                displayedOnCanvasCount += 1
+            }
+        }
+        if gateSnap.awaitingPostUnlockKeyframe && displayedOnCanvasCount > 0 {
+            confirmPostUnlockKeyframeDisplayed(serverEncodeEpoch: gateSnap.minEncodeEpoch)
         }
     }
 
@@ -5942,6 +6520,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         let nw = Int(screen.nativeBounds.width.rounded())
         let nh = Int(screen.nativeBounds.height.rounded())
         externalResolutionLabel = (nw > 0 && nh > 0) ? "\(nw)×\(nh)" : ""
+        hadVerifiedExternalGlassesInSession = true
         if !externalGlassesConnected {
             externalGlassesConnected = true
         }
@@ -5954,8 +6533,15 @@ final class SharedVoiceDesktopHub: ObservableObject {
 
     func scheduleGlassesUnplugCheck() {
         pendingUnplugWorkItem?.cancel()
+        pendingUnplugWorkItem = nil
+        // CRITICAL: Never arm an unplug disconnect check when no external glasses display was ever attached in this session!
+        guard externalGlassesConnected || hadVerifiedExternalGlassesInSession else { return }
+        let checkEpoch = currentLogicalSessionEpoch()
         let work = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
+            self.pendingUnplugWorkItem = nil
+            guard (self.externalGlassesConnected || self.hadVerifiedExternalGlassesInSession),
+                  self.currentLogicalSessionEpoch() == checkEpoch else { return }
             let stillHasExternalScene = UIApplication.shared.connectedScenes.contains { sc in
                 guard let ws = sc as? UIWindowScene, sc.activationState != .unattached else { return false }
                 let r = ws.session.role.rawValue
@@ -5964,14 +6550,19 @@ final class SharedVoiceDesktopHub: ObservableObject {
                        (self.phoneScreen != nil && ws.screen !== self.phoneScreen)
             }
             if !stillHasExternalScene && UIScreen.screens.count <= 1 {
-                self.handleGlassesUnplugged()
+                self.handleGlassesUnplugged(expectedEpoch: checkEpoch)
             }
         }
         pendingUnplugWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.85, execute: work)
     }
 
-    func handleGlassesUnplugged() {
+    func handleGlassesUnplugged(expectedEpoch: UInt64? = nil) {
+        guard externalGlassesConnected || hadVerifiedExternalGlassesInSession else { return }
+        if let exp = expectedEpoch, currentLogicalSessionEpoch() != exp {
+            return
+        }
+        hadVerifiedExternalGlassesInSession = false
         externalGlassesConnected = false
         externalResolutionLabel = ""
         if isAnySessionActive {
@@ -5979,12 +6570,13 @@ final class SharedVoiceDesktopHub: ObservableObject {
             phoneManualBlackout = false
             // CRITICAL: Call `voice.userDisconnect` directly (DO NOT call `stopAllDesktopStreams()` first!)
             // so `:48021` sends `0x13 END_SESSION` before tearing down its socket, and report honest lock request status!
-            voice.userDisconnect(reason: "", contextPrefix: "检测到头显拔出")
+            voice.userDisconnect(reason: "", contextPrefix: "检测到头显拔出", reasonCode: "GLASSES_UNPLUG")
         }
         reapplyPhonePowerAndBrightnessPolicy()
     }
 
     func routePointerDelta(rawDx: CGFloat, rawDy: CGFloat, surfaceWidth: CGFloat) {
+        guard !isDesktopInputBlockedByLock else { return }
         let stepDist = hypot(rawDx, rawDy)
         guard stepDist > 0 else { return }
 
@@ -6058,6 +6650,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func toggleDesktopKeyboard() {
+        guard !isDesktopInputBlockedByLock else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         cancelAllTrackpadInteractions(endActiveDrag: true)
         if desktopKeyboardVisible {
@@ -6099,7 +6692,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
 
     @discardableResult
     func handleDirectPhoneOverlayTap(atOverlayNorm tapOverlayPt: CGPoint) -> Bool {
-        guard isOverlayDesktopVisible, (video.hasFirstFrame || vnc.hasFirstFrame) else { return false }
+        guard !isDesktopInputBlockedByLock, isOverlayDesktopVisible, (video.hasFirstFrame || vnc.hasFirstFrame) else { return false }
         let layout = activeKeyboardLayoutMode
         if desktopKeyboardVisible {
             let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned, layout: layout)
@@ -6131,7 +6724,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     @discardableResult
     func handleHudOverlayClickIfHit() -> Bool {
         // NEVER swallow `(0.95, 0.95)` Mac clicks when in blackout trackpad mode without AR glasses!
-        guard isOverlayDesktopVisible, (video.hasFirstFrame || vnc.hasFirstFrame) else { return false }
+        guard !isDesktopInputBlockedByLock, isOverlayDesktopVisible, (video.hasFirstFrame || vnc.hasFirstFrame) else { return false }
         let layout = activeKeyboardLayoutMode
         if desktopKeyboardVisible {
             // Single authoritative coordinate (`hudCursorNorm`) shared 1:1 with `DesktopCornerKeyboardOverlay` rendering!
@@ -6162,6 +6755,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func routeMouseClick(rightButton: Bool, atNormPoint: CGPoint? = nil) {
+        guard !isDesktopInputBlockedByLock else { return }
         if let np = atNormPoint {
             normCursor = CGPoint(x: max(0.0, min(1.0, np.x)), y: max(0.0, min(1.0, np.y)))
             syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: true)
@@ -6190,7 +6784,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func routeScroll(up: Bool) {
-        guard !isKeyboardHoldingCursorFocus else { return }
+        guard !isDesktopInputBlockedByLock, !isKeyboardHoldingCursorFocus else { return }
         if video.connected {
             video.sendPointerOp(op: 2, arg: up ? 1 : 2, normX: normCursor.x, normY: normCursor.y)
         } else if vnc.connected {
@@ -6201,7 +6795,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func routeMouseDragBegin() {
-        guard !isKeyboardHoldingCursorFocus else { return }
+        guard !isDesktopInputBlockedByLock, !isKeyboardHoldingCursorFocus else { return }
         markUserCursorTouchActive()
         if video.connected {
             video.sendPointerOp(op: 3, arg: 1, normX: normCursor.x, normY: normCursor.y)
@@ -6219,7 +6813,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func routePixelScroll(dyPx: Int16, dxPx: Int16) {
-        guard !isKeyboardHoldingCursorFocus else { return }
+        guard !isDesktopInputBlockedByLock, !isKeyboardHoldingCursorFocus else { return }
         if video.connected {
             video.sendPixelScroll(dyPx: dyPx, dxPx: dxPx)
         } else {
@@ -6235,6 +6829,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     @discardableResult
     func routeKeyText(_ text: String) -> Bool {
         guard !text.isEmpty else { return true }
+        guard !isDesktopInputBlockedByLock else { return false }
         guard voice.connected || video.connected || vnc.connected else { return false }
         let chars = Array(text)
         var offset = 0
@@ -6254,6 +6849,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func routeKeySpecial(_ name: String, keysym: UInt32) {
+        guard !isDesktopInputBlockedByLock else { return }
         if voice.connected {
             voice.sendCommand("KEY_SPECIAL:" + name, haptic: false)
         } else if video.connected {
@@ -6264,6 +6860,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func routeKeyVk(code: UInt16, shift: Bool, fallbackChar: String) {
+        guard !isDesktopInputBlockedByLock else { return }
         let cmd = "KEY_VK:\(code):\(shift ? 1 : 0)"
         if video.connected {
             video.sendKeyCommand(cmd)
@@ -6275,6 +6872,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func routeKeyCombo(_ combo: String) {
+        guard !isDesktopInputBlockedByLock else { return }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         if video.connected {
             video.sendKeyCommand("KEY_COMBO:" + combo)
@@ -6302,18 +6900,53 @@ struct ExternalGlassesDesktopView: View {
             DesktopCanvasRepresentable(
                 hub: hub,
                 fillFullScreen: true,
-                showImage: true,
+                showImage: !hub.isCanvasDecodeBlockedByLock,
                 enableHIDInput: false
             )
             .ignoresSafeArea(.all)
 
-            if video.hasFirstFrame || vnc.hasFirstFrame {
+            if (video.hasFirstFrame || vnc.hasFirstFrame) && !hub.isDesktopInputBlockedByLock {
                 DesktopCornerKeyboardOverlay(hub: hub)
                     .ignoresSafeArea(.all)
             }
 
-            if !video.hasFirstFrame && !vnc.hasFirstFrame {
-                if video.permissionNeeded {
+            if hub.isDesktopInputBlockedByLock || (!video.hasFirstFrame && !vnc.hasFirstFrame) {
+                Color.black.ignoresSafeArea(.all)
+                if hub.macReportedLocked {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            SpatialGlyph(kind: .padlockClosed, size: 22, color: .orange)
+                            Text("工位 Mac 已锁屏 · 已暂停输入防误触")
+                                .font(.system(size: 24, weight: .bold))
+                                .foregroundColor(.orange)
+                        }
+                        Text(!voice.feishuStatusMessage.isEmpty
+                             ? voice.feishuStatusMessage
+                             : (hub.isManualMacLockLatched(forEpoch: hub.currentLogicalSessionEpoch())
+                                ? "已按手动锁屏保持锁定，请在手机端点击解锁后再操作"
+                                : "正在自动验证解锁并等待全新桌面关键帧..."))
+                            .font(.system(size: 16))
+                            .foregroundColor(Color.white.opacity(0.80))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 48)
+                    }
+                } else if hub.awaitingUnlockedDesktopFrame {
+                    VStack(spacing: 10) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "sparkles.tv")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundColor(.cyan)
+                            Text("电脑已解锁 · 正在加载最新桌面画面...")
+                                .font(.system(size: 24, weight: .bold))
+                                .foregroundColor(.cyan)
+                        }
+                        Text("收到解锁后首帧新画面后将自动恢复鼠标与键盘控制")
+                            .font(.system(size: 16))
+                            .foregroundColor(Color.white.opacity(0.75))
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 48)
+                    }
+                } else if video.permissionNeeded {
                     VStack(spacing: 10) {
                         HStack(spacing: 10) {
                             Image(systemName: "display")
@@ -6898,8 +7531,8 @@ final class IOSGitHubUpdater: ObservableObject {
         let updateEpoch: UInt64
     }
 
-    static let fallbackVersion = "1.8.0"
-    static let fallbackBuildNumber: Int = 10800903
+    static let fallbackVersion = "1.8.1"
+    static let fallbackBuildNumber: Int = 10801900
 
     /// Official verified first-party CNB domestic release mirror (`https://cnb.cool/xinna2001/armux`),
     /// synced atomically by `publish-voice-release` with identical SHA-256 verification.
@@ -8792,6 +9425,48 @@ final class IOSDuplexAudioEngine: ObservableObject {
     private var voiceReconnectWorkItem: DispatchWorkItem?
     private var closingDisconnectConn: NWConnection?
     private var closingDisconnectWorkItem: DispatchWorkItem?
+    private var handshakeBgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var handshakeBgSafetyWorkItem: DispatchWorkItem?
+
+    private func beginHandshakeBackgroundGuard() {
+        let armOnMain = { [weak self] in
+            guard let self = self else { return }
+            self.handshakeBgSafetyWorkItem?.cancel()
+            if self.handshakeBgTaskId == .invalid {
+                self.handshakeBgTaskId = UIApplication.shared.beginBackgroundTask(withName: "ARMuxHandshakeGuard") { [weak self] in
+                    self?.endHandshakeBackgroundGuard()
+                }
+            }
+            let capWork = DispatchWorkItem { [weak self] in
+                self?.endHandshakeBackgroundGuard()
+            }
+            self.handshakeBgSafetyWorkItem = capWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + 8.5, execute: capWork)
+        }
+        if Thread.isMainThread {
+            armOnMain()
+        } else {
+            DispatchQueue.main.async(execute: armOnMain)
+        }
+    }
+
+    private func endHandshakeBackgroundGuard() {
+        let endOnMain = { [weak self] in
+            guard let self = self else { return }
+            self.handshakeBgSafetyWorkItem?.cancel()
+            self.handshakeBgSafetyWorkItem = nil
+            if self.handshakeBgTaskId != .invalid {
+                let tid = self.handshakeBgTaskId
+                self.handshakeBgTaskId = .invalid
+                UIApplication.shared.endBackgroundTask(tid)
+            }
+        }
+        if Thread.isMainThread {
+            endOnMain()
+        } else {
+            DispatchQueue.main.async(execute: endOnMain)
+        }
+    }
 
     func applyColdStartSavedEndpoint(hosts: [String], port: UInt16, macUser: String) {
         let cleanHosts = IOSVoiceCodeParser.sanitizeHostList(hosts, maxCount: 6)
@@ -8858,12 +9533,16 @@ final class IOSDuplexAudioEngine: ObservableObject {
         sessionEstablishedOnce = false
         voiceReconnectWorkItem?.cancel()
         voiceReconnectWorkItem = nil
+        endHandshakeBackgroundGuard()
         let activeConn = connection
         connection = nil
         if let conn = activeConn {
-            let body = Array("END_SESSION".utf8)
-            var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(body.count)])
-            frame.append(contentsOf: body)
+            let reasonBody = Array("END_REASON:PURGE".utf8)
+            let endBody = Array("END_SESSION".utf8)
+            var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(reasonBody.count)])
+            frame.append(contentsOf: reasonBody)
+            frame.append(contentsOf: [0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(endBody.count)])
+            frame.append(contentsOf: endBody)
             conn.send(content: frame, completion: .contentProcessed { _ in
                 DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.18) {
                     conn.cancel()
@@ -8890,10 +9569,17 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     /// Triggers X25519 ECDH encrypted unlock -> Mac 127.0.0.1:5900 ARD loopback unlock whenever Mac is locked!
-    func triggerEncryptedUnlock(overridePassword: String? = nil, force: Bool = false) {
+    /// `force`: bypasses the 3.2s duplicate-send throttle (e.g. upon fresh socket handshake).
+    /// `userInitiated`: ONLY true when the user explicitly taps the Unlock button in UI (clears `manualLockLatchedEpoch` & sends `USER_UNLOCK_INTENT`).
+    func triggerEncryptedUnlock(overridePassword: String? = nil, force: Bool = false, userInitiated: Bool = false) {
         let ep = boundLogicalEpoch
         let cfgGen = boundConfigGen
         guard SharedVoiceDesktopHub.shared.isEpochActive(ep) else { return }
+        if userInitiated {
+            SharedVoiceDesktopHub.shared.clearManualMacLockLatch()
+        } else if SharedVoiceDesktopHub.shared.isManualMacLockLatched(forEpoch: ep) {
+            return
+        }
         if let ov = overridePassword?.trimmingCharacters(in: .whitespacesAndNewlines), !ov.isEmpty {
             savedVoicePass = ov
             SharedVoiceDesktopHub.shared.onVoiceHandshakeSucceeded(
@@ -8917,6 +9603,9 @@ final class IOSDuplexAudioEngine: ObservableObject {
         guard connected, !activeAuthHex.isEmpty, !activeSrvNonceHex.isEmpty, !activeSrvEphPubHex.isEmpty else {
             return
         }
+        if userInitiated {
+            sendCommand("USER_UNLOCK_INTENT", haptic: false)
+        }
         if let sealedCmd = IOSVoiceCodeParser.sealUnlockEnvelope(
             authHex: activeAuthHex,
             srvNonceHex: activeSrvNonceHex,
@@ -8936,6 +9625,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
             return
         }
         cancelDetachedClosingDisconnectConn()
+        beginHandshakeBackgroundGuard()
         let cleanCode = target.displayShortCode
         let cleanUser = macUser.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? macVncUser
@@ -9114,6 +9804,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
         }
 
         teardownActiveVoiceConnectionOnly()
+        beginHandshakeBackgroundGuard()
         voiceAttemptId &+= 1
         let attempt = voiceAttemptId
         settledCandidates.removeAll()
@@ -9641,7 +10332,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     if IOSVoiceCodeParser.isValidSessionTokenHex(sessToken) {
                         self.sendCommand("CLIENT_SESS:\(sessToken)", haptic: false)
                     }
-                    self.triggerEncryptedUnlock(overridePassword: macPass, force: true)
+                    self.triggerEncryptedUnlock(overridePassword: macPass, force: true, userInitiated: false)
                     if self.muted {
                         self.sendCommand("MUTE_AI_NOW", haptic: false)
                     }
@@ -9990,6 +10681,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 silentSpeakerRecheckCount = 0
                 audioPlaybackReady = true
                 flushPendingStartupBuffersOnQueue()
+                endHandshakeBackgroundGuard()
             }
         } catch {
             audioPlaybackReady = false
@@ -10225,18 +10917,30 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 macVncUser = rawRest
                 savedVoiceUser = rawRest
             }
+        } else if meta.hasPrefix("LOCK_SEQ:") {
+            let parts = meta.dropFirst("LOCK_SEQ:".count).split(separator: ":")
+            if parts.count >= 2, let seq = UInt64(parts[0]) {
+                let st = parts[1].trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                if st == "LOCKED" {
+                    macScreenLocked = true
+                    SharedVoiceDesktopHub.shared.onVoiceReportedMacLockState(true, lockSeq: seq, epoch: logicalEpoch)
+                } else if st == "UNLOCKED" {
+                    macScreenLocked = false
+                    feishuStatusMessage = ""
+                    SharedVoiceDesktopHub.shared.onVoiceReportedMacLockState(false, lockSeq: seq, epoch: logicalEpoch)
+                }
+            }
         } else if meta.hasPrefix("MAC_LOCK_STATE:") || meta.hasPrefix("LOCK_STATE:") {
             let prefixLen = meta.hasPrefix("MAC_LOCK_STATE:") ? "MAC_LOCK_STATE:".count : "LOCK_STATE:".count
             let st = String(meta.dropFirst(prefixLen)).trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
             switch st {
             case "LOCKED":
                 macScreenLocked = true
-                SharedVoiceDesktopHub.shared.macReportedLocked = true
-                triggerEncryptedUnlock(force: false)
+                SharedVoiceDesktopHub.shared.onVoiceReportedMacLockState(true, lockSeq: 0, epoch: logicalEpoch)
             case "UNLOCKED":
                 macScreenLocked = false
-                SharedVoiceDesktopHub.shared.macReportedLocked = false
                 feishuStatusMessage = ""
+                SharedVoiceDesktopHub.shared.onVoiceReportedMacLockState(false, lockSeq: 0, epoch: logicalEpoch)
             case "DISABLED":
                 remoteAutoLockDisabled = true
             case "PENDING":
@@ -10309,6 +11013,9 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
     func sendCommand(_ name: String, haptic: Bool = true) {
         guard connected, let conn = connection else { return }
+        if name == "LOCK_MAC_NOW" {
+            SharedVoiceDesktopHub.shared.latchManualMacLockForCurrentEpoch()
+        }
         if haptic { UIImpactFeedbackGenerator(style: .heavy).impactOccurred() }
         let body = Array(name.utf8)
         guard body.count <= 1024 else { return }
@@ -10319,7 +11026,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
     func wakeAiEnsuringUnmuted() {
         let ep = boundLogicalEpoch
-        guard SharedVoiceDesktopHub.shared.isEpochActive(ep) else { return }
+        guard SharedVoiceDesktopHub.shared.isEpochActive(ep),
+              !SharedVoiceDesktopHub.shared.isDesktopInputBlockedByLock else { return }
         UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
         if muted {
             muted = false
@@ -10331,7 +11039,8 @@ final class IOSDuplexAudioEngine: ObservableObject {
 
     func interruptAndDismissSkydive() {
         let ep = boundLogicalEpoch
-        guard SharedVoiceDesktopHub.shared.isEpochActive(ep) else { return }
+        guard SharedVoiceDesktopHub.shared.isEpochActive(ep),
+              !SharedVoiceDesktopHub.shared.isDesktopInputBlockedByLock else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         SharedVoiceDesktopHub.shared.video.sendStopAi()
         sendCommand("STOP_SKYDIVE", haptic: false)
@@ -10341,8 +11050,9 @@ final class IOSDuplexAudioEngine: ObservableObject {
         let ep = boundLogicalEpoch
         guard SharedVoiceDesktopHub.shared.isEpochActive(ep) else { return }
         muted = true
-        SharedVoiceDesktopHub.shared.video.sendStopAi()
         sendCommand("MUTE_AI_NOW", haptic: false)
+        guard !SharedVoiceDesktopHub.shared.isDesktopInputBlockedByLock else { return }
+        SharedVoiceDesktopHub.shared.video.sendStopAi()
         sendCommand("STOP_SKYDIVE", haptic: false)
     }
 
@@ -10466,17 +11176,18 @@ final class IOSDuplexAudioEngine: ObservableObject {
         readClosingFrames()
     }
 
-    func userDisconnect(reason: String = "", contextPrefix: String = "") {
+    func userDisconnect(reason: String = "", contextPrefix: String = "", reasonCode: String = "USER_BTN") {
         let wasConnected = connected || SharedVoiceDesktopHub.shared.video.connected || SharedVoiceDesktopHub.shared.vnc.connected || sessionEstablishedOnce
         let autoLockOff = remoteAutoLockDisabled
         voiceSessionDesired = false
         sessionEstablishedOnce = false
         voiceReconnectWorkItem?.cancel()
         voiceReconnectWorkItem = nil
+        endHandshakeBackgroundGuard()
         SharedVoiceDesktopHub.shared.markLogicalSessionUserStopped()
         let disconnectEpoch = SharedVoiceDesktopHub.shared.currentLogicalSessionEpoch()
         let disconnectCfgGen = SharedVoiceDesktopHub.shared.currentConfigGeneration()
-        SharedVoiceDesktopHub.shared.stopAllDesktopStreams(explicitEnd: true)
+        SharedVoiceDesktopHub.shared.stopAllDesktopStreams(explicitEnd: true, reasonCode: reasonCode)
         let activeConn = connection
         connection = nil
         let initialMsg = Self.formatDisconnectStatusPrompt(
@@ -10488,8 +11199,12 @@ final class IOSDuplexAudioEngine: ObservableObject {
         )
         disconnect(message: initialMsg)
         if let conn = activeConn {
+            let cleanCode = String(reasonCode.trimmingCharacters(in: .whitespacesAndNewlines).prefix(32))
+            let reasonCmd = Array("END_REASON:\(cleanCode.isEmpty ? "USER_BTN" : cleanCode)".utf8)
             let body = Array("END_SESSION".utf8)
-            var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(body.count)])
+            var frame = Data([0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(reasonCmd.count)])
+            frame.append(contentsOf: reasonCmd)
+            frame.append(contentsOf: [0x50, 0x48, 0x56, 0x31, 0x03, 0x00, 0x00, UInt8(body.count)])
             frame.append(contentsOf: body)
             conn.send(content: frame, completion: .contentProcessed { [weak self] sendErr in
                 guard let self = self else {
@@ -10611,8 +11326,11 @@ final class IOSDuplexAudioEngine: ObservableObject {
         activeSrvNonceHex = ""
         activeSrvEphPubHex = ""
         if !voiceSessionDesired {
+            endHandshakeBackgroundGuard()
             macScreenLocked = false
-            SharedVoiceDesktopHub.shared.macReportedLocked = false
+            SharedVoiceDesktopHub.shared.clearVoiceLockChannelOnDisconnect()
+        } else {
+            SharedVoiceDesktopHub.shared.clearVoiceLockChannelOnDisconnect()
         }
         SharedVoiceDesktopHub.shared.reapplyPhonePowerAndBrightnessPolicy()
         statusMessage = message
@@ -11076,7 +11794,7 @@ struct PocketHUDVoiceRootView: View {
     }
 
     private var hasDesktopFrame: Bool {
-        video.hasFirstFrame || vnc.hasFirstFrame
+        (video.hasFirstFrame || vnc.hasFirstFrame) && !hub.isDesktopInputBlockedByLock
     }
 
     private var useBlackoutTrackpad: Bool {
@@ -11353,7 +12071,7 @@ struct PocketHUDVoiceRootView: View {
 
                     Button(action: {
                         if voice.connecting || video.connecting || vnc.connecting {
-                            voice.userDisconnect()
+                            voice.userDisconnect(reasonCode: "CANCEL_CONNECT")
                         } else {
                             dismissStatusCard = false
                             showScreenPermHint = false
@@ -11419,8 +12137,8 @@ struct PocketHUDVoiceRootView: View {
                     DesktopCanvasRepresentable(
                         hub: hub,
                         fillFullScreen: false,
-                        showImage: !useBlackoutTrackpad,
-                        enableHIDInput: true
+                        showImage: !useBlackoutTrackpad && !hub.isCanvasDecodeBlockedByLock,
+                        enableHIDInput: !hub.isDesktopInputBlockedByLock
                     )
                     .ignoresSafeArea()
 
@@ -11459,6 +12177,9 @@ struct PocketHUDVoiceRootView: View {
                         DesktopCornerKeyboardOverlay(hub: hub)
                             .ignoresSafeArea()
                     } else if (voice.connected || video.connected) && !vnc.connecting {
+                        Color.black
+                            .ignoresSafeArea()
+                            .allowsHitTesting(false)
                         SpatialCornerBracketsShape(length: 18, radius: 8)
                             .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.18), style: StrokeStyle(lineWidth: 1.5, lineCap: .round))
                             .padding(.horizontal, 18)
@@ -11466,13 +12187,20 @@ struct PocketHUDVoiceRootView: View {
                             .padding(.bottom, 82)
                             .allowsHitTesting(false)
 
-                        if !dismissStatusCard {
+                        if !dismissStatusCard || hub.isDesktopInputBlockedByLock {
                             VStack(spacing: 12) {
-                                let macLockedNoPass = (voice.macScreenLocked || hub.macReportedLocked) && !voice.hasEffectiveUnlockPassword
-                                let videoReconnectingWhileVoiceUp = voice.connected && (!video.connected || video.connecting || video.decoderStalled) && video.hadSessionFrameOnce
+                                let isLockedNow = voice.macScreenLocked || hub.macReportedLocked
+                                let manualLatched = hub.isManualMacLockLatched(forEpoch: hub.currentLogicalSessionEpoch())
+                                let macLockedNoPass = isLockedNow && (!voice.hasEffectiveUnlockPassword || manualLatched)
+                                let awaitingUnlockFrame = !isLockedNow && hub.awaitingUnlockedDesktopFrame
+                                let videoReconnectingWhileVoiceUp = !isLockedNow && !awaitingUnlockFrame && voice.connected && (!video.connected || video.connecting || video.decoderStalled) && video.hadSessionFrameOnce
                                 HStack(spacing: 7) {
-                                    if macLockedNoPass {
+                                    if isLockedNow {
                                         SpatialGlyph(kind: .padlockClosed, size: 16, color: .orange)
+                                    } else if awaitingUnlockFrame {
+                                        Image(systemName: "sparkles.tv")
+                                            .font(.system(size: 14, weight: .semibold))
+                                            .foregroundColor(.cyan)
                                     } else if video.permissionNeeded {
                                         Image(systemName: "display")
                                             .font(.system(size: 14, weight: .semibold))
@@ -11486,23 +12214,31 @@ struct PocketHUDVoiceRootView: View {
                                             .fill(Color(red: 0.204, green: 0.827, blue: 0.600))
                                             .frame(width: 8, height: 8)
                                     }
-                                    Text(macLockedNoPass
-                                         ? "网络重连后电脑已安全自动锁屏"
-                                         : (video.permissionNeeded
-                                            ? "待开启 Mac 超清投屏权限"
-                                            : (videoReconnectingWhileVoiceUp ? "语音在线 · 桌面重连中" : "全双工 AI 语音与纯黑触控已接通")))
+                                    Text(isLockedNow
+                                         ? (manualLatched ? "工位 Mac 已手动锁屏（输入已暂停）" : (macLockedNoPass ? "电脑当前处于锁屏态（输入已暂停）" : "工位 Mac 锁屏保护中 · 正在自动安全解锁"))
+                                         : (awaitingUnlockFrame
+                                            ? "电脑已解锁 · 正在加载最新桌面首帧..."
+                                            : (video.permissionNeeded
+                                               ? "待开启 Mac 超清投屏权限"
+                                               : (videoReconnectingWhileVoiceUp ? "语音在线 · 桌面重连中" : "全双工 AI 语音与纯黑触控已接通"))))
                                         .font(.system(size: 15.5, weight: .bold))
-                                        .foregroundColor((video.permissionNeeded || macLockedNoPass) ? .orange : Color(red: 0.43, green: 0.91, blue: 0.72))
+                                        .foregroundColor((video.permissionNeeded || isLockedNow) ? .orange : Color(red: 0.43, green: 0.91, blue: 0.72))
                                 }
                                 Text(!voice.feishuStatusMessage.isEmpty
                                      ? voice.feishuStatusMessage
-                                     : (macLockedNoPass
-                                        ? "输入电脑开机密码即可走本机 127.0.0.1:5900 秒速解锁并继续保持电脑纯黑防窥"
-                                        : (video.permissionNeeded
-                                           ? "请在 Mac 端 ARMux 点右上角菜单 ->「开启录屏与系统录音权限」，授权后即可直连原生桌面"
-                                           : (videoReconnectingWhileVoiceUp
-                                              ? "全双工语音保持在线，正在重连高清桌面传输通道...\n本页黑色背景仍可作为远程触控板使用"
-                                              : "正在自动解锁工位 Mac 桌面或等待画面首帧...\n本页黑色背景已作为远程多指触控板实时生效"))))
+                                     : (isLockedNow
+                                        ? (manualLatched
+                                           ? "已遮蔽旧桌面画面并暂停指针/键盘/AI 指令；点击下方「解锁」即可恢复"
+                                           : (macLockedNoPass
+                                              ? "输入电脑开机密码即可走本机 127.0.0.1:5900 解锁并保持电脑纯黑防窥"
+                                              : "已自动遮蔽锁屏前旧画面并暂停桌面输入，验证解锁并收到新画面后自动恢复"))
+                                        : (awaitingUnlockFrame
+                                           ? "正在等待解锁后的全新关键帧到达，到位后立即恢复触控与 AI 控制"
+                                           : (video.permissionNeeded
+                                              ? "请在 Mac 端 ARMux 点右上角菜单 ->「开启录屏与系统录音权限」，授权后即可直连原生桌面"
+                                              : (videoReconnectingWhileVoiceUp
+                                                 ? "全双工语音保持在线，正在重连高清桌面传输通道...\n本页黑色背景仍可作为远程触控板使用"
+                                                 : "正在等待工位 Mac 桌面画面首帧...")))))
                                     .font(.system(size: 12))
                                     .foregroundColor(Color(red: 0.78, green: 0.83, blue: 0.89))
                                     .multilineTextAlignment(.center)
@@ -11523,7 +12259,7 @@ struct PocketHUDVoiceRootView: View {
                                                 if rememberMacPass {
                                                     _ = IOSMacPasswordVault.saveOrClear(password: macPassText, remember: true)
                                                 }
-                                                voice.triggerEncryptedUnlock(overridePassword: macPassText, force: true)
+                                                voice.triggerEncryptedUnlock(overridePassword: macPassText, force: true, userInitiated: true)
                                             } else if !hub.isAnySessionActive {
                                                 voice.connectAllInOne(rawInput: effectiveTargetInputSpec, macUser: voice.macVncUser, macPassword: macPassText, rememberPassword: rememberMacPass)
                                             } else {
@@ -11695,7 +12431,7 @@ struct PocketHUDVoiceRootView: View {
                                 hub.phoneManualBlackout = false
                                 hub.phonePocketLocked = false
                                 glidePos = nil
-                                voice.userDisconnect()
+                                voice.userDisconnect(reasonCode: "USER_BTN")
                                 hub.reapplyPhonePowerAndBrightnessPolicy()
                             }
                         }
@@ -11961,7 +12697,7 @@ struct PocketHUDVoiceRootView: View {
                 title: Text("确认外部连接请求"),
                 message: Text("外部链接请求连接新目标（\(prompt.displayCode)，端口 \(prompt.port)）。为保护您的电脑密码安全，已清空旧密码，不会自动发送旧凭据。"),
                 primaryButton: .default(Text("填入新连接码")) {
-                    hub.resetRuntimeTargetOnSecretSwitch()
+                    hub.resetRuntimeTargetOnSecretSwitch(reasonCode: "DEEP_LINK_SWITCH")
                     macPassText = ""
                     rememberedSecret = ""
                     pendingTargetSpec = prompt.canonicalSpec

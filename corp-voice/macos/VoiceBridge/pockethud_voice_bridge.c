@@ -38,7 +38,7 @@ extern char **environ;
 #endif
 
 #ifndef PHUD_BRIDGE_VERSION
-#define PHUD_BRIDGE_VERSION "1.8.0"
+#define PHUD_BRIDGE_VERSION "1.8.1"
 #endif
 
 /* Runtime IPC directory & legacy migration note:
@@ -59,7 +59,11 @@ static pid_t g_launch_ppid = -1;
 #endif
 static atomic_int g_active_client_fd = -1;
 static atomic_int g_active_worker_count = 0;
+static atomic_int g_active_lease_workers = 0;
 static atomic_int g_preauth_inflight = 0;
+static atomic_int g_test_mock_locked = -1;
+static atomic_uint g_test_rfb_port_override = 0u;
+static atomic_ullong g_lock_state_seq = 0ULL;
 static atomic_ulong g_last_client_epoch = 0;
 static atomic_ullong g_total_up_pkts = 0;
 static atomic_ullong g_total_down_pkts = 0;
@@ -113,6 +117,13 @@ static uint64_t monotonic_ms_now(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0u;
     return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static void sleep_microseconds(unsigned int usec) {
+    struct timespec req;
+    req.tv_sec = (time_t)(usec / 1000000u);
+    req.tv_nsec = (long)(usec % 1000000u) * 1000L;
+    (void)nanosleep(&req, NULL);
 }
 
 /* Ensures `dir_path` exists, is NOT a symlink, is owned by getuid(), and has mode 0700. */
@@ -580,6 +591,10 @@ static void handle_remote_input_cmd(const char *cmd, const atomic_int *alive_fla
 #endif
 
 static bool is_mac_screen_locked_c(void) {
+    int mock_v = atomic_load_explicit(&g_test_mock_locked, memory_order_acquire);
+    if (mock_v >= 0) {
+        return (mock_v != 0);
+    }
 #ifdef __APPLE__
     CFDictionaryRef dict = CGSessionCopyCurrentDictionary();
     if (!dict) return false;
@@ -1957,6 +1972,11 @@ typedef struct voice_session {
     bool warned_missing_bh;
     bool explicit_end_requested;
     bool end_status_written;
+    bool manual_lock_latched;
+    bool user_unlock_armed;
+    uint64_t manual_lock_seq;
+    uint64_t bound_lease_gen;
+    char disconnect_reason[40];
     bool power_save_enabled;
     atomic_int ai_state;
     atomic_ullong last_activity_ms;
@@ -2244,7 +2264,11 @@ static void *control_cmd_worker_thread(void *arg) {
             pthread_mutex_lock(&g_active_mu);
             is_still_active = (g_active_session == sess && atomic_load_explicit(&sess->alive, memory_order_acquire) != 0);
             pthread_mutex_unlock(&g_active_mu);
-            if (is_still_active && atomic_load_explicit(&g_running, memory_order_acquire) != 0) {
+            if (is_still_active &&
+                sess->ctx != NULL &&
+                sess->ctx->manage_system_audio &&
+                atomic_load_explicit(&g_running, memory_order_acquire) != 0 &&
+                !is_mac_screen_locked_c()) {
                 if (item.is_shortcut) {
                     trigger_macos_shortcut(item.cmd, &sess->alive);
                 } else {
@@ -2294,44 +2318,96 @@ static bool query_mac_cursor_moved(double *inout_x, double *inout_y, bool *inout
 #endif
 }
 
-#define PHUD_CMD_EVENT_RING_CAP 8u
+#define PHUD_CMD_EVENT_RING_CAP 12u
 typedef struct {
     unsigned long long seq;
     unsigned long session_id;
     char peer_ip[64];
     char client_sess_token[65];
     char cmd[64];
+    char disconnect_reason[40];
 } phud_cmd_event_t;
 
 static phud_cmd_event_t g_cmd_events[PHUD_CMD_EVENT_RING_CAP];
 static size_t g_cmd_event_head = 0u;
 static size_t g_cmd_event_count = 0u;
+static char g_last_disconnect_reason[40] = {0};
+static char g_latched_manual_lock_token[65] = {0};
 
-static bool read_auto_lock_enabled_from_app_status(void) {
-    if (!g_run_dir[0]) return true;
+static void sanitize_disconnect_reason(const char *raw, char *out, size_t cap) {
+    if (!out || cap == 0u) return;
+    out[0] = '\0';
+    if (!raw) return;
+    while (*raw == ' ' || *raw == '\t') raw++;
+    size_t j = 0u;
+    for (size_t i = 0u; raw[i] != '\0' && raw[i] != '\r' && raw[i] != '\n' && j + 1u < cap && j < 32u; i++) {
+        char c = raw[i];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 'a' + 'A');
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+            out[j++] = c;
+        } else {
+            break;
+        }
+    }
+    out[j] = '\0';
+}
+
+static void read_app_status_lease_flags(bool *out_auto_lock_enabled, bool *out_video_connected, bool *out_app_terminating) {
+    if (out_auto_lock_enabled) *out_auto_lock_enabled = true;
+    if (out_video_connected) *out_video_connected = false;
+    if (out_app_terminating) *out_app_terminating = false;
+    if (!g_run_dir[0]) return;
     char app_status_path[320];
     int n = snprintf(app_status_path, sizeof(app_status_path), "%s/app-status.json", g_run_dir);
-    if (n <= 0 || (size_t)n >= sizeof(app_status_path)) return true;
+    if (n <= 0 || (size_t)n >= sizeof(app_status_path)) return;
     char buf[2048];
     if (!read_owned_regular_file(app_status_path, buf, sizeof(buf), NULL)) {
-        return true;
+        return;
     }
-    if (strstr(buf, "\"auto_lock_enabled\":false") != NULL ||
-        strstr(buf, "\"auto_lock_enabled\": false") != NULL) {
-        return false;
+    if (out_auto_lock_enabled) {
+        if (strstr(buf, "\"auto_lock_enabled\":false") != NULL ||
+            strstr(buf, "\"auto_lock_enabled\": false") != NULL) {
+            *out_auto_lock_enabled = false;
+        }
     }
-    return true;
+    if (out_video_connected) {
+        if (strstr(buf, "\"video_connected\":true") != NULL ||
+            strstr(buf, "\"video_connected\": true") != NULL) {
+            *out_video_connected = true;
+        }
+    }
+    if (out_app_terminating) {
+        if (strstr(buf, "\"terminating\":true") != NULL ||
+            strstr(buf, "\"terminating\": true") != NULL ||
+            strstr(buf, "\"session_ending\":true") != NULL ||
+            strstr(buf, "\"session_ending\": true") != NULL) {
+            *out_app_terminating = true;
+        }
+    }
+}
+
+static bool read_auto_lock_enabled_from_app_status(void) {
+    bool auto_lock = true;
+    read_app_status_lease_flags(&auto_lock, NULL, NULL);
+    return auto_lock;
 }
 
 /* Caller MUST hold g_active_mu. Appends event to 8-slot ring and writes 0600 status JSON atomically. */
-static void write_status_json_with_token_locked(
+static void write_status_json_with_reason_locked(
     const char *status_file,
     bool connected,
     unsigned long session_id,
     const char *peer_ip,
     const char *event_sess_tok,
     const char *cmd,
+    const char *disconnect_reason,
     unsigned long long cmd_seq) {
+    const char *clean_reason = (disconnect_reason && disconnect_reason[0]) ? disconnect_reason : "";
+    if (!connected && clean_reason[0] != '\0') {
+        snprintf(g_last_disconnect_reason, sizeof(g_last_disconnect_reason), "%s", clean_reason);
+    } else if (connected && cmd && strcmp(cmd, "CONNECTED") == 0) {
+        g_last_disconnect_reason[0] = '\0';
+    }
     if (cmd && cmd[0] != '\0' && cmd_seq > 0ULL) {
         size_t put_idx;
         if (g_cmd_event_count < PHUD_CMD_EVENT_RING_CAP) {
@@ -2350,11 +2426,16 @@ static void write_status_json_with_token_locked(
             "%s",
             event_sess_tok ? event_sess_tok : "");
         snprintf(g_cmd_events[put_idx].cmd, sizeof(g_cmd_events[put_idx].cmd), "%s", cmd);
+        snprintf(
+            g_cmd_events[put_idx].disconnect_reason,
+            sizeof(g_cmd_events[put_idx].disconnect_reason),
+            "%s",
+            clean_reason);
     }
 
     if (!status_file || !status_file[0]) return;
 
-    char events_json[2400];
+    char events_json[3840];
     size_t epos = 0u;
     events_json[epos++] = '[';
     for (size_t i = 0u; i < g_cmd_event_count; i++) {
@@ -2362,19 +2443,22 @@ static void write_status_json_with_token_locked(
         char esc_ev[140];
         char esc_ev_ip[140];
         char esc_ev_tok[140];
+        char esc_ev_rsn[96];
         json_escape_string(g_cmd_events[idx].cmd, esc_ev, sizeof(esc_ev));
         json_escape_string(g_cmd_events[idx].peer_ip, esc_ev_ip, sizeof(esc_ev_ip));
         json_escape_string(g_cmd_events[idx].client_sess_token, esc_ev_tok, sizeof(esc_ev_tok));
+        json_escape_string(g_cmd_events[idx].disconnect_reason, esc_ev_rsn, sizeof(esc_ev_rsn));
         int en = snprintf(
             events_json + epos,
             sizeof(events_json) - epos,
-            "%s{\"seq\":%llu,\"cmd\":\"%s\",\"session_id\":%lu,\"peer_ip\":\"%s\",\"client_session_token\":\"%s\"}",
+            "%s{\"seq\":%llu,\"cmd\":\"%s\",\"session_id\":%lu,\"peer_ip\":\"%s\",\"client_session_token\":\"%s\",\"disconnect_reason\":\"%s\"}",
             i == 0u ? "" : ",",
             g_cmd_events[idx].seq,
             esc_ev,
             g_cmd_events[idx].session_id,
             esc_ev_ip,
-            esc_ev_tok);
+            esc_ev_tok,
+            esc_ev_rsn);
         if (en <= 0 || (size_t)en >= (sizeof(events_json) - epos - 2u)) break;
         epos += (size_t)en;
     }
@@ -2384,17 +2468,19 @@ static void write_status_json_with_token_locked(
     char esc_cmd[160];
     char esc_ip[140];
     char esc_active_tok[140];
+    char esc_top_rsn[96];
     json_escape_string(cmd ? cmd : "", esc_cmd, sizeof(esc_cmd));
     json_escape_string(peer_ip ? peer_ip : "", esc_ip, sizeof(esc_ip));
     json_escape_string(connected ? g_active_client_sess_token : "", esc_active_tok, sizeof(esc_active_tok));
+    json_escape_string(connected ? "" : g_last_disconnect_reason, esc_top_rsn, sizeof(esc_top_rsn));
     unsigned long long up_cnt = atomic_load_explicit(&g_total_up_pkts, memory_order_relaxed);
     unsigned long long down_cnt = atomic_load_explicit(&g_total_down_pkts, memory_order_relaxed);
 
-    char out_json[3328];
+    char out_json[4992];
     int jn = snprintf(
         out_json,
         sizeof(out_json),
-        "{\"connected\":%s,\"session_id\":%lu,\"peer_ip\":\"%s\",\"client_session_token\":\"%s\",\"bridge_pid\":%ld,\"owner_uid\":%lu,\"cmd\":\"%s\",\"cmd_seq\":%llu,\"cmdSeq\":%llu,\"events\":%s,\"up_pkts\":%llu,\"down_pkts\":%llu,\"ts\":%lu}\n",
+        "{\"connected\":%s,\"session_id\":%lu,\"peer_ip\":\"%s\",\"client_session_token\":\"%s\",\"bridge_pid\":%ld,\"owner_uid\":%lu,\"cmd\":\"%s\",\"disconnect_reason\":\"%s\",\"cmd_seq\":%llu,\"cmdSeq\":%llu,\"events\":%s,\"up_pkts\":%llu,\"down_pkts\":%llu,\"ts\":%lu}\n",
         connected ? "true" : "false",
         session_id,
         esc_ip,
@@ -2402,6 +2488,7 @@ static void write_status_json_with_token_locked(
         (long)getpid(),
         (unsigned long)getuid(),
         esc_cmd,
+        esc_top_rsn,
         cmd_seq,
         cmd_seq,
         events_json,
@@ -2411,6 +2498,17 @@ static void write_status_json_with_token_locked(
     if (jn > 0 && (size_t)jn < sizeof(out_json)) {
         (void)write_owned_atomic_0600(status_file, out_json, (size_t)jn);
     }
+}
+
+static void write_status_json_with_token_locked(
+    const char *status_file,
+    bool connected,
+    unsigned long session_id,
+    const char *peer_ip,
+    const char *event_sess_tok,
+    const char *cmd,
+    unsigned long long cmd_seq) {
+    write_status_json_with_reason_locked(status_file, connected, session_id, peer_ip, event_sess_tok, cmd, "", cmd_seq);
 }
 
 static void write_status_json_locked(
@@ -2462,27 +2560,346 @@ static void maybe_push_meta_file(voice_session_t *sess) {
 }
 
 typedef struct {
-    uint64_t session_id;
+    unsigned long session_id;
+    uint64_t expected_manual_lock_seq;
     char status_file[256];
     char user[96];
     char pass[128];
 } unlock_worker_arg_t;
 
-static pthread_mutex_t g_unlock_mu = PTHREAD_MUTEX_INITIALIZER;
+typedef struct unlock_lease_handle {
+    phud_rfb_client_t *cli;
+    unsigned long owner_session_id;
+    char owner_token[65];
+    uint64_t lease_gen;
+    atomic_int refcount;
+    atomic_int released;
+    uint64_t detached_since_ms;
+    uint64_t handover_wait_token_since_ms;
+} unlock_lease_handle_t;
 
-#ifdef __APPLE__
+static pthread_mutex_t g_unlock_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t g_unlock_lease_mu = PTHREAD_MUTEX_INITIALIZER;
+static unlock_lease_handle_t *g_current_unlock_lease = NULL;
+static uint64_t g_unlock_lease_gen_seq = 0ULL;
+static atomic_int g_test_fail_next_lease_thread_create = 0;
+
+/* Exclusive destructor for unlock_lease_handle_t and its phud_rfb_client_t (runs strictly when refcount reaches 0). */
+static void unlock_lease_handle_release_ref(unlock_lease_handle_t *lh) {
+    if (!lh) return;
+    if (atomic_fetch_sub_explicit(&lh->refcount, 1, memory_order_acq_rel) == 1) {
+        if (lh->cli) {
+            phud_rfb_close(lh->cli);
+            phud_rfb_destroy(lh->cli);
+            lh->cli = NULL;
+        }
+        free(lh);
+    }
+}
+
+static void cancel_and_release_victim_lease(unlock_lease_handle_t *victim) {
+    if (!victim) return;
+    if (victim->cli) {
+        phud_rfb_request_cancel(victim->cli);
+        phud_rfb_close(victim->cli);
+    }
+    unlock_lease_handle_release_ref(victim);
+}
+
+static void release_unlock_lease_matching(unsigned long caller_session_id, uint64_t caller_bound_lease_gen, bool release_all) {
+    unlock_lease_handle_t *victim = NULL;
+    pthread_mutex_lock(&g_unlock_lease_mu);
+    if (g_current_unlock_lease != NULL) {
+        bool match = false;
+        if (release_all) {
+            match = true;
+        } else if (caller_session_id > 0ul) {
+            /* Strictly guard against stale older connections sharing the same sessionToken:
+             * an older session_id (< owner_session_id) or older lease_gen MUST NEVER close a newer lease! */
+            if (g_current_unlock_lease->owner_session_id == caller_session_id) {
+                match = (caller_bound_lease_gen == 0ULL || g_current_unlock_lease->lease_gen <= caller_bound_lease_gen);
+            } else if (caller_bound_lease_gen > 0ULL &&
+                       g_current_unlock_lease->lease_gen == caller_bound_lease_gen &&
+                       caller_session_id >= g_current_unlock_lease->owner_session_id) {
+                match = true;
+            }
+        }
+        if (match) {
+            victim = g_current_unlock_lease;
+            g_current_unlock_lease = NULL; /* transfers slot's 1 reference to `victim` */
+            atomic_store_explicit(&victim->released, 1, memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&g_unlock_lease_mu);
+    if (victim != NULL) {
+        cancel_and_release_victim_lease(victim);
+    }
+}
+
+static uint64_t on_session_token_bound_reconcile_lease(unsigned long session_id, const char *clean_tok) {
+    if (!clean_tok || !clean_tok[0]) return 0ULL;
+    unlock_lease_handle_t *victim = NULL;
+    uint64_t adopted_gen = 0ULL;
+    pthread_mutex_lock(&g_unlock_lease_mu);
+    if (g_current_unlock_lease != NULL && session_id >= g_current_unlock_lease->owner_session_id) {
+        if (g_current_unlock_lease->owner_session_id == session_id) {
+            memcpy(g_current_unlock_lease->owner_token, clean_tok, sizeof(g_current_unlock_lease->owner_token));
+            adopted_gen = g_current_unlock_lease->lease_gen;
+        } else if (g_current_unlock_lease->owner_token[0] != '\0' &&
+                   strcmp(g_current_unlock_lease->owner_token, clean_tok) == 0) {
+            /* Same phone reconnected with identical logical session token -> seamlessly adopt newer session_id! */
+            g_current_unlock_lease->owner_session_id = session_id;
+            g_current_unlock_lease->detached_since_ms = 0ULL;
+            g_current_unlock_lease->handover_wait_token_since_ms = 0ULL;
+            adopted_gen = g_current_unlock_lease->lease_gen;
+        } else {
+            /* Different client preempted session -> immediately close prior client's unlock lease! */
+            victim = g_current_unlock_lease;
+            g_current_unlock_lease = NULL; /* transfers slot's 1 reference to `victim` */
+            atomic_store_explicit(&victim->released, 1, memory_order_release);
+        }
+    }
+    pthread_mutex_unlock(&g_unlock_lease_mu);
+    if (victim != NULL) {
+        cancel_and_release_victim_lease(victim);
+    }
+    return adopted_gen;
+}
+
+static bool has_active_unlock_lease_for_test(unsigned long *out_owner_sid) {
+    bool active = false;
+    pthread_mutex_lock(&g_unlock_lease_mu);
+    if (g_current_unlock_lease != NULL &&
+        atomic_load_explicit(&g_current_unlock_lease->released, memory_order_acquire) == 0) {
+        active = true;
+        if (out_owner_sid) *out_owner_sid = g_current_unlock_lease->owner_session_id;
+    }
+    pthread_mutex_unlock(&g_unlock_lease_mu);
+    return active;
+}
+
+typedef struct {
+    unsigned long target_sid;
+    atomic_int stop_flag;
+} selftest_lease_cancel_race_t;
+
+static void *selftest_lease_cancel_race_fn(void *arg) {
+    selftest_lease_cancel_race_t *rcfg = (selftest_lease_cancel_race_t *)arg;
+    while (atomic_load_explicit(&rcfg->stop_flag, memory_order_acquire) == 0) {
+        release_unlock_lease_matching(rcfg->target_sid, 0ULL, true);
+        (void)on_session_token_bound_reconcile_lease(rcfg->target_sid + 1ul, "dddd9999eeee8888ffff7777aaaa6666");
+    }
+    return NULL;
+}
+
+static void *unlock_lease_keeper_thread(void *arg) {
+    unlock_lease_handle_t *lh = (unlock_lease_handle_t *)arg;
+    while (!bridge_should_exit() &&
+           atomic_load_explicit(&lh->released, memory_order_acquire) == 0) {
+        if (is_mac_screen_locked_c()) {
+            break;
+        }
+        bool video_connected = false;
+        bool app_terminating = false;
+        read_app_status_lease_flags(NULL, &video_connected, &app_terminating);
+        if (app_terminating) {
+            break;
+        }
+
+        uint64_t now_ms = monotonic_ms_now();
+        bool should_stop = false;
+
+        pthread_mutex_lock(&g_active_mu);
+        if (g_active_session != NULL &&
+            atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0) {
+            if (g_active_session->session_id == lh->owner_session_id) {
+                if (g_active_session->manual_lock_latched) {
+                    should_stop = true;
+                } else {
+                    if (lh->owner_token[0] == '\0' && g_active_session->client_sess_token[0] != '\0') {
+                        pthread_mutex_lock(&g_unlock_lease_mu);
+                        memcpy(lh->owner_token, g_active_session->client_sess_token, sizeof(lh->owner_token));
+                        pthread_mutex_unlock(&g_unlock_lease_mu);
+                    }
+                    if (g_active_session->bound_lease_gen < lh->lease_gen) {
+                        g_active_session->bound_lease_gen = lh->lease_gen;
+                    }
+                    lh->detached_since_ms = 0ULL;
+                    lh->handover_wait_token_since_ms = 0ULL;
+                }
+            } else if (g_active_session->session_id > lh->owner_session_id) {
+                const char *new_tok = g_active_session->client_sess_token;
+                if (lh->owner_token[0] != '\0' && new_tok[0] != '\0' && strcmp(lh->owner_token, new_tok) == 0) {
+                    if (g_active_session->manual_lock_latched) {
+                        should_stop = true;
+                    } else {
+                        pthread_mutex_lock(&g_unlock_lease_mu);
+                        lh->owner_session_id = g_active_session->session_id;
+                        pthread_mutex_unlock(&g_unlock_lease_mu);
+                        g_active_session->bound_lease_gen = lh->lease_gen;
+                        lh->detached_since_ms = 0ULL;
+                        lh->handover_wait_token_since_ms = 0ULL;
+                    }
+                } else if (new_tok[0] != '\0') {
+                    should_stop = true;
+                } else {
+                    if (lh->handover_wait_token_since_ms == 0ULL) {
+                        lh->handover_wait_token_since_ms = (now_ms > 0ULL) ? now_ms : 1ULL;
+                    } else if (now_ms >= lh->handover_wait_token_since_ms + 1500ULL) {
+                        should_stop = true;
+                    }
+                }
+            }
+        } else {
+            lh->handover_wait_token_since_ms = 0ULL;
+            if (video_connected) {
+                lh->detached_since_ms = 0ULL;
+            } else {
+                if (lh->detached_since_ms == 0ULL) {
+                    lh->detached_since_ms = (now_ms > 0ULL) ? now_ms : 1ULL;
+                } else if (now_ms >= lh->detached_since_ms + 5000ULL) {
+                    should_stop = true;
+                }
+            }
+        }
+        pthread_mutex_unlock(&g_active_mu);
+
+        if (should_stop || atomic_load_explicit(&lh->released, memory_order_acquire) != 0) {
+            break;
+        }
+        if (phud_rfb_poll_lease_alive(lh->cli, 120) < 0) {
+            break;
+        }
+    }
+
+    bool drop_slot_ref = false;
+    pthread_mutex_lock(&g_unlock_lease_mu);
+    if (g_current_unlock_lease == lh) {
+        g_current_unlock_lease = NULL;
+        drop_slot_ref = true;
+    }
+    pthread_mutex_unlock(&g_unlock_lease_mu);
+
+    if (drop_slot_ref) {
+        unlock_lease_handle_release_ref(lh);
+    }
+    unlock_lease_handle_release_ref(lh); /* drops keeper thread's own reference */
+    atomic_fetch_sub_explicit(&g_active_lease_workers, 1, memory_order_acq_rel);
+    return NULL;
+}
+
+/* Attempts to transfer ownership of `cli` to a background unlock lease keeper.
+ * Returns true if ownership of `cli` was transferred (caller MUST NOT touch/destroy `cli`);
+ * returns false if NOT installed (caller retains exclusive ownership and MUST close + destroy `cli`!). */
+static bool try_install_unlock_lease(
+    phud_rfb_client_t *cli,
+    unsigned long session_id,
+    uint64_t expected_manual_lock_seq) {
+    if (!cli) return false;
+
+    char active_tok[65] = {0};
+    bool still_owner = false;
+    pthread_mutex_lock(&g_active_mu);
+    if (!bridge_should_exit() &&
+        g_active_session != NULL &&
+        g_active_session->session_id == session_id &&
+        atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0 &&
+        !g_active_session->manual_lock_latched &&
+        g_active_session->manual_lock_seq == expected_manual_lock_seq) {
+        still_owner = true;
+        memcpy(active_tok, g_active_session->client_sess_token, sizeof(active_tok));
+    }
+    pthread_mutex_unlock(&g_active_mu);
+
+    if (!still_owner) {
+        return false;
+    }
+
+    unlock_lease_handle_t *lh = (unlock_lease_handle_t *)calloc(1, sizeof(unlock_lease_handle_t));
+    if (!lh) {
+        return false;
+    }
+    lh->cli = cli;
+    lh->owner_session_id = session_id;
+    memcpy(lh->owner_token, active_tok, sizeof(lh->owner_token));
+    atomic_init(&lh->refcount, 2); /* 1 ref for g_current_unlock_lease slot + 1 ref for keeper thread */
+    atomic_init(&lh->released, 0);
+
+    pthread_t kt;
+    pthread_attr_t kattr;
+    pthread_attr_init(&kattr);
+    pthread_attr_setdetachstate(&kattr, PTHREAD_CREATE_DETACHED);
+
+    /* Spawn keeper thread BEFORE publishing `lh` into `g_current_unlock_lease`:
+     * if `pthread_create` fails, `lh` was never visible to any concurrent canceller (`release_unlock_lease_matching` /
+     * `on_session_token_bound_reconcile_lease`), so `cli` remains 100% exclusively owned by the caller! */
+    unlock_lease_handle_t *prior_victim = NULL;
+    uint64_t installed_gen = 0ULL;
+    pthread_mutex_lock(&g_unlock_lease_mu);
+    lh->lease_gen = ++g_unlock_lease_gen_seq;
+    atomic_fetch_add_explicit(&g_active_lease_workers, 1, memory_order_acq_rel);
+    int create_rc = (atomic_exchange_explicit(&g_test_fail_next_lease_thread_create, 0, memory_order_acq_rel) != 0)
+        ? EAGAIN
+        : pthread_create(&kt, &kattr, unlock_lease_keeper_thread, lh);
+    if (create_rc != 0) {
+        pthread_mutex_unlock(&g_unlock_lease_mu);
+        pthread_attr_destroy(&kattr);
+        atomic_fetch_sub_explicit(&g_active_lease_workers, 1, memory_order_acq_rel);
+        lh->cli = NULL;
+        free(lh);
+        return false;
+    }
+    if (g_current_unlock_lease != NULL) {
+        prior_victim = g_current_unlock_lease;
+        atomic_store_explicit(&prior_victim->released, 1, memory_order_release);
+    }
+    g_current_unlock_lease = lh;
+    installed_gen = lh->lease_gen;
+    pthread_mutex_unlock(&g_unlock_lease_mu);
+    pthread_attr_destroy(&kattr);
+
+    pthread_mutex_lock(&g_active_mu);
+    if (g_active_session != NULL && g_active_session->session_id == session_id) {
+        g_active_session->bound_lease_gen = installed_gen;
+    }
+    pthread_mutex_unlock(&g_active_mu);
+
+    if (prior_victim != NULL) {
+        cancel_and_release_victim_lease(prior_victim);
+    }
+    return true;
+}
+
+static void emit_session_lock_meta_locked(voice_session_t *sess, bool locked) {
+    if (!sess) return;
+    unsigned long long seq = atomic_fetch_add_explicit(&g_lock_state_seq, 1ULL, memory_order_acq_rel) + 1ULL;
+    const char *lock_meta = locked ? "MAC_LOCK_STATE:LOCKED" : "MAC_LOCK_STATE:UNLOCKED";
+    const char *explicit_lock_meta = locked ? "LOCK_STATE:LOCKED" : "LOCK_STATE:UNLOCKED";
+    char seq_meta[64];
+    int sn = snprintf(seq_meta, sizeof(seq_meta), "LOCK_SEQ:%llu:%s", seq, locked ? "LOCKED" : "UNLOCKED");
+    (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)lock_meta, (uint16_t)strlen(lock_meta));
+    (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)explicit_lock_meta, (uint16_t)strlen(explicit_lock_meta));
+    if (sn > 0 && (size_t)sn < sizeof(seq_meta)) {
+        (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)seq_meta, (uint16_t)sn);
+    }
+}
+
 static void rfb_clear_and_type_password_for_unlock(phud_rfb_client_t *cli, const char *pass) {
     if (!cli || !pass || !pass[0]) return;
     /* NEVER send Return (0xFF0D) first! Sending BackSpace (0xFF08) wakes/focuses the prompt if idle AND clears stale characters! */
     for (int i = 0; i < 18; i++) {
         (void)phud_rfb_send_key(cli, 1, 0xFF08u);
-        usleep(2500);
+        sleep_microseconds(2500u);
         (void)phud_rfb_send_key(cli, 0, 0xFF08u);
-        usleep(3500);
+        sleep_microseconds(3500u);
     }
-    usleep(65000);
+    sleep_microseconds(65000u);
 
+#ifdef __APPLE__
     bool caps_on = (CGEventSourceFlagsState(kCGEventSourceStateHIDSystemState) & kCGEventFlagMaskAlphaShift) != 0;
+#else
+    bool caps_on = false;
+#endif
     for (const unsigned char *p = (const unsigned char *)pass; *p; p++) {
         unsigned char c = *p;
         if (c < 0x20u || c > 0x7Eu) continue;
@@ -2491,16 +2908,15 @@ static void rfb_clear_and_type_password_for_unlock(phud_rfb_client_t *cli, const
             else if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
         }
         (void)phud_rfb_send_key(cli, 1, (uint32_t)c);
-        usleep(4500);
+        sleep_microseconds(4500u);
         (void)phud_rfb_send_key(cli, 0, (uint32_t)c);
-        usleep(7500);
+        sleep_microseconds(7500u);
     }
-    usleep(45000);
+    sleep_microseconds(45000u);
     (void)phud_rfb_send_key(cli, 1, 0xFF0Du);
-    usleep(12000);
+    sleep_microseconds(12000u);
     (void)phud_rfb_send_key(cli, 0, 0xFF0Du);
 }
-#endif
 
 static void resolve_local_mac_username(char *out, size_t cap) {
     if (!out || cap == 0) return;
@@ -2530,37 +2946,46 @@ static void resolve_local_mac_username(char *out, size_t cap) {
 static void *local_unlock_worker_thread(void *arg) {
     unlock_worker_arg_t *ua = (unlock_worker_arg_t *)arg;
     pthread_mutex_lock(&g_unlock_mu);
-#ifdef __APPLE__
     bool sess_valid = false;
     pthread_mutex_lock(&g_active_mu);
-    sess_valid = (g_active_session != NULL && g_active_session->session_id == ua->session_id &&
-                  atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0);
+    sess_valid = (!bridge_should_exit() &&
+                  g_active_session != NULL &&
+                  g_active_session->session_id == ua->session_id &&
+                  atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0 &&
+                  !g_active_session->manual_lock_latched &&
+                  g_active_session->manual_lock_seq == ua->expected_manual_lock_seq);
     pthread_mutex_unlock(&g_active_mu);
 
     if (sess_valid && is_mac_screen_locked_c() && ua->pass[0] != '\0') {
-        bool was_asleep = (CGDisplayIsActive(CGMainDisplayID()) == 0);
-        /* Wake display server via posix_spawn (safe in multi-threaded daemon; never fork()!) */
-        pid_t cpid = -1;
-        char *const argv_caff[] = { "/usr/bin/caffeinate", "-u", "-t", "3", NULL };
-        posix_spawn_file_actions_t actions;
-        if (posix_spawn_file_actions_init(&actions) == 0) {
-            (void)posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
-            (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
-            if (posix_spawn(&cpid, "/usr/bin/caffeinate", &actions, NULL, argv_caff, environ) != 0) {
-                cpid = -1;
+#ifdef __APPLE__
+        unsigned int rfb_port_ov = atomic_load_explicit(&g_test_rfb_port_override, memory_order_acquire);
+        if (rfb_port_ov == 0u) {
+            bool was_asleep = (CGDisplayIsActive(CGMainDisplayID()) == 0);
+            /* Wake display server via posix_spawn (safe in multi-threaded daemon; never fork()!) */
+            pid_t cpid = -1;
+            char *const argv_caff[] = { "/usr/bin/caffeinate", "-u", "-t", "3", NULL };
+            posix_spawn_file_actions_t actions;
+            if (posix_spawn_file_actions_init(&actions) == 0) {
+                (void)posix_spawn_file_actions_addopen(&actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+                (void)posix_spawn_file_actions_addopen(&actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
+                if (posix_spawn(&cpid, "/usr/bin/caffeinate", &actions, NULL, argv_caff, environ) != 0) {
+                    cpid = -1;
+                }
+                posix_spawn_file_actions_destroy(&actions);
             }
-            posix_spawn_file_actions_destroy(&actions);
+            for (int w = 0; w < 16 && CGDisplayIsActive(CGMainDisplayID()) == 0; w++) {
+                usleep(20000);
+            }
+            usleep(was_asleep ? 180000 : 75000);
+            if (cpid > 0) {
+                (void)waitpid(cpid, NULL, WNOHANG);
+            }
         }
-        for (int w = 0; w < 16 && CGDisplayIsActive(CGMainDisplayID()) == 0; w++) {
-            usleep(20000);
-        }
-        usleep(was_asleep ? 180000 : 75000);
-        if (cpid > 0) {
-            (void)waitpid(cpid, NULL, WNOHANG);
-        }
+#endif
 
         phud_rfb_client_t *cli = phud_rfb_create();
         if (cli) {
+            bool handed_off_to_lease = false;
             char err_buf[256] = {0};
             char local_user[64] = {0};
             resolve_local_mac_username(local_user, sizeof(local_user));
@@ -2568,18 +2993,20 @@ static void *local_unlock_worker_thread(void *arg) {
             if (local_user[0] != '\0' && strcmp(u, "bytedance") == 0 && strcmp(local_user, "bytedance") != 0) {
                 u = local_user;
             }
-            int rc = phud_rfb_connect_ex(cli, "127.0.0.1", 5900, u, ua->pass, 1, 2200, err_buf, sizeof(err_buf));
+            unsigned int port_ov = atomic_load_explicit(&g_test_rfb_port_override, memory_order_acquire);
+            uint16_t target_rfb_port = (port_ov > 0u && port_ov <= 65535u) ? (uint16_t)port_ov : 5900u;
+
+            int rc = phud_rfb_connect_unlock_lease(cli, "127.0.0.1", target_rfb_port, u, ua->pass, 2200, err_buf, sizeof(err_buf));
             if (rc == -2 && local_user[0] != '\0' && strcmp(u, local_user) != 0) {
-                rc = phud_rfb_connect_ex(cli, "127.0.0.1", 5900, local_user, ua->pass, 1, 2200, err_buf, sizeof(err_buf));
+                rc = phud_rfb_connect_unlock_lease(cli, "127.0.0.1", target_rfb_port, local_user, ua->pass, 2200, err_buf, sizeof(err_buf));
             }
             if (rc == 0) {
-                (void)phud_rfb_request_update(cli, 0);
                 for (int i = 0; i < 4; i++) {
                     if (phud_rfb_has_pending_data(cli) == 1) {
                         (void)phud_rfb_step(cli);
                     }
                     if (!is_mac_screen_locked_c()) break;
-                    usleep(25000);
+                    sleep_microseconds(25000u);
                 }
                 if (is_mac_screen_locked_c()) {
                     rfb_clear_and_type_password_for_unlock(cli, ua->pass);
@@ -2587,26 +3014,37 @@ static void *local_unlock_worker_thread(void *arg) {
                         if (phud_rfb_has_pending_data(cli) == 1) {
                             (void)phud_rfb_step(cli);
                         }
-                        usleep(80000);
+                        sleep_microseconds(80000u);
                     }
                     if (is_mac_screen_locked_c()) {
-                        usleep(120000);
+                        sleep_microseconds(120000u);
                         rfb_clear_and_type_password_for_unlock(cli, ua->pass);
                         for (int w = 0; w < 14 && is_mac_screen_locked_c(); w++) {
                             if (phud_rfb_has_pending_data(cli) == 1) {
                                 (void)phud_rfb_step(cli);
                             }
-                            usleep(80000);
+                            sleep_microseconds(80000u);
                         }
                     }
                 }
                 if (!is_mac_screen_locked_c()) {
-                    pthread_mutex_lock(&g_active_mu);
-                    if (g_active_session != NULL && g_active_session->session_id == ua->session_id &&
-                        atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0) {
-                        write_status_json_locked(ua->status_file, true, ua->session_id, g_active_session->peer_ip, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
+                    /* CRITICAL (macOS 26 ScreensharingAgent): Keep the authenticated 127.0.0.1:5900 lease open
+                     * in zero-request lease_only mode for the lifetime of this verified ARMux session so
+                     * ScreensharingAgent does NOT immediately re-lock loginwindow 0.2s after unlock! */
+                    handed_off_to_lease = try_install_unlock_lease(
+                        cli,
+                        ua->session_id,
+                        ua->expected_manual_lock_seq);
+                    if (handed_off_to_lease) {
+                        pthread_mutex_lock(&g_active_mu);
+                        if (g_active_session != NULL && g_active_session->session_id == ua->session_id &&
+                            atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0 &&
+                            !g_active_session->manual_lock_latched) {
+                            write_status_json_locked(ua->status_file, true, ua->session_id, g_active_session->peer_ip, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
+                            emit_session_lock_meta_locked(g_active_session, false);
+                        }
+                        pthread_mutex_unlock(&g_active_mu);
                     }
-                    pthread_mutex_unlock(&g_active_mu);
                 } else {
                     const char *still_err = "FEISHU_STATE:UNLOCK_ERR:⚠️ 自动输密后仍处于锁屏态，请核对开机密码或大小写";
                     pthread_mutex_lock(&g_active_mu);
@@ -2633,17 +3071,21 @@ static void *local_unlock_worker_thread(void *arg) {
                 }
                 pthread_mutex_unlock(&g_active_mu);
             }
-            phud_rfb_destroy(cli);
+            if (!handed_off_to_lease) {
+                phud_rfb_close(cli);
+                phud_rfb_destroy(cli);
+            }
         }
     } else if (sess_valid && !is_mac_screen_locked_c()) {
         pthread_mutex_lock(&g_active_mu);
         if (g_active_session != NULL && g_active_session->session_id == ua->session_id &&
-            atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0) {
+            atomic_load_explicit(&g_active_session->alive, memory_order_acquire) != 0 &&
+            !g_active_session->manual_lock_latched) {
             write_status_json_locked(ua->status_file, true, ua->session_id, g_active_session->peer_ip, "MAC_UNLOCKED_DIM_NOW", ++g_cmd_counter);
+            emit_session_lock_meta_locked(g_active_session, false);
         }
         pthread_mutex_unlock(&g_active_mu);
     }
-#endif
     pthread_mutex_unlock(&g_unlock_mu);
     phud_secure_zero(ua->pass, sizeof(ua->pass));
     free(ua);
@@ -2663,21 +3105,19 @@ static void *downlink_sender_thread(void *arg) {
     double last_cx = 0.0, last_cy = 0.0;
     bool cursor_init = false;
     bool sent_initial_ai_state = false;
-    int last_reported_lock_state = 0;
+    int last_reported_lock_state = -1;
 
     while (atomic_load_explicit(&g_running, memory_order_acquire) != 0 &&
            atomic_load_explicit(&sess->alive, memory_order_acquire) != 0) {
-        if ((poll_ticks++ % 12u) == 0u) {
-            maybe_push_meta_file(sess);
-            if (ctx->manage_system_audio && ((poll_ticks - 1u) % 24u) == 0u) {
+        if ((poll_ticks++ % 6u) == 0u) {
+            if ((poll_ticks - 1u) % 12u == 0u) {
+                maybe_push_meta_file(sess);
+            }
+            if (ctx->manage_system_audio) {
                 int cur_locked = is_mac_screen_locked_c() ? 1 : 0;
                 if (cur_locked != last_reported_lock_state) {
-                    const char *lock_meta = cur_locked ? "MAC_LOCK_STATE:LOCKED" : "MAC_LOCK_STATE:UNLOCKED";
-                    const char *explicit_lock_meta = cur_locked ? "LOCK_STATE:LOCKED" : "LOCK_STATE:UNLOCKED";
-                    if (send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)lock_meta, (uint16_t)strlen(lock_meta))) {
-                        (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)explicit_lock_meta, (uint16_t)strlen(explicit_lock_meta));
-                        last_reported_lock_state = cur_locked;
-                    }
+                    emit_session_lock_meta_locked(sess, cur_locked != 0);
+                    last_reported_lock_state = cur_locked;
                 }
             }
             if (!sent_initial_ai_state && sess->power_save_enabled) {
@@ -3084,11 +3524,11 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                         uint64_t now_ms = monotonic_ms_now();
                         int cur_ai_st = atomic_load_explicit(&sess->ai_state, memory_order_acquire);
 
-                        if (cur_ai_st == PHUD_AI_HARD_MUTED) {
+                         if (cur_ai_st == PHUD_AI_HARD_MUTED) {
                             /* User explicitly muted mic */
                         } else if (cur_ai_st == PHUD_AI_SLEEP) {
                             preroll_push_samples(sess, mono_pkt, phdr.pcm_samples, PHUD_PREROLL_IDLE);
-                            if (sp_cnt >= 9u) {
+                            if (sp_cnt >= 9u && !is_mac_screen_locked_c()) {
                                 sess->wake_started_ms = now_ms;
                                 atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)now_ms, memory_order_relaxed);
                                 atomic_store_explicit(&sess->ai_state, PHUD_AI_WAKING, memory_order_release);
@@ -3123,23 +3563,29 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
         } else if (ftype == PHV1_TYPE_CMD_KEY) {
             const char *cmd_str = (const char *)payload;
             if (strcmp(cmd_str, "WAKE_OPTION") == 0) {
-                uint64_t now_ms = monotonic_ms_now();
-                atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)now_ms, memory_order_relaxed);
-                atomic_store_explicit(&sess->ai_state, PHUD_AI_ACTIVE, memory_order_release);
-                if (sess->status_file[0] != '\0') {
-                    preroll_flush_to_uplink(sess, PHUD_UPLINK_SAMPLE_RATE);
-                    pthread_mutex_lock(&g_active_mu);
-                    if (g_active_session == sess) {
-                        write_status_json_locked(sess->status_file, true, sess->session_id, sess->peer_ip, "AI_MANUAL_WAKE", ++g_cmd_counter);
-                    }
-                    pthread_mutex_unlock(&g_active_mu);
-                    const char *act_meta = "AI_STATE:ACTIVE";
-                    (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)act_meta, (uint16_t)strlen(act_meta));
+                if (is_mac_screen_locked_c()) {
+                    emit_session_lock_meta_locked(sess, true);
                 } else {
-                    enqueue_session_ctrl_cmd(sess, true, cmd_str);
+                    uint64_t now_ms = monotonic_ms_now();
+                    atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)now_ms, memory_order_relaxed);
+                    atomic_store_explicit(&sess->ai_state, PHUD_AI_ACTIVE, memory_order_release);
+                    if (sess->status_file[0] != '\0') {
+                        preroll_flush_to_uplink(sess, PHUD_UPLINK_SAMPLE_RATE);
+                        pthread_mutex_lock(&g_active_mu);
+                        if (g_active_session == sess) {
+                            write_status_json_locked(sess->status_file, true, sess->session_id, sess->peer_ip, "AI_MANUAL_WAKE", ++g_cmd_counter);
+                        }
+                        pthread_mutex_unlock(&g_active_mu);
+                        const char *act_meta = "AI_STATE:ACTIVE";
+                        (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)act_meta, (uint16_t)strlen(act_meta));
+                    } else {
+                        enqueue_session_ctrl_cmd(sess, true, cmd_str);
+                    }
                 }
             } else if (strcmp(cmd_str, "STOP_SKYDIVE") == 0) {
-                if (sess->status_file[0] != '\0') {
+                if (is_mac_screen_locked_c()) {
+                    emit_session_lock_meta_locked(sess, true);
+                } else if (sess->status_file[0] != '\0') {
                     pthread_mutex_lock(&g_active_mu);
                     if (g_active_session == sess) {
                         write_status_json_locked(sess->status_file, true, sess->session_id, sess->peer_ip, "AI_STOP_SKYDIVE", ++g_cmd_counter);
@@ -3169,6 +3615,14 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                 atomic_store_explicit(&sess->ai_state, PHUD_AI_ACTIVE, memory_order_release);
                 const char *slp_meta = "AI_STATE:ACTIVE";
                 (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)slp_meta, (uint16_t)strlen(slp_meta));
+            } else if (strcmp(cmd_str, "USER_UNLOCK_INTENT") == 0) {
+                pthread_mutex_lock(&g_active_mu);
+                if (g_active_session == sess) {
+                    sess->user_unlock_armed = true;
+                    sess->manual_lock_latched = false;
+                    g_latched_manual_lock_token[0] = '\0';
+                }
+                pthread_mutex_unlock(&g_active_mu);
             } else if (strncmp(cmd_str, "UNLOCK_MAC_ENC:", 15) == 0) {
                 uint8_t dec_pt[228];
                 size_t dec_len = 0u;
@@ -3199,24 +3653,42 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                     const char *body = (const char *)dec_pt;
                     const char *tab = strchr(body, '\t');
                     if (tab && tab[1] != '\0') {
-                        unlock_worker_arg_t *ua = (unlock_worker_arg_t *)calloc(1, sizeof(unlock_worker_arg_t));
-                        if (ua) {
-                            ua->session_id = sess->session_id;
-                            snprintf(ua->status_file, sizeof(ua->status_file), "%s", sess->status_file);
-                            size_t ulen = (size_t)(tab - body);
-                            if (ulen >= sizeof(ua->user)) ulen = sizeof(ua->user) - 1u;
-                            memcpy(ua->user, body, ulen);
-                            ua->user[ulen] = '\0';
-                            snprintf(ua->pass, sizeof(ua->pass), "%s", tab + 1);
-                            pthread_t ut;
-                            pthread_attr_t uattr;
-                            pthread_attr_init(&uattr);
-                            pthread_attr_setdetachstate(&uattr, PTHREAD_CREATE_DETACHED);
-                            if (pthread_create(&ut, &uattr, local_unlock_worker_thread, ua) != 0) {
-                                phud_secure_zero(ua->pass, sizeof(ua->pass));
-                                free(ua);
+                        bool allow_unlock = false;
+                        uint64_t expected_ml_seq = 0ULL;
+                        pthread_mutex_lock(&g_active_mu);
+                        if (g_active_session == sess) {
+                            /* Never let automatic reconnect UNLOCK_MAC_ENC clear a manual LOCK_MAC_NOW latch!
+                             * Only explicit USER_UNLOCK_INTENT (or unlatched session) is permitted to unlock. */
+                            if (!sess->manual_lock_latched || sess->user_unlock_armed) {
+                                sess->user_unlock_armed = false;
+                                sess->manual_lock_latched = false;
+                                g_latched_manual_lock_token[0] = '\0';
+                                expected_ml_seq = sess->manual_lock_seq;
+                                allow_unlock = true;
                             }
-                            pthread_attr_destroy(&uattr);
+                        }
+                        pthread_mutex_unlock(&g_active_mu);
+                        if (allow_unlock) {
+                            unlock_worker_arg_t *ua = (unlock_worker_arg_t *)calloc(1, sizeof(unlock_worker_arg_t));
+                            if (ua) {
+                                ua->session_id = sess->session_id;
+                                ua->expected_manual_lock_seq = expected_ml_seq;
+                                snprintf(ua->status_file, sizeof(ua->status_file), "%s", sess->status_file);
+                                size_t ulen = (size_t)(tab - body);
+                                if (ulen >= sizeof(ua->user)) ulen = sizeof(ua->user) - 1u;
+                                memcpy(ua->user, body, ulen);
+                                ua->user[ulen] = '\0';
+                                snprintf(ua->pass, sizeof(ua->pass), "%s", tab + 1);
+                                pthread_t ut;
+                                pthread_attr_t uattr;
+                                pthread_attr_init(&uattr);
+                                pthread_attr_setdetachstate(&uattr, PTHREAD_CREATE_DETACHED);
+                                if (pthread_create(&ut, &uattr, local_unlock_worker_thread, ua) != 0) {
+                                    phud_secure_zero(ua->pass, sizeof(ua->pass));
+                                    free(ua);
+                                }
+                                pthread_attr_destroy(&uattr);
+                            }
                         }
                     }
                 } else {
@@ -3231,10 +3703,18 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                 /* Bind logical cross-channel session token (16..64 ASCII hex/alnum); NEVER enqueue to HID/Skydive! */
                 char clean_tok[65] = {0};
                 if (parse_valid_client_session_token(cmd_str + 12, clean_tok, sizeof(clean_tok))) {
+                    bool bound_now = false;
                     pthread_mutex_lock(&g_active_mu);
                     if (g_active_session == sess && atomic_load_explicit(&sess->alive, memory_order_acquire) != 0) {
                         memcpy(sess->client_sess_token, clean_tok, sizeof(sess->client_sess_token));
                         memcpy(g_active_client_sess_token, clean_tok, sizeof(g_active_client_sess_token));
+                        if (g_latched_manual_lock_token[0] != '\0') {
+                            if (strcmp(g_latched_manual_lock_token, clean_tok) == 0) {
+                                sess->manual_lock_latched = true;
+                            } else {
+                                g_latched_manual_lock_token[0] = '\0';
+                            }
+                        }
                         write_status_json_with_token_locked(
                             sess->status_file,
                             true,
@@ -3243,33 +3723,76 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                             sess->client_sess_token,
                             "CLIENT_SESS_BOUND",
                             ++g_cmd_counter);
+                        bound_now = true;
                     }
                     pthread_mutex_unlock(&g_active_mu);
+                    if (bound_now) {
+                        uint64_t adopted_gen = on_session_token_bound_reconcile_lease(sess->session_id, clean_tok);
+                        if (adopted_gen > 0ULL) {
+                            pthread_mutex_lock(&g_active_mu);
+                            if (g_active_session == sess && sess->bound_lease_gen < adopted_gen) {
+                                sess->bound_lease_gen = adopted_gen;
+                            }
+                            pthread_mutex_unlock(&g_active_mu);
+                        }
+                    }
                 }
+            } else if (strncmp(cmd_str, "END_REASON:", 11) == 0) {
+                sanitize_disconnect_reason(cmd_str + 11, sess->disconnect_reason, sizeof(sess->disconnect_reason));
             } else if (strcmp(cmd_str, "DOUBLE_ESC") == 0 ||
                        strcmp(cmd_str, "OPT_SPACE") == 0) {
-                enqueue_session_ctrl_cmd(sess, true, cmd_str);
+                if (!is_mac_screen_locked_c()) {
+                    enqueue_session_ctrl_cmd(sess, true, cmd_str);
+                }
             } else if (strncmp(cmd_str, "MOUSE_REL:", 10) == 0 ||
                        strncmp(cmd_str, "MOUSE_CLICK:", 12) == 0 ||
                        strncmp(cmd_str, "KEY_SPECIAL:", 12) == 0 ||
                        strncmp(cmd_str, "KEY_COMBO:", 10) == 0 ||
                        strncmp(cmd_str, "KEY_VK:", 7) == 0 ||
                        strncmp(cmd_str, "KEY_TEXT:", 9) == 0) {
-                enqueue_session_ctrl_cmd(sess, false, cmd_str);
+                if (!is_mac_screen_locked_c()) {
+                    enqueue_session_ctrl_cmd(sess, false, cmd_str);
+                }
             } else if (strcmp(cmd_str, "TOGGLE_MAC_BLACKOUT") == 0 ||
                        strcmp(cmd_str, "LOCK_MAC_NOW") == 0 ||
-                       strcmp(cmd_str, "END_SESSION") == 0) {
+                       strcmp(cmd_str, "END_SESSION") == 0 ||
+                       strncmp(cmd_str, "END_SESSION:", 12) == 0) {
+                bool is_end_cmd = (strcmp(cmd_str, "END_SESSION") == 0 || strncmp(cmd_str, "END_SESSION:", 12) == 0);
+                if (strncmp(cmd_str, "END_SESSION:", 12) == 0) {
+                    sanitize_disconnect_reason(cmd_str + 12, sess->disconnect_reason, sizeof(sess->disconnect_reason));
+                }
                 if (strcmp(cmd_str, "LOCK_MAC_NOW") == 0) {
+                    uint64_t lgen = 0ULL;
+                    pthread_mutex_lock(&g_active_mu);
+                    sess->manual_lock_latched = true;
+                    sess->user_unlock_armed = false;
+                    sess->manual_lock_seq++;
+                    lgen = sess->bound_lease_gen;
+                    if (sess->client_sess_token[0] != '\0') {
+                        memcpy(g_latched_manual_lock_token, sess->client_sess_token, sizeof(g_latched_manual_lock_token));
+                    }
+                    pthread_mutex_unlock(&g_active_mu);
+                    release_unlock_lease_matching(sess->session_id, lgen, false);
                     const char *lock_st = is_mac_screen_locked_c() ? "LOCK_STATE:LOCKED" : "LOCK_STATE:PENDING";
                     (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)lock_st, (uint16_t)strlen(lock_st));
-                } else if (strcmp(cmd_str, "END_SESSION") == 0) {
+                } else if (is_end_cmd) {
+                    uint64_t lgen = 0ULL;
+                    pthread_mutex_lock(&g_active_mu);
+                    lgen = sess->bound_lease_gen;
+                    if (sess->client_sess_token[0] != '\0' &&
+                        strcmp(g_latched_manual_lock_token, sess->client_sess_token) == 0) {
+                        g_latched_manual_lock_token[0] = '\0';
+                    }
+                    pthread_mutex_unlock(&g_active_mu);
+                    release_unlock_lease_matching(sess->session_id, lgen, false);
                     const char *end_lock_st = is_mac_screen_locked_c()
                         ? "LOCK_STATE:LOCKED"
                         : (read_auto_lock_enabled_from_app_status() ? "LOCK_STATE:PENDING" : "LOCK_STATE:DISABLED");
                     (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)end_lock_st, (uint16_t)strlen(end_lock_st));
                 }
-                if (strcmp(cmd_str, "END_SESSION") == 0) {
+                if (is_end_cmd) {
                     sess->explicit_end_requested = true;
+                    const char *eff_reason = sess->disconnect_reason[0] ? sess->disconnect_reason : "CLIENT_END_SESSION";
                     pthread_mutex_lock(&g_active_mu);
                     if (g_active_session == sess) {
                         char ended_tok[65];
@@ -3277,13 +3800,14 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
                         g_active_session = NULL;
                         g_active_client_sess_token[0] = '\0';
                         atomic_store_explicit(&g_active_client_fd, -1, memory_order_release);
-                        write_status_json_with_token_locked(
+                        write_status_json_with_reason_locked(
                             sess->status_file,
                             false,
                             sess->session_id,
                             sess->peer_ip,
                             ended_tok,
                             "END_SESSION",
+                            eff_reason,
                             ++g_cmd_counter);
                         sess->end_status_written = true;
                     }
@@ -3332,16 +3856,20 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
     if (g_active_session == sess) {
         char ended_tok[65];
         memcpy(ended_tok, sess->client_sess_token, sizeof(ended_tok));
+        const char *drop_rsn = explicit_end
+            ? (sess->disconnect_reason[0] ? sess->disconnect_reason : "CLIENT_END_SESSION")
+            : (sess->disconnect_reason[0] ? sess->disconnect_reason : "SOCKET_DROPPED");
         g_active_session = NULL;
         g_active_client_sess_token[0] = '\0';
         atomic_store_explicit(&g_active_client_fd, -1, memory_order_release);
-        write_status_json_with_token_locked(
+        write_status_json_with_reason_locked(
             sess->status_file,
             false,
             sess->session_id,
             sess->peer_ip,
             ended_tok,
             explicit_end ? "END_SESSION" : "DISCONNECTED",
+            drop_rsn,
             ++g_cmd_counter);
         became_idle = true;
     }
@@ -3605,7 +4133,12 @@ static void *selftest_accept_fn(void *arg) {
     return NULL;
 }
 
-static bool selftest_handshake_client(struct sockaddr_in daddr, const char *auth_hex, int *out_fd) {
+static bool selftest_handshake_client_ex(
+    struct sockaddr_in daddr,
+    const char *auth_hex,
+    int *out_fd,
+    char *out_srv_nonce,
+    char *out_srv_pub) {
     int cfd = socket(AF_INET, SOCK_STREAM, 0);
     if (cfd < 0) return false;
     if (connect(cfd, (struct sockaddr *)&daddr, sizeof(daddr)) != 0) {
@@ -3666,8 +4199,109 @@ static bool selftest_handshake_client(struct sockaddr_in daddr, const char *auth
         close(cfd);
         return false;
     }
+    if (out_srv_nonce) memcpy(out_srv_nonce, srv_nonce, 33u);
+    if (out_srv_pub) memcpy(out_srv_pub, srv_pub, 65u);
     *out_fd = cfd;
     return true;
+}
+
+static bool selftest_handshake_client(struct sockaddr_in daddr, const char *auth_hex, int *out_fd) {
+    return selftest_handshake_client_ex(daddr, auth_hex, out_fd, NULL, NULL);
+}
+
+typedef struct {
+    int listen_fd;
+    atomic_int accepted;
+    atomic_int fur_count;
+    atomic_int advertised_cont_updates;
+    atomic_int peer_closed;
+} selftest_mock_rfb_t;
+
+static void *selftest_mock_rfb_fn(void *arg) {
+    selftest_mock_rfb_t *m = (selftest_mock_rfb_t *)arg;
+    struct sockaddr_in cli;
+    socklen_t clen = sizeof(cli);
+    int fd = accept(m->listen_fd, (struct sockaddr *)&cli, &clen);
+    if (fd < 0) return NULL;
+    struct timeval tv = { .tv_sec = 3, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+    if (!send_all_bytes(fd, (const uint8_t *)"RFB 003.008\n", 12u)) { close(fd); return NULL; }
+    char cver[12];
+    if (!recv_all_bytes(fd, (uint8_t *)cver, 12u)) { close(fd); return NULL; }
+    uint8_t sec_list[2] = { 1u, 1u }; /* SecurityType 1 = None (supported by phud_rfb_ard.c for loopback test) */
+    if (!send_all_bytes(fd, sec_list, sizeof(sec_list))) { close(fd); return NULL; }
+    uint8_t chosen = 0u;
+    if (!recv_all_bytes(fd, &chosen, 1u) || chosen != 1u) { close(fd); return NULL; }
+    uint8_t sec_ok[4] = { 0, 0, 0, 0 };
+    if (!send_all_bytes(fd, sec_ok, sizeof(sec_ok))) { close(fd); return NULL; }
+    uint8_t client_init = 0u;
+    if (!recv_all_bytes(fd, &client_init, 1u)) { close(fd); return NULL; }
+
+    /* ServerInit: 64x64 32bpp + name "MockMac" */
+    uint8_t sinit[24 + 7];
+    memset(sinit, 0, sizeof(sinit));
+    sinit[0] = 0; sinit[1] = 64;
+    sinit[2] = 0; sinit[3] = 64;
+    sinit[4] = 32; sinit[5] = 24; sinit[6] = 0; sinit[7] = 1;
+    sinit[8] = 0; sinit[9] = 255; sinit[10] = 0; sinit[11] = 255; sinit[12] = 0; sinit[13] = 255;
+    sinit[14] = 16; sinit[15] = 8; sinit[16] = 0;
+    sinit[23] = 7;
+    memcpy(sinit + 24, "MockMac", 7u);
+    if (!send_all_bytes(fd, sinit, sizeof(sinit))) { close(fd); return NULL; }
+    atomic_store_explicit(&m->accepted, 1, memory_order_release);
+
+    /* Drain client messages (SetPixelFormat=0, SetEncodings=2, FramebufferUpdateRequest=3) until peer closes! */
+    for (;;) {
+        uint8_t ctype = 0xffu;
+        ssize_t n = recv(fd, &ctype, 1u, 0);
+        if (n <= 0) {
+            atomic_store_explicit(&m->peer_closed, 1, memory_order_release);
+            break;
+        }
+        if (ctype == 0u) {
+            uint8_t rest[19];
+            if (!recv_all_bytes(fd, rest, sizeof(rest))) break;
+        } else if (ctype == 2u) {
+            uint8_t eh[3];
+            if (!recv_all_bytes(fd, eh, sizeof(eh))) break;
+            uint16_t nenc = (uint16_t)(((uint16_t)eh[1] << 8) | eh[2]);
+            for (uint16_t k = 0; k < nenc; k++) {
+                uint8_t eb[4];
+                if (!recv_all_bytes(fd, eb, 4u)) { close(fd); return NULL; }
+                int32_t ev = (int32_t)(((uint32_t)eb[0] << 24) | ((uint32_t)eb[1] << 16) | ((uint32_t)eb[2] << 8) | eb[3]);
+                if (ev == -313) {
+                    atomic_store_explicit(&m->advertised_cont_updates, 1, memory_order_release);
+                }
+            }
+        } else if (ctype == 3u) {
+            uint8_t fh[9];
+            if (!recv_all_bytes(fd, fh, sizeof(fh))) break;
+            int cnt = atomic_fetch_add_explicit(&m->fur_count, 1, memory_order_acq_rel) + 1;
+            if (cnt == 1) {
+                /* Simulate loginwindow unlock upon initial 1x1 FUR + send 1x1 Raw rect (16bpp = 2 bytes) + Bell(2) + ServerCutText(3) */
+                atomic_store_explicit(&g_test_mock_locked, 0, memory_order_release);
+                uint8_t fbu[4 + 12 + 2 + 1 + 8 + 4] = {
+                    0, 0, 0, 1,             /* FramebufferUpdate: 1 rect */
+                    0, 0, 0, 0, 0, 1, 0, 1, /* x=0, y=0, w=1, h=1 */
+                    0, 0, 0, 0,             /* Raw(0) */
+                    0x00, 0x00,             /* 1 pixel (16bpp) */
+                    2,                      /* Bell (RFC 6143 non-visual msg) */
+                    3, 0, 0, 0, 0, 0, 0, 4, /* ServerCutText len=4 */
+                    't', 'e', 's', 't'
+                };
+                (void)send_all_bytes(fd, fbu, sizeof(fbu));
+            }
+        } else if (ctype == 4u) {
+            uint8_t kh[7];
+            if (!recv_all_bytes(fd, kh, sizeof(kh))) break;
+        } else {
+            break;
+        }
+    }
+    close(fd);
+    return NULL;
 }
 
 static int run_self_test(void) {
@@ -3948,6 +4582,9 @@ static int run_self_test(void) {
     getsockname(lfd, (struct sockaddr *)&baddr, &blen);
     uint16_t port = ntohs(baddr.sin_port);
 
+    /* Deterministic mock unlocked desktop for Phone A & Phone B so --self-test passes identically on locked macOS hosts! */
+    atomic_store_explicit(&g_test_mock_locked, 0, memory_order_release);
+
     const char *test_auth = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     selftest_srv_arg_t sarg = {
         .ctx = ctx,
@@ -3955,7 +4592,7 @@ static int run_self_test(void) {
         .auth_hex = test_auth,
         .status_file = status_tmp,
         .meta_file = meta_tmp,
-        .accept_count = 2
+        .accept_count = 3
     };
     pthread_t stid;
     pthread_create(&stid, NULL, selftest_accept_fn, &sarg);
@@ -4145,26 +4782,256 @@ static int run_self_test(void) {
     }
 
     close(cfd_b);
+
+    /* Verify Phone A (+14000) -> Phone B (-14000) handover cut BEFORE Phone C connects and cuts B's ring! */
+    float rendered_48k[960];
+    phud_resampler_render(&ctx->uplink_resampler, &ctx->uplink_ring, 48000.0, rendered_48k, 960u);
+    double energy = 0.0;
+    int e2e_old_pos = 0;
+    int e2e_new_neg = 0;
+    for (int i = 0; i < 960; i++) {
+        energy += (double)rendered_48k[i] * (double)rendered_48k[i];
+        if (rendered_48k[i] > 0.0f) e2e_old_pos++;
+        if (rendered_48k[i] < 0.0f) e2e_new_neg++;
+    }
+    if (energy < 1.0 || e2e_old_pos != 0 || e2e_new_neg != 960) {
+        fprintf(stderr, "[FAIL] Rendered uplink 48kHz handover verification failed: energy=%f old_pos=%d new_neg=%d\n",
+                energy, e2e_old_pos, e2e_new_neg);
+        pthread_join(stid, NULL);
+        close(lfd); unlink(status_tmp); unlink(meta_tmp); rmdir(test_dir); free(ctx);
+        return 1;
+    }
+
+    /* Phone C: Verify session-bound :5900 unlock lease stays open (zero follow-up FUR, zero ContinuousUpdates)
+     * while session is active, gates WAKE_OPTION while locked, and closes immediately on END_REASON + END_SESSION! */
+    {
+        int rfb_lfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (rfb_lfd < 0) {
+            close(lfd); unlink(status_tmp); unlink(meta_tmp); rmdir(test_dir); free(ctx);
+            return 1;
+        }
+        setsockopt(rfb_lfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes));
+        struct sockaddr_in raddr;
+        memset(&raddr, 0, sizeof(raddr));
+        raddr.sin_family = AF_INET;
+        raddr.sin_addr.s_addr = htonl(0x7F000001u);
+        raddr.sin_port = 0;
+        if (bind(rfb_lfd, (struct sockaddr *)&raddr, sizeof(raddr)) != 0 || listen(rfb_lfd, 2) != 0) {
+            close(rfb_lfd); close(lfd); unlink(status_tmp); unlink(meta_tmp); rmdir(test_dir); free(ctx);
+            return 1;
+        }
+        socklen_t rlen = sizeof(raddr);
+        getsockname(rfb_lfd, (struct sockaddr *)&raddr, &rlen);
+        uint16_t mock_rfb_port = ntohs(raddr.sin_port);
+
+        selftest_mock_rfb_t mrfb;
+        memset(&mrfb, 0, sizeof(mrfb));
+        mrfb.listen_fd = rfb_lfd;
+        atomic_init(&mrfb.accepted, 0);
+        atomic_init(&mrfb.fur_count, 0);
+        atomic_init(&mrfb.advertised_cont_updates, 0);
+        atomic_init(&mrfb.peer_closed, 0);
+
+        atomic_store_explicit(&g_test_mock_locked, 1, memory_order_release);
+        atomic_store_explicit(&g_test_rfb_port_override, (unsigned int)mock_rfb_port, memory_order_release);
+
+        pthread_t rfb_tid;
+        pthread_create(&rfb_tid, NULL, selftest_mock_rfb_fn, &mrfb);
+
+        int cfd_c = -1;
+        char c_nonce[33] = {0}, c_srv_pub_hex[65] = {0};
+        if (!selftest_handshake_client_ex(baddr, test_auth, &cfd_c, c_nonce, c_srv_pub_hex)) {
+            fprintf(stderr, "[FAIL] Phone C handshake failed\n");
+            atomic_store_explicit(&g_test_mock_locked, -1, memory_order_release);
+            atomic_store_explicit(&g_test_rfb_port_override, 0u, memory_order_release);
+            close(rfb_lfd); pthread_join(rfb_tid, NULL);
+            close(lfd); unlink(status_tmp); unlink(meta_tmp); rmdir(test_dir); free(ctx);
+            return 1;
+        }
+        setsockopt(cfd_c, SOL_SOCKET, SO_RCVTIMEO, &tv_selftest, sizeof(tv_selftest));
+
+        /* Send WAKE_OPTION while still locked -> must NOT write AI_MANUAL_WAKE for Phone C! */
+        const char *pre_cmds[2] = {
+            "CLIENT_SESS:cccc1111dddd2222eeee3333ffff4444",
+            "WAKE_OPTION"
+        };
+        for (int ci = 0; ci < 2; ci++) {
+            uint8_t cw[96];
+            size_t cl = strlen(pre_cmds[ci]);
+            phv1_write_header(cw, PHV1_TYPE_CMD_KEY, 0u, (uint16_t)cl);
+            memcpy(cw + PHV1_FRAME_HEADER_BYTES, pre_cmds[ci], cl);
+            (void)send_all_bytes(cfd_c, cw, PHV1_FRAME_HEADER_BYTES + cl);
+        }
+
+        /* Regression test: simulate `pthread_create` failure inside `try_install_unlock_lease` while a concurrent thread
+         * hammers `release_unlock_lease_matching` & `on_session_token_bound_reconcile_lease` — `cli` must never be published
+         * before thread creation succeeds, and caller's `close + destroy` must remain 100% exclusive and race-free! */
+        unsigned long c_active_sid = 0ul;
+        uint64_t c_active_mseq = 0ULL;
+        for (int w = 0; w < 80; w++) {
+            pthread_mutex_lock(&g_active_mu);
+            if (g_active_session != NULL &&
+                strcmp(g_active_session->client_sess_token, "cccc1111dddd2222eeee3333ffff4444") == 0) {
+                c_active_sid = g_active_session->session_id;
+                c_active_mseq = g_active_session->manual_lock_seq;
+            }
+            pthread_mutex_unlock(&g_active_mu);
+            if (c_active_sid > 0ul) break;
+            struct timespec ts_w = { .tv_sec = 0, .tv_nsec = 5000000L };
+            nanosleep(&ts_w, NULL);
+        }
+        if (c_active_sid == 0ul) {
+            fprintf(stderr, "[FAIL] Phone C active session token did not bind before lease race check\n");
+            close(cfd_c); close(rfb_lfd); pthread_join(rfb_tid, NULL);
+            close(lfd); unlink(status_tmp); unlink(meta_tmp); rmdir(test_dir); free(ctx);
+            return 1;
+        }
+        {
+            selftest_lease_cancel_race_t rcfg;
+            rcfg.target_sid = c_active_sid;
+            atomic_init(&rcfg.stop_flag, 0);
+            pthread_t cancel_tid;
+            pthread_create(&cancel_tid, NULL, selftest_lease_cancel_race_fn, &rcfg);
+            bool race_ok = true;
+            for (int iter = 0; iter < 48; iter++) {
+                phud_rfb_client_t *fail_cli = phud_rfb_create();
+                atomic_store_explicit(&g_test_fail_next_lease_thread_create, 1, memory_order_release);
+                if (try_install_unlock_lease(fail_cli, c_active_sid, c_active_mseq)) {
+                    race_ok = false;
+                } else {
+                    phud_rfb_close(fail_cli);
+                    phud_rfb_destroy(fail_cli);
+                }
+            }
+            atomic_store_explicit(&rcfg.stop_flag, 1, memory_order_release);
+            pthread_join(cancel_tid, NULL);
+            if (!race_ok ||
+                has_active_unlock_lease_for_test(NULL) ||
+                atomic_load_explicit(&g_active_lease_workers, memory_order_acquire) != 0) {
+                fprintf(stderr, "[FAIL] Concurrent cancel during failed pthread_create check failed\n");
+                close(cfd_c); close(rfb_lfd); pthread_join(rfb_tid, NULL);
+                close(lfd); unlink(status_tmp); unlink(meta_tmp); rmdir(test_dir); free(ctx);
+                return 1;
+            }
+        }
+
+        uint8_t srv_pub_bin[32], cli_priv[32];
+        size_t dl = 0u;
+        (void)phud_hex_decode(c_srv_pub_hex, 64u, srv_pub_bin, 32u, &dl);
+        for (size_t i = 0; i < 32u; i++) cli_priv[i] = (uint8_t)(0x41u + i);
+        const char *cred = "bytedance\tUnlockLeaseTest#2026";
+        char sealed_cmd[680];
+        if (!phud_unlock_seal(test_auth, c_nonce, srv_pub_bin, cli_priv, (const uint8_t *)cred, strlen(cred), sealed_cmd, sizeof(sealed_cmd))) {
+            fprintf(stderr, "[FAIL] Phone C failed sealing UNLOCK_MAC_ENC\n");
+            close(cfd_c); close(rfb_lfd); pthread_join(rfb_tid, NULL);
+            close(lfd); unlink(status_tmp); unlink(meta_tmp); rmdir(test_dir); free(ctx);
+            return 1;
+        }
+        uint8_t uwire[760];
+        size_t ulen = strlen(sealed_cmd);
+        phv1_write_header(uwire, PHV1_TYPE_CMD_KEY, 0u, (uint16_t)ulen);
+        memcpy(uwire + PHV1_FRAME_HEADER_BYTES, sealed_cmd, ulen);
+        (void)send_all_bytes(cfd_c, uwire, PHV1_FRAME_HEADER_BYTES + ulen);
+
+        unsigned long lease_sid = 0ul;
+        bool lease_up = false;
+        for (int w = 0; w < 80; w++) {
+            if (has_active_unlock_lease_for_test(&lease_sid) &&
+                atomic_load_explicit(&g_test_mock_locked, memory_order_acquire) == 0) {
+                lease_up = true;
+                break;
+            }
+            struct timespec ts_u = { .tv_sec = 0, .tv_nsec = 10000000L };
+            nanosleep(&ts_u, NULL);
+        }
+        /* Verify non-installed lease returns false WITHOUT double-freeing cli, and stale session_id/lease_gen CANNOT close active lease! */
+        phud_rfb_client_t *orphan_cli = phud_rfb_create();
+        bool bad_install = try_install_unlock_lease(orphan_cli, 999999ul, 0ULL);
+        phud_rfb_close(orphan_cli);
+        phud_rfb_destroy(orphan_cli);
+        release_unlock_lease_matching(1ul, 1ULL, false);
+
+        /* Keep session active 220ms and verify lease stays OPEN, advertised_cont_updates == 0, and fur_count == 1! */
+        struct timespec hold_ts = { .tv_sec = 0, .tv_nsec = 220000000L };
+        nanosleep(&hold_ts, NULL);
+
+        bool still_up_during_session = !bad_install &&
+            has_active_unlock_lease_for_test(NULL) &&
+            (atomic_load_explicit(&mrfb.peer_closed, memory_order_acquire) == 0) &&
+            (atomic_load_explicit(&mrfb.fur_count, memory_order_acquire) == 1) &&
+            (atomic_load_explicit(&mrfb.advertised_cont_updates, memory_order_acquire) == 0);
+
+        /* Send backwards-compatible END_REASON:GLASSES_UNPLUG + bare END_SESSION -> lease must close immediately! */
+        const char *end_cmds[2] = {
+            "END_REASON:GLASSES_UNPLUG",
+            "END_SESSION"
+        };
+        for (int ci = 0; ci < 2; ci++) {
+            uint8_t ew[96];
+            size_t el = strlen(end_cmds[ci]);
+            phv1_write_header(ew, PHV1_TYPE_CMD_KEY, 0u, (uint16_t)el);
+            memcpy(ew + PHV1_FRAME_HEADER_BYTES, end_cmds[ci], el);
+            (void)send_all_bytes(cfd_c, ew, PHV1_FRAME_HEADER_BYTES + el);
+        }
+
+        bool lease_closed_promptly = false;
+        for (int w = 0; w < 60; w++) {
+            if (!has_active_unlock_lease_for_test(NULL) &&
+                atomic_load_explicit(&mrfb.peer_closed, memory_order_acquire) == 1 &&
+                atomic_load_explicit(&g_active_lease_workers, memory_order_acquire) == 0) {
+                lease_closed_promptly = true;
+                break;
+            }
+            struct timespec ts_c = { .tv_sec = 0, .tv_nsec = 10000000L };
+            nanosleep(&ts_c, NULL);
+        }
+
+        close(cfd_c);
+        close(rfb_lfd);
+        pthread_join(rfb_tid, NULL);
+        atomic_store_explicit(&g_test_mock_locked, -1, memory_order_release);
+        atomic_store_explicit(&g_test_rfb_port_override, 0u, memory_order_release);
+
+        if (!lease_up || !still_up_during_session || !lease_closed_promptly || lease_sid == 0ul) {
+            fprintf(
+                stderr,
+                "[FAIL] Unlock lease lifecycle check failed: up=%d still_up=%d closed=%d fur=%d cont=%d sid=%lu\n",
+                (int)lease_up,
+                (int)still_up_during_session,
+                (int)lease_closed_promptly,
+                atomic_load_explicit(&mrfb.fur_count, memory_order_acquire),
+                atomic_load_explicit(&mrfb.advertised_cont_updates, memory_order_acquire),
+                lease_sid);
+            pthread_join(stid, NULL);
+            close(lfd); unlink(status_tmp); unlink(meta_tmp); rmdir(test_dir); free(ctx);
+            return 1;
+        }
+    }
+
     pthread_join(stid, NULL);
 
-    /* Wait for Phone A & Phone B detached session workers to finish before toggling g_running */
-    for (int w = 0; w < 200 && atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0; w++) {
+    /* Wait for Phone A, Phone B & Phone C detached session workers to finish before toggling g_running */
+    for (int w = 0; w < 200 && (atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0 ||
+                                atomic_load_explicit(&g_active_lease_workers, memory_order_acquire) > 0); w++) {
         struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 5000000L };
         nanosleep(&wait_ts, NULL);
     }
 
-    /* Verify voice-session.json contains cmdSeq, cleared top-level client_session_token after disconnect, and B's token in events! */
+    /* Verify voice-session.json contains cmdSeq, END_SESSION + disconnect_reason GLASSES_UNPLUG, cleared top-level token, and B/C tokens in events! */
     {
-        char sjson[3328];
+        char sjson[5632];
         if (!read_owned_regular_file(status_tmp, sjson, sizeof(sjson), NULL) ||
             strstr(sjson, "\"cmdSeq\":") == NULL ||
+            strstr(sjson, "\"cmd\":\"END_SESSION\"") == NULL ||
+            strstr(sjson, "\"disconnect_reason\":\"GLASSES_UNPLUG\"") == NULL ||
             strstr(sjson, "\"client_session_token\":\"\"") == NULL ||
             strstr(sjson, "\"bbbb5555cccc6666dddd7777eeee8888\"") == NULL ||
+            strstr(sjson, "\"cccc1111dddd2222eeee3333ffff4444\"") == NULL ||
             strstr(sjson, "inject_token") != NULL ||
             strstr(sjson, "\"events\":[") == NULL ||
             strstr(sjson, "\"AI_MANUAL_WAKE\"") == NULL ||
             strstr(sjson, "\"AI_STOP_SKYDIVE\"") == NULL) {
-            fprintf(stderr, "[FAIL] voice-session.json sequenced events / client_session_token check failed: %s\n", sjson);
+            fprintf(stderr, "[FAIL] voice-session.json sequenced events / disconnect_reason check failed: %s\n", sjson);
             close(lfd); unlink(status_tmp); unlink(meta_tmp); rmdir(test_dir); free(ctx);
             return 1;
         }
@@ -4193,33 +5060,18 @@ static int run_self_test(void) {
     unlink(meta_tmp);
     rmdir(test_dir);
 
-    for (int w = 0; w < 200 && atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0; w++) {
+    for (int w = 0; w < 200 && (atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0 ||
+                                atomic_load_explicit(&g_active_lease_workers, memory_order_acquire) > 0); w++) {
         struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 5000000L };
         nanosleep(&wait_ts, NULL);
     }
 
-    float rendered_48k[960];
-    phud_resampler_render(&ctx->uplink_resampler, &ctx->uplink_ring, 48000.0, rendered_48k, 960u);
-    double energy = 0.0;
-    int e2e_old_pos = 0;
-    int e2e_new_neg = 0;
-    for (int i = 0; i < 960; i++) {
-        energy += (double)rendered_48k[i] * (double)rendered_48k[i];
-        if (rendered_48k[i] > 0.0f) e2e_old_pos++;
-        if (rendered_48k[i] < 0.0f) e2e_new_neg++;
-    }
     pthread_mutex_destroy(&ctx->uplink_push_mu);
     pthread_mutex_destroy(&ctx->downlink_pop_mu);
     pthread_mutex_destroy(&ctx->downlink_push_mu);
     free(ctx);
 
-    if (energy < 1.0 || e2e_old_pos != 0 || e2e_new_neg != 960) {
-        fprintf(stderr, "[FAIL] Rendered uplink 48kHz handover verification failed: energy=%f old_pos=%d new_neg=%d\n",
-                energy, e2e_old_pos, e2e_new_neg);
-        return 1;
-    }
-
-    printf("[OK] pockethud-voice-bridge v" PHUD_BRIDGE_VERSION " (16kHz Up + 24kHz Down + X25519 ECDH + SCK IPC + Poll Clean Exit + Ping/Pong) self-test passed on port %u.\n", (unsigned)port);
+    printf("[OK] pockethud-voice-bridge v" PHUD_BRIDGE_VERSION " (16kHz Up + 24kHz Down + X25519 ECDH + Unlock Lease + SCK IPC + Poll Clean Exit + Ping/Pong) self-test passed on port %u.\n", (unsigned)port);
     return 0;
 }
 
@@ -4472,6 +5324,7 @@ int main(int argc, char **argv) {
 
     /* Close listen socket IMMEDIATELY so TCP :48020 is released before draining workers or CoreAudio! */
     close(lfd);
+    release_unlock_lease_matching(0ul, 0ULL, true);
 
     bool had_active_session_at_exit = false;
     pthread_mutex_lock(&g_active_mu);
@@ -4486,7 +5339,8 @@ int main(int argc, char **argv) {
     }
     pthread_mutex_unlock(&g_active_mu);
 
-    for (int w = 0; w < 30 && atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0; w++) {
+    for (int w = 0; w < 30 && (atomic_load_explicit(&g_active_worker_count, memory_order_acquire) > 0 ||
+                               atomic_load_explicit(&g_active_lease_workers, memory_order_acquire) > 0); w++) {
         struct timespec wait_ts = { .tv_sec = 0, .tv_nsec = 10000000L };
         nanosleep(&wait_ts, NULL);
     }

@@ -14,9 +14,9 @@ name: Build and Release ARMux Safe (Corp & iPhone Suite)
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading prefix (e.g. 1.8.0 or 1.8.0-beta1)'
+        description: 'Version number without leading prefix (e.g. 1.8.1 or 1.8.1-beta1)'
         required: false
-        default: '1.8.0'
+        default: '1.8.1'
       mode:
         description: 'Execution mode: build candidate, rehearse promotion (read-only), or publish approved candidate'
         required: false
@@ -94,7 +94,7 @@ jobs:
           ARMUX_ANDROID_KEYSTORE_PASS: ${{ secrets.ARMUX_ANDROID_KEYSTORE_PASS }}
           ARMUX_ANDROID_KEY_ALIAS: ${{ secrets.ARMUX_ANDROID_KEY_ALIAS }}
           ARMUX_ANDROID_KEY_PASS: ${{ secrets.ARMUX_ANDROID_KEY_PASS }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.8.0' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.8.1' }}
         run: |
           set -euo pipefail
           RAW_VER="${REQUESTED_VERSION}"
@@ -242,7 +242,7 @@ jobs:
 
       - name: Build & Verify macOS PKG + App ZIP + Native iOS IPA (arm64)
         env:
-          REQUESTED_VERSION: ${{ inputs.version || '1.8.0' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.8.1' }}
           MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
         run: |
@@ -369,7 +369,7 @@ jobs:
 
       - name: Verify All Candidate Assets, Cert Digest & Generate Manifest
         env:
-          REQUESTED_VERSION: ${{ inputs.version || '1.8.0' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.8.1' }}
         run: |
           set -euo pipefail
           RAW_VER="${REQUESTED_VERSION}"
@@ -544,7 +544,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.8.0' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.8.1' }}
         run: |
           set -euo pipefail
           REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
@@ -582,7 +582,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.8.0' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.8.1' }}
         run: |
           set -euo pipefail
           REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"

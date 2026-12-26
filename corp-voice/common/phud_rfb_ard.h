@@ -51,6 +51,25 @@ int phud_rfb_connect_ex(
     size_t err_cap
 );
 
+/* Lightweight Screen Sharing (:5900) unlock-lease handshake:
+ * Authenticates ARD Type 30, omits ContinuousUpdates (-313) and full-desktop pixel allocation,
+ * requests only a single 1x1 bootstrap rect so screensharingd binds the console unlock lease,
+ * and never re-requests incremental/full frames during idle lease keepalive. */
+int phud_rfb_connect_unlock_lease(
+    phud_rfb_client_t *cli,
+    const char *host,
+    uint16_t port,
+    const char *username,
+    const char *password,
+    int connect_timeout_ms,
+    char *err_buf,
+    size_t err_cap
+);
+
+/* Polls an idle unlock-lease RFB connection for up to timeout_ms and drains any unsolicited RFB server packets
+ * without requesting new frames. Returns 0 while alive, <0 on EOF/disconnect/cancel/protocol error. */
+int phud_rfb_poll_lease_alive(phud_rfb_client_t *cli, int timeout_ms);
+
 /* Processes one incoming RFB server message. Returns 1 if framebuffer updated, 0 on non-visual msg, <0 on disconnect/error. */
 int phud_rfb_step(phud_rfb_client_t *cli);
 
@@ -92,6 +111,7 @@ size_t phud_rfb_copy_bgra_scaled(
 int phud_rfb_send_pointer(phud_rfb_client_t *cli, uint8_t button_mask, uint16_t x, uint16_t y);
 int phud_rfb_send_key(phud_rfb_client_t *cli, uint8_t down_flag, uint32_t keysym);
 int phud_rfb_send_ascii_text(phud_rfb_client_t *cli, const char *ascii_str);
+void phud_rfb_request_cancel(phud_rfb_client_t *cli);
 void phud_rfb_close(phud_rfb_client_t *cli);
 
 #ifdef __cplusplus
