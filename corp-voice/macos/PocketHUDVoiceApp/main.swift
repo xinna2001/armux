@@ -1865,7 +1865,7 @@ enum OtaIpaValidator {
         _ data: Data,
         expectedBundleId: String = "com.pockethud.voice.ios",
         expectedMarketingVersion: String = "1.8.0",
-        expectedBuildNumber: Int = 10800900
+        expectedBuildNumber: Int = 10800902
     ) -> (version: String, buildNumber: Int)? {
         guard data.count >= 22, data.count <= maxIpaBytes else { return nil }
         let searchMin = max(0, data.count - 65557)
@@ -2746,7 +2746,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { marketing = clean }
         }
-        var buildNum = 10800900
+        var buildNum = 10800902
         if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
            let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed > 0 {
@@ -5435,6 +5435,101 @@ final class SkydiveVoiceController {
     }
 }
 
+// MARK: - Startup Post-Upgrade TCC Permission Reconciler (Pure 4-Way State Machine)
+
+enum StartupPermissionReconciler {
+    enum LaunchKind: String {
+        case sameBuild = "same_build"
+        case knownUpgrade = "known_upgrade"
+        case legacyMigration = "legacy_migration"
+        case freshInstall = "fresh_install"
+    }
+
+    struct Decision {
+        let kind: LaunchKind
+        let resetSc: Bool
+        let promptSc: Bool
+        let resetAx: Bool
+        let promptAx: Bool
+        let updatedStamp: [String: Any]
+    }
+
+    static func evaluate(
+        execSha: String,
+        stamp initialStamp: [String: Any],
+        hasPriorInstallEvidence: Bool,
+        scGranted: Bool,
+        axGranted: Bool
+    ) -> Decision {
+        var stamp = initialStamp
+        let prevExecShaRaw = (stamp["last_exec_sha256"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevExecSha = (prevExecShaRaw?.isEmpty == false) ? prevExecShaRaw : nil
+
+        if scGranted { stamp["ever_granted_sc"] = true }
+        if axGranted { stamp["ever_granted_ax"] = true }
+        stamp["last_exec_sha256"] = execSha
+
+        // 1) Same binary relaunch (prevExecSha == execSha):
+        //    Respect user choice! If user manually turned off a permission on this build (or dismissed prompt),
+        //    NEVER auto-reset TCC and NEVER auto-popup again; UI/menu passively shows missing permission state.
+        if let prev = prevExecSha, prev == execSha {
+            return Decision(
+                kind: .sameBuild,
+                resetSc: false,
+                promptSc: false,
+                resetAx: false,
+                promptAx: false,
+                updatedStamp: stamp
+            )
+        }
+
+        // 2) Confirmed upgrade from an earlier stamped binary (prevExecSha != nil && prevExecSha != execSha):
+        //    Only reset & re-prompt whichever permission became invalid across the binary change;
+        //    if permissions stayed valid (e.g. persistent Developer ID signature), touch nothing.
+        if prevExecSha != nil {
+            if !scGranted { stamp["reset_sc_exec_sha256"] = execSha }
+            if !axGranted { stamp["reset_ax_exec_sha256"] = execSha }
+            return Decision(
+                kind: .knownUpgrade,
+                resetSc: !scGranted,
+                promptSc: !scGranted,
+                resetAx: !axGranted,
+                promptAx: !axGranted,
+                updatedStamp: stamp
+            )
+        }
+
+        // 3) First migration from a legacy <= 1.7.4 installation that had no auth-perm-stamp.json yet:
+        //    Clear stale old-binary cdhash ghost entry ONLY for currently invalid permissions and prompt once.
+        let legacyEvidence = hasPriorInstallEvidence
+            || ((stamp["ever_granted_sc"] as? Bool) == true)
+            || ((stamp["ever_granted_ax"] as? Bool) == true)
+        if legacyEvidence {
+            if !scGranted { stamp["reset_sc_exec_sha256"] = execSha }
+            if !axGranted { stamp["reset_ax_exec_sha256"] = execSha }
+            return Decision(
+                kind: .legacyMigration,
+                resetSc: !scGranted,
+                promptSc: !scGranted,
+                resetAx: !axGranted,
+                promptAx: !axGranted,
+                updatedStamp: stamp
+            )
+        }
+
+        // 4) Brand-new first install (no stamp, no prior config or legacy UserDefaults):
+        //    Prompt once for missing permissions WITHOUT calling tccutil reset.
+        return Decision(
+            kind: .freshInstall,
+            resetSc: false,
+            promptSc: !scGranted,
+            resetAx: false,
+            promptAx: !axGranted,
+            updatedStamp: stamp
+        )
+    }
+}
+
 // MARK: - Ultra-Minimalist Corporate Window (v1.8.0 Dynamic Menu + Version Badge + Privacy Lock Guard)
 
 final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
@@ -5591,7 +5686,10 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var fastPollTimer: Timer?
     private var uiRefreshTicks: Int = 0
 
+    private var hadExistingConfigAtLaunch: Bool = false
+
     func applicationDidFinishLaunching(_ notification: Notification) {
+        hadExistingConfigAtLaunch = FileManager.default.fileExists(atPath: store.file.path)
         config = store.loadOrCreate()
         wasScreenLocked = MacSessionLockController.isScreenLocked()
         setupMenus()
@@ -6902,46 +7000,38 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         let stampFile = store.dir.appendingPathComponent("auth-perm-stamp.json")
         _ = RuntimeIpcDirectory.ensureOwned0700Directory(store.dir.path)
-        var stamp: [String: Any] = [:]
+        var initialStamp: [String: Any] = [:]
         if let raw = RuntimeIpcDirectory.readOwnedRegularFile(path: stampFile.path),
            let parsed = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] {
-            stamp = parsed
+            initialStamp = parsed
         }
-        let prevExecSha = stamp["last_exec_sha256"] as? String
-        let resetScSha = stamp["reset_sc_exec_sha256"] as? String
-        let resetAxSha = stamp["reset_ax_exec_sha256"] as? String
-        let hadPriorInstall = (prevExecSha != nil && prevExecSha != execSha)
-            || UserDefaults.standard.bool(forKey: "armux_prompted_sc_access_v1")
-            || ((stamp["ever_granted_sc"] as? Bool) == true)
-            || ((stamp["ever_granted_ax"] as? Bool) == true)
+        let priorEvidence = hadExistingConfigAtLaunch || UserDefaults.standard.bool(forKey: "armux_prompted_sc_access_v1")
+        let decision = StartupPermissionReconciler.evaluate(
+            execSha: execSha,
+            stamp: initialStamp,
+            hasPriorInstallEvidence: priorEvidence,
+            scGranted: CGPreflightScreenCaptureAccess(),
+            axGranted: AXIsProcessTrusted()
+        )
 
-        let scGranted = CGPreflightScreenCaptureAccess()
-        let axGranted = AXIsProcessTrusted()
-        if scGranted { stamp["ever_granted_sc"] = true }
-        if axGranted { stamp["ever_granted_ax"] = true }
-        stamp["last_exec_sha256"] = execSha
-
-        let needRepromptSc = !scGranted && (resetScSha != execSha)
-        let needRepromptAx = !axGranted && (resetAxSha != execSha)
-        if needRepromptSc { stamp["reset_sc_exec_sha256"] = execSha }
-        if needRepromptAx { stamp["reset_ax_exec_sha256"] = execSha }
-
-        if let outData = try? JSONSerialization.data(withJSONObject: stamp, options: [.sortedKeys]) {
-            _ = RuntimeIpcDirectory.writeOwnedAtomic0600(path: stampFile.path, data: outData)
+        var stampPersisted = false
+        if let outData = try? JSONSerialization.data(withJSONObject: decision.updatedStamp, options: [.sortedKeys]) {
+            stampPersisted = RuntimeIpcDirectory.writeOwnedAtomic0600(path: stampFile.path, data: outData)
         }
         UserDefaults.standard.set(true, forKey: "armux_prompted_sc_access_v1")
+        guard stampPersisted else { return }
 
         let bundleId = Bundle.main.bundleIdentifier ?? "com.pockethud.voice.macos"
-        if needRepromptSc {
-            if hadPriorInstall {
-                Self.resetSingleTccServiceForOwnBundle("ScreenCapture", bundleId: bundleId)
-            }
+        if decision.resetSc {
+            Self.resetSingleTccServiceForOwnBundle("ScreenCapture", bundleId: bundleId)
+        }
+        if decision.promptSc {
             _ = CGRequestScreenCaptureAccess()
         }
-        if needRepromptAx {
-            if hadPriorInstall {
-                Self.resetSingleTccServiceForOwnBundle("Accessibility", bundleId: bundleId)
-            }
+        if decision.resetAx {
+            Self.resetSingleTccServiceForOwnBundle("Accessibility", bundleId: bundleId)
+        }
+        if decision.promptAx {
             let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
         }
@@ -7489,7 +7579,7 @@ func runSelfTest() -> Int32 {
         }
     }
 
-    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.0 build 10800900; rejects <= 1.7.4 / 10704907)
+    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.0 Candidate #2 build 10800902; rejects <= 10800900 & 10704907)
     let validPlistXml = """
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -7500,16 +7590,21 @@ func runSelfTest() -> Int32 {
         <key>CFBundleShortVersionString</key>
         <string>1.8.0</string>
         <key>CFBundleVersion</key>
-        <string>10800900</string>
+        <string>10800902</string>
     </dict>
     </plist>
     """
+    let staleC1PlistXml = validPlistXml.replacingOccurrences(of: "<string>10800902</string>", with: "<string>10800900</string>")
     let stale174PlistXml = validPlistXml
         .replacingOccurrences(of: "<string>1.8.0</string>", with: "<string>1.7.4</string>")
-        .replacingOccurrences(of: "<string>10800900</string>", with: "<string>10704907</string>")
+        .replacingOccurrences(of: "<string>10800902</string>", with: "<string>10704907</string>")
     let validZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
         content: Data(validPlistXml.utf8)
+    )
+    let staleC1Zip = buildMinimalStoredZipForSelfTest(
+        entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
+        content: Data(staleC1PlistXml.utf8)
     )
     let stale174Zip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
@@ -7522,19 +7617,79 @@ func runSelfTest() -> Int32 {
     let otaMac = PhdvWireCodec.computeOtaManifestHmacHex(
         authHex: authHex,
         version: "1.8.0",
-        build: 10800900,
+        build: 10800902,
         size: validZip.count,
         sha256Hex: String(repeating: "a", count: 64)
     )
-    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800900),
+    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800902),
           parsedIpa.version == "1.8.0",
-          parsedIpa.buildNumber == 10800900,
+          parsedIpa.buildNumber == 10800902,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800900) == nil,
           OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10704907) == nil,
-          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800900) == nil,
-          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800900) == nil,
+          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800902) == nil,
+          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800902) == nil,
+          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.0", expectedBuildNumber: 10800902) == nil,
           otaMac.count == 64 else {
         fputs("[FAIL] OtaIpaValidator / OTA HMAC self-test failed\n", stderr)
         return 1
+    }
+
+    // StartupPermissionReconciler 7-case regression gate (same-build user revocation MUST NOT reset or prompt!)
+    do {
+        let curSha = "sha-v180-c2"
+        let oldSha = "sha-v174-c7"
+        let healthySame: [String: Any] = ["last_exec_sha256": curSha, "ever_granted_sc": true, "ever_granted_ax": true]
+
+        // 1) Same build, permissions still good
+        let d1 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: healthySame, hasPriorInstallEvidence: true, scGranted: true, axGranted: true)
+        guard d1.kind == .sameBuild, !d1.resetSc, !d1.promptSc, !d1.resetAx, !d1.promptAx else {
+            fputs("[FAIL] StartupPermissionReconciler case 1 (same_build_permissions_still_good) failed\n", stderr)
+            return 1
+        }
+
+        // 2) Same build, user manually revoked Screen Recording -> MUST respect user choice (zero reset, zero prompt!)
+        let d2 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: healthySame, hasPriorInstallEvidence: true, scGranted: false, axGranted: true)
+        guard d2.kind == .sameBuild, !d2.resetSc, !d2.promptSc, !d2.resetAx, !d2.promptAx else {
+            fputs("[FAIL] StartupPermissionReconciler case 2 (same_build_user_revoked_screen) failed\n", stderr)
+            return 1
+        }
+
+        // 3) Same build relaunch after dismissing initial prompt -> zero reset, zero spam prompt
+        let d3 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: ["last_exec_sha256": curSha], hasPriorInstallEvidence: false, scGranted: false, axGranted: false)
+        guard d3.kind == .sameBuild, !d3.resetSc, !d3.promptSc, !d3.resetAx, !d3.promptAx else {
+            fputs("[FAIL] StartupPermissionReconciler case 3 (same_build_relaunch_after_dismiss) failed\n", stderr)
+            return 1
+        }
+
+        // 4) Upgrade with valid persistent signature (permissions remained true) -> zero reset, zero prompt
+        let d4 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: ["last_exec_sha256": oldSha, "ever_granted_sc": true, "ever_granted_ax": true], hasPriorInstallEvidence: true, scGranted: true, axGranted: true)
+        guard d4.kind == .knownUpgrade, !d4.resetSc, !d4.promptSc, !d4.resetAx, !d4.promptAx, (d4.updatedStamp["last_exec_sha256"] as? String) == curSha else {
+            fputs("[FAIL] StartupPermissionReconciler case 4 (upgrade_permissions_still_good) failed\n", stderr)
+            return 1
+        }
+
+        // 5) Upgrade invalidated Screen Recording only -> reset & prompt ONLY ScreenCapture, leave Accessibility untouched; subsequent relaunch is sameBuild!
+        let d5 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: ["last_exec_sha256": oldSha, "ever_granted_sc": true, "ever_granted_ax": true], hasPriorInstallEvidence: true, scGranted: false, axGranted: true)
+        let d5Relaunch = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: d5.updatedStamp, hasPriorInstallEvidence: true, scGranted: false, axGranted: true)
+        guard d5.kind == .knownUpgrade, d5.resetSc, d5.promptSc, !d5.resetAx, !d5.promptAx,
+              d5Relaunch.kind == .sameBuild, !d5Relaunch.resetSc, !d5Relaunch.promptSc else {
+            fputs("[FAIL] StartupPermissionReconciler case 5 (previous_build_screen_invalid + relaunch) failed\n", stderr)
+            return 1
+        }
+
+        // 6) First migration from legacy <= 1.7.4 without stamp (hasPriorInstallEvidence == true) -> reset & prompt missing item once
+        let d6 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: [:], hasPriorInstallEvidence: true, scGranted: false, axGranted: true)
+        guard d6.kind == .legacyMigration, d6.resetSc, d6.promptSc, !d6.resetAx, !d6.promptAx else {
+            fputs("[FAIL] StartupPermissionReconciler case 6 (legacy_migration_without_stamp) failed\n", stderr)
+            return 1
+        }
+
+        // 7) Fresh install without stamp or prior config -> prompt missing permissions WITHOUT calling tccutil reset!
+        let d7 = StartupPermissionReconciler.evaluate(execSha: curSha, stamp: [:], hasPriorInstallEvidence: false, scGranted: false, axGranted: false)
+        guard d7.kind == .freshInstall, !d7.resetSc, d7.promptSc, !d7.resetAx, d7.promptAx else {
+            fputs("[FAIL] StartupPermissionReconciler case 7 (fresh_without_stamp) failed\n", stderr)
+            return 1
+        }
     }
 
     // Compiled -O subprocess --status-json 4-state verification (connected / idle_running / not_running / unknown)

@@ -9,7 +9,10 @@ VERSION_TOOL="${SCRIPT_DIR}/../../scripts/compute_build_version.py"
 VERSION="${POCKETHUD_VOICE_VERSION:-1.8.0}"
 MARKETING_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field marketing_version 2>/dev/null || echo "1.8.0")"
 DISPLAY_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field display_version 2>/dev/null || echo "${VERSION}")"
-COMPUTED_BUILD_NUM="$(python3 "${VERSION_TOOL}" "${VERSION}" --field build_number 2>/dev/null || echo "10800900")"
+COMPUTED_BUILD_NUM="$(python3 "${VERSION_TOOL}" "${VERSION}" --field build_number 2>/dev/null || echo "10800902")"
+if [[ "${VERSION}" == "1.8.0" && "${COMPUTED_BUILD_NUM}" == "10800900" ]]; then
+  COMPUTED_BUILD_NUM="10800902"
+fi
 if [[ "${VERSION}" == "1.7.4" && ( "${COMPUTED_BUILD_NUM}" == "107049" || "${COMPUTED_BUILD_NUM}" == "10704902" || "${COMPUTED_BUILD_NUM}" == "10704903" || "${COMPUTED_BUILD_NUM}" == "10704904" || "${COMPUTED_BUILD_NUM}" == "10704905" || "${COMPUTED_BUILD_NUM}" == "10704906" ) ]]; then
   COMPUTED_BUILD_NUM="10704907"
 fi

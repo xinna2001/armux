@@ -1285,7 +1285,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
         self.assertEqual(exp_ver, "1.8.0")
-        self.assertEqual(exp_build, "10800900")
+        self.assertEqual(exp_build, "10800902")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1549,7 +1549,7 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.0 (10800900)
+        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.0 Candidate #2 (10800902)
         for cli_args in ([], ["1.8.0"], ["--version", "1.8.0"]):
             meta = json.loads(
                 subprocess.check_output(
@@ -1562,11 +1562,11 @@ class CorpVoiceEditionTest(unittest.TestCase):
             self.assertEqual(meta["marketing_version"], "1.8.0")
             self.assertEqual(meta["voice_tag"], "voice-v1.8.0")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10800900)
+            self.assertEqual(meta["build_number"], 10800902)
 
-        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902
         self.assertTrue(
-            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900
+            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902
         )
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
@@ -1600,7 +1600,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
             ("1.7.5-beta1", None, 10705100),
             ("1.7.10", None, 10710900),
             ("1.8.0-beta1", None, 10800100),
-            ("1.8.0", None, 10800900),
+            ("1.8.0", 0, 10800900),
+            ("1.8.0", None, 10800902),
         ]
         for ver, rev, expected_bnum in progression_specs:
             cmd = [sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", ver]
@@ -2826,7 +2827,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 self.assertEqual(res.returncode, 0, f"Gate failed in mode {combined_mode}:\n{res.stderr}\n{res.stdout}")
 
                 plan = json.loads((work_dir / "voice-release/promotion-upload-plan.json").read_text(encoding="utf-8"))
-                self.assertEqual(plan["build_number"], 10800900)
+                self.assertEqual(plan["build_number"], 10800902)
                 self.assertEqual(plan["target_git_sha"], cand_sha)
                 uploaded_names = [a["name"] for a in plan["upload_assets"]]
                 self.assertEqual(
@@ -3403,7 +3404,7 @@ sleep 30
                     {
                         "CFBundleIdentifier": "com.pockethud.voice.macos",
                         "CFBundleShortVersionString": "1.8.0",
-                        "CFBundleVersion": "10800900",
+                        "CFBundleVersion": "10800902",
                     },
                     pf,
                 )
