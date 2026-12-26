@@ -188,8 +188,13 @@ if [[ "${SIGN_IDENTITY}" == "-" && -n "${MAC_CSC_LINK:-}" && -n "${MAC_CSC_KEY_P
   SIGN_EXTRA_ARGS=(--keychain "${TEMP_SIGN_KEYCHAIN}" --options runtime --timestamp)
 fi
 
-codesign --force --sign "${SIGN_IDENTITY}" "${SIGN_EXTRA_ARGS[@]}" --identifier "com.pockethud.voice.bridge" "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
-codesign --force --sign "${SIGN_IDENTITY}" "${SIGN_EXTRA_ARGS[@]}" "${APP_BUNDLE}"
+if [[ "${#SIGN_EXTRA_ARGS[@]}" -gt 0 ]]; then
+  codesign --force --sign "${SIGN_IDENTITY}" "${SIGN_EXTRA_ARGS[@]}" --identifier "com.pockethud.voice.bridge" "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
+  codesign --force --sign "${SIGN_IDENTITY}" "${SIGN_EXTRA_ARGS[@]}" "${APP_BUNDLE}"
+else
+  codesign --force --sign "${SIGN_IDENTITY}" --identifier "com.pockethud.voice.bridge" "${APP_BUNDLE}/Contents/MacOS/pockethud-voice-bridge"
+  codesign --force --deep --sign "${SIGN_IDENTITY}" "${APP_BUNDLE}"
+fi
 codesign --verify --deep --strict "${APP_BUNDLE}"
 if [[ "${SIGN_IDENTITY}" != "-" ]]; then
   DESIG_REQ="$(codesign -dr - "${APP_BUNDLE}" 2>&1 | sed -n 's/^designated => //p')"
