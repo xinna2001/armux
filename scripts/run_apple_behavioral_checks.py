@@ -367,10 +367,13 @@ extension IntranetH264DesktopServer {{
             let ipaURL = URL(fileURLWithPath: armuxTestIpaPath)
             let data = try Data(contentsOf: ipaURL)
             let curName = "ARMux-Safe-\\(armuxTestExpectedVer)-ios-arm64.ipa"
+            let sideStoreAliasName = "com.pockethud.voice.ios.ipa"
             let cases: [(String, Bool, String)] = [
                 ("latest.json", false, "200 OK"),
                 (curName, false, "200 OK"),
                 (curName, true, "206 Partial Content"),
+                (sideStoreAliasName, false, "200 OK"),
+                (sideStoreAliasName, true, "206 Partial Content"),
                 ("ARMux-Safe-1.7.3-ios-arm64.ipa", false, "404 Not Found")
             ]
             for (path, isRange, expectedStatus) in cases {{
@@ -395,10 +398,13 @@ extension IntranetH264DesktopServer {{
                 let tag = (body == data) ? "match" : (body == data.prefix(16384) ? "range-match" : "")
                 print(path, statusLine, body.count, tag)
                 precondition(statusLine.contains(expectedStatus), "Unexpected status for \\(path): \\(statusLine)")
-                if path == curName && !isRange {{
-                    precondition(tag == "match", "Full IPA OTA body mismatch")
-                }} else if path == curName && isRange {{
-                    precondition(tag == "range-match", "Range IPA OTA body mismatch")
+                if path == "latest.json" {{
+                    let latestStr = String(decoding: body, as: UTF8.self)
+                    precondition(latestStr.contains("\\"sidestore_ipa_path\\":\\"/ota/com.pockethud.voice.ios.ipa\\""), "Missing sidestore_ipa_path in /ota/latest.json")
+                }} else if (path == curName || path == sideStoreAliasName) && !isRange {{
+                    precondition(tag == "match", "Full IPA OTA body mismatch for \\(path)")
+                }} else if (path == curName || path == sideStoreAliasName) && isRange {{
+                    precondition(tag == "range-match", "Range IPA OTA body mismatch for \\(path)")
                 }} else if path.contains("1.7.3") {{
                     precondition(body.isEmpty, "Expected empty body on 404")
                 }}
@@ -503,10 +509,14 @@ enum UpdaterRoutePolicyCheck {{
 
 {vault_block}
 
-let builtMirrorUrl = UpdaterRoutePolicyCheck.buildConfiguredDomesticMirrorIpaUrl(version: "1.8.1")
+let builtMirrorUrl = UpdaterRoutePolicyCheck.buildConfiguredDomesticMirrorIpaUrl(version: "1.8.2")
 precondition(
-    builtMirrorUrl == "https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.8.1/ARMux-Safe-1.8.1-ios-arm64.ipa",
-    "Unexpected built-in iOS CNB mirror URL: \\(builtMirrorUrl)"
+    builtMirrorUrl == "https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.8.2/com.pockethud.voice.ios.ipa",
+    "Unexpected built-in iOS CNB mirror SideStore URL: \\(builtMirrorUrl)"
+)
+precondition(
+    URL(string: builtMirrorUrl)?.deletingPathExtension().lastPathComponent == "com.pockethud.voice.ios",
+    "SideStore direct install URL filename stem MUST match CFBundleIdentifier com.pockethud.voice.ios"
 )
 precondition(
     UpdaterRoutePolicyCheck.selectPreferredRouteKind(
@@ -2017,7 +2027,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path, help="Path to pocket-mac-hud repository root")
     parser.add_argument("--ipa", type=Path, default=None, help="Optional built iOS IPA for OTA HTTP verification")
-    parser.add_argument("--version", default="1.8.1", help="Expected marketing version string")
+    parser.add_argument("--version", default="1.8.2", help="Expected marketing version string")
     parser.add_argument("--emit-only", type=Path, default=None, help="Emit generated sources to directory without running swiftc")
     parser.add_argument("--out", type=Path, default=None, help="Optional output log path")
     args = parser.parse_args()

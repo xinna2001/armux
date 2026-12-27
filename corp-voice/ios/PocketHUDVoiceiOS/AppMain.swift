@@ -7531,8 +7531,9 @@ final class IOSGitHubUpdater: ObservableObject {
         let updateEpoch: UInt64
     }
 
-    static let fallbackVersion = "1.8.1"
-    static let fallbackBuildNumber: Int = 10801900
+    static let fallbackVersion = "1.8.2"
+    static let fallbackBuildNumber: Int = 10802900
+    static let sideStoreDirectIpaAssetName = "com.pockethud.voice.ios.ipa"
 
     /// Official verified first-party CNB domestic release mirror (`https://cnb.cool/xinna2001/armux`),
     /// synced atomically by `publish-voice-release` with identical SHA-256 verification.
@@ -7727,7 +7728,10 @@ final class IOSGitHubUpdater: ObservableObject {
         let base = configuredDomesticMirrorBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !base.isEmpty, base.lowercased().hasPrefix("https://") else { return "" }
         let tag = "voice-v\(version)"
-        let asset = "ARMux-Safe-\(version)-ios-arm64.ipa"
+        // SideStore's `sidestore://install?url=...` derives expected `context.bundleIdentifier` from
+        // `url.deletingPathExtension().lastPathComponent` when `Verify App Bundle IDs` is enabled (default ON).
+        // Serving byte-identical `com.pockethud.voice.ios.ipa` makes SideStore verify & install seamlessly!
+        let asset = "com.pockethud.voice.ios.ipa"
         if base.contains("{version}") || base.contains("{tag}") {
             return base
                 .replacingOccurrences(of: "{version}", with: version)
@@ -7945,7 +7949,7 @@ final class IOSGitHubUpdater: ObservableObject {
         let validSha = (cleanSha.count == 64 && cleanSha.allSatisfy({ $0.isHexDigit })) ? cleanSha : ""
         let resolvedOfficial = !officialIpa.isEmpty
             ? officialIpa
-            : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa"
+            : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/\(Self.sideStoreDirectIpaAssetName)"
         let resolvedMirror = Self.buildConfiguredDomesticMirrorIpaUrl(version: ver)
         let resolvedPage = !htmlPage.isEmpty
             ? htmlPage
@@ -8034,7 +8038,7 @@ final class IOSGitHubUpdater: ObservableObject {
                     if userInitiated {
                         let newer = Self.compareSemver(ver, Self.currentVersion) > 0
                         self.manualCheckFeedback = newer
-                            ? "发现新版本 v\(ver)！点击上方横幅即可用 SideStore 覆盖安装（免卸载）"
+                            ? "发现新版本 v\(ver)！点击标题旁胶囊即可用 SideStore 直接覆盖安装"
                             : "当前已是最新版本 v\(Self.currentVersion)"
                     }
                     return
@@ -8064,7 +8068,7 @@ final class IOSGitHubUpdater: ObservableObject {
             self.updateSourceStatusDisplay(snapshot: nextSnap)
             if userInitiated {
                 self.manualCheckFeedback = newer
-                    ? "发现新版本 v\(ver)！点击上方横幅即可用 SideStore 覆盖安装（免卸载）"
+                    ? "发现新版本 v\(ver)！点击标题旁胶囊即可用 SideStore 直接覆盖安装"
                     : "当前已是最新版本 v\(Self.currentVersion)"
             }
         }
@@ -8144,12 +8148,15 @@ final class IOSGitHubUpdater: ObservableObject {
                         return
                     }
                     let expectedExactPath = "/ota/ARMux-Safe-\(cleanVer)-ios-arm64.ipa"
+                    let expectedSideStorePath = "/ota/\(Self.sideStoreDirectIpaAssetName)"
                     let rawPath = ((obj["ipa_path"] as? String) ?? expectedExactPath).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let rawSideStorePath = ((obj["sidestore_ipa_path"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                     let expectedFullUrl = "http://\(ip):\(macCtx.otaPort)\(expectedExactPath)"
+                    let expectedSideStoreFullUrl = "http://\(ip):\(macCtx.otaPort)\(expectedSideStorePath)"
                     let macIpaUrl: String
-                    if rawPath == expectedExactPath {
-                        macIpaUrl = expectedFullUrl
-                    } else if rawPath == expectedFullUrl {
+                    if rawSideStorePath == expectedSideStorePath || rawSideStorePath == expectedSideStoreFullUrl {
+                        macIpaUrl = expectedSideStoreFullUrl
+                    } else if rawPath == expectedExactPath || rawPath == expectedFullUrl {
                         macIpaUrl = expectedFullUrl
                     } else {
                         // Reject any unexpected path or external redirect!
@@ -8161,7 +8168,7 @@ final class IOSGitHubUpdater: ObservableObject {
                         version: cleanVer,
                         buildNumber: buildNum,
                         expectedSize: byteSize,
-                        officialIpa: "https://github.com/xinna2001/armux/releases/download/voice-v\(cleanVer)/ARMux-Safe-\(cleanVer)-ios-arm64.ipa",
+                        officialIpa: "https://github.com/xinna2001/armux/releases/download/voice-v\(cleanVer)/\(Self.sideStoreDirectIpaAssetName)",
                         macIpa: macIpaUrl,
                         htmlPage: "https://github.com/xinna2001/armux/releases/tag/voice-v\(cleanVer)",
                         sha256: sha,
@@ -8210,17 +8217,24 @@ final class IOSGitHubUpdater: ObservableObject {
                 }
                 let ver = nsTag.substring(with: m.range(at: 1))
                 let expectedAssetName = "ARMux-Safe-\(ver)-ios-arm64.ipa"
+                let preferredSideStoreAssetName = Self.sideStoreDirectIpaAssetName
                 let htmlUrl = (item["html_url"] as? String) ?? "https://github.com/xinna2001/armux/releases/tag/\(tag)"
                 let bodyText = (item["body"] as? String) ?? ""
                 var sha = Self.extractSha256FromText(bodyText, exactVersion: ver)
                 var foundIpa = ""
+                var foundLegacyIpa = ""
                 var foundSize: Int64 = 0
 
                 if let assets = item["assets"] as? [[String: Any]] {
                     for asset in assets {
                         let aname = (asset["name"] as? String) ?? ""
-                        if aname == expectedAssetName {
-                            foundIpa = (asset["browser_download_url"] as? String) ?? ""
+                        if aname == preferredSideStoreAssetName || aname == expectedAssetName {
+                            let dlUrl = (asset["browser_download_url"] as? String) ?? ""
+                            if aname == preferredSideStoreAssetName {
+                                foundIpa = dlUrl
+                            } else if foundLegacyIpa.isEmpty {
+                                foundLegacyIpa = dlUrl
+                            }
                             if let sz = asset["size"] as? Int64 {
                                 foundSize = sz
                             } else if let szNum = asset["size"] as? NSNumber {
@@ -8232,9 +8246,14 @@ final class IOSGitHubUpdater: ObservableObject {
                                     sha = cand
                                 }
                             }
-                            break
+                            if !foundIpa.isEmpty {
+                                break
+                            }
                         }
                     }
+                }
+                if foundIpa.isEmpty {
+                    foundIpa = foundLegacyIpa
                 }
 
                 markFound()
@@ -8316,7 +8335,7 @@ final class IOSGitHubUpdater: ObservableObject {
                     markFound()
                     self.applyDiscoveredCandidate(
                         version: bestVer,
-                        officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/ARMux-Safe-\(bestVer)-ios-arm64.ipa",
+                        officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/\(Self.sideStoreDirectIpaAssetName)",
                         htmlPage: "https://github.com/xinna2001/armux/releases/tag/\(tag)",
                         sha256: "",
                         isAuthoritativeHttps: true,
@@ -8354,7 +8373,7 @@ final class IOSGitHubUpdater: ObservableObject {
                     markFound()
                     self.applyDiscoveredCandidate(
                         version: bestVer,
-                        officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/ARMux-Safe-\(bestVer)-ios-arm64.ipa",
+                        officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/\(Self.sideStoreDirectIpaAssetName)",
                         htmlPage: "https://github.com/xinna2001/armux/releases/tag/\(tag)",
                         sha256: sha,
                         isAuthoritativeHttps: true,
@@ -8427,7 +8446,7 @@ final class IOSGitHubUpdater: ObservableObject {
                     markFound()
                     self.applyDiscoveredCandidate(
                         version: bestVer,
-                        officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/ARMux-Safe-\(bestVer)-ios-arm64.ipa",
+                        officialIpa: "https://github.com/xinna2001/armux/releases/download/\(tag)/\(Self.sideStoreDirectIpaAssetName)",
                         htmlPage: "\(trimmedWebBase)/releases/tag/\(tag)",
                         sha256: sha,
                         isAuthoritativeHttps: true,
@@ -8612,7 +8631,7 @@ final class IOSGitHubUpdater: ObservableObject {
                 expectedSha256: "",
                 officialIpaUrl: !ipaDownloadUrl.isEmpty
                     ? ipaDownloadUrl
-                    : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/ARMux-Safe-\(ver)-ios-arm64.ipa",
+                    : "https://github.com/xinna2001/armux/releases/download/voice-v\(ver)/\(Self.sideStoreDirectIpaAssetName)",
                 domesticMirrorIpaUrl: Self.buildConfiguredDomesticMirrorIpaUrl(version: ver),
                 macIntranetIpaUrl: "",
                 releasePageUrl: releaseUrl
@@ -11848,60 +11867,52 @@ struct PocketHUDVoiceRootView: View {
 
             if !isWorkspaceActive {
                 VStack(spacing: 13) {
-                    if updater.hasUpdate {
-                        VStack(spacing: 5) {
-                            Button(action: {
-                                updater.openOneTapUpdate()
-                            }) {
-                                HStack(spacing: 7) {
-                                    if updater.isDownloadingUpdate {
-                                        ProgressView()
-                                            .tint(.white)
-                                            .scaleEffect(0.78)
-                                    } else {
-                                        Image(systemName: "arrow.up.circle.fill")
-                                            .font(.system(size: 13.5, weight: .semibold))
-                                    }
-                                    Text(updater.isDownloadingUpdate
-                                         ? updater.downloadProgressText
-                                         : "发现新版本 v\(updater.latestVersion) · 点击用 SideStore 覆盖更新（免卸载）")
-                                        .font(.system(size: 12.5, weight: .bold))
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.8)
-                                }
-                                .foregroundColor(.white)
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 9)
-                                .background(
-                                    LinearGradient(
-                                        colors: [
-                                            Color(red: 0.05, green: 0.58, blue: 0.82),
-                                            Color(red: 0.06, green: 0.68, blue: 0.56)
-                                        ],
-                                        startPoint: .leading,
-                                        endPoint: .trailing
-                                    )
-                                )
-                                .cornerRadius(10)
-                            }
-                            .disabled(updater.isDownloadingUpdate)
-
-                            Text(updater.sourceStatusText)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundColor(Color.white.opacity(0.55))
-                                .lineLimit(1)
-                                .minimumScaleFactor(0.78)
-                        }
-                    }
-
                     HStack(alignment: .center, spacing: 8) {
                         ArmuxBrandIcon(size: 24)
                         Text("ARMux")
                             .font(.system(size: 21, weight: .bold))
                             .foregroundColor(.white)
-                        Text("v\(IOSGitHubUpdater.displayVersion)")
-                            .font(.system(size: 12, weight: .medium, design: .monospaced))
-                            .foregroundColor(Color.white.opacity(0.45))
+                        if updater.hasUpdate {
+                            Button(action: {
+                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                updater.openOneTapUpdate()
+                            }) {
+                                HStack(spacing: 4.5) {
+                                    if updater.isDownloadingUpdate {
+                                        ProgressView()
+                                            .tint(Color(red: 0.49, green: 0.83, blue: 0.99))
+                                            .scaleEffect(0.62)
+                                            .frame(width: 11, height: 11)
+                                        Text("优选源移交中…")
+                                            .font(.system(size: 11, weight: .semibold))
+                                    } else {
+                                        Text("\(IOSGitHubUpdater.displayVersion) → \(updater.latestVersion)")
+                                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                                        Image(systemName: "arrow.up")
+                                            .font(.system(size: 10, weight: .bold))
+                                    }
+                                }
+                                .foregroundColor(Color(red: 0.49, green: 0.83, blue: 0.99))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.8)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.14))
+                                )
+                                .overlay(
+                                    Capsule(style: .continuous)
+                                        .stroke(Color(red: 0.22, green: 0.74, blue: 0.97).opacity(0.42), lineWidth: 1)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .disabled(updater.isDownloadingUpdate)
+                        } else {
+                            Text("v\(IOSGitHubUpdater.displayVersion)")
+                                .font(.system(size: 12, weight: .medium, design: .monospaced))
+                                .foregroundColor(Color.white.opacity(0.45))
+                        }
                         Spacer()
                         Button(action: {
                             UIImpactFeedbackGenerator(style: .light).impactOccurred()

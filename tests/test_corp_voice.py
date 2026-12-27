@@ -1277,15 +1277,15 @@ class CorpVoiceEditionTest(unittest.TestCase):
 
         ver_meta = json.loads(
             subprocess.check_output(
-                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.1"],
+                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.2"],
                 text=True,
             )
         )
         exp_ver = ver_meta["display_version"]
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
-        self.assertEqual(exp_ver, "1.8.1")
-        self.assertEqual(exp_build, "10801900")
+        self.assertEqual(exp_ver, "1.8.2")
+        self.assertEqual(exp_build, "10802900")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1549,24 +1549,24 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.1 (10801900)
-        for cli_args in ([], ["1.8.1"], ["--version", "1.8.1"]):
+        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.2 (10802900)
+        for cli_args in ([], ["1.8.2"], ["--version", "1.8.2"]):
             meta = json.loads(
                 subprocess.check_output(
                     [sys.executable, str(COMPUTE_VERSION_SCRIPT), *cli_args],
                     text=True,
                 )
             )
-            self.assertEqual(meta["version"], "1.8.1")
-            self.assertEqual(meta["display_version"], "1.8.1")
-            self.assertEqual(meta["marketing_version"], "1.8.1")
-            self.assertEqual(meta["voice_tag"], "voice-v1.8.1")
+            self.assertEqual(meta["version"], "1.8.2")
+            self.assertEqual(meta["display_version"], "1.8.2")
+            self.assertEqual(meta["marketing_version"], "1.8.2")
+            self.assertEqual(meta["voice_tag"], "voice-v1.8.2")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10801900)
+            self.assertEqual(meta["build_number"], 10802900)
 
-        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900
         self.assertTrue(
-            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900
+            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900
         )
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
@@ -1605,6 +1605,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
             ("1.8.0", None, 10800903),
             ("1.8.1-beta1", None, 10801100),
             ("1.8.1", None, 10801900),
+            ("1.8.2-rc1", None, 10802500),
+            ("1.8.2", None, 10802900),
         ]
         for ver, rev, expected_bnum in progression_specs:
             cmd = [sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", ver]
@@ -2651,7 +2653,7 @@ public final class AndroidV174BehavioralDriver {
         )
 
         ver_meta = json.loads(
-            subprocess.check_output([sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", "1.8.1"], text=True)
+            subprocess.check_output([sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", "1.8.2"], text=True)
         )
         ver = ver_meta["display_version"]
         mkt_ver = ver_meta["marketing_version"]
@@ -2667,10 +2669,10 @@ public final class AndroidV174BehavioralDriver {
             (artifact_store / "armux-safe-android-apk").mkdir(parents=True)
             (artifact_store / "armux-safe-apple").mkdir(parents=True)
 
-            pkg_bytes = b"xar!\x00\x1cARMux-Safe-1.8.1-macos-arm64.pkg-payload" * 40
-            ipa_bytes = b"PK\x03\x04ARMux-Safe-1.8.1-ios-arm64.ipa-payload" * 40
-            apk_bytes = b"PK\x03\x04ARMux-Safe-1.8.1-android-arm64.apk-payload" * 40
-            zip_bytes = b"PK\x03\x04ARMux-Safe-1.8.1-macos-app.zip-payload" * 40
+            pkg_bytes = b"xar!\x00\x1cARMux-Safe-1.8.2-macos-arm64.pkg-payload" * 40
+            ipa_bytes = b"PK\x03\x04ARMux-Safe-1.8.2-ios-arm64.ipa-payload" * 40
+            apk_bytes = b"PK\x03\x04ARMux-Safe-1.8.2-android-arm64.apk-payload" * 40
+            zip_bytes = b"PK\x03\x04ARMux-Safe-1.8.2-macos-app.zip-payload" * 40
 
             pkg_name = f"ARMux-Safe-{ver}-macos-arm64.pkg"
             ipa_name = f"ARMux-Safe-{ver}-ios-arm64.ipa"
@@ -2690,6 +2692,22 @@ public final class AndroidV174BehavioralDriver {
             apk_m = meta_rec(apk_name, apk_bytes)
             zip_m = meta_rec(zip_name, zip_bytes)
 
+            ed_key_file = tmp_root / "mock-ed25519.pem"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "Ed25519", "-out", str(ed_key_file)], check=True)
+            spki_der = subprocess.check_output(["openssl", "pkey", "-in", str(ed_key_file), "-pubout", "-outform", "DER"])
+            self.assertEqual(len(spki_der), 44)
+            mock_ed_pub_hex = spki_der[12:].hex()
+            msg_file = tmp_root / "manifest-msg.bin"
+            sig_file = tmp_root / "manifest-sig.bin"
+            msg_file.write_bytes(
+                f"ARMuxManifestV1|{ver}|{build_num}|{voice_tag}|{zip_name}|{zip_m['size_bytes']}|{zip_m['sha256'].lower()}".encode("utf-8")
+            )
+            subprocess.run(
+                ["openssl", "pkeyutl", "-sign", "-inkey", str(ed_key_file), "-rawin", "-in", str(msg_file), "-out", str(sig_file)],
+                check=True,
+            )
+            valid_manifest_sig_hex = sig_file.read_bytes().hex()
+
             manifest_obj = {
                 "version": ver,
                 "marketing_version": mkt_ver,
@@ -2700,6 +2718,7 @@ public final class AndroidV174BehavioralDriver {
                 "candidate_run_id": cand_run_id,
                 "event_name": "workflow_dispatch",
                 "apk_cert_sha256": PINNED_ANDROID_CERT_SHA256,
+                "manifest_sig_ed25519": valid_manifest_sig_hex,
                 "android_upgrade_note": "Pinned release cert test",
                 "assets": {
                     "macos_pkg": pkg_m,
@@ -2811,8 +2830,9 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 "CANDIDATE_RUN_ID": cand_run_id,
                 "GITHUB_RUN_ID": "51841859999",
                 "GITHUB_REPOSITORY": "xinna2001/armux",
-                "REQUESTED_VERSION": "1.8.1",
+                "REQUESTED_VERSION": "1.8.2",
                 "EXPECTED_ANDROID_CERT_SHA256": PINNED_ANDROID_CERT_SHA256,
+                "ARMUX_MANIFEST_ED25519_PUB_HEX_OVERRIDE": mock_ed_pub_hex,
                 "ARMUX_REPO_ROOT_OVERRIDE": str(REPO_ROOT),
                 "MOCK_ARTIFACT_STORE": str(artifact_store),
                 "MOCK_RUN_HEAD_SHA": cand_sha,
@@ -2830,7 +2850,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 self.assertEqual(res.returncode, 0, f"Gate failed in mode {combined_mode}:\n{res.stderr}\n{res.stdout}")
 
                 plan = json.loads((work_dir / "voice-release/promotion-upload-plan.json").read_text(encoding="utf-8"))
-                self.assertEqual(plan["build_number"], 10801900)
+                self.assertEqual(plan["build_number"], 10802900)
                 self.assertEqual(plan["target_git_sha"], cand_sha)
                 uploaded_names = [a["name"] for a in plan["upload_assets"]]
                 self.assertEqual(
@@ -2838,6 +2858,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                     [
                         pkg_name,
                         ipa_name,
+                        "com.pockethud.voice.ios.ipa",
                         apk_name,
                         zip_name,
                         "install-safe-mac.sh",
@@ -2845,6 +2866,9 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                         "SHA256SUMS.txt",
                     ],
                 )
+                by_name = {a["name"]: a for a in plan["upload_assets"]}
+                self.assertEqual(by_name["com.pockethud.voice.ios.ipa"]["sha256"], by_name[ipa_name]["sha256"])
+                self.assertEqual(by_name["com.pockethud.voice.ios.ipa"]["size_bytes"], by_name[ipa_name]["size_bytes"])
 
             # 2) Missing apksigner MUST hard-fail (never skip cert check!)
             work_no_signer = tmp_root / "work-no-signer"
@@ -2877,6 +2901,26 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
             )
             self.assertNotEqual(res_bad_zip.returncode, 0, "Tampered macos-app.zip must block promotion")
             (artifact_store / "armux-safe-apple" / zip_name).write_bytes(zip_bytes)
+
+            # 4b) Tampered or missing Ed25519 manifest_sig_ed25519 MUST hard-fail!
+            bad_sig_manifest = {
+                **manifest_obj,
+                "manifest_sig_ed25519": ("f" if valid_manifest_sig_hex[0] != "f" else "0") + valid_manifest_sig_hex[1:],
+            }
+            (artifact_store / "armux-safe-release-manifest" / "release-manifest.json").write_text(
+                json.dumps(bad_sig_manifest, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            work_bad_sig = tmp_root / "work-bad-sig"
+            work_bad_sig.mkdir()
+            res_bad_sig = subprocess.run(
+                ["bash", str(gate_script)], cwd=work_bad_sig, env=base_env, capture_output=True, text=True
+            )
+            self.assertNotEqual(res_bad_sig.returncode, 0, "Forged Ed25519 manifest_sig_ed25519 must block promotion")
+            (artifact_store / "armux-safe-release-manifest" / "release-manifest.json").write_text(
+                json.dumps(manifest_obj, indent=2) + "\n",
+                encoding="utf-8",
+            )
 
             # 5) Test generated hardened install-safe-mac.sh across BOTH LC_ALL=C & LC_ALL=C.UTF-8,
             #    real macOS CFBundleIdentifier ("com.pockethud.voice.macos"), UTF-8 brace safety, and zero-kill dry-run!
@@ -3844,7 +3888,7 @@ sleep 30
                 "-Wall",
                 "-Wextra",
                 "-Werror",
-                '-DPHUD_BRIDGE_VERSION="1.8.1"',
+                '-DPHUD_BRIDGE_VERSION="1.8.2"',
                 str(CORP_VOICE_DIR / "macos/VoiceBridge/pockethud_voice_bridge.c"),
                 str(CORP_VOICE_DIR / "common/phud_rfb_ard.c"),
                 "-lpthread",
@@ -3868,7 +3912,7 @@ sleep 30
             self.assertEqual(cres.returncode, 0, f"Bridge compile failed:\n{cres.stderr}")
             sres = subprocess.run([str(bridge_bin), "--self-test"], capture_output=True, text=True)
             self.assertEqual(sres.returncode, 0, f"Bridge self-test failed:\n{sres.stderr}\n{sres.stdout}")
-            self.assertIn("v1.8.1", sres.stdout)
+            self.assertIn("v1.8.2", sres.stdout)
 
             # 2) Compile phud_rfb_ard shared library and test non-continuous :5900 unlock lease against mock RFB server
             so_ext = ".dylib" if sys.platform == "darwin" else ".so"
@@ -4016,7 +4060,7 @@ sleep 30
             self.assertTrue(observed["sent_non_visual"])
             self.assertNotIn("unexpected_client_bytes", observed)
 
-            # 3) Emit all Swift behavioral check harnesses for v1.8.1 and run C11 audio_switch check
+            # 3) Emit all Swift behavioral check harnesses for v1.8.2 and run C11 audio_switch check
             emit_dir = tmp_path / "emitted-swift"
             emit_res = subprocess.run(
                 [
@@ -4024,7 +4068,7 @@ sleep 30
                     str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"),
                     str(REPO_ROOT),
                     "--version",
-                    "1.8.1",
+                    "1.8.2",
                     "--emit-only",
                     str(emit_dir),
                 ],
@@ -4042,13 +4086,13 @@ sleep 30
                 self.assertTrue((emit_dir / req_swift).is_file(), f"Missing emitted {req_swift}")
 
             c_chk = subprocess.run(
-                [sys.executable, str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"), str(REPO_ROOT), "--version", "1.8.1"],
+                [sys.executable, str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"), str(REPO_ROOT), "--version", "1.8.2"],
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(c_chk.returncode, 0, f"Behavioral check runner failed:\n{c_chk.stderr}\n{c_chk.stdout}")
 
-        # 4) Verify cross-file v1.8.1 protocol & safety invariants
+        # 4) Verify cross-file v1.8.1 & v1.8.2 protocol, updater & audio-restore invariants
         mac_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         ios_src = (CORP_VOICE_DIR / "ios/PocketHUDVoiceiOS/AppMain.swift").read_text(encoding="utf-8")
         bridge_src = (CORP_VOICE_DIR / "macos/VoiceBridge/pockethud_voice_bridge.c").read_text(encoding="utf-8")
@@ -4073,6 +4117,21 @@ sleep 30
         self.assertIn("showImage: !hub.isCanvasDecodeBlockedByLock", ios_src)
         self.assertIn("showImage: !useBlackoutTrackpad && !hub.isCanvasDecodeBlockedByLock", ios_src)
         self.assertNotIn("if gateSnap.locked || gateSnap.awaitingPostUnlockKeyframe {\n            view.clearVideoFrame()", ios_src)
+        # v1.8.2 SideStore bundle-ID IPA alias + Plan A inline capsule + MacInAppUpdater + pre-session audio mute/volume restore
+        self.assertIn('sideStoreDirectIpaAssetName = "com.pockethud.voice.ios.ipa"', ios_src)
+        self.assertNotIn("点击用 SideStore 覆盖更新（免卸载）", ios_src)
+        self.assertIn(r"\(IOSGitHubUpdater.displayVersion) → \(updater.latestVersion)", ios_src)
+        self.assertIn('"/ota/com.pockethud.voice.ios.ipa"', mac_src)
+        self.assertIn("final class MacInAppUpdater", mac_src)
+        self.assertIn("defaultPinnedManifestPublicKeyHex", mac_src)
+        self.assertIn("Curve25519.Signing.PublicKey", mac_src)
+        self.assertIn("manifest_sig_ed25519", mac_src)
+        self.assertIn("Darwin.renamex_np(srcPtr, dstPtr, UInt32(RENAME_SWAP))", mac_src)
+        self.assertIn("out_vol_ppm=", bridge_src)
+        self.assertIn("out_mute=", bridge_src)
+        self.assertIn("builtin_vol_ppm=", bridge_src)
+        self.assertIn("builtin_mute=", bridge_src)
+        self.assertIn("apply_output_device_volume_and_mute", bridge_src)
         self.assertIn("(scMissing ? 0x01 : 0x00) | (axMissing ? 0x02 : 0x00) | (macLocked ? 0x04 : 0x00)", mac_src)
 
 

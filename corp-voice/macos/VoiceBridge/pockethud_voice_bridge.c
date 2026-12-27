@@ -38,7 +38,7 @@ extern char **environ;
 #endif
 
 #ifndef PHUD_BRIDGE_VERSION
-#define PHUD_BRIDGE_VERSION "1.8.1"
+#define PHUD_BRIDGE_VERSION "1.8.2"
 #endif
 
 /* Runtime IPC directory & legacy migration note:
@@ -715,6 +715,191 @@ static bool parse_valid_client_session_token(const char *raw, char *out_tok, siz
     return true;
 }
 
+typedef struct {
+    char in_uid[256];
+    char out_uid[256];
+    char sys_uid[256];
+    char builtin_uid[256];
+    int out_vol_ppm;      /* -1 if unknown, 0..1000000 otherwise */
+    int out_mute;         /* -1 if unknown, 0 or 1 otherwise */
+    int sys_vol_ppm;      /* -1 if unknown, 0..1000000 otherwise */
+    int sys_mute;         /* -1 if unknown, 0 or 1 otherwise */
+    int builtin_vol_ppm;  /* -1 if unknown, 0..1000000 otherwise */
+    int builtin_mute;     /* -1 if unknown, 0 or 1 otherwise */
+} phud_saved_audio_state_t;
+
+static void phud_saved_audio_state_init(phud_saved_audio_state_t *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+    st->out_vol_ppm = -1;
+    st->out_mute = -1;
+    st->sys_vol_ppm = -1;
+    st->sys_mute = -1;
+    st->builtin_vol_ppm = -1;
+    st->builtin_mute = -1;
+}
+
+static int parse_bounded_nonneg_int_line(const char *s, size_t len, int max_val) {
+    if (!s || len == 0u || len > 9u) return -1;
+    long acc = 0;
+    for (size_t i = 0u; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') return -1;
+        acc = acc * 10L + (long)(s[i] - '0');
+        if (acc > (long)max_val) return -1;
+    }
+    return (int)acc;
+}
+
+static void parse_saved_audio_state_buf(const char *buf, phud_saved_audio_state_t *st) {
+    phud_saved_audio_state_init(st);
+    if (!buf || !st) return;
+    const char *p = buf;
+    while (*p != '\0') {
+        const char *nl = strchr(p, '\n');
+        size_t len = nl ? (size_t)(nl - p) : strlen(p);
+        while (len > 0u && (p[len - 1u] == '\r' || p[len - 1u] == '\n')) len--;
+        if (len > 3u && strncmp(p, "in=", 3) == 0) {
+            size_t vl = len - 3u;
+            if (vl >= sizeof(st->in_uid)) vl = sizeof(st->in_uid) - 1u;
+            memcpy(st->in_uid, p + 3, vl);
+            st->in_uid[vl] = '\0';
+        } else if (len > 4u && strncmp(p, "out=", 4) == 0) {
+            size_t vl = len - 4u;
+            if (vl >= sizeof(st->out_uid)) vl = sizeof(st->out_uid) - 1u;
+            memcpy(st->out_uid, p + 4, vl);
+            st->out_uid[vl] = '\0';
+        } else if (len > 4u && strncmp(p, "sys=", 4) == 0) {
+            size_t vl = len - 4u;
+            if (vl >= sizeof(st->sys_uid)) vl = sizeof(st->sys_uid) - 1u;
+            memcpy(st->sys_uid, p + 4, vl);
+            st->sys_uid[vl] = '\0';
+        } else if (len > 8u && strncmp(p, "builtin=", 8) == 0) {
+            size_t vl = len - 8u;
+            if (vl >= sizeof(st->builtin_uid)) vl = sizeof(st->builtin_uid) - 1u;
+            memcpy(st->builtin_uid, p + 8, vl);
+            st->builtin_uid[vl] = '\0';
+        } else if (len > 12u && strncmp(p, "out_vol_ppm=", 12) == 0) {
+            st->out_vol_ppm = parse_bounded_nonneg_int_line(p + 12, len - 12u, 1000000);
+        } else if (len > 9u && strncmp(p, "out_mute=", 9) == 0) {
+            st->out_mute = parse_bounded_nonneg_int_line(p + 9, len - 9u, 1);
+        } else if (len > 12u && strncmp(p, "sys_vol_ppm=", 12) == 0) {
+            st->sys_vol_ppm = parse_bounded_nonneg_int_line(p + 12, len - 12u, 1000000);
+        } else if (len > 9u && strncmp(p, "sys_mute=", 9) == 0) {
+            st->sys_mute = parse_bounded_nonneg_int_line(p + 9, len - 9u, 1);
+        } else if (len > 16u && strncmp(p, "builtin_vol_ppm=", 16) == 0) {
+            st->builtin_vol_ppm = parse_bounded_nonneg_int_line(p + 16, len - 16u, 1000000);
+        } else if (len > 13u && strncmp(p, "builtin_mute=", 13) == 0) {
+            st->builtin_mute = parse_bounded_nonneg_int_line(p + 13, len - 13u, 1);
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+static size_t format_saved_audio_state_buf(const phud_saved_audio_state_t *st, char *out_buf, size_t out_cap) {
+    if (!st || !out_buf || out_cap == 0u) return 0u;
+    int n = snprintf(
+        out_buf,
+        out_cap,
+        "in=%s\n"
+        "out=%s\n"
+        "sys=%s\n"
+        "builtin=%s\n"
+        "out_vol_ppm=%d\n"
+        "out_mute=%d\n"
+        "sys_vol_ppm=%d\n"
+        "sys_mute=%d\n"
+        "builtin_vol_ppm=%d\n"
+        "builtin_mute=%d\n",
+        st->in_uid,
+        st->out_uid,
+        st->sys_uid,
+        st->builtin_uid,
+        st->out_vol_ppm,
+        st->out_mute,
+        st->sys_vol_ppm,
+        st->sys_mute,
+        st->builtin_vol_ppm,
+        st->builtin_mute);
+    if (n <= 0 || (size_t)n >= out_cap) {
+        out_buf[0] = '\0';
+        return 0u;
+    }
+    return (size_t)n;
+}
+
+static void merge_saved_audio_state_snapshot(
+    phud_saved_audio_state_t *dst,
+    const phud_saved_audio_state_t *prev,
+    bool preserve_existing,
+    const char *cur_in_uid,
+    const char *cur_out_uid,
+    int cur_out_vol_ppm,
+    int cur_out_mute,
+    const char *cur_sys_uid,
+    int cur_sys_vol_ppm,
+    int cur_sys_mute,
+    const char *cur_builtin_uid,
+    int cur_builtin_vol_ppm,
+    int cur_builtin_mute) {
+    phud_saved_audio_state_init(dst);
+    if (!dst || !prev) return;
+
+    if (preserve_existing && prev->in_uid[0] != '\0') {
+        snprintf(dst->in_uid, sizeof(dst->in_uid), "%s", prev->in_uid);
+    } else if (cur_in_uid && cur_in_uid[0] != '\0') {
+        snprintf(dst->in_uid, sizeof(dst->in_uid), "%s", cur_in_uid);
+    } else {
+        snprintf(dst->in_uid, sizeof(dst->in_uid), "%s", prev->in_uid);
+    }
+
+    if (preserve_existing && prev->out_uid[0] != '\0') {
+        snprintf(dst->out_uid, sizeof(dst->out_uid), "%s", prev->out_uid);
+        dst->out_vol_ppm = prev->out_vol_ppm;
+        dst->out_mute = prev->out_mute;
+    } else if (cur_out_uid && cur_out_uid[0] != '\0') {
+        snprintf(dst->out_uid, sizeof(dst->out_uid), "%s", cur_out_uid);
+        dst->out_vol_ppm = cur_out_vol_ppm;
+        dst->out_mute = cur_out_mute;
+    } else {
+        snprintf(dst->out_uid, sizeof(dst->out_uid), "%s", prev->out_uid);
+        dst->out_vol_ppm = prev->out_vol_ppm;
+        dst->out_mute = prev->out_mute;
+    }
+
+    if (preserve_existing && prev->sys_uid[0] != '\0') {
+        snprintf(dst->sys_uid, sizeof(dst->sys_uid), "%s", prev->sys_uid);
+        dst->sys_vol_ppm = prev->sys_vol_ppm;
+        dst->sys_mute = prev->sys_mute;
+    } else if (cur_sys_uid && cur_sys_uid[0] != '\0') {
+        snprintf(dst->sys_uid, sizeof(dst->sys_uid), "%s", cur_sys_uid);
+        dst->sys_vol_ppm = cur_sys_vol_ppm;
+        dst->sys_mute = cur_sys_mute;
+    } else if (dst->out_uid[0] != '\0') {
+        snprintf(dst->sys_uid, sizeof(dst->sys_uid), "%s", dst->out_uid);
+        dst->sys_vol_ppm = dst->out_vol_ppm;
+        dst->sys_mute = dst->out_mute;
+    } else {
+        snprintf(dst->sys_uid, sizeof(dst->sys_uid), "%s", prev->sys_uid);
+        dst->sys_vol_ppm = prev->sys_vol_ppm;
+        dst->sys_mute = prev->sys_mute;
+    }
+
+    if (preserve_existing && prev->builtin_uid[0] != '\0') {
+        snprintf(dst->builtin_uid, sizeof(dst->builtin_uid), "%s", prev->builtin_uid);
+        dst->builtin_vol_ppm = prev->builtin_vol_ppm;
+        dst->builtin_mute = prev->builtin_mute;
+    } else if (cur_builtin_uid && cur_builtin_uid[0] != '\0') {
+        snprintf(dst->builtin_uid, sizeof(dst->builtin_uid), "%s", cur_builtin_uid);
+        dst->builtin_vol_ppm = cur_builtin_vol_ppm;
+        dst->builtin_mute = cur_builtin_mute;
+    } else {
+        snprintf(dst->builtin_uid, sizeof(dst->builtin_uid), "%s", prev->builtin_uid);
+        dst->builtin_vol_ppm = prev->builtin_vol_ppm;
+        dst->builtin_mute = prev->builtin_mute;
+    }
+}
+
 #ifdef __APPLE__
 
 static bool copy_device_name(AudioDeviceID dev_id, char *out_name, size_t out_cap) {
@@ -1006,31 +1191,232 @@ static bool active_default_audio_is_blackhole_locked(void) {
     return false;
 }
 
-static void parse_saved_audio_uids_buf(const char *buf, char *in_uid, size_t in_cap, char *out_uid, size_t out_cap, char *sys_uid, size_t sys_cap) {
-    if (!buf) return;
-    const char *p = buf;
-    while (*p != '\0') {
-        const char *nl = strchr(p, '\n');
-        size_t len = nl ? (size_t)(nl - p) : strlen(p);
-        while (len > 0u && (p[len - 1u] == '\r' || p[len - 1u] == '\n')) len--;
-        if (len > 3u && strncmp(p, "in=", 3) == 0) {
-            size_t vl = len - 3u;
-            if (vl >= in_cap) vl = in_cap - 1u;
-            memcpy(in_uid, p + 3, vl);
-            in_uid[vl] = '\0';
-        } else if (len > 4u && strncmp(p, "out=", 4) == 0) {
-            size_t vl = len - 4u;
-            if (vl >= out_cap) vl = out_cap - 1u;
-            memcpy(out_uid, p + 4, vl);
-            out_uid[vl] = '\0';
-        } else if (len > 4u && strncmp(p, "sys=", 4) == 0) {
-            size_t vl = len - 4u;
-            if (vl >= sys_cap) vl = sys_cap - 1u;
-            memcpy(sys_uid, p + 4, vl);
-            sys_uid[vl] = '\0';
+static AudioDeviceID find_builtin_output_device(void) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 data_size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &data_size) != noErr || data_size == 0) {
+        return kAudioObjectUnknown;
+    }
+    size_t count = data_size / sizeof(AudioDeviceID);
+    AudioDeviceID *devices = (AudioDeviceID *)malloc(data_size);
+    if (!devices) return kAudioObjectUnknown;
+    AudioDeviceID builtin_match = kAudioObjectUnknown;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &data_size, devices) == noErr) {
+        char name[256];
+        for (size_t i = 0; i < count; i++) {
+            if (!copy_device_name(devices[i], name, sizeof(name))) continue;
+            if (is_virtual_or_blackhole_name(name)) continue;
+            if (get_device_transport_type(devices[i]) != kAudioDeviceTransportTypeBuiltIn) continue;
+            if (count_device_channels(devices[i], kAudioDevicePropertyScopeOutput) == 0) continue;
+            builtin_match = devices[i];
+            break;
         }
-        if (!nl) break;
-        p = nl + 1;
+    }
+    free(devices);
+    return builtin_match;
+}
+
+#ifndef kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+#define PHUD_PROP_VIRTUAL_MAIN_VOLUME ((AudioObjectPropertySelector)0x766d7663u)
+#else
+#define PHUD_PROP_VIRTUAL_MAIN_VOLUME kAudioHardwareServiceDeviceProperty_VirtualMainVolume
+#endif
+
+static void read_output_device_volume_and_mute(AudioDeviceID dev_id, int *out_vol_ppm, int *out_mute) {
+    if (out_vol_ppm) *out_vol_ppm = -1;
+    if (out_mute) *out_mute = -1;
+    if (dev_id == kAudioObjectUnknown) return;
+
+    char dname[256] = {0};
+    if (copy_device_name(dev_id, dname, sizeof(dname)) && strstr(dname, "BlackHole") != NULL) {
+        return;
+    }
+
+    if (out_vol_ppm) {
+        AudioObjectPropertyAddress vm_addr = {
+            PHUD_PROP_VIRTUAL_MAIN_VOLUME,
+            kAudioDevicePropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        Float32 vm_vol = 0.0f;
+        UInt32 vsz = sizeof(vm_vol);
+        if (AudioObjectHasProperty(dev_id, &vm_addr) &&
+            AudioObjectGetPropertyData(dev_id, &vm_addr, 0, NULL, &vsz, &vm_vol) == noErr &&
+            isfinite(vm_vol)) {
+            if (vm_vol < 0.0f) vm_vol = 0.0f;
+            if (vm_vol > 1.0f) vm_vol = 1.0f;
+            *out_vol_ppm = (int)(vm_vol * 1000000.0f + 0.5f);
+        } else {
+            AudioObjectPropertyAddress main_vol_addr = {
+                kAudioDevicePropertyVolumeScalar,
+                kAudioDevicePropertyScopeOutput,
+                kAudioObjectPropertyElementMain
+            };
+            Float32 mvol = 0.0f;
+            vsz = sizeof(mvol);
+            if (AudioObjectHasProperty(dev_id, &main_vol_addr) &&
+                AudioObjectGetPropertyData(dev_id, &main_vol_addr, 0, NULL, &vsz, &mvol) == noErr &&
+                isfinite(mvol)) {
+                if (mvol < 0.0f) mvol = 0.0f;
+                if (mvol > 1.0f) mvol = 1.0f;
+                *out_vol_ppm = (int)(mvol * 1000000.0f + 0.5f);
+            } else {
+                float sum = 0.0f;
+                int cnt = 0;
+                for (UInt32 ch = 1u; ch <= 2u; ch++) {
+                    AudioObjectPropertyAddress ch_addr = {
+                        kAudioDevicePropertyVolumeScalar,
+                        kAudioDevicePropertyScopeOutput,
+                        ch
+                    };
+                    Float32 cvol = 0.0f;
+                    vsz = sizeof(cvol);
+                    if (AudioObjectHasProperty(dev_id, &ch_addr) &&
+                        AudioObjectGetPropertyData(dev_id, &ch_addr, 0, NULL, &vsz, &cvol) == noErr &&
+                        isfinite(cvol)) {
+                        if (cvol < 0.0f) cvol = 0.0f;
+                        if (cvol > 1.0f) cvol = 1.0f;
+                        sum += cvol;
+                        cnt++;
+                    }
+                }
+                if (cnt > 0) {
+                    float avg = sum / (float)cnt;
+                    *out_vol_ppm = (int)(avg * 1000000.0f + 0.5f);
+                }
+            }
+        }
+    }
+
+    if (out_mute) {
+        AudioObjectPropertyAddress main_mute_addr = {
+            kAudioDevicePropertyMute,
+            kAudioDevicePropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        UInt32 mmute = 0u;
+        UInt32 msz = sizeof(mmute);
+        bool got_main = false;
+        if (AudioObjectHasProperty(dev_id, &main_mute_addr) &&
+            AudioObjectGetPropertyData(dev_id, &main_mute_addr, 0, NULL, &msz, &mmute) == noErr) {
+            got_main = true;
+            if (mmute != 0u) {
+                *out_mute = 1;
+                return;
+            }
+        }
+        int ch_seen = 0;
+        int ch_muted = 0;
+        for (UInt32 ch = 1u; ch <= 2u; ch++) {
+            AudioObjectPropertyAddress ch_mute_addr = {
+                kAudioDevicePropertyMute,
+                kAudioDevicePropertyScopeOutput,
+                ch
+            };
+            UInt32 cm = 0u;
+            msz = sizeof(cm);
+            if (AudioObjectHasProperty(dev_id, &ch_mute_addr) &&
+                AudioObjectGetPropertyData(dev_id, &ch_mute_addr, 0, NULL, &msz, &cm) == noErr) {
+                ch_seen++;
+                if (cm != 0u) ch_muted++;
+            }
+        }
+        if (ch_seen > 0 && ch_muted == ch_seen) {
+            *out_mute = 1;
+        } else if (got_main || ch_seen > 0) {
+            *out_mute = 0;
+        }
+    }
+}
+
+static void apply_output_device_volume_and_mute(AudioDeviceID dev_id, int vol_ppm, int mute, bool pre_mute_only) {
+    if (dev_id == kAudioObjectUnknown) return;
+    char dname[256] = {0};
+    if (copy_device_name(dev_id, dname, sizeof(dname)) && strstr(dname, "BlackHole") != NULL) {
+        return;
+    }
+
+    const AudioObjectPropertyElement elems[3] = {
+        kAudioObjectPropertyElementMain,
+        1u,
+        2u
+    };
+
+    if (pre_mute_only) {
+        if (mute == 0 || mute == 1) { /* Skip unknown legacy states: no safe final mute value. */
+            UInt32 mval = 1u;
+            for (size_t e = 0u; e < 3u; e++) {
+                AudioObjectPropertyAddress mute_addr = {
+                    kAudioDevicePropertyMute,
+                    kAudioDevicePropertyScopeOutput,
+                    elems[e]
+                };
+                Boolean settable = false;
+                if (AudioObjectHasProperty(dev_id, &mute_addr) &&
+                    AudioObjectIsPropertySettable(dev_id, &mute_addr, &settable) == noErr &&
+                    settable) {
+                    (void)AudioObjectSetPropertyData(dev_id, &mute_addr, 0, NULL, sizeof(mval), &mval);
+                }
+            }
+        }
+        return;
+    }
+
+    /* 1) Restore output volume scalar FIRST */
+    if (vol_ppm >= 0 && vol_ppm <= 1000000) {
+        Float32 target_vol = (Float32)vol_ppm / 1000000.0f;
+        bool applied_vm = false;
+        AudioObjectPropertyAddress vm_addr = {
+            PHUD_PROP_VIRTUAL_MAIN_VOLUME,
+            kAudioDevicePropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        Boolean vm_settable = false;
+        if (AudioObjectHasProperty(dev_id, &vm_addr) &&
+            AudioObjectIsPropertySettable(dev_id, &vm_addr, &vm_settable) == noErr &&
+            vm_settable) {
+            if (AudioObjectSetPropertyData(dev_id, &vm_addr, 0, NULL, sizeof(target_vol), &target_vol) == noErr) {
+                applied_vm = true;
+            }
+        }
+        if (!applied_vm) {
+            for (size_t e = 0u; e < 3u; e++) {
+                AudioObjectPropertyAddress vol_addr = {
+                    kAudioDevicePropertyVolumeScalar,
+                    kAudioDevicePropertyScopeOutput,
+                    elems[e]
+                };
+                Boolean settable = false;
+                if (AudioObjectHasProperty(dev_id, &vol_addr) &&
+                    AudioObjectIsPropertySettable(dev_id, &vol_addr, &settable) == noErr &&
+                    settable) {
+                    (void)AudioObjectSetPropertyData(dev_id, &vol_addr, 0, NULL, sizeof(target_vol), &target_vol);
+                }
+            }
+        }
+    }
+
+    /* 2) Restore output mute state LAST (setting VirtualMainVolume > 0 on Apple Silicon can clear mute,
+     *    so applying kAudioDevicePropertyMute afterward guarantees pre-session muted Macs stay 100% muted!) */
+    if (mute == 0 || mute == 1) {
+        UInt32 target_mute = (mute != 0) ? 1u : 0u;
+        for (size_t e = 0u; e < 3u; e++) {
+            AudioObjectPropertyAddress mute_addr = {
+                kAudioDevicePropertyMute,
+                kAudioDevicePropertyScopeOutput,
+                elems[e]
+            };
+            Boolean settable = false;
+            if (AudioObjectHasProperty(dev_id, &mute_addr) &&
+                AudioObjectIsPropertySettable(dev_id, &mute_addr, &settable) == noErr &&
+                settable) {
+                (void)AudioObjectSetPropertyData(dev_id, &mute_addr, 0, NULL, sizeof(target_mute), &target_mute);
+            }
+        }
     }
 }
 
@@ -1088,6 +1474,7 @@ static void save_current_non_blackhole_audio_uids_locked(bool preserve_existing)
     AudioDeviceID cur_in = get_default_device(kAudioHardwarePropertyDefaultInputDevice);
     AudioDeviceID cur_out = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
     AudioDeviceID cur_sys = get_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice);
+    AudioDeviceID builtin_out = find_builtin_output_device();
 
     char in_name[256] = {0}, out_name[256] = {0}, sys_name[256] = {0};
     if (cur_in != kAudioObjectUnknown) copy_device_name(cur_in, in_name, sizeof(in_name));
@@ -1095,58 +1482,95 @@ static void save_current_non_blackhole_audio_uids_locked(bool preserve_existing)
     if (cur_sys != kAudioObjectUnknown) copy_device_name(cur_sys, sys_name, sizeof(sys_name));
 
     const char *uid_file = effective_saved_audio_uid_path();
-    char prev_in_uid[256] = {0}, prev_out_uid[256] = {0}, prev_sys_uid[256] = {0};
-    char raw_buf[1024];
+    phud_saved_audio_state_t prev_st;
+    phud_saved_audio_state_init(&prev_st);
+    char raw_buf[2048];
     if (read_owned_regular_file(uid_file, raw_buf, sizeof(raw_buf), NULL) ||
         read_owned_regular_file(PHUD_LEGACY_SAVED_AUDIO_UID_FILE, raw_buf, sizeof(raw_buf), NULL)) {
-        parse_saved_audio_uids_buf(raw_buf, prev_in_uid, sizeof(prev_in_uid), prev_out_uid, sizeof(prev_out_uid), prev_sys_uid, sizeof(prev_sys_uid));
+        parse_saved_audio_state_buf(raw_buf, &prev_st);
     }
 
-    /* Only snapshot user's real audio devices when NOT already pointing at BlackHole */
+    char cur_in_uid[256] = {0};
+    if (cur_in != kAudioObjectUnknown && strstr(in_name, "BlackHole") == NULL) {
+        copy_device_uid(cur_in, cur_in_uid, sizeof(cur_in_uid));
+    }
+
+    char cur_out_uid[256] = {0};
+    int cur_out_vol_ppm = -1;
+    int cur_out_mute = -1;
+    if (cur_out != kAudioObjectUnknown && strstr(out_name, "BlackHole") == NULL) {
+        if (copy_device_uid(cur_out, cur_out_uid, sizeof(cur_out_uid))) {
+            read_output_device_volume_and_mute(cur_out, &cur_out_vol_ppm, &cur_out_mute);
+        }
+    }
+
+    char cur_sys_uid[256] = {0};
+    int cur_sys_vol_ppm = -1;
+    int cur_sys_mute = -1;
+    if (cur_sys != kAudioObjectUnknown && strstr(sys_name, "BlackHole") == NULL) {
+        if (copy_device_uid(cur_sys, cur_sys_uid, sizeof(cur_sys_uid))) {
+            read_output_device_volume_and_mute(cur_sys, &cur_sys_vol_ppm, &cur_sys_mute);
+        }
+    }
+
+    char cur_builtin_uid[256] = {0};
+    int cur_builtin_vol_ppm = -1;
+    int cur_builtin_mute = -1;
+    if (builtin_out != kAudioObjectUnknown && copy_device_uid(builtin_out, cur_builtin_uid, sizeof(cur_builtin_uid))) {
+        read_output_device_volume_and_mute(builtin_out, &cur_builtin_vol_ppm, &cur_builtin_mute);
+    }
+
+    /* When BOTH input and output are already pointing at BlackHole, never overwrite saved physical UIDs with BlackHole;
+     * still migrate legacy file or preserve built-in speaker baseline if not yet persisted. */
     if (strstr(in_name, "BlackHole") != NULL && strstr(out_name, "BlackHole") != NULL) {
-        if (!owned_regular_file_exists(uid_file) && (prev_in_uid[0] || prev_out_uid[0] || prev_sys_uid[0])) {
-            char migrated[900];
-            int mn = snprintf(migrated, sizeof(migrated), "in=%s\nout=%s\nsys=%s\n", prev_in_uid, prev_out_uid, prev_sys_uid);
-            if (mn > 0 && (size_t)mn < sizeof(migrated)) {
-                (void)write_owned_atomic_0600(uid_file, migrated, (size_t)mn);
+        if (!owned_regular_file_exists(uid_file) &&
+            (prev_st.in_uid[0] || prev_st.out_uid[0] || prev_st.sys_uid[0] || cur_builtin_uid[0])) {
+            phud_saved_audio_state_t migrated;
+            merge_saved_audio_state_snapshot(
+                &migrated, &prev_st, true,
+                "", "", -1, -1, "", -1, -1,
+                cur_builtin_uid, cur_builtin_vol_ppm, cur_builtin_mute);
+            char mbody[1600];
+            size_t mn = format_saved_audio_state_buf(&migrated, mbody, sizeof(mbody));
+            if (mn > 0u) {
+                (void)write_owned_atomic_0600(uid_file, mbody, mn);
             }
         }
         return;
     }
 
-    char in_uid[256] = {0}, out_uid[256] = {0}, sys_uid[256] = {0};
-    if (preserve_existing && prev_in_uid[0] != '\0') {
-        snprintf(in_uid, sizeof(in_uid), "%s", prev_in_uid);
-    } else if (cur_in != kAudioObjectUnknown && strstr(in_name, "BlackHole") == NULL) {
-        copy_device_uid(cur_in, in_uid, sizeof(in_uid));
-    } else {
-        snprintf(in_uid, sizeof(in_uid), "%s", prev_in_uid);
-    }
+    phud_saved_audio_state_t next_st;
+    merge_saved_audio_state_snapshot(
+        &next_st,
+        &prev_st,
+        preserve_existing,
+        cur_in_uid,
+        cur_out_uid,
+        cur_out_vol_ppm,
+        cur_out_mute,
+        cur_sys_uid,
+        cur_sys_vol_ppm,
+        cur_sys_mute,
+        cur_builtin_uid,
+        cur_builtin_vol_ppm,
+        cur_builtin_mute);
 
-    if (preserve_existing && prev_out_uid[0] != '\0') {
-        snprintf(out_uid, sizeof(out_uid), "%s", prev_out_uid);
-    } else if (cur_out != kAudioObjectUnknown && strstr(out_name, "BlackHole") == NULL) {
-        copy_device_uid(cur_out, out_uid, sizeof(out_uid));
-    } else {
-        snprintf(out_uid, sizeof(out_uid), "%s", prev_out_uid);
-    }
-
-    if (preserve_existing && prev_sys_uid[0] != '\0') {
-        snprintf(sys_uid, sizeof(sys_uid), "%s", prev_sys_uid);
-    } else if (cur_sys != kAudioObjectUnknown && strstr(sys_name, "BlackHole") == NULL) {
-        copy_device_uid(cur_sys, sys_uid, sizeof(sys_uid));
-    } else {
-        snprintf(sys_uid, sizeof(sys_uid), "%s", out_uid[0] ? out_uid : prev_sys_uid);
-    }
-
-    char body[900];
-    int bn = snprintf(body, sizeof(body), "in=%s\nout=%s\nsys=%s\n", in_uid, out_uid, sys_uid);
-    if (bn > 0 && (size_t)bn < sizeof(body)) {
-        (void)write_owned_atomic_0600(uid_file, body, (size_t)bn);
+    char body[1600];
+    size_t bn = format_saved_audio_state_buf(&next_st, body, sizeof(body));
+    if (bn > 0u) {
+        (void)write_owned_atomic_0600(uid_file, body, bn);
     }
 }
 
 static bool apply_dual_blackhole_locked(bool preserve_existing_saved) {
+    /* ALWAYS snapshot pre-session physical audio device UIDs + output volume + mute state FIRST,
+     * even on Macs without BlackHole installed (e.g. ScreenCaptureKit audio mode), so any session-time
+     * volume/mute changes are 100% restored upon disconnect! */
+    save_current_non_blackhole_audio_uids_locked(preserve_existing_saved);
+    if (saved_audio_uids_file_exists_locked()) {
+        g_bridge_owns_isolation = true;
+    }
+
     AudioDeviceID bh2_in = find_audio_device_by_substring("BlackHole 2ch", false, true);
     AudioDeviceID bh16_out = find_audio_device_by_substring("BlackHole 16ch", true, false);
     if (bh2_in == kAudioObjectUnknown || bh16_out == kAudioObjectUnknown) {
@@ -1157,7 +1581,6 @@ static bool apply_dual_blackhole_locked(bool preserve_existing_saved) {
             bh16_out != kAudioObjectUnknown ? "found" : "MISSING");
         return false;
     }
-    save_current_non_blackhole_audio_uids_locked(preserve_existing_saved);
     ensure_blackhole_unmuted_and_audible(bh2_in);
     ensure_blackhole_unmuted_and_audible(bh16_out);
     bool ok_in = set_default_device(kAudioHardwarePropertyDefaultInputDevice, bh2_in);
@@ -1176,16 +1599,52 @@ static int configure_dual_blackhole(void) {
     return ok ? print_status_json() : 1;
 }
 
+static void resolve_saved_vol_and_mute_for_device(
+    AudioDeviceID dev_id,
+    const phud_saved_audio_state_t *saved,
+    bool prefer_sys_slot,
+    int *out_vol_ppm,
+    int *out_mute) {
+    *out_vol_ppm = -1;
+    *out_mute = -1;
+    if (dev_id == kAudioObjectUnknown || !saved) return;
+    char uid[256] = {0};
+    if (!copy_device_uid(dev_id, uid, sizeof(uid)) || uid[0] == '\0') return;
+
+    if (prefer_sys_slot && saved->sys_uid[0] != '\0' && strcmp(uid, saved->sys_uid) == 0) {
+        *out_vol_ppm = saved->sys_vol_ppm;
+        *out_mute = saved->sys_mute;
+        return;
+    }
+    if (saved->out_uid[0] != '\0' && strcmp(uid, saved->out_uid) == 0) {
+        *out_vol_ppm = saved->out_vol_ppm;
+        *out_mute = saved->out_mute;
+        return;
+    }
+    if (saved->sys_uid[0] != '\0' && strcmp(uid, saved->sys_uid) == 0) {
+        *out_vol_ppm = saved->sys_vol_ppm;
+        *out_mute = saved->sys_mute;
+        return;
+    }
+    if (saved->builtin_uid[0] != '\0' && strcmp(uid, saved->builtin_uid) == 0) {
+        *out_vol_ppm = saved->builtin_vol_ppm;
+        *out_mute = saved->builtin_mute;
+    }
+}
+
 static void restore_physical_audio_locked(void) {
     const char *uid_file = effective_saved_audio_uid_path();
-    char saved_in[256] = {0}, saved_out[256] = {0}, saved_sys[256] = {0};
-    char raw_buf[1024];
+    phud_saved_audio_state_t saved;
+    phud_saved_audio_state_init(&saved);
+    bool had_saved_state = false;
+    char raw_buf[2048];
     if (read_owned_regular_file(uid_file, raw_buf, sizeof(raw_buf), NULL) ||
         read_owned_regular_file(PHUD_LEGACY_SAVED_AUDIO_UID_FILE, raw_buf, sizeof(raw_buf), NULL)) {
-        parse_saved_audio_uids_buf(raw_buf, saved_in, sizeof(saved_in), saved_out, sizeof(saved_out), saved_sys, sizeof(saved_sys));
+        parse_saved_audio_state_buf(raw_buf, &saved);
+        had_saved_state = true;
     }
 
-    AudioDeviceID target_in = find_audio_device_by_uid(saved_in, false, true);
+    AudioDeviceID target_in = find_audio_device_by_uid(saved.in_uid, false, true);
     if (target_in == kAudioObjectUnknown) {
         AudioDeviceID cur_in = get_default_device(kAudioHardwarePropertyDefaultInputDevice);
         char cname[256] = {0};
@@ -1196,7 +1655,7 @@ static void restore_physical_audio_locked(void) {
         }
     }
 
-    AudioDeviceID target_out = find_audio_device_by_uid(saved_out, true, false);
+    AudioDeviceID target_out = find_audio_device_by_uid(saved.out_uid, true, false);
     if (target_out == kAudioObjectUnknown) {
         AudioDeviceID cur_out = get_default_device(kAudioHardwarePropertyDefaultOutputDevice);
         char cname[256] = {0};
@@ -1207,8 +1666,24 @@ static void restore_physical_audio_locked(void) {
         }
     }
 
-    AudioDeviceID target_sys = find_audio_device_by_uid(saved_sys, true, false);
+    AudioDeviceID target_sys = find_audio_device_by_uid(saved.sys_uid, true, false);
     if (target_sys == kAudioObjectUnknown) target_sys = target_out;
+    AudioDeviceID builtin_dev = find_builtin_output_device();
+
+    int out_vol_ppm = -1, out_mute = -1;
+    int sys_vol_ppm = -1, sys_mute = -1;
+    if (had_saved_state) {
+        resolve_saved_vol_and_mute_for_device(target_out, &saved, false, &out_vol_ppm, &out_mute);
+        resolve_saved_vol_and_mute_for_device(target_sys, &saved, true, &sys_vol_ppm, &sys_mute);
+        /* Pre-apply mute BEFORE switching default output back from BlackHole so zero transient pop escapes! */
+        apply_output_device_volume_and_mute(target_out, out_vol_ppm, out_mute, true);
+        if (target_sys != kAudioObjectUnknown && target_sys != target_out) {
+            apply_output_device_volume_and_mute(target_sys, sys_vol_ppm, sys_mute, true);
+        }
+        if (builtin_dev != kAudioObjectUnknown && saved.builtin_mute == 1) {
+            apply_output_device_volume_and_mute(builtin_dev, saved.builtin_vol_ppm, saved.builtin_mute, true);
+        }
+    }
 
     if (target_in != kAudioObjectUnknown) {
         set_default_device(kAudioHardwarePropertyDefaultInputDevice, target_in);
@@ -1219,6 +1694,20 @@ static void restore_physical_audio_locked(void) {
     if (target_sys != kAudioObjectUnknown) {
         set_default_device(kAudioHardwarePropertyDefaultSystemOutputDevice, target_sys);
     }
+
+    if (had_saved_state) {
+        apply_output_device_volume_and_mute(target_out, out_vol_ppm, out_mute, false);
+        if (target_sys != kAudioObjectUnknown && target_sys != target_out) {
+            apply_output_device_volume_and_mute(target_sys, sys_vol_ppm, sys_mute, false);
+        }
+        if (builtin_dev != kAudioObjectUnknown &&
+            builtin_dev != target_out &&
+            builtin_dev != target_sys &&
+            saved.builtin_uid[0] != '\0') {
+            apply_output_device_volume_and_mute(builtin_dev, saved.builtin_vol_ppm, saved.builtin_mute, false);
+        }
+    }
+
     if (owned_regular_file_exists(uid_file)) {
         unlink(uid_file);
     }
@@ -4494,6 +4983,48 @@ static int run_self_test(void) {
         free(qs);
         if (!ctrl_ok) {
             fprintf(stderr, "[FAIL] Non-evicting control queue check failed\n");
+            pthread_mutex_destroy(&ctx->uplink_push_mu);
+            pthread_mutex_destroy(&ctx->downlink_pop_mu);
+            pthread_mutex_destroy(&ctx->downlink_push_mu);
+            free(ctx);
+            return 1;
+        }
+
+        /* Verify pre-session audio volume & mute snapshot + preserve_existing immunity against mid-session volume changes! */
+        phud_saved_audio_state_t empty_prev, snap1, snap2, parsed_snap;
+        phud_saved_audio_state_init(&empty_prev);
+        merge_saved_audio_state_snapshot(
+            &snap1, &empty_prev, true,
+            "BuiltInMicrophoneDevice",
+            "BuiltInSpeakerDevice", 325000, 1,
+            "BuiltInSpeakerDevice", 325000, 1,
+            "BuiltInSpeakerDevice", 325000, 1);
+        /* Mid-session periodic check sees unmuted volume 850000 -> preserve_existing=true MUST keep pre-session mute=1 & vol=325000! */
+        merge_saved_audio_state_snapshot(
+            &snap2, &snap1, true,
+            "BuiltInMicrophoneDevice",
+            "BuiltInSpeakerDevice", 850000, 0,
+            "BuiltInSpeakerDevice", 850000, 0,
+            "BuiltInSpeakerDevice", 850000, 0);
+        char audio_state_wire[1600];
+        size_t asn = format_saved_audio_state_buf(&snap2, audio_state_wire, sizeof(audio_state_wire));
+        parse_saved_audio_state_buf(audio_state_wire, &parsed_snap);
+        phud_saved_audio_state_t legacy_snap;
+        parse_saved_audio_state_buf("in=MicA\nout=SpkB\nsys=SpkB\n", &legacy_snap);
+        bool audio_snap_ok = (asn > 0u &&
+                              strcmp(parsed_snap.out_uid, "BuiltInSpeakerDevice") == 0 &&
+                              strcmp(parsed_snap.builtin_uid, "BuiltInSpeakerDevice") == 0 &&
+                              parsed_snap.out_vol_ppm == 325000 &&
+                              parsed_snap.out_mute == 1 &&
+                              parsed_snap.sys_vol_ppm == 325000 &&
+                              parsed_snap.sys_mute == 1 &&
+                              parsed_snap.builtin_vol_ppm == 325000 &&
+                              parsed_snap.builtin_mute == 1 &&
+                              strcmp(legacy_snap.out_uid, "SpkB") == 0 &&
+                              legacy_snap.out_vol_ppm == -1 &&
+                              legacy_snap.out_mute == -1);
+        if (!audio_snap_ok) {
+            fprintf(stderr, "[FAIL] Pre-session audio volume/mute snapshot & preserve check failed\n");
             pthread_mutex_destroy(&ctx->uplink_push_mu);
             pthread_mutex_destroy(&ctx->downlink_pop_mu);
             pthread_mutex_destroy(&ctx->downlink_push_mu);

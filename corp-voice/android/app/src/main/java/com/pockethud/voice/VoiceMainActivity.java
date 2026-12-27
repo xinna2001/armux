@@ -319,6 +319,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     private EditText macPassInput;
     private CheckBox rememberPassCheck;
     private Button primaryConnectBtn;
+    private TextView headerVersionCapsule;
     private LinearLayout updateBannerRow;
     private SpatialIconView updateBannerIcon;
     private TextView updateBannerText;
@@ -707,6 +708,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         if (updateBannerRow != null) {
             updateBannerRow.setVisibility(View.GONE);
         }
+        applyHeaderVersionCapsuleIdleStyle();
         if (statusView != null) {
             statusView.setOnClickListener(null);
             statusView.setVisibility(View.GONE);
@@ -775,15 +777,13 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         title.setTextColor(0xFFF8FAFC);
         titleCol.addView(title);
 
-        TextView verTag = new TextView(this);
-        verTag.setText("v" + AppUpdateManager.CURRENT_VERSION);
-        verTag.setTextSize(11.5f);
-        verTag.setTypeface(Typeface.MONOSPACE);
-        verTag.setTextColor(0xFF64748B);
+        headerVersionCapsule = new TextView(this);
+        headerVersionCapsule.setSingleLine(true);
+        applyHeaderVersionCapsuleIdleStyle();
         LinearLayout.LayoutParams vtLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        vtLp.leftMargin = dp(7);
-        titleCol.addView(verTag, vtLp);
+        vtLp.leftMargin = dp(8);
+        titleCol.addView(headerVersionCapsule, vtLp);
         headerRow.addView(titleCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
         FrameLayout gearBtn = new FrameLayout(this);
@@ -1461,6 +1461,35 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         setContentView(root);
     }
 
+    private void applyHeaderVersionCapsuleIdleStyle() {
+        if (headerVersionCapsule == null) return;
+        headerVersionCapsule.setText("v" + AppUpdateManager.CURRENT_VERSION);
+        headerVersionCapsule.setTextSize(11.5f);
+        headerVersionCapsule.setTypeface(Typeface.MONOSPACE);
+        headerVersionCapsule.setTextColor(0xFF64748B);
+        headerVersionCapsule.setPadding(0, 0, 0, 0);
+        headerVersionCapsule.setBackground(null);
+        headerVersionCapsule.setOnClickListener(null);
+        headerVersionCapsule.setEnabled(false);
+    }
+
+    private void applyHeaderVersionCapsuleUpdateStyle(String text, boolean enabled) {
+        if (headerVersionCapsule == null) return;
+        headerVersionCapsule.setText(text);
+        headerVersionCapsule.setTextSize(11.0f);
+        headerVersionCapsule.setTypeface(Typeface.DEFAULT_BOLD);
+        headerVersionCapsule.setTextColor(0xFF7DD3FC);
+        headerVersionCapsule.setPadding(dp(9), dp(3), dp(9), dp(3));
+        headerVersionCapsule.setBackground(roundedBox(0x2438BDF8, dp(1), 0x6B38BDF8, dp(999)));
+        headerVersionCapsule.setEnabled(enabled);
+        headerVersionCapsule.setOnClickListener(enabled ? new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                startOneTapUpdate();
+            }
+        } : null);
+    }
+
     private void checkGithubUpdateSilently(final boolean manualToast) {
         final long epochAtStart = uiConfigEpoch.get();
         AppUpdateManager.checkForUpdates(this, true, new AppUpdateManager.CheckCallback() {
@@ -1469,11 +1498,12 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 if (uiConfigEpoch.get() != epochAtStart) return;
                 if (info != null && info.hasUpdate) {
                     pendingReleaseInfo = info;
-                    if (updateBannerRow != null && updateBannerText != null && updateBannerIcon != null) {
-                        updateBannerIcon.setIcon(SpatialIconView.Icon.ARROW_UP);
-                        updateBannerText.setText("发现新版本 v" + info.latestVersion + " · 点击一键更新");
-                        updateBannerRow.setVisibility(View.VISIBLE);
+                    if (updateBannerRow != null) {
+                        updateBannerRow.setVisibility(View.GONE);
                     }
+                    applyHeaderVersionCapsuleUpdateStyle(
+                            AppUpdateManager.CURRENT_VERSION + " \u2192 " + info.latestVersion + " \u2191",
+                            true);
                     if (manualToast) {
                         Toast.makeText(
                                 VoiceMainActivity.this,
@@ -1498,9 +1528,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             return;
         }
         final AppUpdateManager.ReleaseInfo targetInfo = pendingReleaseInfo;
-        updateBannerRow.setEnabled(false);
-        updateBannerIcon.setIcon(SpatialIconView.Icon.ARROW_DOWN);
-        updateBannerText.setText("正在下载更新 0%...");
+        applyHeaderVersionCapsuleUpdateStyle("更新中 0%…", false);
         AppUpdateManager.downloadAndInstall(
                 this,
                 targetInfo,
@@ -1508,17 +1536,17 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 new AppUpdateManager.DownloadCallback() {
                     @Override
                     public void onProgress(int percent) {
-                        if (updateBannerText != null) {
-                            updateBannerText.setText("正在下载更新 " + percent + "%...");
-                        }
+                        applyHeaderVersionCapsuleUpdateStyle("更新中 " + percent + "%…", false);
                     }
 
                     @Override
                     public void onFinished(boolean launchedInstaller, String message) {
-                        if (updateBannerRow != null) updateBannerRow.setEnabled(true);
-                        if (updateBannerIcon != null) updateBannerIcon.setIcon(SpatialIconView.Icon.ARROW_UP);
-                        if (updateBannerText != null && pendingReleaseInfo != null) {
-                            updateBannerText.setText("发现新版本 v" + pendingReleaseInfo.latestVersion + " · 点击一键更新");
+                        if (pendingReleaseInfo != null) {
+                            applyHeaderVersionCapsuleUpdateStyle(
+                                    AppUpdateManager.CURRENT_VERSION + " \u2192 " + pendingReleaseInfo.latestVersion + " \u2191",
+                                    true);
+                        } else {
+                            applyHeaderVersionCapsuleIdleStyle();
                         }
                         if (message != null && !message.isEmpty()) {
                             Toast.makeText(VoiceMainActivity.this, message, Toast.LENGTH_LONG).show();

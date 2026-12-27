@@ -1927,8 +1927,8 @@ enum OtaIpaValidator {
     static func validateIpaArchive(
         _ data: Data,
         expectedBundleId: String = "com.pockethud.voice.ios",
-        expectedMarketingVersion: String = "1.8.1",
-        expectedBuildNumber: Int = 10801900
+        expectedMarketingVersion: String = "1.8.2",
+        expectedBuildNumber: Int = 10802900
     ) -> (version: String, buildNumber: Int)? {
         guard data.count >= 22, data.count <= maxIpaBytes else { return nil }
         let searchMin = max(0, data.count - 65557)
@@ -2805,12 +2805,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     private static func expectedOtaBuildAndMarketingVersion() -> (marketingVersion: String, buildNumber: Int) {
-        var marketing = "1.8.1"
+        var marketing = "1.8.2"
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
             let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { marketing = clean }
         }
-        var buildNum = 10801900
+        var buildNum = 10802900
         if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
            let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed > 0 {
@@ -2938,6 +2938,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         let reqPath = String(rawTarget.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
 
         if let snap = Self.loadValidatedOtaIpaSnapshot() {
+            let sideStoreAliasPath = "/ota/com.pockethud.voice.ios.ipa"
             if reqPath == "/ota/latest.json" {
                 let hmacHex = PhdvWireCodec.computeOtaManifestHmacHex(
                     authHex: authHex,
@@ -2946,14 +2947,14 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                     size: snap.size,
                     sha256Hex: snap.sha256Hex
                 )
-                let jsonStr = "{\"version\":\"\(snap.version)\",\"build\":\(snap.buildNumber),\"size\":\(snap.size),\"sha256\":\"\(snap.sha256Hex)\",\"ipa_path\":\"\(snap.ipaUrlPath)\",\"hmac\":\"\(hmacHex)\"}"
+                let jsonStr = "{\"version\":\"\(snap.version)\",\"build\":\(snap.buildNumber),\"size\":\(snap.size),\"sha256\":\"\(snap.sha256Hex)\",\"ipa_path\":\"\(snap.ipaUrlPath)\",\"sidestore_ipa_path\":\"\(sideStoreAliasPath)\",\"hmac\":\"\(hmacHex)\"}"
                 let jsonData = Data(jsonStr.utf8)
                 let hdr = Data("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(jsonData.count)\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n".utf8)
                 if Self.sendAllFdWithDeadline(cfd, hdr, deadlineUptime: transferDeadline), !isHead {
                     _ = Self.sendAllFdWithDeadline(cfd, jsonData, deadlineUptime: transferDeadline)
                 }
                 return
-            } else if reqPath == snap.ipaUrlPath {
+            } else if reqPath == snap.ipaUrlPath || reqPath == sideStoreAliasPath {
                 // Parse optional single Range: bytes=start-end for fast throughput speed-probing
                 var parsedRange: (start: Int, end: Int)? = nil
                 if let hdrStr = String(bytes: headerBytes, encoding: .utf8) {
@@ -5698,7 +5699,514 @@ enum StartupPermissionReconciler {
     }
 }
 
-// MARK: - Ultra-Minimalist Corporate Window (v1.8.0 Dynamic Menu + Version Badge + Privacy Lock Guard)
+// MARK: - Verified In-App macOS Updater (SHA-256 + Dual-Source Speed Guard + Self-Test + Atomic RENAME_SWAP)
+
+final class MacInAppUpdater {
+    struct VerifiedUpdatePlan: Equatable {
+        let version: String
+        let buildNumber: Int
+        let voiceTag: String
+        let zipName: String
+        let zipSizeBytes: Int
+        let zipSha256: String
+        let githubZipUrl: String
+        let cnbZipUrl: String
+        let releasePageUrl: String
+    }
+
+    enum UpdateError: LocalizedError {
+        case alreadyInFlight
+        case stagingDirectoryFailed
+        case downloadFailed(String)
+        case digestMismatch(expected: String, actual: String)
+        case sizeMismatch(expected: Int, actual: Int)
+        case unpackOrStructureInvalid(String)
+        case signatureVerificationFailed(String)
+        case selfTestFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .alreadyInFlight:
+                return "已有正在执行的更新任务"
+            case .stagingDirectoryFailed:
+                return "无法创建私有更新暂存目录"
+            case .downloadFailed(let detail):
+                return "下载更新包失败（\(detail)）"
+            case .digestMismatch:
+                return "更新包 SHA-256 校验不一致，已安全中止"
+            case .sizeMismatch:
+                return "更新包大小不匹配，已安全中止"
+            case .unpackOrStructureInvalid(let detail):
+                return "更新包结构校验未通过（\(detail)）"
+            case .signatureVerificationFailed(let detail):
+                return "应用代码签名校验失败（\(detail)）"
+            case .selfTestFailed(let detail):
+                return "新版本启动前自检未通过（\(detail)）"
+            }
+        }
+    }
+
+    static let githubReleasesApiUrl = "https://api.github.com/repos/xinna2001/armux/releases?per_page=10"
+    static let cnbReleasesWebUrl = "https://cnb.cool/xinna2001/armux/-/releases"
+    static let githubDownloadBase = "https://github.com/xinna2001/armux/releases/download"
+    static let cnbDownloadBase = "https://cnb.cool/xinna2001/armux/-/releases/download"
+    /// Pinned 32-byte raw Ed25519 release-manifest signing public key (`ARMUX_MANIFEST_ED25519_PRIV_B64` in CI).
+    /// Prevents untrusted/local ad-hoc archives or tampered mirrors from ever unpacking or running `--self-test`.
+    static let defaultPinnedManifestPublicKeyHex = "b994000b25e8ccb38370c62287b5b4870acd7d66d99f8d01bb77abca4145febe"
+
+    private let stateLock = NSLock()
+    private var downloadInFlight: Bool = false
+
+    static func isStrictStableTripleVersion(_ ver: String) -> Bool {
+        let trimmed = ver.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rx = try? NSRegularExpression(pattern: #"^\d+\.\d+\.\d+$"#) else { return false }
+        let ns = trimmed as NSString
+        return rx.firstMatch(in: trimmed, options: [], range: NSRange(location: 0, length: ns.length)) != nil
+    }
+
+    static func compareSemver(_ a: String, _ b: String) -> Int {
+        func parseTriple(_ raw: String) -> [Int] {
+            var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if s.lowercased().hasPrefix("voice-v") {
+                s = String(s.dropFirst("voice-v".count))
+            } else if s.lowercased().hasPrefix("v"), let second = s.dropFirst().first, second.isNumber {
+                s = String(s.dropFirst())
+            }
+            let core = String(s.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false).first ?? "")
+            return core.split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let pa = parseTriple(a)
+        let pb = parseTriple(b)
+        let n = max(pa.count, pb.count)
+        for i in 0..<n {
+            let va = i < pa.count ? pa[i] : 0
+            let vb = i < pb.count ? pb[i] : 0
+            if va != vb { return va > vb ? 1 : -1 }
+        }
+        return 0
+    }
+
+    private static func decodeStrictLowercaseHex(_ hex: String, expectedByteCount: Int) -> Data? {
+        let bytes = Array(hex.utf8)
+        guard bytes.count == expectedByteCount * 2 else { return nil }
+        func nibble(_ u: UInt8) -> UInt8? {
+            if u >= 48 && u <= 57 { return u - 48 }
+            if u >= 97 && u <= 102 { return u - 87 }
+            return nil
+        }
+        var out = Data(capacity: expectedByteCount)
+        var i = 0
+        while i < bytes.count {
+            guard let hi = nibble(bytes[i]), let lo = nibble(bytes[i + 1]) else { return nil }
+            out.append((hi << 4) | lo)
+            i += 2
+        }
+        return out
+    }
+
+    static func buildCanonicalManifestSigningPayload(
+        version: String,
+        buildNumber: Int,
+        voiceTag: String,
+        zipName: String,
+        zipSizeBytes: Int,
+        zipSha256: String
+    ) -> Data {
+        return Data("ARMuxManifestV1|\(version)|\(buildNumber)|\(voiceTag)|\(zipName)|\(zipSizeBytes)|\(zipSha256)".utf8)
+    }
+
+    static func parseVerifiedManifest(
+        data: Data,
+        expectedVersion: String,
+        currentBuildNumber: Int,
+        publicKeyHex: String = defaultPinnedManifestPublicKeyHex
+    ) -> VerifiedUpdatePlan? {
+        let cleanVer = expectedVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isStrictStableTripleVersion(cleanVer),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if (obj["is_prerelease"] as? Bool) == true {
+            return nil
+        }
+        let manifestVer = ((obj["version"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let voiceTag = ((obj["voice_tag"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let expectedTag = "voice-v\(cleanVer)"
+        guard manifestVer == cleanVer, voiceTag == expectedTag else {
+            return nil
+        }
+        // Never truncate fractional JSON values or coerce booleans to integers.
+        func exactInteger(_ value: Any?) -> Int? {
+            if let number = value as? NSNumber {
+                guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+                return Int(number.stringValue)
+            }
+            if let digits = value as? String, digits.utf8.allSatisfy({ (48...57).contains($0) }) {
+                return Int(digits)
+            }
+            return nil
+        }
+        guard let buildNum = exactInteger(obj["build_number"]), buildNum > currentBuildNumber else {
+            return nil
+        }
+        guard let assets = obj["assets"] as? [String: Any],
+              let zipRec = assets["macos_app_zip"] as? [String: Any] else {
+            return nil
+        }
+        let expectedZipName = "ARMux-Safe-\(cleanVer)-macos-app.zip"
+        let zipName = ((zipRec["name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let zipSize = exactInteger(zipRec["size_bytes"]) else { return nil }
+        let zipSha = ((zipRec["sha256"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let sigHex = ((obj["manifest_sig_ed25519"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normPubHex = publicKeyHex.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard zipName == expectedZipName,
+              zipSize >= 100_000,
+              zipSize <= 250_000_000,
+              zipSha.utf8.count == 64,
+              zipSha.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              let pubKeyData = decodeStrictLowercaseHex(normPubHex, expectedByteCount: 32),
+              let sigData = decodeStrictLowercaseHex(sigHex, expectedByteCount: 64),
+              let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: pubKeyData) else {
+            return nil
+        }
+        let signingPayload = buildCanonicalManifestSigningPayload(
+            version: cleanVer,
+            buildNumber: buildNum,
+            voiceTag: expectedTag,
+            zipName: expectedZipName,
+            zipSizeBytes: zipSize,
+            zipSha256: zipSha
+        )
+        guard pubKey.isValidSignature(sigData, for: signingPayload) else {
+            return nil
+        }
+        return VerifiedUpdatePlan(
+            version: cleanVer,
+            buildNumber: buildNum,
+            voiceTag: expectedTag,
+            zipName: expectedZipName,
+            zipSizeBytes: zipSize,
+            zipSha256: zipSha,
+            githubZipUrl: "\(githubDownloadBase)/\(expectedTag)/\(expectedZipName)",
+            cnbZipUrl: "\(cnbDownloadBase)/\(expectedTag)/\(expectedZipName)",
+            releasePageUrl: "https://github.com/xinna2001/armux/releases/tag/\(expectedTag)"
+        )
+    }
+
+    private static func fetchUrlDataBounded(_ urlStr: String, timeoutSec: TimeInterval, acceptHeader: String? = nil) -> (status: Int, data: Data?) {
+        guard let url = URL(string: urlStr) else { return (0, nil) }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeoutSec
+        cfg.timeoutIntervalForResource = timeoutSec + 0.5
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let sess = URLSession(configuration: cfg)
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSec)
+        req.setValue("ARMux-macOS/\(VoiceAppDelegate.appDisplayVersion)", forHTTPHeaderField: "User-Agent")
+        if let accept = acceptHeader {
+            req.setValue(accept, forHTTPHeaderField: "Accept")
+        }
+        let sem = DispatchSemaphore(value: 0)
+        var outStatus = 0
+        var outData: Data? = nil
+        sess.dataTask(with: req) { data, resp, err in
+            if err == nil, let http = resp as? HTTPURLResponse {
+                outStatus = http.statusCode
+                if let d = data, d.count <= 2_097_152 {
+                    outData = d
+                }
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeoutSec + 0.8)
+        sess.finishTasksAndInvalidate()
+        return (outStatus, outData)
+    }
+
+    func checkForUpdates(
+        currentVersion: String,
+        currentBuildNumber: Int,
+        completion: @escaping (VerifiedUpdatePlan?, String?) -> Void
+    ) {
+        DispatchQueue.global(qos: .utility).async {
+            var candidateVersion = ""
+
+            // 1) Official GitHub Releases JSON API
+            let ghResp = Self.fetchUrlDataBounded(Self.githubReleasesApiUrl, timeoutSec: 4.5, acceptHeader: "application/vnd.github+json")
+            if ghResp.status == 200,
+               let d = ghResp.data,
+               let arr = try? JSONSerialization.jsonObject(with: d) as? [[String: Any]],
+               let tagRx = try? NSRegularExpression(pattern: #"^voice-v(\d+\.\d+\.\d+)$"#) {
+                for item in arr {
+                    if (item["draft"] as? Bool) == true || (item["prerelease"] as? Bool) == true { continue }
+                    let tag = ((item["tag_name"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                    let ns = tag as NSString
+                    if let m = tagRx.firstMatch(in: tag, options: [], range: NSRange(location: 0, length: ns.length)),
+                       m.numberOfRanges >= 2 {
+                        let ver = ns.substring(with: m.range(at: 1))
+                        if candidateVersion.isEmpty || Self.compareSemver(ver, candidateVersion) > 0 {
+                            candidateVersion = ver
+                        }
+                    }
+                }
+            }
+
+            // 2) Automatic CNB Domestic Mirror HTML fallback when GitHub API is unreachable or rate-limited
+            if candidateVersion.isEmpty {
+                let cnbResp = Self.fetchUrlDataBounded(Self.cnbReleasesWebUrl, timeoutSec: 4.5)
+                if cnbResp.status == 200,
+                   let d = cnbResp.data,
+                   let html = String(data: d, encoding: .utf8),
+                   let rx = try? NSRegularExpression(pattern: #"voice-v(\d+\.\d+\.\d+)(?![0-9A-Za-z._-])"#) {
+                    let ns = html as NSString
+                    for m in rx.matches(in: html, options: [], range: NSRange(location: 0, length: ns.length)) where m.numberOfRanges >= 2 {
+                        let ver = ns.substring(with: m.range(at: 1))
+                        if candidateVersion.isEmpty || Self.compareSemver(ver, candidateVersion) > 0 {
+                            candidateVersion = ver
+                        }
+                    }
+                }
+            }
+
+            guard !candidateVersion.isEmpty else {
+                DispatchQueue.main.async {
+                    completion(nil, "暂无法连接更新源，请检查网络")
+                }
+                return
+            }
+
+            guard Self.compareSemver(candidateVersion, currentVersion) > 0 else {
+                DispatchQueue.main.async {
+                    completion(nil, nil)
+                }
+                return
+            }
+
+            // 3) Fetch & verify signed release-manifest.json (GitHub first -> CNB mirror fallback)
+            let tag = "voice-v\(candidateVersion)"
+            let manifestUrls = [
+                "\(Self.githubDownloadBase)/\(tag)/release-manifest.json",
+                "\(Self.cnbDownloadBase)/\(tag)/release-manifest.json"
+            ]
+            for mUrl in manifestUrls {
+                let mResp = Self.fetchUrlDataBounded(mUrl, timeoutSec: 4.0, acceptHeader: "application/json")
+                if mResp.status == 200,
+                   let mData = mResp.data,
+                   let verifiedPlan = Self.parseVerifiedManifest(
+                       data: mData,
+                       expectedVersion: candidateVersion,
+                       currentBuildNumber: currentBuildNumber
+                   ) {
+                    DispatchQueue.main.async {
+                        completion(verifiedPlan, nil)
+                    }
+                    return
+                }
+            }
+
+            DispatchQueue.main.async {
+                completion(nil, "新版本 v\(candidateVersion) 校验清单尚未同步完成，请稍后重试")
+            }
+        }
+    }
+
+    fileprivate static func runProcessChecked(_ executable: String, _ args: [String], envExtra: [String: String] = [:]) -> (status: Int32, stderrText: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: executable)
+        p.arguments = args
+        if !envExtra.isEmpty {
+            var env = ProcessInfo.processInfo.environment
+            for (k, v) in envExtra { env[k] = v }
+            p.environment = env
+        }
+        let errPipe = Pipe()
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = errPipe
+        do {
+            try p.run()
+        } catch {
+            return (-1, error.localizedDescription)
+        }
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        let errStr = (String(data: errData, encoding: .utf8) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return (p.terminationStatus, errStr)
+    }
+
+    private static func extractCodesignTeamIdentifier(_ bundlePath: String) -> String? {
+        let info = runProcessChecked("/usr/bin/codesign", ["-dv", "--verbose=2", bundlePath])
+        guard info.status == 0 else { return nil }
+        for rawLine in info.stderrText.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("TeamIdentifier=") {
+                let val = String(trimmed.dropFirst("TeamIdentifier=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !val.isEmpty && val.lowercased() != "not set" {
+                    return val
+                }
+                return nil
+            }
+        }
+        return nil
+    }
+
+    func downloadVerifyAndStageUpdate(
+        plan: VerifiedUpdatePlan,
+        stateRootDir: URL,
+        onProgress: @escaping (String) -> Void,
+        completion: @escaping (Result<(stageRoot: String, appBundle: String), Error>) -> Void
+    ) {
+        stateLock.lock()
+        if downloadInFlight {
+            stateLock.unlock()
+            completion(.failure(UpdateError.alreadyInFlight))
+            return
+        }
+        downloadInFlight = true
+        stateLock.unlock()
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            defer {
+                self?.stateLock.lock()
+                self?.downloadInFlight = false
+                self?.stateLock.unlock()
+            }
+
+            _ = RuntimeIpcDirectory.ensureOwned0700Directory(stateRootDir.path)
+            let token = String(UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(10))
+            let stageRoot = stateRootDir.appendingPathComponent("mac-update-\(ProcessInfo.processInfo.processIdentifier)-\(token)").path
+            guard RuntimeIpcDirectory.ensureOwned0700Directory(stageRoot) else {
+                DispatchQueue.main.async { completion(.failure(UpdateError.stagingDirectoryFailed)) }
+                return
+            }
+
+            let failAndCleanup: (Error) -> Void = { err in
+                try? FileManager.default.removeItem(atPath: stageRoot)
+                DispatchQueue.main.async { completion(.failure(err)) }
+            }
+
+            let zipPath = "\(stageRoot)/\(plan.zipName)"
+            DispatchQueue.main.async { onProgress("下载中…") }
+
+            // Speed-guarded primary download from Official GitHub (>= 100 KB/s, connect <= 3s); automatic fallback to CNB mirror!
+            let ghDl = Self.runProcessChecked(
+                "/usr/bin/curl",
+                ["-fL", "-sS", "--connect-timeout", "3", "--speed-time", "3", "--speed-limit", "102400", "--max-time", "300", plan.githubZipUrl, "-o", zipPath],
+                envExtra: ["LC_ALL": "C"]
+            )
+            var downloadedOk = (ghDl.status == 0)
+            if downloadedOk {
+                let sz = (try? FileManager.default.attributesOfItem(atPath: zipPath)[.size] as? NSNumber)?.intValue ?? 0
+                if sz != plan.zipSizeBytes { downloadedOk = false }
+            }
+            if !downloadedOk {
+                try? FileManager.default.removeItem(atPath: zipPath)
+                DispatchQueue.main.async { onProgress("国内源加速下载中…") }
+                let cnbDl = Self.runProcessChecked(
+                    "/usr/bin/curl",
+                    ["-fL", "-sS", "--connect-timeout", "8", "--speed-time", "10", "--speed-limit", "16384", "--max-time", "300", plan.cnbZipUrl, "-o", zipPath],
+                    envExtra: ["LC_ALL": "C"]
+                )
+                guard cnbDl.status == 0 else {
+                    failAndCleanup(UpdateError.downloadFailed(cnbDl.stderrText.isEmpty ? "HTTP/网络异常" : cnbDl.stderrText))
+                    return
+                }
+            }
+
+            DispatchQueue.main.async { onProgress("校验 SHA-256…") }
+            guard let zipData = try? Data(contentsOf: URL(fileURLWithPath: zipPath)) else {
+                failAndCleanup(UpdateError.downloadFailed("无法读取已下载归档"))
+                return
+            }
+            guard zipData.count == plan.zipSizeBytes else {
+                failAndCleanup(UpdateError.sizeMismatch(expected: plan.zipSizeBytes, actual: zipData.count))
+                return
+            }
+            let actualSha = SHA256.hash(data: zipData).map { String(format: "%02x", $0) }.joined()
+            guard PhdvWireCodec.constantTimeEqual(actualSha, plan.zipSha256) else {
+                failAndCleanup(UpdateError.digestMismatch(expected: plan.zipSha256, actual: actualSha))
+                return
+            }
+
+            let unpackDir = "\(stageRoot)/unpacked"
+            guard RuntimeIpcDirectory.ensureOwned0700Directory(unpackDir) else {
+                failAndCleanup(UpdateError.stagingDirectoryFailed)
+                return
+            }
+            let dittoRes = Self.runProcessChecked("/usr/bin/ditto", ["-x", "-k", zipPath, unpackDir])
+            try? FileManager.default.removeItem(atPath: zipPath)
+            guard dittoRes.status == 0 else {
+                failAndCleanup(UpdateError.unpackOrStructureInvalid("ditto 解压失败"))
+                return
+            }
+
+            let stagedApp = "\(unpackDir)/ARMux-Safe.app"
+            var appSt = Darwin.stat()
+            guard stagedApp.withCString({ Darwin.lstat($0, &appSt) }) == 0,
+                  (appSt.st_mode & S_IFMT) == S_IFDIR,
+                  (appSt.st_mode & S_IFMT) != S_IFLNK else {
+                failAndCleanup(UpdateError.unpackOrStructureInvalid("缺少有效 ARMux-Safe.app 目录"))
+                return
+            }
+
+            let plistPath = "\(stagedApp)/Contents/Info.plist"
+            guard let plistData = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+                  let plistObj = try? PropertyListSerialization.propertyList(from: plistData, options: [], format: nil) as? [String: Any],
+                  (plistObj["CFBundleIdentifier"] as? String) == "com.pockethud.voice.macos",
+                  let bStr = plistObj["CFBundleVersion"] as? String,
+                  Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)) == plan.buildNumber else {
+                failAndCleanup(UpdateError.unpackOrStructureInvalid("Info.plist 标识符或构建号不匹配"))
+                return
+            }
+
+            for relBin in ["Contents/MacOS/ARMuxSafe", "Contents/MacOS/pockethud-voice-bridge"] {
+                let bp = "\(stagedApp)/\(relBin)"
+                var bst = Darwin.stat()
+                guard bp.withCString({ Darwin.lstat($0, &bst) }) == 0,
+                      (bst.st_mode & S_IFMT) == S_IFREG,
+                      (bst.st_mode & S_IFMT) != S_IFLNK,
+                      FileManager.default.isExecutableFile(atPath: bp) else {
+                    failAndCleanup(UpdateError.unpackOrStructureInvalid("可执行文件缺失或非法链接: \(relBin)"))
+                    return
+                }
+            }
+
+            _ = Self.runProcessChecked("/usr/bin/xattr", ["-dr", "com.apple.quarantine", stagedApp])
+
+            DispatchQueue.main.async { onProgress("签名与双自检…") }
+            let csRes = Self.runProcessChecked("/usr/bin/codesign", ["--verify", "--deep", "--strict", stagedApp])
+            guard csRes.status == 0 else {
+                failAndCleanup(UpdateError.signatureVerificationFailed(csRes.stderrText))
+                return
+            }
+            // Enforce TeamIdentifier continuity whenever the currently installed app is Developer-ID signed
+            let currentAppPath = Bundle.main.bundleURL.standardizedFileURL.path
+            if currentAppPath.hasSuffix(".app"),
+               let currentTeamId = Self.extractCodesignTeamIdentifier(currentAppPath) {
+                let stagedTeamId = Self.extractCodesignTeamIdentifier(stagedApp)
+                guard stagedTeamId == currentTeamId else {
+                    failAndCleanup(UpdateError.signatureVerificationFailed("发布者团队签名不匹配"))
+                    return
+                }
+            }
+
+            let brgTest = Self.runProcessChecked("\(stagedApp)/Contents/MacOS/pockethud-voice-bridge", ["--self-test"])
+            guard brgTest.status == 0 else {
+                failAndCleanup(UpdateError.selfTestFailed("pockethud-voice-bridge --self-test 退出码 \(brgTest.status)"))
+                return
+            }
+            let appTest = Self.runProcessChecked("\(stagedApp)/Contents/MacOS/ARMuxSafe", ["--self-test"])
+            guard appTest.status == 0 else {
+                failAndCleanup(UpdateError.selfTestFailed("ARMuxSafe --self-test 退出码 \(appTest.status)"))
+                return
+            }
+
+            DispatchQueue.main.async {
+                completion(.success((stageRoot: stageRoot, appBundle: stagedApp)))
+            }
+        }
+    }
+}
+
+// MARK: - Ultra-Minimalist Corporate Window (v1.8.2 Plan A Capsule + In-App One-Click Update + Privacy Lock Guard)
 
 final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static var appDisplayVersion: String {
@@ -5714,7 +6222,16 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 return clean
             }
         }
-        return "1.8.1"
+        return "1.8.2"
+    }
+
+    static var appBuildNumber: Int {
+        if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
+           let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
+           parsed > 0 {
+            return parsed
+        }
+        return 10802900
     }
 
     private static let menuBarIdleImage: NSImage = buildMenuBarBrandImage(connected: false)
@@ -5847,8 +6364,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var permSeparatorItem: NSMenuItem!
     private var autoBlackoutItem: NSMenuItem!
     private var autoRelockItem: NSMenuItem!
+    private var updateMenuItem: NSMenuItem!
 
     private var window: NSWindow!
+    private var titlebarAccWrap: NSView!
+    private var titlebarGearBtn: NSButton!
+    private var titlebarUpdateBtn: NSButton!
     private var hintLabel: NSTextField!
     private var codeLabel: NSTextField!
     private var copyAppCodeButton: NSButton!
@@ -5856,7 +6377,15 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var statusLabel: NSTextField!
     private var statusStack: NSStackView!
     private var fastPollTimer: Timer?
+    private var periodicUpdateTimer: Timer?
     private var uiRefreshTicks: Int = 0
+
+    private let macUpdater = MacInAppUpdater()
+    private var pendingMacUpdatePlan: MacInAppUpdater.VerifiedUpdatePlan? = nil
+    private var isApplyingMacUpdate: Bool = false
+    private var macUpdateProgressText: String = ""
+    private var transientStatusBannerText: String = ""
+    private var transientStatusBannerUntil: CFAbsoluteTime = 0
 
     private var hadExistingConfigAtLaunch: Bool = false
 
@@ -5951,6 +6480,12 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         fastPollTimer = Timer.scheduledTimer(withTimeInterval: 0.12, repeats: true) { [weak self] _ in
             self?.pollSessionEventsAndStatus()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.triggerMacUpdateCheck(userInitiated: false)
+        }
+        periodicUpdateTimer = Timer.scheduledTimer(withTimeInterval: 1800.0, repeats: true) { [weak self] _ in
+            self?.triggerMacUpdateCheck(userInitiated: false)
         }
     }
 
@@ -6128,6 +6663,8 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         fastPollTimer?.invalidate()
         fastPollTimer = nil
+        periodicUpdateTimer?.invalidate()
+        periodicUpdateTimer = nil
         videoServer.stop()
         caffeinate.stop()
         supervisor.shutdownPermanently()
@@ -6894,10 +7431,10 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         settingsMenu.addItem(.separator())
 
-        let updateItem = NSMenuItem(title: "检查更新 (v\(Self.appDisplayVersion))...", action: #selector(openGithubReleasesPage), keyEquivalent: "u")
-        updateItem.image = Self.symbol("arrow.down.circle", size: 13)
-        updateItem.target = self
-        settingsMenu.addItem(updateItem)
+        updateMenuItem = NSMenuItem(title: "检查更新 (v\(Self.appDisplayVersion))...", action: #selector(handleUpdateMenuOrCapsuleAction), keyEquivalent: "u")
+        updateMenuItem.image = Self.symbol("arrow.down.circle", size: 13)
+        updateMenuItem.target = self
+        settingsMenu.addItem(updateMenuItem)
 
         let quitItem = NSMenuItem(title: "退出 ARMux", action: #selector(quitAndRestore), keyEquivalent: "q")
         quitItem.image = Self.symbol("power", size: 13)
@@ -6963,18 +7500,34 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         let gearAcc = NSTitlebarAccessoryViewController()
         gearAcc.layoutAttribute = .trailing
-        let accWrap = NSView(frame: NSRect(x: 0, y: 0, width: 34, height: 24))
-        let gearBtn = NSButton(frame: NSRect(x: 2, y: 1, width: 28, height: 22))
-        gearBtn.title = ""
-        gearBtn.image = Self.symbol("gearshape", size: 13.5, weight: .medium)
-        gearBtn.imagePosition = .imageOnly
-        gearBtn.contentTintColor = .secondaryLabelColor
-        gearBtn.bezelStyle = .recessed
-        gearBtn.isBordered = false
-        gearBtn.target = self
-        gearBtn.action = #selector(popMenu(_:))
-        accWrap.addSubview(gearBtn)
-        gearAcc.view = accWrap
+        titlebarAccWrap = NSView(frame: NSRect(x: 0, y: 0, width: 34, height: 24))
+
+        titlebarUpdateBtn = NSButton(frame: NSRect(x: 2, y: 2, width: 118, height: 20))
+        titlebarUpdateBtn.title = ""
+        titlebarUpdateBtn.isBordered = false
+        titlebarUpdateBtn.bezelStyle = .recessed
+        titlebarUpdateBtn.wantsLayer = true
+        titlebarUpdateBtn.layer?.cornerRadius = 10
+        titlebarUpdateBtn.layer?.backgroundColor = NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.15).cgColor
+        titlebarUpdateBtn.layer?.borderWidth = 1.0
+        titlebarUpdateBtn.layer?.borderColor = NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.45).cgColor
+        titlebarUpdateBtn.target = self
+        titlebarUpdateBtn.action = #selector(handleUpdateMenuOrCapsuleAction)
+        titlebarUpdateBtn.isHidden = true
+        titlebarAccWrap.addSubview(titlebarUpdateBtn)
+
+        titlebarGearBtn = NSButton(frame: NSRect(x: 2, y: 1, width: 28, height: 22))
+        titlebarGearBtn.title = ""
+        titlebarGearBtn.image = Self.symbol("gearshape", size: 13.5, weight: .medium)
+        titlebarGearBtn.imagePosition = .imageOnly
+        titlebarGearBtn.contentTintColor = .secondaryLabelColor
+        titlebarGearBtn.bezelStyle = .recessed
+        titlebarGearBtn.isBordered = false
+        titlebarGearBtn.target = self
+        titlebarGearBtn.action = #selector(popMenu(_:))
+        titlebarAccWrap.addSubview(titlebarGearBtn)
+
+        gearAcc.view = titlebarAccWrap
         window.addTitlebarAccessoryViewController(gearAcc)
 
         let root = NSView(frame: rect)
@@ -7121,10 +7674,23 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                         symbolName: "checkmark.circle.fill",
                         color: .systemGreen
                     )
+                } else if self.isApplyingMacUpdate {
+                    self.setWindowStatus(
+                        text: self.macUpdateProgressText.isEmpty ? "正在准备新版本更新..." : self.macUpdateProgressText,
+                        symbolName: "arrow.down.circle.fill",
+                        color: NSColor(calibratedRed: 0.49, green: 0.83, blue: 0.99, alpha: 1.0)
+                    )
+                } else if CFAbsoluteTimeGetCurrent() < self.transientStatusBannerUntil && !self.transientStatusBannerText.isEmpty {
+                    self.setWindowStatus(
+                        text: self.transientStatusBannerText,
+                        symbolName: "info.circle.fill",
+                        color: NSColor(calibratedRed: 0.49, green: 0.83, blue: 0.99, alpha: 1.0)
+                    )
                 } else {
                     // Both permissions granted & network ready: 100% blank!
                     self.setWindowStatus(text: "", symbolName: nil, color: .secondaryLabelColor)
                 }
+                self.refreshMacUpdateControlsOnMain()
             }
         }
     }
@@ -7248,6 +7814,318 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if decision.promptAx {
             let opts = ["AXTrustedCheckOptionPrompt": true] as CFDictionary
             _ = AXIsProcessTrustedWithOptions(opts)
+        }
+    }
+
+    private func isBusyWithSessionOrLockGuard() -> Bool {
+        let snap = supervisor.readSessionSnapshot()
+        let liveVoice = snap.connected && supervisor.currentBridgePid > 0 && (snap.bridgePid == 0 || snap.bridgePid == supervisor.currentBridgePid)
+        return wasConnected || videoServer.hasActiveClient || liveVoice || pendingAutoRelockUptime != nil || awaitingLockConfirmation
+    }
+
+    private func showTransientBannerOnMain(_ text: String, durationSec: TimeInterval = 4.0) {
+        transientStatusBannerText = text
+        transientStatusBannerUntil = CFAbsoluteTimeGetCurrent() + durationSec
+        refreshFullUiStatus()
+        DispatchQueue.main.asyncAfter(deadline: .now() + durationSec + 0.1) { [weak self] in
+            self?.refreshFullUiStatus()
+        }
+    }
+
+    private func refreshMacUpdateControlsOnMain() {
+        guard let updBtn = titlebarUpdateBtn,
+              let gearBtn = titlebarGearBtn,
+              let wrap = titlebarAccWrap else {
+            return
+        }
+        let cyanFg = NSColor(calibratedRed: 0.49, green: 0.83, blue: 0.99, alpha: 1.0)
+        let font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+
+        if isApplyingMacUpdate, let plan = pendingMacUpdatePlan {
+            let pillText = macUpdateProgressText.isEmpty ? "更新 v\(plan.version)…" : macUpdateProgressText
+            let attr = NSAttributedString(string: pillText, attributes: [.font: font, .foregroundColor: cyanFg])
+            let pillW = max(92.0, ceil(attr.size().width) + 18.0)
+            updBtn.attributedTitle = attr
+            updBtn.isEnabled = false
+            updBtn.isHidden = false
+            updBtn.toolTip = "正在下载并校验 v\(plan.version)"
+            wrap.setFrameSize(NSSize(width: pillW + 38.0, height: 24.0))
+            updBtn.frame = NSRect(x: 2.0, y: 2.0, width: pillW, height: 20.0)
+            gearBtn.frame = NSRect(x: pillW + 8.0, y: 1.0, width: 28.0, height: 22.0)
+            window?.title = "ARMux"
+
+            updateMenuItem?.title = "正在更新至 v\(plan.version)（\(pillText)）..."
+            updateMenuItem?.image = Self.symbol("arrow.triangle.2.circlepath.circle", size: 13)
+            updateMenuItem?.isEnabled = false
+        } else if let plan = pendingMacUpdatePlan {
+            let pillText = "\(Self.appDisplayVersion) → \(plan.version) ↑"
+            let attr = NSAttributedString(string: pillText, attributes: [.font: font, .foregroundColor: cyanFg])
+            let pillW = max(96.0, ceil(attr.size().width) + 18.0)
+            updBtn.attributedTitle = attr
+            updBtn.isEnabled = true
+            updBtn.isHidden = false
+            updBtn.toolTip = "点击一键更新至 v\(plan.version) 并自动重启"
+            wrap.setFrameSize(NSSize(width: pillW + 38.0, height: 24.0))
+            updBtn.frame = NSRect(x: 2.0, y: 2.0, width: pillW, height: 20.0)
+            gearBtn.frame = NSRect(x: pillW + 8.0, y: 1.0, width: 28.0, height: 22.0)
+            window?.title = "ARMux"
+
+            updateMenuItem?.title = "一键更新至 v\(plan.version) 并重启"
+            updateMenuItem?.image = Self.symbol("arrow.up.circle.fill", size: 13)
+            updateMenuItem?.isEnabled = true
+        } else {
+            updBtn.isHidden = true
+            wrap.setFrameSize(NSSize(width: 34.0, height: 24.0))
+            gearBtn.frame = NSRect(x: 2.0, y: 1.0, width: 28.0, height: 22.0)
+            window?.title = "ARMux  v\(Self.appDisplayVersion)"
+
+            updateMenuItem?.title = "检查更新 (v\(Self.appDisplayVersion))..."
+            updateMenuItem?.image = Self.symbol("arrow.down.circle", size: 13)
+            updateMenuItem?.isEnabled = true
+        }
+    }
+
+    private func triggerMacUpdateCheck(userInitiated: Bool) {
+        guard !isApplyingMacUpdate else { return }
+        if userInitiated {
+            showTransientBannerOnMain("正在检查最新版本...", durationSec: 3.0)
+        }
+        macUpdater.checkForUpdates(
+            currentVersion: Self.appDisplayVersion,
+            currentBuildNumber: Self.appBuildNumber
+        ) { [weak self] plan, errMsg in
+            guard let self = self, !self.didPerformShutdownCleanup else { return }
+            if let plan = plan {
+                self.pendingMacUpdatePlan = plan
+                self.refreshMacUpdateControlsOnMain()
+                if userInitiated {
+                    self.startOneClickMacUpdate(plan: plan)
+                }
+            } else {
+                self.pendingMacUpdatePlan = nil
+                self.refreshMacUpdateControlsOnMain()
+                if userInitiated {
+                    if let err = errMsg, !err.isEmpty {
+                        self.showTransientBannerOnMain(err, durationSec: 4.5)
+                        self.openGithubReleasesPage()
+                    } else {
+                        self.showTransientBannerOnMain("当前已是最新版本 v\(Self.appDisplayVersion)", durationSec: 3.5)
+                    }
+                }
+            }
+        }
+    }
+
+    @objc private func handleUpdateMenuOrCapsuleAction() {
+        guard !isApplyingMacUpdate else { return }
+        if let plan = pendingMacUpdatePlan {
+            startOneClickMacUpdate(plan: plan)
+        } else {
+            triggerMacUpdateCheck(userInitiated: true)
+        }
+    }
+
+    private static func shellSingleQuote(_ raw: String) -> String {
+        return "'" + raw.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private func startOneClickMacUpdate(plan: MacInAppUpdater.VerifiedUpdatePlan) {
+        guard !isApplyingMacUpdate else { return }
+        if isBusyWithSessionOrLockGuard() {
+            let alert = NSAlert()
+            alert.alertStyle = .informational
+            alert.messageText = "请先断开远程连接后再更新"
+            alert.informativeText = "当前正在远程连接或等待锁屏确认。为保护工位屏幕与音频隐私，请断开连接后再点击一键更新。"
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
+
+        isApplyingMacUpdate = true
+        macUpdateProgressText = "准备下载…"
+        refreshMacUpdateControlsOnMain()
+        refreshFullUiStatus()
+
+        macUpdater.downloadVerifyAndStageUpdate(
+            plan: plan,
+            stateRootDir: store.dir,
+            onProgress: { [weak self] msg in
+                guard let self = self else { return }
+                self.macUpdateProgressText = msg
+                self.refreshMacUpdateControlsOnMain()
+                self.refreshFullUiStatus()
+            },
+            completion: { [weak self] result in
+                guard let self = self, !self.didPerformShutdownCleanup else { return }
+                switch result {
+                case .failure(let err):
+                    self.isApplyingMacUpdate = false
+                    self.macUpdateProgressText = ""
+                    self.refreshMacUpdateControlsOnMain()
+                    self.showTransientBannerOnMain(err.localizedDescription, durationSec: 5.0)
+                case .success(let staged):
+                    self.applyVerifiedStagedAppAndRelaunch(
+                        stageRoot: staged.stageRoot,
+                        stagedAppPath: staged.appBundle,
+                        plan: plan
+                    )
+                }
+            }
+        )
+    }
+
+    private func applyVerifiedStagedAppAndRelaunch(
+        stageRoot: String,
+        stagedAppPath: String,
+        plan: MacInAppUpdater.VerifiedUpdatePlan
+    ) {
+        if isBusyWithSessionOrLockGuard() {
+            try? FileManager.default.removeItem(atPath: stageRoot)
+            isApplyingMacUpdate = false
+            macUpdateProgressText = ""
+            refreshMacUpdateControlsOnMain()
+            showTransientBannerOnMain("检测到新连接，已暂缓替换更新", durationSec: 4.5)
+            return
+        }
+
+        let currentBundlePath = Bundle.main.bundleURL.standardizedFileURL.path
+        let targetBundlePath = currentBundlePath.hasSuffix(".app") ? currentBundlePath : "/Applications/ARMux-Safe.app"
+        let parentDir = (targetBundlePath as NSString).deletingLastPathComponent
+
+        // Store rollback backup inside user-owned 0700 state directory (never world-writable /tmp)
+        _ = RuntimeIpcDirectory.ensureOwned0700Directory(store.dir.path)
+        let backupPath = store.dir.appendingPathComponent("ARMux-Safe-rollback-backup.app").path
+        var targetSt = Darwin.stat()
+        let targetExists = targetBundlePath.withCString({ Darwin.lstat($0, &targetSt) }) == 0
+        if targetExists && (targetSt.st_mode & S_IFMT) == S_IFLNK {
+            try? FileManager.default.removeItem(atPath: stageRoot)
+            isApplyingMacUpdate = false
+            macUpdateProgressText = ""
+            refreshMacUpdateControlsOnMain()
+            showTransientBannerOnMain("目标应用路径为异常符号链接，已拒绝替换", durationSec: 5.0)
+            return
+        }
+        if targetExists {
+            try? FileManager.default.removeItem(atPath: backupPath)
+            let backup = MacInAppUpdater.runProcessChecked("/usr/bin/ditto", [targetBundlePath, backupPath])
+            guard backup.status == 0 else {
+                try? FileManager.default.removeItem(atPath: stageRoot)
+                isApplyingMacUpdate = false
+                macUpdateProgressText = ""
+                refreshMacUpdateControlsOnMain()
+                showTransientBannerOnMain("无法备份当前版本，已取消更新", durationSec: 5.0)
+                return
+            }
+        }
+
+        // Fast path: passwordless same-volume staging + atomic Darwin.renamex_np(RENAME_SWAP)
+        // Only run passwordless RENAME_SWAP when target bundle does not exist or is owned by current UID
+        // (avoids leaving an unremovable root-owned swapped-out hidden directory in /Applications).
+        var swappedPasswordless = false
+        if !targetExists || targetSt.st_uid == Darwin.getuid() {
+            let siblingStagePath = (parentDir as NSString).appendingPathComponent(".ARMux-Safe-stage-\(UUID().uuidString.prefix(8)).app")
+            let dittoStageProc = Process()
+            dittoStageProc.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+            dittoStageProc.arguments = [stagedAppPath, siblingStagePath]
+            dittoStageProc.standardOutput = FileHandle.nullDevice
+            dittoStageProc.standardError = FileHandle.nullDevice
+            if (try? dittoStageProc.run()) != nil {
+                dittoStageProc.waitUntilExit()
+                if dittoStageProc.terminationStatus == 0 {
+                    if targetExists {
+                        let swapRc = siblingStagePath.withCString { srcPtr in
+                            targetBundlePath.withCString { dstPtr in
+                                Darwin.renamex_np(srcPtr, dstPtr, UInt32(RENAME_SWAP))
+                            }
+                        }
+                        if swapRc == 0 {
+                            try? FileManager.default.removeItem(atPath: siblingStagePath)
+                            swappedPasswordless = true
+                        }
+                    } else if Darwin.rename(siblingStagePath, targetBundlePath) == 0 {
+                        swappedPasswordless = true
+                    }
+                }
+            }
+            if !swappedPasswordless {
+                try? FileManager.default.removeItem(atPath: siblingStagePath)
+            }
+        }
+
+        if swappedPasswordless {
+            try? FileManager.default.removeItem(atPath: stageRoot)
+            pendingRelaunchBundlePath = targetBundlePath
+            NSApp.terminate(nil)
+            return
+        }
+
+        // Only a legacy root-owned installation may request administrator authorization.
+        guard targetExists, (targetSt.st_mode & S_IFMT) == S_IFDIR, targetSt.st_uid == 0 else {
+            try? FileManager.default.removeItem(atPath: stageRoot)
+            isApplyingMacUpdate = false
+            macUpdateProgressText = ""
+            refreshMacUpdateControlsOnMain()
+            showTransientBannerOnMain("无法直接替换当前应用，请检查安装位置与权限", durationSec: 5.0)
+            return
+        }
+        macUpdateProgressText = "等待系统授权替换…"
+        refreshMacUpdateControlsOnMain()
+        refreshFullUiStatus()
+
+        let helperPath = "\(stageRoot)/admin-swap.sh"
+        let helperScript = """
+        #!/bin/sh
+        set -eu
+        STAGE_SRC="$1"
+        DEST_APP="$2"
+        OWNER_UID="$3"
+        SIB_TMP="${DEST_APP}.armux-new.$$"
+        OLD_TMP="${DEST_APP}.armux-old.$$"
+        rm -rf "$SIB_TMP" "$OLD_TMP"
+        /usr/bin/ditto "$STAGE_SRC" "$SIB_TMP"
+        /usr/sbin/chown -R "${OWNER_UID}:staff" "$SIB_TMP"
+        if [ -e "$DEST_APP" ]; then
+          /bin/mv "$DEST_APP" "$OLD_TMP"
+        fi
+        if ! /bin/mv "$SIB_TMP" "$DEST_APP"; then
+          [ -e "$OLD_TMP" ] && /bin/mv "$OLD_TMP" "$DEST_APP" || true
+          exit 1
+        fi
+        rm -rf "$OLD_TMP"
+        """
+        guard RuntimeIpcDirectory.writeOwnedAtomic0600(path: helperPath, data: Data(helperScript.utf8)),
+              Darwin.chmod(helperPath, mode_t(0o700)) == 0 else {
+            try? FileManager.default.removeItem(atPath: stageRoot)
+            isApplyingMacUpdate = false
+            macUpdateProgressText = ""
+            refreshMacUpdateControlsOnMain()
+            showTransientBannerOnMain("无法准备授权替换脚本", durationSec: 4.5)
+            return
+        }
+
+        let shellCmd = "/bin/sh \(Self.shellSingleQuote(helperPath)) \(Self.shellSingleQuote(stagedAppPath)) \(Self.shellSingleQuote(targetBundlePath)) \(Darwin.getuid())"
+        let escapedForAppleScript = shellCmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let osa = Process()
+        osa.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        osa.arguments = ["-e", "do shell script \"\(escapedForAppleScript)\" with administrator privileges"]
+        osa.standardOutput = FileHandle.nullDevice
+        osa.standardError = FileHandle.nullDevice
+        let osaRan = (try? osa.run()) != nil
+        if osaRan {
+            osa.waitUntilExit()
+        }
+        try? FileManager.default.removeItem(atPath: stageRoot)
+
+        if osaRan && osa.terminationStatus == 0 {
+            pendingRelaunchBundlePath = targetBundlePath
+            NSApp.terminate(nil)
+        } else {
+            isApplyingMacUpdate = false
+            macUpdateProgressText = ""
+            refreshMacUpdateControlsOnMain()
+            showTransientBannerOnMain("已取消管理员授权，未改动当前 v\(Self.appDisplayVersion)", durationSec: 4.0)
         }
     }
 
@@ -7395,6 +8273,10 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
 extension IntranetH264DesktopServer {
     func runHandoverAndClaritySelfTest() -> Bool {
+        // Simulate an unlocked desktop for this synthetic handover only.
+        let priorLockOverride = MacSessionLockController.testOverrideLockedState
+        MacSessionLockController.testOverrideLockedState = false
+        defer { MacSessionLockController.testOverrideLockedState = priorLockOverride }
         var af = [Int32](repeating: -1, count: 2)
         var bf = [Int32](repeating: -1, count: 2)
         guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &af) == 0 else { return false }
@@ -7809,7 +8691,7 @@ func runSelfTest() -> Int32 {
         }
     }
 
-    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.1 build 10801900; rejects <= 10800903 & 10704907)
+    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.2 build 10802900; rejects <= 10801900 & 10800903 & 10704907)
     let validPlistXml = """
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -7818,18 +8700,18 @@ func runSelfTest() -> Int32 {
         <key>CFBundleIdentifier</key>
         <string>com.pockethud.voice.ios</string>
         <key>CFBundleShortVersionString</key>
-        <string>1.8.1</string>
+        <string>1.8.2</string>
         <key>CFBundleVersion</key>
-        <string>10801900</string>
+        <string>10802900</string>
     </dict>
     </plist>
     """
     let staleC1PlistXml = validPlistXml
-        .replacingOccurrences(of: "<string>1.8.1</string>", with: "<string>1.8.0</string>")
-        .replacingOccurrences(of: "<string>10801900</string>", with: "<string>10800903</string>")
+        .replacingOccurrences(of: "<string>1.8.2</string>", with: "<string>1.8.1</string>")
+        .replacingOccurrences(of: "<string>10802900</string>", with: "<string>10801900</string>")
     let stale174PlistXml = validPlistXml
-        .replacingOccurrences(of: "<string>1.8.1</string>", with: "<string>1.7.4</string>")
-        .replacingOccurrences(of: "<string>10801900</string>", with: "<string>10704907</string>")
+        .replacingOccurrences(of: "<string>1.8.2</string>", with: "<string>1.7.4</string>")
+        .replacingOccurrences(of: "<string>10802900</string>", with: "<string>10704907</string>")
     let validZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
         content: Data(validPlistXml.utf8)
@@ -7848,22 +8730,80 @@ func runSelfTest() -> Int32 {
     )
     let otaMac = PhdvWireCodec.computeOtaManifestHmacHex(
         authHex: authHex,
-        version: "1.8.1",
-        build: 10801900,
+        version: "1.8.2",
+        build: 10802900,
         size: validZip.count,
         sha256Hex: String(repeating: "a", count: 64)
     )
-    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10801900),
-          parsedIpa.version == "1.8.1",
-          parsedIpa.buildNumber == 10801900,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10800903) == nil,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10704907) == nil,
-          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10801900) == nil,
-          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10801900) == nil,
-          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.1", expectedBuildNumber: 10801900) == nil,
+    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.2", expectedBuildNumber: 10802900),
+          parsedIpa.version == "1.8.2",
+          parsedIpa.buildNumber == 10802900,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.2", expectedBuildNumber: 10801900) == nil,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.2", expectedBuildNumber: 10704907) == nil,
+          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.2", expectedBuildNumber: 10802900) == nil,
+          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.2", expectedBuildNumber: 10802900) == nil,
+          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.2", expectedBuildNumber: 10802900) == nil,
           otaMac.count == 64 else {
         fputs("[FAIL] OtaIpaValidator / OTA HMAC self-test failed\n", stderr)
         return 1
+    }
+
+    // MacInAppUpdater Ed25519 manifest signature verification & anti-downgrade / prerelease / digest-format gate check
+    do {
+        let validSha = String(repeating: "b", count: 64)
+        let validSig = "2fd2a5aabde07fccef08aa50c1efb284ef974f8dc8b553cd98dee341e87fd0c4a2b3f61c9b073777e64544f6e19d02341191227e20d39ebe3e2e2dc75dc83e0e"
+        let goodManifest: [String: Any] = [
+            "version": "1.8.3",
+            "marketing_version": "1.8.3",
+            "build_number": 10803900,
+            "is_prerelease": false,
+            "voice_tag": "voice-v1.8.3",
+            "manifest_sig_ed25519": validSig,
+            "assets": [
+                "macos_app_zip": [
+                    "name": "ARMux-Safe-1.8.3-macos-app.zip",
+                    "size_bytes": 1_240_000,
+                    "sha256": validSha
+                ]
+            ]
+        ]
+        let goodData = try! JSONSerialization.data(withJSONObject: goodManifest)
+        var unsignedManifest = goodManifest
+        unsignedManifest.removeValue(forKey: "manifest_sig_ed25519")
+        let unsignedData = try! JSONSerialization.data(withJSONObject: unsignedManifest)
+        var forgedSigManifest = goodManifest
+        forgedSigManifest["manifest_sig_ed25519"] = "3" + String(validSig.dropFirst())
+        let forgedSigData = try! JSONSerialization.data(withJSONObject: forgedSigManifest)
+        var tamperedZipManifest = goodManifest
+        tamperedZipManifest["assets"] = [
+            "macos_app_zip": [
+                "name": "ARMux-Safe-1.8.3-macos-app.zip",
+                "size_bytes": 1_240_000,
+                "sha256": String(repeating: "c", count: 64)
+            ]
+        ]
+        let tamperedZipData = try! JSONSerialization.data(withJSONObject: tamperedZipManifest)
+        var fractionalManifest = goodManifest
+        fractionalManifest["build_number"] = 10803900.75
+        let fractionalData = try! JSONSerialization.data(withJSONObject: fractionalManifest)
+        var prereleaseManifest = goodManifest
+        prereleaseManifest["is_prerelease"] = true
+        let prereleaseData = try! JSONSerialization.data(withJSONObject: prereleaseManifest)
+
+        guard let parsedPlan = MacInAppUpdater.parseVerifiedManifest(data: goodData, expectedVersion: "1.8.3", currentBuildNumber: 10802900),
+              parsedPlan.version == "1.8.3",
+              parsedPlan.buildNumber == 10803900,
+              parsedPlan.zipSha256 == validSha,
+              MacInAppUpdater.parseVerifiedManifest(data: unsignedData, expectedVersion: "1.8.3", currentBuildNumber: 10802900) == nil,
+              MacInAppUpdater.parseVerifiedManifest(data: forgedSigData, expectedVersion: "1.8.3", currentBuildNumber: 10802900) == nil,
+              MacInAppUpdater.parseVerifiedManifest(data: tamperedZipData, expectedVersion: "1.8.3", currentBuildNumber: 10802900) == nil,
+              MacInAppUpdater.parseVerifiedManifest(data: fractionalData, expectedVersion: "1.8.3", currentBuildNumber: 10802900) == nil,
+              MacInAppUpdater.parseVerifiedManifest(data: goodData, expectedVersion: "1.8.3", currentBuildNumber: 10803900) == nil,
+              MacInAppUpdater.parseVerifiedManifest(data: goodData, expectedVersion: "1.8.2", currentBuildNumber: 10802900) == nil,
+              MacInAppUpdater.parseVerifiedManifest(data: prereleaseData, expectedVersion: "1.8.3", currentBuildNumber: 10802900) == nil else {
+            fputs("[FAIL] MacInAppUpdater manifest verification self-test failed\n", stderr)
+            return 1
+        }
     }
 
     // StartupPermissionReconciler full 16-combination matrix + multi-step relaunch regression gate

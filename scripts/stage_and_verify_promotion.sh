@@ -10,7 +10,7 @@ if [[ "${CANDIDATE_RUN_ID}" == "${GITHUB_RUN_ID:-}" ]]; then
   exit 1
 fi
 
-RAW_VER="${REQUESTED_VERSION:-1.8.1}"
+RAW_VER="${REQUESTED_VERSION:-1.8.2}"
 REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
 eval "$(python3 - "$REPO_ROOT_DIR/scripts/compute_build_version.py" "$RAW_VER" <<'PY'
 import json, shlex, subprocess, sys
@@ -97,6 +97,7 @@ MANIFEST_JSON="voice-release/release-manifest.json"
 SHA256SUMS_TXT="voice-release/SHA256SUMS.txt"
 MAC_PKG="voice-release/ARMux-Safe-${VER}-macos-arm64.pkg"
 IOS_IPA="voice-release/ARMux-Safe-${VER}-ios-arm64.ipa"
+SIDESTORE_IOS_IPA="voice-release/com.pockethud.voice.ios.ipa"
 AND_APK="voice-release/ARMux-Safe-${VER}-android-arm64.apk"
 MAC_ZIP="voice-release/ARMux-Safe-${VER}-macos-app.zip"
 MAC_SH="voice-release/install-safe-mac.sh"
@@ -138,11 +139,13 @@ if [[ -z "$ACTUAL_CERT_SHA256" || "$ACTUAL_CERT_SHA256" != "$EXPECTED_ANDROID_CE
   exit 1
 fi
 
+EXPECTED_MANIFEST_ED25519_PUB_HEX="${ARMUX_MANIFEST_ED25519_PUB_HEX_OVERRIDE:-b994000b25e8ccb38370c62287b5b4870acd7d66d99f8d01bb77abca4145febe}"
+
 TARGET_SHA="$(python3 - \
   "$MANIFEST_JSON" "$SHA256SUMS_TXT" "$CANDIDATE_RUN_ID" "$RUN_HEAD_SHA" \
   "$DISPLAY_VER" "$MARKETING_VER" "$BUILD_NUM" "$IS_PRERELEASE" "$VOICE_TAG" "$EXPECTED_ANDROID_CERT_SHA256" \
-  "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_ZIP" <<'PY'
-import hashlib, json, pathlib, sys
+  "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_ZIP" "$EXPECTED_MANIFEST_ED25519_PUB_HEX" <<'PY'
+import base64, hashlib, json, pathlib, re, subprocess, sys, tempfile
 
 (
     manifest_p,
@@ -159,7 +162,8 @@ import hashlib, json, pathlib, sys
     ipa_p,
     apk_p,
     zip_p,
-) = sys.argv[1:15]
+    exp_ed25519_pub_hex,
+) = sys.argv[1:16]
 
 m = json.loads(pathlib.Path(manifest_p).read_text(encoding="utf-8"))
 if m.get("version") != exp_ver:
@@ -224,6 +228,38 @@ for key, p_str in checks:
     if sums_map.get(p.name) != actual_sha:
         raise SystemExit(f"{key} ({p.name}) SHA-256 mismatch against SHA256SUMS.txt")
 
+sig_hex = str(m.get("manifest_sig_ed25519", "")).strip().lower()
+pub_hex = exp_ed25519_pub_hex.strip().lower()
+if not re.fullmatch(r"[0-9a-f]{128}", sig_hex):
+    raise SystemExit(f"Missing or malformed manifest_sig_ed25519 in release-manifest.json: {sig_hex!r}")
+if not re.fullmatch(r"[0-9a-f]{64}", pub_hex):
+    raise SystemExit(f"Malformed expected Ed25519 public key hex: {pub_hex!r}")
+
+zip_rec = assets["macos_app_zip"]
+canonical_msg = (
+    f"ARMuxManifestV1|{exp_ver}|{int(exp_build)}|{exp_tag}|"
+    f"{zip_rec['name']}|{int(zip_rec['size_bytes'])}|{str(zip_rec['sha256']).strip().lower()}"
+).encode("utf-8")
+spki_der = bytes.fromhex("302a300506032b6570032100" + pub_hex)
+pub_pem = "-----BEGIN PUBLIC KEY-----\n" + base64.b64encode(spki_der).decode("ascii") + "\n-----END PUBLIC KEY-----\n"
+with tempfile.TemporaryDirectory() as td:
+    td_p = pathlib.Path(td)
+    (td_p / "pub.pem").write_text(pub_pem, encoding="utf-8")
+    (td_p / "msg.bin").write_bytes(canonical_msg)
+    (td_p / "sig.bin").write_bytes(bytes.fromhex(sig_hex))
+    vrc = subprocess.run(
+        [
+            "openssl", "pkeyutl", "-verify", "-pubin",
+            "-inkey", str(td_p / "pub.pem"),
+            "-rawin", "-in", str(td_p / "msg.bin"),
+            "-sigfile", str(td_p / "sig.bin"),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if vrc.returncode != 0:
+        raise SystemExit(f"Ed25519 manifest_sig_ed25519 verification failed: {vrc.stderr.strip()}")
+
 print(git_sha)
 PY
 )"
@@ -255,6 +291,15 @@ SZ_MAC="$(du -h "$MAC_PKG" | awk '{print $1}')"
 SZ_IOS="$(du -h "$IOS_IPA" | awk '{print $1}')"
 SZ_AND="$(du -h "$AND_APK" | awk '{print $1}')"
 SZ_ZIP="$(du -h "$MAC_ZIP" | awk '{print $1}')"
+
+# Stage byte-identical bundle-ID-named IPA so SideStore (`sidestore://install?url=.../com.pockethud.voice.ios.ipa`)
+# verifies `url.deletingPathExtension().lastPathComponent == CFBundleIdentifier` natively with default settings!
+cp -f "$IOS_IPA" "$SIDESTORE_IOS_IPA"
+SHA_SIDESTORE_IOS="$(sha256sum "$SIDESTORE_IOS_IPA" | awk '{print tolower($1)}')"
+if [[ "$SHA_SIDESTORE_IOS" != "$SHA_IOS" ]]; then
+  echo "::error::SideStore alias IPA SHA-256 mismatch: ${SHA_SIDESTORE_IOS} != ${SHA_IOS}" >&2
+  exit 1
+fi
 
 cat <<'SH_TEMPLATE' > "$MAC_SH"
 #!/bin/bash
@@ -752,14 +797,16 @@ notes = textwrap.dedent(f"""\
 
     ### 📦 安装包下载
     - **Mac 端安装包（Apple Silicon PKG）**：`ARMux-Safe-{ver}-macos-arm64.pkg` ({sz_mac})
-    - **Mac 端应用归档（Apple Silicon App ZIP）**：`ARMux-Safe-{ver}-macos-app.zip` ({sz_zip})
-    - **iPhone 原生双屏端（ARM64 · 支持 SideStore 覆盖安装/更新）**：`ARMux-Safe-{ver}-ios-arm64.ipa` ({sz_ios})
+    - **Mac 端应用归档（Apple Silicon App ZIP · 支持软件内一键更新）**：`ARMux-Safe-{ver}-macos-app.zip` ({sz_zip})
+    - **iPhone 原生双屏端（ARM64 · SideStore 直装同源包）**：`com.pockethud.voice.ios.ipa` / `ARMux-Safe-{ver}-ios-arm64.ipa` ({sz_ios})
+      - *旧版 `<= 1.8.1` 一次性平滑升级*：在 Safari 地址栏粘贴打开 `sidestore://install?url=https://cnb.cool/xinna2001/armux/-/releases/download/{tag}/com.pockethud.voice.ios.ipa`（或 GitHub 同名链接 `sidestore://install?url=https://github.com/xinna2001/armux/releases/download/{tag}/com.pockethud.voice.ios.ipa`，亦可下载到「文件」用 SideStore `+` 导入一次）；升至 `v1.8.2+` 后直接点 App 标题旁青蓝胶囊即可一键跳转 SideStore 免卸载覆盖安装。
     - **Android 原生双屏端（ARM64 · `targetSdk 35`）**：`ARMux-Safe-{ver}-android-arm64.apk` ({sz_and})
 
     ### 🔐 SHA-256 校验值
     ```text
     {sha_mac}  ARMux-Safe-{ver}-macos-arm64.pkg
     {sha_ios}  ARMux-Safe-{ver}-ios-arm64.ipa
+    {sha_ios}  com.pockethud.voice.ios.ipa
     {sha_and}  ARMux-Safe-{ver}-android-arm64.apk
     {sha_zip}  ARMux-Safe-{ver}-macos-app.zip
     ```
@@ -768,7 +815,7 @@ sys.stdout.write(notes)
 PY
 
 python3 - "$UPLOAD_PLAN_JSON" "$VER" "$BUILD_NUM" "$IS_PRERELEASE" "$TAG" "$TARGET_SHA" "$CANDIDATE_RUN_ID" \
-  "$MAC_PKG" "$IOS_IPA" "$AND_APK" "$MAC_ZIP" "$MAC_SH" "$MANIFEST_JSON" "$SHA256SUMS_TXT" <<'PY'
+  "$MAC_PKG" "$IOS_IPA" "$SIDESTORE_IOS_IPA" "$AND_APK" "$MAC_ZIP" "$MAC_SH" "$MANIFEST_JSON" "$SHA256SUMS_TXT" <<'PY'
 import hashlib, json, pathlib, sys
 (
     out_p,
