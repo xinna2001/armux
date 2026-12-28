@@ -2805,12 +2805,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     private static func expectedOtaBuildAndMarketingVersion() -> (marketingVersion: String, buildNumber: Int) {
-        var marketing = "1.8.3"
+        var marketing = "1.8.4"
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
             let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { marketing = clean }
         }
-        var buildNum = 10803900
+        var buildNum = 10804900
         if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
            let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed > 0 {
@@ -6202,7 +6202,139 @@ final class MacInAppUpdater {
     }
 }
 
-// MARK: - Ultra-Minimalist Corporate Window (v1.8.2 Plan A Capsule + In-App One-Click Update + Privacy Lock Guard)
+// MARK: - Ultra-Minimalist Corporate Window (Bottom-Unified Update Capsule + In-App One-Click Update + Privacy Lock Guard)
+
+final class BottomUpdateCapsuleControl: NSView {
+    var onClick: (() -> Void)?
+    private(set) var isInteractive: Bool = false
+    private var isHovered: Bool = false
+    private var trackingRef: NSTrackingArea?
+
+    private let iconView: NSImageView = {
+        let iv = NSImageView()
+        iv.imageScaling = .scaleProportionallyDown
+        iv.translatesAutoresizingMaskIntoConstraints = false
+        return iv
+    }()
+
+    private let textLabel: NSTextField = {
+        let lbl = NSTextField(labelWithString: "")
+        lbl.font = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .semibold)
+        lbl.lineBreakMode = .byTruncatingTail
+        lbl.alignment = .center
+        lbl.translatesAutoresizingMaskIntoConstraints = false
+        return lbl
+    }()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.cornerRadius = 13.0
+        layer?.borderWidth = 1.0
+
+        let stack = NSStackView(views: [iconView, textLabel])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6.0
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 26.0),
+            iconView.widthAnchor.constraint(equalToConstant: 13.5),
+            iconView.heightAnchor.constraint(equalToConstant: 13.5),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 12.0),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -12.0),
+            stack.centerYAnchor.constraint(equalTo: centerYAnchor)
+        ])
+        refreshLayerColors()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func configure(text: String, symbolImage: NSImage?, interactive: Bool, tooltip: String?) {
+        let cyanText = NSColor(calibratedRed: 0.56, green: 0.88, blue: 1.0, alpha: 1.0)
+        textLabel.stringValue = text
+        textLabel.textColor = cyanText
+        if let img = symbolImage {
+            iconView.image = img
+            iconView.contentTintColor = cyanText
+            iconView.isHidden = false
+        } else {
+            iconView.image = nil
+            iconView.isHidden = true
+        }
+        isInteractive = interactive
+        if !interactive { isHovered = false }
+        self.toolTip = tooltip
+        window?.invalidateCursorRects(for: self)
+        refreshLayerColors()
+    }
+
+    private func refreshLayerColors() {
+        let bgAlpha: CGFloat = isInteractive ? (isHovered ? 0.24 : 0.14) : 0.16
+        let borderAlpha: CGFloat = isInteractive ? (isHovered ? 0.68 : 0.44) : 0.36
+        layer?.backgroundColor = NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: bgAlpha).cgColor
+        layer?.borderColor = NSColor(calibratedRed: 0.28, green: 0.78, blue: 0.99, alpha: borderAlpha).cgColor
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let t = trackingRef { removeTrackingArea(t) }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingRef = area
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        if isInteractive {
+            addCursorRect(bounds, cursor: .pointingHand)
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isInteractive else { return }
+        isHovered = true
+        refreshLayerColors()
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if isHovered {
+            isHovered = false
+            refreshLayerColors()
+        }
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        return super.hitTest(point) != nil ? self : nil
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
+        return isInteractive
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard isInteractive else { return }
+        layer?.backgroundColor = NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.32).cgColor
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isInteractive else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        refreshLayerColors()
+        if bounds.contains(pt) {
+            onClick?()
+        }
+    }
+}
 
 final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     static var appDisplayVersion: String {
@@ -6218,7 +6350,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 return clean
             }
         }
-        return "1.8.3"
+        return "1.8.4"
     }
 
     static var appBuildNumber: Int {
@@ -6227,7 +6359,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
            parsed > 0 {
             return parsed
         }
-        return 10803900
+        return 10804900
     }
 
     private static let menuBarIdleImage: NSImage = buildMenuBarBrandImage(connected: false)
@@ -6363,15 +6495,15 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var updateMenuItem: NSMenuItem!
 
     private var window: NSWindow!
-    private var titlebarAccWrap: NSView!
     private var titlebarGearBtn: NSButton!
-    private var titlebarUpdateBtn: NSButton!
     private var hintLabel: NSTextField!
     private var codeLabel: NSTextField!
     private var copyAppCodeButton: NSButton!
     private var statusIconView: NSImageView!
     private var statusLabel: NSTextField!
     private var statusStack: NSStackView!
+    private var bottomUpdateCapsule: BottomUpdateCapsuleControl!
+    private var bottomStatusHasPriorityMessage: Bool = false
     private var fastPollTimer: Timer?
     private var periodicUpdateTimer: Timer?
     private var uiRefreshTicks: Int = 0
@@ -7496,21 +7628,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         let gearAcc = NSTitlebarAccessoryViewController()
         gearAcc.layoutAttribute = .trailing
-        titlebarAccWrap = NSView(frame: NSRect(x: 0, y: 0, width: 34, height: 24))
-
-        titlebarUpdateBtn = NSButton(frame: NSRect(x: 2, y: 2, width: 118, height: 20))
-        titlebarUpdateBtn.title = ""
-        titlebarUpdateBtn.isBordered = false
-        titlebarUpdateBtn.bezelStyle = .recessed
-        titlebarUpdateBtn.wantsLayer = true
-        titlebarUpdateBtn.layer?.cornerRadius = 10
-        titlebarUpdateBtn.layer?.backgroundColor = NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.15).cgColor
-        titlebarUpdateBtn.layer?.borderWidth = 1.0
-        titlebarUpdateBtn.layer?.borderColor = NSColor(calibratedRed: 0.22, green: 0.74, blue: 0.97, alpha: 0.45).cgColor
-        titlebarUpdateBtn.target = self
-        titlebarUpdateBtn.action = #selector(handleUpdateMenuOrCapsuleAction)
-        titlebarUpdateBtn.isHidden = true
-        titlebarAccWrap.addSubview(titlebarUpdateBtn)
+        let gearWrap = NSView(frame: NSRect(x: 0, y: 0, width: 34, height: 24))
 
         titlebarGearBtn = NSButton(frame: NSRect(x: 2, y: 1, width: 28, height: 22))
         titlebarGearBtn.title = ""
@@ -7521,9 +7639,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         titlebarGearBtn.isBordered = false
         titlebarGearBtn.target = self
         titlebarGearBtn.action = #selector(popMenu(_:))
-        titlebarAccWrap.addSubview(titlebarGearBtn)
+        gearWrap.addSubview(titlebarGearBtn)
 
-        gearAcc.view = titlebarAccWrap
+        gearAcc.view = gearWrap
         window.addTitlebarAccessoryViewController(gearAcc)
 
         let root = NSView(frame: rect)
@@ -7588,15 +7706,27 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         statusStack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(statusStack)
 
+        bottomUpdateCapsule = BottomUpdateCapsuleControl(frame: .zero)
+        bottomUpdateCapsule.isHidden = true
+        bottomUpdateCapsule.translatesAutoresizingMaskIntoConstraints = false
+        bottomUpdateCapsule.onClick = { [weak self] in
+            self?.handleUpdateMenuOrCapsuleAction()
+        }
+        root.addSubview(bottomUpdateCapsule)
+
         NSLayoutConstraint.activate([
             card.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
             card.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
             card.topAnchor.constraint(equalTo: root.topAnchor, constant: 16),
             card.heightAnchor.constraint(equalToConstant: 152),
-            statusStack.topAnchor.constraint(equalTo: card.bottomAnchor, constant: 12),
+            statusStack.centerYAnchor.constraint(equalTo: card.bottomAnchor, constant: 23),
             statusStack.centerXAnchor.constraint(equalTo: root.centerXAnchor),
             statusStack.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor, constant: 16),
-            statusStack.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -16)
+            statusStack.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -16),
+            bottomUpdateCapsule.centerYAnchor.constraint(equalTo: card.bottomAnchor, constant: 23),
+            bottomUpdateCapsule.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            bottomUpdateCapsule.leadingAnchor.constraint(greaterThanOrEqualTo: root.leadingAnchor, constant: 20),
+            bottomUpdateCapsule.trailingAnchor.constraint(lessThanOrEqualTo: root.trailingAnchor, constant: -20)
         ])
     }
 
@@ -7655,35 +7785,40 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                             self?.supervisor.startBridge(config: cfgSnap, preserveIsolation: keepIso)
                         }
                     }
+                    self.bottomStatusHasPriorityMessage = true
                     self.setWindowStatus(text: "正在自动拉起本地语音桥服务...", symbolName: "bolt.fill", color: .systemOrange)
                 } else if ips.primary == "127.0.0.1" {
+                    self.bottomStatusHasPriorityMessage = true
                     self.setWindowStatus(text: "未检测到网络，请连接 Wi-Fi 或打开飞连", symbolName: "exclamationmark.triangle.fill", color: .systemOrange)
                 } else if !scPerm && !axPerm {
+                    self.bottomStatusHasPriorityMessage = true
                     self.setWindowStatus(text: "未就绪：请先开启「录屏」与「辅助功能」权限", symbolName: "exclamationmark.triangle.fill", color: .systemOrange)
                 } else if !scPerm {
+                    self.bottomStatusHasPriorityMessage = true
                     self.setWindowStatus(text: "未就绪：请开启「录屏与系统录音」（刚勾选请点复制重启生效）", symbolName: "exclamationmark.triangle.fill", color: .systemOrange)
                 } else if !axPerm {
+                    self.bottomStatusHasPriorityMessage = true
                     self.setWindowStatus(text: "未就绪：请开启「辅助功能」权限", symbolName: "exclamationmark.triangle.fill", color: .systemOrange)
                 } else if connected {
+                    self.bottomStatusHasPriorityMessage = true
                     self.setWindowStatus(
                         text: dimmed ? "已连接 · 电脑屏幕已熄屏" : "已连接",
                         symbolName: "checkmark.circle.fill",
                         color: .systemGreen
                     )
                 } else if self.isApplyingMacUpdate {
-                    self.setWindowStatus(
-                        text: self.macUpdateProgressText.isEmpty ? "正在准备新版本更新..." : self.macUpdateProgressText,
-                        symbolName: "arrow.down.circle.fill",
-                        color: NSColor(calibratedRed: 0.49, green: 0.83, blue: 0.99, alpha: 1.0)
-                    )
+                    // Rendered directly inside the unified bottom update capsule (never split across top & bottom!)
+                    self.bottomStatusHasPriorityMessage = false
+                    self.setWindowStatus(text: "", symbolName: nil, color: .secondaryLabelColor)
                 } else if CFAbsoluteTimeGetCurrent() < self.transientStatusBannerUntil && !self.transientStatusBannerText.isEmpty {
+                    self.bottomStatusHasPriorityMessage = true
                     self.setWindowStatus(
                         text: self.transientStatusBannerText,
                         symbolName: "info.circle.fill",
                         color: NSColor(calibratedRed: 0.49, green: 0.83, blue: 0.99, alpha: 1.0)
                     )
                 } else {
-                    // Both permissions granted & network ready: 100% blank!
+                    self.bottomStatusHasPriorityMessage = false
                     self.setWindowStatus(text: "", symbolName: nil, color: .secondaryLabelColor)
                 }
                 self.refreshMacUpdateControlsOnMain()
@@ -7829,51 +7964,40 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     private func refreshMacUpdateControlsOnMain() {
-        guard let updBtn = titlebarUpdateBtn,
-              let gearBtn = titlebarGearBtn,
-              let wrap = titlebarAccWrap else {
-            return
-        }
-        let cyanFg = NSColor(calibratedRed: 0.49, green: 0.83, blue: 0.99, alpha: 1.0)
-        let font = NSFont.monospacedSystemFont(ofSize: 10.5, weight: .semibold)
+        window?.title = "ARMux  v\(Self.appDisplayVersion)"
+        guard let capsule = bottomUpdateCapsule, let stack = statusStack else { return }
 
         if isApplyingMacUpdate, let plan = pendingMacUpdatePlan {
-            let pillText = macUpdateProgressText.isEmpty ? "更新 v\(plan.version)…" : macUpdateProgressText
-            let attr = NSAttributedString(string: pillText, attributes: [.font: font, .foregroundColor: cyanFg])
-            let pillW = max(92.0, ceil(attr.size().width) + 18.0)
-            updBtn.attributedTitle = attr
-            updBtn.isEnabled = false
-            updBtn.isHidden = false
-            updBtn.toolTip = "正在下载并校验 v\(plan.version)"
-            wrap.setFrameSize(NSSize(width: pillW + 38.0, height: 24.0))
-            updBtn.frame = NSRect(x: 2.0, y: 2.0, width: pillW, height: 20.0)
-            gearBtn.frame = NSRect(x: pillW + 8.0, y: 1.0, width: 28.0, height: 22.0)
-            window?.title = "ARMux"
+            let pillText = macUpdateProgressText.isEmpty ? "正在准备 v\(plan.version) 更新…" : macUpdateProgressText
+            capsule.configure(
+                text: pillText,
+                symbolImage: Self.symbol("arrow.down.circle.fill", size: 13, weight: .semibold),
+                interactive: false,
+                tooltip: "正在下载并校验 v\(plan.version)"
+            )
+            stack.isHidden = !bottomStatusHasPriorityMessage
+            capsule.isHidden = bottomStatusHasPriorityMessage
 
             updateMenuItem?.title = "正在更新至 v\(plan.version)（\(pillText)）..."
             updateMenuItem?.image = Self.symbol("arrow.triangle.2.circlepath.circle", size: 13)
             updateMenuItem?.isEnabled = false
         } else if let plan = pendingMacUpdatePlan {
-            let pillText = "\(Self.appDisplayVersion) → \(plan.version) ↑"
-            let attr = NSAttributedString(string: pillText, attributes: [.font: font, .foregroundColor: cyanFg])
-            let pillW = max(96.0, ceil(attr.size().width) + 18.0)
-            updBtn.attributedTitle = attr
-            updBtn.isEnabled = true
-            updBtn.isHidden = false
-            updBtn.toolTip = "点击一键更新至 v\(plan.version) 并自动重启"
-            wrap.setFrameSize(NSSize(width: pillW + 38.0, height: 24.0))
-            updBtn.frame = NSRect(x: 2.0, y: 2.0, width: pillW, height: 20.0)
-            gearBtn.frame = NSRect(x: pillW + 8.0, y: 1.0, width: 28.0, height: 22.0)
-            window?.title = "ARMux"
+            let pillText = "\(Self.appDisplayVersion) → \(plan.version) · 点击更新"
+            capsule.configure(
+                text: pillText,
+                symbolImage: Self.symbol("arrow.up.circle.fill", size: 13, weight: .semibold),
+                interactive: true,
+                tooltip: "点击一键更新至 v\(plan.version) 并自动重启"
+            )
+            stack.isHidden = !bottomStatusHasPriorityMessage
+            capsule.isHidden = bottomStatusHasPriorityMessage
 
             updateMenuItem?.title = "一键更新至 v\(plan.version) 并重启"
             updateMenuItem?.image = Self.symbol("arrow.up.circle.fill", size: 13)
             updateMenuItem?.isEnabled = true
         } else {
-            updBtn.isHidden = true
-            wrap.setFrameSize(NSSize(width: 34.0, height: 24.0))
-            gearBtn.frame = NSRect(x: 2.0, y: 1.0, width: 28.0, height: 22.0)
-            window?.title = "ARMux  v\(Self.appDisplayVersion)"
+            stack.isHidden = !bottomStatusHasPriorityMessage
+            capsule.isHidden = true
 
             updateMenuItem?.title = "检查更新 (v\(Self.appDisplayVersion))..."
             updateMenuItem?.image = Self.symbol("arrow.down.circle", size: 13)
@@ -8687,7 +8811,7 @@ func runSelfTest() -> Int32 {
         }
     }
 
-    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.3 build 10803900; rejects <= 10802900 & 10801900 & 10704907)
+    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.4 build 10804900; rejects <= 10803900 & 10802900 & 10704907)
     let validPlistXml = """
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -8696,18 +8820,18 @@ func runSelfTest() -> Int32 {
         <key>CFBundleIdentifier</key>
         <string>com.pockethud.voice.ios</string>
         <key>CFBundleShortVersionString</key>
-        <string>1.8.3</string>
+        <string>1.8.4</string>
         <key>CFBundleVersion</key>
-        <string>10803900</string>
+        <string>10804900</string>
     </dict>
     </plist>
     """
     let staleC1PlistXml = validPlistXml
-        .replacingOccurrences(of: "<string>1.8.3</string>", with: "<string>1.8.2</string>")
-        .replacingOccurrences(of: "<string>10803900</string>", with: "<string>10802900</string>")
+        .replacingOccurrences(of: "<string>1.8.4</string>", with: "<string>1.8.3</string>")
+        .replacingOccurrences(of: "<string>10804900</string>", with: "<string>10803900</string>")
     let stale174PlistXml = validPlistXml
-        .replacingOccurrences(of: "<string>1.8.3</string>", with: "<string>1.7.4</string>")
-        .replacingOccurrences(of: "<string>10803900</string>", with: "<string>10704907</string>")
+        .replacingOccurrences(of: "<string>1.8.4</string>", with: "<string>1.7.4</string>")
+        .replacingOccurrences(of: "<string>10804900</string>", with: "<string>10704907</string>")
     let validZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
         content: Data(validPlistXml.utf8)
@@ -8726,19 +8850,19 @@ func runSelfTest() -> Int32 {
     )
     let otaMac = PhdvWireCodec.computeOtaManifestHmacHex(
         authHex: authHex,
-        version: "1.8.3",
-        build: 10803900,
+        version: "1.8.4",
+        build: 10804900,
         size: validZip.count,
         sha256Hex: String(repeating: "a", count: 64)
     )
-    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.3", expectedBuildNumber: 10803900),
-          parsedIpa.version == "1.8.3",
-          parsedIpa.buildNumber == 10803900,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.3", expectedBuildNumber: 10802900) == nil,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.3", expectedBuildNumber: 10704907) == nil,
-          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.3", expectedBuildNumber: 10803900) == nil,
-          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.3", expectedBuildNumber: 10803900) == nil,
-          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.3", expectedBuildNumber: 10803900) == nil,
+    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10804900),
+          parsedIpa.version == "1.8.4",
+          parsedIpa.buildNumber == 10804900,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10803900) == nil,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10704907) == nil,
+          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10804900) == nil,
+          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10804900) == nil,
+          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10804900) == nil,
           otaMac.count == 64 else {
         fputs("[FAIL] OtaIpaValidator / OTA HMAC self-test failed\n", stderr)
         return 1

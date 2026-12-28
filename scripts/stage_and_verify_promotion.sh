@@ -10,7 +10,7 @@ if [[ "${CANDIDATE_RUN_ID}" == "${GITHUB_RUN_ID:-}" ]]; then
   exit 1
 fi
 
-RAW_VER="${REQUESTED_VERSION:-1.8.3}"
+RAW_VER="${REQUESTED_VERSION:-1.8.4}"
 REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
 eval "$(python3 - "$REPO_ROOT_DIR/scripts/compute_build_version.py" "$RAW_VER" <<'PY'
 import json, shlex, subprocess, sys
@@ -778,6 +778,7 @@ import sys, textwrap
 notes = textwrap.dedent(f"""\
     **ARMUX-Safe-{ver}**（Build `{build_num}` · Commit `{git_sha[:12]}` · 连接时打开飞连即可使用）：
 
+    - **Mac 底部原位一体更新胶囊**：Mac 端更新入口与下载验签进度统一收拢在主卡片下方居中青蓝胶囊原位切换，高亮不发灰、不再上下分裂重复显示。
     - **按住说话（豆包输入法 Fn 优先 + 手机本机听写回退）与独立分区头显键盘**：优先触发 Mac `DoubaoIme` `Fn` 语音输入，未安装时自动切换手机本机语音识别并按 `DICT_SIZE` 整句一次写入焦点处；保留独立 35% 头显虚拟键盘（支持上下换边与收起），`WAKE_OPTION` 仅限唤醒 `Skydive`。
     - **XREAL Eye 第一视角拍照与虚实结合录屏**：通过头显有线 USB 网络直取 `1280×720` HEVC 实景（零手机摄像头调用），支持一键拍照与 60% 居中悬浮窗 / 70% 半透明窗虚实合录自动写入手机相册。
     - **60fps 自适应低延迟桌面流 + 全双工 AI 语音 + 0 亮度防窥与软件内一键升级**：内核队列感知四档 ABR 动态调节，连接前物理音量与静音状态快照无爆音恢复，内置 Ed25519 验签一键更新与 SideStore 同源 `com.pockethud.voice.ios.ipa` 直装。
