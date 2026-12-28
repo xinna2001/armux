@@ -1,6 +1,6 @@
-# ARMUX-Safe-1.8.3 Dictation & Eye Capture
+# ARMUX-Safe-1.8.4 Dictation & Eye Capture
 
-当前版本为 `1.8.3`（Build `10803900`）。测试或升级时请同时使用同一版本的 Mac 和手机端；旧版语音桥不认识新增听写命令。
+当前版本为 `1.8.4`（Build `10804900`）。测试或升级时请同时使用同一版本的 Mac 和手机端；旧版语音桥不认识新增听写命令。
 
 ## 使用
 
