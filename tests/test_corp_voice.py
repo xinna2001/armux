@@ -1559,15 +1559,15 @@ class CorpVoiceEditionTest(unittest.TestCase):
 
         ver_meta = json.loads(
             subprocess.check_output(
-                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.2"],
+                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.3"],
                 text=True,
             )
         )
         exp_ver = ver_meta["display_version"]
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
-        self.assertEqual(exp_ver, "1.8.2")
-        self.assertEqual(exp_build, "10802900")
+        self.assertEqual(exp_ver, "1.8.3")
+        self.assertEqual(exp_build, "10803900")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1831,24 +1831,24 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.2 (10802900)
-        for cli_args in ([], ["1.8.2"], ["--version", "1.8.2"]):
+        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.3 (10803900)
+        for cli_args in ([], ["1.8.3"], ["--version", "1.8.3"]):
             meta = json.loads(
                 subprocess.check_output(
                     [sys.executable, str(COMPUTE_VERSION_SCRIPT), *cli_args],
                     text=True,
                 )
             )
-            self.assertEqual(meta["version"], "1.8.2")
-            self.assertEqual(meta["display_version"], "1.8.2")
-            self.assertEqual(meta["marketing_version"], "1.8.2")
-            self.assertEqual(meta["voice_tag"], "voice-v1.8.2")
+            self.assertEqual(meta["version"], "1.8.3")
+            self.assertEqual(meta["display_version"], "1.8.3")
+            self.assertEqual(meta["marketing_version"], "1.8.3")
+            self.assertEqual(meta["voice_tag"], "voice-v1.8.3")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10802900)
+            self.assertEqual(meta["build_number"], 10803900)
 
-        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900 < 10803900
         self.assertTrue(
-            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900
+            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900 < 10803900
         )
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
@@ -1889,6 +1889,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
             ("1.8.1", None, 10801900),
             ("1.8.2-rc1", None, 10802500),
             ("1.8.2", None, 10802900),
+            ("1.8.3-rc1", None, 10803500),
+            ("1.8.3", None, 10803900),
         ]
         for ver, rev, expected_bnum in progression_specs:
             cmd = [sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", ver]
@@ -3224,7 +3226,7 @@ public final class AndroidV174BehavioralDriver {
         )
 
         ver_meta = json.loads(
-            subprocess.check_output([sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", "1.8.2"], text=True)
+            subprocess.check_output([sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", "1.8.3"], text=True)
         )
         ver = ver_meta["display_version"]
         mkt_ver = ver_meta["marketing_version"]
@@ -3240,10 +3242,10 @@ public final class AndroidV174BehavioralDriver {
             (artifact_store / "armux-safe-android-apk").mkdir(parents=True)
             (artifact_store / "armux-safe-apple").mkdir(parents=True)
 
-            pkg_bytes = b"xar!\x00\x1cARMux-Safe-1.8.2-macos-arm64.pkg-payload" * 40
-            ipa_bytes = b"PK\x03\x04ARMux-Safe-1.8.2-ios-arm64.ipa-payload" * 40
-            apk_bytes = b"PK\x03\x04ARMux-Safe-1.8.2-android-arm64.apk-payload" * 40
-            zip_bytes = b"PK\x03\x04ARMux-Safe-1.8.2-macos-app.zip-payload" * 40
+            pkg_bytes = b"xar!\x00\x1cARMux-Safe-1.8.3-macos-arm64.pkg-payload" * 40
+            ipa_bytes = b"PK\x03\x04ARMux-Safe-1.8.3-ios-arm64.ipa-payload" * 40
+            apk_bytes = b"PK\x03\x04ARMux-Safe-1.8.3-android-arm64.apk-payload" * 40
+            zip_bytes = b"PK\x03\x04ARMux-Safe-1.8.3-macos-app.zip-payload" * 40
 
             pkg_name = f"ARMux-Safe-{ver}-macos-arm64.pkg"
             ipa_name = f"ARMux-Safe-{ver}-ios-arm64.ipa"
@@ -3401,7 +3403,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 "CANDIDATE_RUN_ID": cand_run_id,
                 "GITHUB_RUN_ID": "51841859999",
                 "GITHUB_REPOSITORY": "xinna2001/armux",
-                "REQUESTED_VERSION": "1.8.2",
+                "REQUESTED_VERSION": "1.8.3",
                 "EXPECTED_ANDROID_CERT_SHA256": PINNED_ANDROID_CERT_SHA256,
                 "ARMUX_MANIFEST_ED25519_PUB_HEX_OVERRIDE": mock_ed_pub_hex,
                 "ARMUX_REPO_ROOT_OVERRIDE": str(REPO_ROOT),
@@ -3421,7 +3423,8 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                 self.assertEqual(res.returncode, 0, f"Gate failed in mode {combined_mode}:\n{res.stderr}\n{res.stdout}")
 
                 plan = json.loads((work_dir / "voice-release/promotion-upload-plan.json").read_text(encoding="utf-8"))
-                self.assertEqual(plan["build_number"], 10802900)
+                self.assertEqual(plan["build_number"], 10803900)
+                self.assertEqual(plan["title"], "ARMUX-Safe-1.8.3")
                 self.assertEqual(plan["target_git_sha"], cand_sha)
                 uploaded_names = [a["name"] for a in plan["upload_assets"]]
                 self.assertEqual(
@@ -4306,7 +4309,7 @@ sleep 30
                             "build_number": 10704904,
                             "is_prerelease": False,
                             "voice_tag": "voice-v1.7.4",
-                            "title": "ARMux 合规版 v1.7.4",
+                            "title": "ARMUX-Safe-1.7.4",
                             "target_git_sha": "a" * 40,
                             "candidate_run_id": "51899999",
                             "upload_assets": uploads,
@@ -4459,7 +4462,7 @@ sleep 30
                 "-Wall",
                 "-Wextra",
                 "-Werror",
-                '-DPHUD_BRIDGE_VERSION="1.8.2"',
+                '-DPHUD_BRIDGE_VERSION="1.8.3"',
                 str(CORP_VOICE_DIR / "macos/VoiceBridge/pockethud_voice_bridge.c"),
                 str(CORP_VOICE_DIR / "common/phud_rfb_ard.c"),
                 "-lpthread",
@@ -4483,7 +4486,7 @@ sleep 30
             self.assertEqual(cres.returncode, 0, f"Bridge compile failed:\n{cres.stderr}")
             sres = subprocess.run([str(bridge_bin), "--self-test"], capture_output=True, text=True)
             self.assertEqual(sres.returncode, 0, f"Bridge self-test failed:\n{sres.stderr}\n{sres.stdout}")
-            self.assertIn("v1.8.2", sres.stdout)
+            self.assertIn("v1.8.3", sres.stdout)
 
             # 2) Compile phud_rfb_ard shared library and test non-continuous :5900 unlock lease against mock RFB server
             so_ext = ".dylib" if sys.platform == "darwin" else ".so"
@@ -4631,7 +4634,7 @@ sleep 30
             self.assertTrue(observed["sent_non_visual"])
             self.assertNotIn("unexpected_client_bytes", observed)
 
-            # 3) Emit all Swift behavioral check harnesses for v1.8.2 and run C11 audio_switch check
+            # 3) Emit all Swift behavioral check harnesses for v1.8.3 and run C11 audio_switch check
             emit_dir = tmp_path / "emitted-swift"
             emit_res = subprocess.run(
                 [
@@ -4639,7 +4642,7 @@ sleep 30
                     str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"),
                     str(REPO_ROOT),
                     "--version",
-                    "1.8.2",
+                    "1.8.3",
                     "--emit-only",
                     str(emit_dir),
                 ],
@@ -4657,7 +4660,7 @@ sleep 30
                 self.assertTrue((emit_dir / req_swift).is_file(), f"Missing emitted {req_swift}")
 
             c_chk = subprocess.run(
-                [sys.executable, str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"), str(REPO_ROOT), "--version", "1.8.2"],
+                [sys.executable, str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"), str(REPO_ROOT), "--version", "1.8.3"],
                 capture_output=True,
                 text=True,
             )

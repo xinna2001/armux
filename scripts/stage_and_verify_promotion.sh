@@ -10,7 +10,7 @@ if [[ "${CANDIDATE_RUN_ID}" == "${GITHUB_RUN_ID:-}" ]]; then
   exit 1
 fi
 
-RAW_VER="${REQUESTED_VERSION:-1.8.2}"
+RAW_VER="${REQUESTED_VERSION:-1.8.3}"
 REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
 eval "$(python3 - "$REPO_ROOT_DIR/scripts/compute_build_version.py" "$RAW_VER" <<'PY'
 import json, shlex, subprocess, sys
@@ -477,7 +477,7 @@ while True:
   return 1
 }
 
-echo "⬇️  正在下载 ARMux 安全版 v__DISPLAY_VER__（企业内网 AR 头显桌面 + AI 语音合流版）..."
+echo "⬇️  正在下载 ARMUX-Safe-__DISPLAY_VER__ ..."
 if [[ -n "${ARMUX_INSTALL_PKG_URL_OVERRIDE:-}" && -z "${ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE:-}" ]]; then
   curl -fL --progress-bar "${PKG_URL}" -o "${TMP_PKG}"
 else
@@ -738,7 +738,7 @@ if ! sudo installer -pkg "${TMP_PKG}" -target /; then
   exit 1
 fi
 open -a "${APP_BUNDLE}"
-echo "✅ ARMux 安全版 v__DISPLAY_VER__ 已安装并启动！"
+echo "✅ ARMUX-Safe-__DISPLAY_VER__ 已安装并启动！"
 SH_TEMPLATE
 
 python3 - "$MAC_SH" "$SHA_MAC" "$GITHUB_REPOSITORY" "$TAG" "$VER" <<'PY'
@@ -776,11 +776,11 @@ import sys, textwrap
     sha_zip,
 ) = sys.argv[1:14]
 notes = textwrap.dedent(f"""\
-    **ARMux 合规版 v{ver}**（Build `{build_num}` · Commit `{git_sha[:12]}` · 连接时打开飞连即可使用）：
+    **ARMUX-Safe-{ver}**（Build `{build_num}` · Commit `{git_sha[:12]}` · 连接时打开飞连即可使用）：
 
-    - **60fps 自适应低延迟桌面流 + 丝滑零卡顿光标**：实时内核队列感知四档 ABR 动态调节码率与画质，静止瞬间高清补帧，消除触控时关键帧误注入。
-    - **全双工 AI 语音 + 系统媒体音直传（支持蓝牙耳机 & 纯 AR 头显双模式）**：内置 `ScreenCaptureKit` 系统音频直采与双向语音桥自动重连守护，支持佩戴蓝牙耳机或直接通过 USB-C AR 头显镜腿扬声器收听电脑声音与语音对话。
-    - **0 亮度隐私防窥 + 断开锁屏确认护栏 + 闲置正常自动锁屏**：连接期间工位屏幕自动压至 0 亮度，断开/退出/升级均严格等待锁屏确认后再撤除防窥遮罩，闲置不连时完全遵循系统自动休眠锁屏策略。
+    - **按住说话（豆包输入法 Fn 优先 + 手机本机听写回退）与独立分区头显键盘**：优先触发 Mac `DoubaoIme` `Fn` 语音输入，未安装时自动切换手机本机语音识别并按 `DICT_SIZE` 整句一次写入焦点处；保留独立 35% 头显虚拟键盘（支持上下换边与收起），`WAKE_OPTION` 仅限唤醒 `Skydive`。
+    - **XREAL Eye 第一视角拍照与虚实结合录屏**：通过头显有线 USB 网络直取 `1280×720` HEVC 实景（零手机摄像头调用），支持一键拍照与 60% 居中悬浮窗 / 70% 半透明窗虚实合录自动写入手机相册。
+    - **60fps 自适应低延迟桌面流 + 全双工 AI 语音 + 0 亮度防窥与软件内一键升级**：内核队列感知四档 ABR 动态调节，连接前物理音量与静音状态快照无爆音恢复，内置 Ed25519 验签一键更新与 SideStore 同源 `com.pockethud.voice.ios.ipa` 直装。
 
     > **Android 升级说明**：`v1.7.3` 及更早历史版本使用了单次临时构建证书签名，从 `<= 1.7.3` 升级到 `v1.7.4+` 时需一次性卸载旧版后重装；自 `v1.7.4` 起已永久锁定正式发布签名证书（SHA-256: `{cert_sha}`），后续所有版本均支持原位覆盖升级并保留连接配置。
     >
@@ -842,7 +842,7 @@ plan = {
     "build_number": int(build_num),
     "is_prerelease": (is_pre.lower() == "true"),
     "voice_tag": tag,
-    "title": f"ARMux 合规版 v{ver}",
+    "title": f"ARMUX-Safe-{ver}",
     "target_git_sha": target_sha,
     "candidate_run_id": str(cand_run_id),
     "upload_assets": uploads,

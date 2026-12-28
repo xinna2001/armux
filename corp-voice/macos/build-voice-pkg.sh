@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Builder for ARMux-Safe-1.8.2-macos-arm64.pkg (ByteDance Corporate Compliant Edition)
+# Builder for ARMux-Safe-1.8.3-macos-arm64.pkg (ByteDance Corporate Compliant Edition)
 # Zero P2P tunnels, Zero third-party screen capture SDKs, Zero root LaunchDaemons.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEFAULT_VER="1.8.2"
+DEFAULT_VER="1.8.3"
 if [[ -z "${POCKETHUD_VOICE_VERSION:-}" && -f "${SCRIPT_DIR}/../../VERSION" ]]; then
   FILE_VER="$(tr -d '[:space:]' < "${SCRIPT_DIR}/../../VERSION")"
   if [[ -n "${FILE_VER}" ]]; then
@@ -13,14 +13,14 @@ if [[ -z "${POCKETHUD_VOICE_VERSION:-}" && -f "${SCRIPT_DIR}/../../VERSION" ]]; 
   fi
 fi
 VERSION="${POCKETHUD_VOICE_VERSION:-${DEFAULT_VER}}"
-DEFAULT_BUILD_NUM="10802900"
+DEFAULT_BUILD_NUM="10803900"
 VERSION_TOOL="${SCRIPT_DIR}/../../scripts/compute_build_version.py"
 if [[ -f "${VERSION_TOOL}" ]]; then
   MARKETING_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field marketing_version)"
   DISPLAY_VER="$(python3 "${VERSION_TOOL}" "${VERSION}" --field display_version)"
   COMPUTED_BUILD_NUM="$(python3 "${VERSION_TOOL}" "${VERSION}" --field build_number 2>/dev/null || echo "${DEFAULT_BUILD_NUM}")"
 else
-  MARKETING_VER="1.8.2"
+  MARKETING_VER="1.8.3"
   DISPLAY_VER="${VERSION}"
   COMPUTED_BUILD_NUM="${DEFAULT_BUILD_NUM}"
 fi
@@ -31,7 +31,7 @@ if [[ "${MARKETING_VER}" == "1.8.0" && ( "${COMPUTED_BUILD_NUM}" == "10800900" |
   COMPUTED_BUILD_NUM="10800903"
 fi
 BUILD_NUM="${POCKETHUD_BUILD_NUMBER:-${COMPUTED_BUILD_NUM:-${DEFAULT_BUILD_NUM}}}"
-OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.8.2-macos-arm64.pkg> [optional-app-zip] [optional-embed-ios-ipa]}"
+OUT_PKG="${1:?Usage: build-voice-pkg.sh <output-path/ARMux-Safe-1.8.3-macos-arm64.pkg> [optional-app-zip] [optional-embed-ios-ipa]}"
 OUT_APP_ZIP="${2:-}"
 EMBED_IOS_IPA="${3:-}"
 
@@ -262,9 +262,9 @@ cat > "${RES_DIR}/welcome.html" <<HTML
     <path d="M8.8 24.4Q13.9 5.8 16.0 5.8Q17.5 5.8 19.6 12.6" stroke="#F8FAFC" stroke-width="3.4" stroke-linecap="round"/>
     <path d="M21.6 19.6L23.2 24.4" stroke="#CBD5E1" stroke-width="3.4" stroke-linecap="round"/>
   </svg>
-  <span>欢迎安装 ARMux 安全版 v${DISPLAY_VER}</span>
+  <span>ARMUX-Safe-${DISPLAY_VER}</span>
 </h2>
-<p>专为办公 Mac + 飞连内网 + AR 头显打造的企业安全合规空间工作站套件（<code>ARMux-Safe.app</code>）：</p>
+<p>专为办公 Mac + 飞连内网 + AR 头显打造的空间工作站套件（<code>ARMux-Safe.app</code>）：</p>
 <ul>
   <li><b>Retina 原生 60fps 硬件 H.264 超清桌面 + 锁屏加密自动解锁</b>：局域网与飞连内网自适应高码率硬件编码直连，锁屏状态支持端到端加密自动破锁并无缝切入超低延迟桌面与触控板操控。</li>
   <li><b>零回声 AI 双向全双工语音</b>：自动配置 BlackHole 2ch / 16ch 双声卡隔离与系统内录，手机蓝牙耳机直接对话电脑端 OpenAI / 豆包语音助手。</li>
@@ -278,7 +278,7 @@ DIST_XML="${WORK}/Distribution.xml"
 cat > "${DIST_XML}" <<XML
 <?xml version="1.0" encoding="utf-8"?>
 <installer-gui-script minSpecVersion="2">
-    <title>ARMux 安全版 v${DISPLAY_VER}</title>
+    <title>ARMUX-Safe-${DISPLAY_VER}</title>
     <options customize="never" require-scripts="true" hostArchitectures="arm64"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <welcome file="welcome.html" mime-type="text/html"/>

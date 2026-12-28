@@ -7614,8 +7614,8 @@ final class IOSGitHubUpdater: ObservableObject {
         let updateEpoch: UInt64
     }
 
-    static let fallbackVersion = "1.8.2"
-    static let fallbackBuildNumber: Int = 10802900
+    static let fallbackVersion = "1.8.3"
+    static let fallbackBuildNumber: Int = 10803900
     static let sideStoreDirectIpaAssetName = "com.pockethud.voice.ios.ipa"
 
     /// Official verified first-party CNB domestic release mirror (`https://cnb.cool/xinna2001/armux`),
