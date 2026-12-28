@@ -1,31 +1,134 @@
 <?xml version="1.0" encoding="utf-8"?>
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Deep Obsidian Spatial Base -->
+
+    <!-- Squircle Spatial Obsidian Base + Converged Interlocked "A" Arch & Wing (API 24-25 Drawable Fallback) -->
+    <path android:pathData="M26,6H82A20,20 0 0,1 102,26V82A20,20 0 0,1 82,102H26A20,20 0 0,1 6,82V26A20,20 0 0,1 26,6Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="24"
+                android:startY="6"
+                android:endX="84"
+                android:endY="102"
+                android:startColor="#FF121C2E"
+                android:centerColor="#FF0B1220"
+                android:endColor="#FF080D18" />
+        </aapt:attr>
+    </path>
+
+    <path android:pathData="M47.5,21.5A28,28 0 1,1 47.49,21.5Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="47.5"
+                android:centerY="49.5"
+                android:gradientRadius="28"
+                android:startColor="#422DD4BF"
+                android:centerColor="#1E0EA5E9"
+                android:endColor="#000EA5E9" />
+        </aapt:attr>
+    </path>
+
+    <path android:pathData="M64.5,33.5A25,25 0 1,1 64.49,33.5Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="64.5"
+                android:centerY="58.5"
+                android:gradientRadius="25"
+                android:startColor="#3D6366F1"
+                android:endColor="#006366F1" />
+        </aapt:attr>
+    </path>
+
+    <group>
+        <clip-path android:pathData="M24,24h30v60h-30z" />
+        <path android:pathData="M29.52,65.36C39.60,55.28 59.76,50.96 79.20,53.12C82.80,53.70 82.44,59.24 77.76,60.18C59.76,62.84 42.48,64.64 32.40,71.48C28.44,73.86 27.00,68.60 29.52,65.36Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="28.1"
+                    android:startY="68.9"
+                    android:endX="81.4"
+                    android:endY="53.1">
+                    <item android:offset="0.0" android:color="#E614B8A6" />
+                    <item android:offset="0.46" android:color="#EB38BDF8" />
+                    <item android:offset="0.82" android:color="#F06366F1" />
+                    <item android:offset="1.0" android:color="#F5A5F3FC" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+
     <path
-        android:fillColor="#06101B"
-        android:pathData="M0,0h108v108h-108z" />
-    <!-- Subtle Inner Cyber Glow Disc -->
+        android:pathData="M37.80,76.12Q49.32,34.36 54.00,34.36Q58.68,34.36 70.20,76.12"
+        android:strokeColor="#80020617"
+        android:strokeWidth="8.0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
     <path
-        android:fillColor="#0C2938"
-        android:pathData="M54,14C76.1,14 94,31.9 94,54C94,76.1 76.1,94 54,94C31.9,94 14,76.1 14,54C14,31.9 31.9,14 54,14Z" />
-    <!-- Futuristic Wrap-Around AR Glasses Visor Outer Neon Frame -->
+        android:pathData="M37.80,74.72Q49.32,32.96 54.00,32.96Q58.68,32.96 70.20,74.72"
+        android:strokeWidth="7.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="38.0"
+                android:startY="32.9"
+                android:endX="70.2"
+                android:endY="76.0">
+                <item android:offset="0.0" android:color="#FFF8FAFC" />
+                <item android:offset="0.38" android:color="#FFF1F5F9" />
+                <item android:offset="0.72" android:color="#FFCBD5E1" />
+                <item android:offset="1.0" android:color="#FF64748B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <group>
+        <clip-path android:pathData="M54,24h30v60h-30z" />
+        <path android:pathData="M29.52,65.36C39.60,55.28 59.76,50.96 79.20,53.12C82.80,53.70 82.44,59.24 77.76,60.18C59.76,62.84 42.48,64.64 32.40,71.48C28.44,73.86 27.00,68.60 29.52,65.36Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="28.1"
+                    android:startY="68.9"
+                    android:endX="81.4"
+                    android:endY="53.1">
+                    <item android:offset="0.0" android:color="#E614B8A6" />
+                    <item android:offset="0.46" android:color="#EB38BDF8" />
+                    <item android:offset="0.82" android:color="#F06366F1" />
+                    <item android:offset="1.0" android:color="#F5A5F3FC" />
+                </gradient>
+            </aapt:attr>
+        </path>
+    </group>
+
+    <group>
+        <clip-path android:pathData="M29.52,65.36C39.60,55.28 59.76,50.96 79.20,53.12C82.80,53.70 82.44,59.24 77.76,60.18C59.76,62.84 42.48,64.64 32.40,71.48C28.44,73.86 27.00,68.60 29.52,65.36Z" />
+        <group>
+            <clip-path android:pathData="M54,24h30v60h-30z" />
+            <path
+                android:pathData="M37.80,74.72Q49.32,32.96 54.00,32.96Q58.68,32.96 70.20,74.72"
+                android:strokeColor="#54FFFFFF"
+                android:strokeWidth="7.6"
+                android:strokeLineCap="round" />
+            <path
+                android:pathData="M57.2,53.2Q65.5,52.5 72.7,52.9"
+                android:strokeColor="#CCFFFFFF"
+                android:strokeWidth="0.85"
+                android:strokeLineCap="round" />
+        </group>
+    </group>
+
     <path
-        android:fillColor="#10B981"
-        android:pathData="M21,37C17.1,37 14,40.1 14,44V58C14,65.7 20.3,72 28,72H39.5C43.2,72 46.5,69.8 48.1,66.4L50.4,61.6C51.1,60.1 52.5,59.2 54,59.2C55.5,59.2 56.9,60.1 57.6,61.6L59.9,66.4C61.5,69.8 64.8,72 68.5,72H80C87.7,72 94,65.7 94,58V44C94,40.1 90.9,37 87,37H21ZM22,42H86C87.7,42 89,43.3 89,45V57.5C89,62.7 84.7,67 79.5,67H69C66.9,67 65,65.8 64.1,63.9L61.7,58.9C60.3,55.9 57.3,54 54,54C50.7,54 47.7,55.9 46.3,58.9L43.9,63.9C43,65.8 41.1,67 39,67H28.5C23.3,67 19,62.7 19,57.5V45C19,43.3 20.3,42 22,42Z" />
-    <!-- Left & Right HUD Lens Glass Tint -->
-    <path
-        android:fillColor="#164E63"
-        android:pathData="M22,43.5H45V62.5H28.5C24.1,62.5 20.5,58.9 20.5,54.5V45C20.5,44.2 21.2,43.5 22,43.5ZM63,43.5H86C86.8,43.5 87.5,44.2 87.5,45V54.5C87.5,58.9 83.9,62.5 79.5,62.5H63V43.5Z" />
-    <!-- Central AI Voice Multiplexer (Mux) 3-Bar Cyan-Emerald Signal Prism -->
-    <path
-        android:fillColor="#38BDF8"
-        android:pathData="M52,30H56V49H52V30ZM45,35H48.5V47H45V35ZM59.5,35H63V47H59.5V35Z" />
-    <!-- Left & Right Spatial HUD Reticle Accents -->
-    <path
-        android:fillColor="#6EE7B7"
-        android:pathData="M25,48H35V51H25V48ZM25,53.5H31V56H25V53.5ZM73,48H83V51H73V48ZM77,53.5H83V56H77V53.5Z" />
+        android:pathData="M26,6.5H82A19.5,19.5 0 0,1 101.5,26V82A19.5,19.5 0 0,1 82,101.5H26A19.5,19.5 0 0,1 6.5,82V26A19.5,19.5 0 0,1 26,6.5Z"
+        android:strokeColor="#26FFFFFF"
+        android:strokeWidth="0.8" />
 </vector>

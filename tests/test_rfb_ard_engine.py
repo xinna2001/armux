@@ -307,11 +307,181 @@ class RfbArdEngineEndToEndTest(unittest.TestCase):
             finally:
                 srv_bad.close()
 
+    def test_c11_2048bit_dh_speed_16bpp_rgb555_scaled_stride_and_continuous_updates(self) -> None:
+        cc = shutil.which("cc") or shutil.which("clang") or shutil.which("gcc")
+        self.assertIsNotNone(cc)
+        assert cc is not None
+
+        # 2048-bit RFC 3526 MODP Group 14 prime
+        prime_2048_hex = (
+            "FFFFFFFFFFFFFFFFC90FDAA22168C234C4C6628B80DC1CD1"
+            "29024E088A67CC74020BBEA63B139B22514A08798E3404DD"
+            "EF9519B3CD3A431B302B0A6DF25F14374FE1356D6D51C245"
+            "E485B576625E7EC6F44C42E9A637ED6B0BFF5CB6F406B7ED"
+            "EE386BFB5A899FA5AE9F24117C4B1FE649286651ECE45B3D"
+            "C2007CB8A163BF0598DA48361C55D39A69163FA8FD24CF5F"
+            "83655D23DCA3AD961C62F356208552BB9ED529077096966D"
+            "670C354E4ABC9804F1746C08CA18217C32905E462E36CE3B"
+            "E39E772C180E86039B2783A2EC07A28FB5C55DF06F4C52C9"
+            "DE2BCBF6955817183995497CEA956AE515D2261898FA0510"
+            "15728E5A8AACAA68FFFFFFFFFFFFFFFF"
+        )
+
+        srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv_sock.bind(("127.0.0.1", 0))
+        srv_sock.listen(1)
+        port = srv_sock.getsockname()[1]
+        events: list[tuple] = []
+
+        def run_16bpp_2048_server() -> None:
+            conn, _ = srv_sock.accept()
+            with conn:
+                conn.sendall(b"RFB 003.889\n")
+                assert recv_exact(conn, 12) == b"RFB 003.008\n"
+                conn.sendall(bytes([1, 30]))
+                assert recv_exact(conn, 1)[0] == 30
+
+                p_bytes = bytes.fromhex(prime_2048_hex)
+                klen = len(p_bytes)
+                assert klen == 256
+                p_int = int.from_bytes(p_bytes, "big")
+                srv_priv = int.from_bytes(os.urandom(255), "big") | 1
+                srv_pub = pow(2, srv_priv, p_int).to_bytes(256, "big")
+                conn.sendall(struct.pack(">HH", 2, 256) + p_bytes + srv_pub)
+
+                enc_creds = recv_exact(conn, 128)
+                cli_pub = int.from_bytes(recv_exact(conn, 256), "big")
+                aes_key = hashlib.md5(pow(cli_pub, srv_priv, p_int).to_bytes(256, "big")).digest()
+                plain = b"".join(aes128_ecb_decrypt_block(aes_key, enc_creds[i : i + 16]) for i in range(0, 128, 16))
+                assert plain[:64].split(b"\x00", 1)[0] == b"bytedance"
+                assert plain[64:128].split(b"\x00", 1)[0] == b"TurboPass!"
+                conn.sendall(struct.pack(">I", 0))
+                _ = recv_exact(conn, 1)
+
+                # ServerInit: 2400x1200 (>1920 -> triggers 2x Retina downscaler to 1200x600!)
+                name = b"Retina-Mac"
+                srv_pf = bytes([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+                conn.sendall(struct.pack(">HH", 2400, 1200) + srv_pf + struct.pack(">I", len(name)) + name)
+
+                spf = recv_exact(conn, 20)
+                # Verify prefer_16bpp negotiated 16bpp depth 15 RGB555!
+                events.append(("spf", spf[4], spf[5], spf[14], spf[15], spf[16]))
+                senc = recv_exact(conn, 4)
+                enc_cnt = struct.unpack(">H", senc[2:4])[0]
+                enc_raw = recv_exact(conn, enc_cnt * 4)
+                encs = [struct.unpack(">i", enc_raw[i : i + 4])[0] for i in range(0, len(enc_raw), 4)]
+                events.append(("encs", tuple(encs)))
+                _fur0 = recv_exact(conn, 10)
+
+                # Send EndOfContinuousUpdates (150) first!
+                conn.sendall(bytes([150]))
+
+                # Send 16bpp RGB555 ZRLE solid tile at (0,0,64,64): R=31, G=0, B=31 -> (31<<10)|31 = 0x7C1F
+                zrle_c = zlib.compressobj()
+                t1 = zrle_c.compress(bytes([1]) + struct.pack("<H", 0x7C1F)) + zrle_c.flush(zlib.Z_SYNC_FLUSH)
+                r1 = struct.pack(">HHHHiI", 0, 0, 64, 64, 16, len(t1)) + t1
+                conn.sendall(struct.pack(">BBH", 0, 0, 1) + r1)
+
+                # Send RFB PointerPos (-232) pseudo-encoding update (0 payload bytes, cursor at 1357, 864)
+                r_cursor = struct.pack(">HHHHi", 1357, 864, 0, 0, -232)
+                conn.sendall(struct.pack(">BBH", 0, 0, 1) + r_cursor)
+
+                conn.settimeout(1.5)
+                try:
+                    while True:
+                        mt = recv_exact(conn, 1)[0]
+                        if mt == 150:
+                            body = recv_exact(conn, 9)
+                            en, x, y, w, h = struct.unpack(">BHHHH", body)
+                            events.append(("ecu", en, x, y, w, h))
+                        elif mt == 3:
+                            recv_exact(conn, 9)
+                except (EOFError, OSError, socket.timeout):
+                    pass
+
+        th = threading.Thread(target=run_16bpp_2048_server, daemon=True)
+        th.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                tmp_path = Path(tmp)
+                hc = tmp_path / "turbo_test.c"
+                hc.write_text(
+                    f'#include "{(COMMON_DIR / "phud_rfb_ard.h").as_posix()}"\n'
+                    "#include <assert.h>\n"
+                    "#include <stdio.h>\n"
+                    "#include <stdlib.h>\n"
+                    "#include <sys/time.h>\n"
+                    "int main(int argc, char **argv) {\n"
+                    "  (void)argc;\n"
+                    "  struct timeval t0, t1;\n"
+                    "  gettimeofday(&t0, NULL);\n"
+                    "  assert(phud_rfb_crypto_selftest() == 0);\n"
+                    "  gettimeofday(&t1, NULL);\n"
+                    "  long us = (t1.tv_sec - t0.tv_sec) * 1000000L + (t1.tv_usec - t0.tv_usec);\n"
+                    "  printf(\"SELFTEST_US=%ld\\n\", us);\n"
+                    "  assert(us < 500000L); /* 4x 2048-bit mod_pow must finish well under 500ms (actual ~2ms) */\n"
+                    "  phud_rfb_client_t *cli = phud_rfb_create();\n"
+                    "  char err[256] = {0};\n"
+                    "  assert(phud_rfb_connect_ex(cli, \"127.0.0.1\", (uint16_t)atoi(argv[1]), \"bytedance\", \"TurboPass!\", 1, 2000, err, sizeof(err)) == 0);\n"
+                    "  assert(phud_rfb_step(cli) == 0); /* msg 150 EndOfContinuousUpdates */\n"
+                    "  assert(phud_rfb_step(cli) == 1); /* msg 0 FramebufferUpdate */\n"
+                    "  int sw = 0, sh = 0;\n"
+                    "  size_t padded_stride = 1200 * 4 + 64;\n"
+                    "  size_t need = phud_rfb_copy_bgra_scaled(cli, NULL, 0, padded_stride, 1920, &sw, &sh);\n"
+                    "  assert(sw == 1200 && sh == 600 && need == padded_stride * 600);\n"
+                    "  uint8_t *buf = calloc(1, need);\n"
+                    "  phud_rfb_copy_bgra_scaled(cli, buf, need, padded_stride, 1920, &sw, &sh);\n"
+                    "  /* Pixel (0,0) in 2x downscaled buffer = [B=255, G=0, R=255, A=255] from RGB555 0x7C1F */\n"
+                    "  assert(buf[0] == 255 && buf[1] == 0 && buf[2] == 255 && buf[3] == 255);\n"
+                    "  /* Row 1 at padded_stride offset must ALSO be [255, 0, 255, 255] */\n"
+                    "  assert(buf[padded_stride + 0] == 255 && buf[padded_stride + 1] == 0 && buf[padded_stride + 2] == 255);\n"
+                    "  int scx = -1, scy = -1;\n"
+                    "  uint64_t scseq = 0;\n"
+                    "  assert(phud_rfb_get_server_cursor(cli, &scx, &scy, &scseq) == 0);\n"
+                    "  assert(phud_rfb_step(cli) == 2); /* PointerPos (-232) cursor-only update */\n"
+                    "  assert(phud_rfb_get_server_cursor(cli, &scx, &scy, &scseq) == 1);\n"
+                    "  assert(scx == 1357 && scy == 864 && scseq == 1);\n"
+                    "  free(buf);\n"
+                    "  phud_rfb_destroy(cli);\n"
+                    "  printf(\"TURBO_E2E_OK\\n\");\n"
+                    "  return 0;\n"
+                    "}\n",
+                    encoding="utf-8",
+                )
+                bin_p = tmp_path / "turbo_bin"
+                comp = subprocess.run(
+                    [cc, "-O2", "-std=c11", "-Wall", "-Wextra", str(COMMON_DIR / "phud_rfb_ard.c"), str(hc), "-lpthread", "-lz", "-o", str(bin_p)],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(comp.returncode, 0, comp.stderr)
+                self.assertEqual(comp.stderr.strip(), "")
+                run = subprocess.run([str(bin_p), str(port)], capture_output=True, text=True)
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("TURBO_E2E_OK", run.stdout)
+                th.join(timeout=2.0)
+                self.assertIn(("spf", 16, 15, 10, 5, 0), events)
+                self.assertIn(("ecu", 1, 0, 0, 2400, 1200), events)
+                enc_tuples = [ev[1] for ev in events if ev[0] == "encs"]
+                self.assertTrue(enc_tuples and (-232 in enc_tuples[0]), f"PointerPos -232 missing in {enc_tuples}")
+        finally:
+            srv_sock.close()
+
     def test_java_ard_type30_and_zrle_zlib_client_e2e(self) -> None:
+        is_ci = os.environ.get("CI", "").lower() == "true"
         javac = shutil.which("javac")
         java = shutil.which("java")
         if not javac or not java:
+            if is_ci:
+                self.fail("JDK (javac/java) must be installed on CI runner")
             self.skipTest("JDK not installed on runner")
+        probe = subprocess.run([javac, "-version"], capture_output=True, text=True)
+        if probe.returncode != 0:
+            if is_ci:
+                self.fail(f"javac -version failed in CI: {probe.stderr}")
+            self.skipTest("Working JDK runtime not installed on host (macOS stub only)")
 
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -344,7 +514,7 @@ public class JavaArdDriver {
         core.sendPointer(1, 50, 12);
         core.sendText("Z\\n");
         Thread.sleep(60);
-        core.close();
+        core.dispose();
         System.out.println("JAVA_ARD_E2E_OK");
     }
 }
@@ -352,7 +522,7 @@ public class JavaArdDriver {
                 encoding="utf-8",
             )
             c_res = subprocess.run(
-                [javac, str(pkg_dir / "RfbArdCore.java"), str(driver)],
+                [javac, "-encoding", "UTF-8", "--release", "8", str(pkg_dir / "RfbArdCore.java"), str(driver)],
                 capture_output=True,
                 text=True,
             )
@@ -361,7 +531,7 @@ public class JavaArdDriver {
             srv = MockMacScreensharingdServer("bytedance", "MacSecret99!")
             try:
                 j_res = subprocess.run(
-                    [java, "-cp", str(tmp_path), "JavaArdDriver", str(srv.port), "bytedance", "MacSecret99!"],
+                    [java, "-Dfile.encoding=UTF-8", "-cp", str(tmp_path), "JavaArdDriver", str(srv.port), "bytedance", "MacSecret99!"],
                     capture_output=True,
                     text=True,
                 )

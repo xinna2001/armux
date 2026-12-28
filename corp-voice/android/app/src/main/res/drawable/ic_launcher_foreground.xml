@@ -1,0 +1,147 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!--
+      Converged ARMux v1.7.4 Brand Mark (Over-Under Interlocked "A" Arch + Cyan-Sapphire Wing)
+      All artwork strictly bounded inside [27..83] within the 66dp [24..84] Adaptive Icon safe zone.
+    -->
+
+    <!-- Pass 1: Left Half of Cyan-Teal Wing (tucked UNDER the Left Leg of the "A" Arch) -->
+    <group>
+        <clip-path android:pathData="M24,24h30v60h-30z" />
+        <path
+            android:fillColor="#3806B6D4"
+            android:pathData="M29.52,66.46C39.60,56.38 59.76,52.06 79.20,54.22C82.80,54.80 82.44,60.34 77.76,61.28C59.76,63.94 42.48,65.74 32.40,72.58C28.44,74.96 27.00,69.70 29.52,66.46Z" />
+        <path android:pathData="M29.52,65.36C39.60,55.28 59.76,50.96 79.20,53.12C82.80,53.70 82.44,59.24 77.76,60.18C59.76,62.84 42.48,64.64 32.40,71.48C28.44,73.86 27.00,68.60 29.52,65.36Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="28.1"
+                    android:startY="68.9"
+                    android:endX="81.4"
+                    android:endY="53.1">
+                    <item android:offset="0.0" android:color="#E614B8A6" />
+                    <item android:offset="0.46" android:color="#EB38BDF8" />
+                    <item android:offset="0.82" android:color="#F06366F1" />
+                    <item android:offset="1.0" android:color="#F5A5F3FC" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path android:pathData="M29.52,65.36C39.60,55.28 59.76,50.96 79.20,53.12C82.80,53.70 82.44,59.24 77.76,60.18C59.76,62.84 42.48,64.64 32.40,71.48C28.44,73.86 27.00,68.60 29.52,65.36Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="54"
+                    android:startY="51.0"
+                    android:endX="54"
+                    android:endY="68.0"
+                    android:startColor="#66FFFFFF"
+                    android:centerColor="#0FFFFFFF"
+                    android:endColor="#47082F49" />
+            </aapt:attr>
+        </path>
+    </group>
+
+    <!-- Pass 2: Full Sculpted Rounded Titanium "A" Arch (sits ON TOP OF Left Wing, generous inner counter) -->
+    <path
+        android:pathData="M37.80,76.12Q49.32,34.36 54.00,34.36Q58.68,34.36 70.20,76.12"
+        android:strokeColor="#80020617"
+        android:strokeWidth="8.0"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+    <path
+        android:pathData="M37.80,74.72Q49.32,32.96 54.00,32.96Q58.68,32.96 70.20,74.72"
+        android:strokeWidth="7.6"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="38.0"
+                android:startY="32.9"
+                android:endX="70.2"
+                android:endY="76.0">
+                <item android:offset="0.0" android:color="#FFF8FAFC" />
+                <item android:offset="0.38" android:color="#FFF1F5F9" />
+                <item android:offset="0.72" android:color="#FFCBD5E1" />
+                <item android:offset="1.0" android:color="#FF64748B" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path
+        android:pathData="M37.80,74.72Q49.32,32.96 54.00,32.96Q58.68,32.96 70.20,74.72"
+        android:strokeWidth="0.55"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round">
+        <aapt:attr name="android:strokeColor">
+            <gradient
+                android:type="linear"
+                android:startX="36.0"
+                android:startY="32.9"
+                android:endX="65.0"
+                android:endY="70.0"
+                android:startColor="#EBFFFFFF"
+                android:centerColor="#47FFFFFF"
+                android:endColor="#00FFFFFF" />
+        </aapt:attr>
+    </path>
+
+    <!-- Pass 3: Right Sweeping Cyan-Sapphire Wing (drawn OVER the Right Leg of "A", exact 54dp seam) -->
+    <group>
+        <clip-path android:pathData="M54,24h30v60h-30z" />
+        <path
+            android:fillColor="#4006B6D4"
+            android:pathData="M29.52,66.36C39.60,56.28 59.76,51.96 79.20,54.12C82.80,54.70 82.44,60.24 77.76,61.18C59.76,63.84 42.48,65.64 32.40,72.48C28.44,74.86 27.00,69.60 29.52,66.36Z" />
+        <path android:pathData="M29.52,65.36C39.60,55.28 59.76,50.96 79.20,53.12C82.80,53.70 82.44,59.24 77.76,60.18C59.76,62.84 42.48,64.64 32.40,71.48C28.44,73.86 27.00,68.60 29.52,65.36Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="28.1"
+                    android:startY="68.9"
+                    android:endX="81.4"
+                    android:endY="53.1">
+                    <item android:offset="0.0" android:color="#E614B8A6" />
+                    <item android:offset="0.46" android:color="#EB38BDF8" />
+                    <item android:offset="0.82" android:color="#F06366F1" />
+                    <item android:offset="1.0" android:color="#F5A5F3FC" />
+                </gradient>
+            </aapt:attr>
+        </path>
+        <path android:pathData="M29.52,65.36C39.60,55.28 59.76,50.96 79.20,53.12C82.80,53.70 82.44,59.24 77.76,60.18C59.76,62.84 42.48,64.64 32.40,71.48C28.44,73.86 27.00,68.60 29.52,65.36Z">
+            <aapt:attr name="android:fillColor">
+                <gradient
+                    android:type="linear"
+                    android:startX="54"
+                    android:startY="51.0"
+                    android:endX="54"
+                    android:endY="68.0"
+                    android:startColor="#6BFFFFFF"
+                    android:centerColor="#0FFFFFFF"
+                    android:endColor="#47082F49" />
+            </aapt:attr>
+        </path>
+    </group>
+
+    <!-- Pass 4: Crisp Specular Refraction Seam at Right-Leg Over-Crossing -->
+    <group>
+        <clip-path android:pathData="M29.52,65.36C39.60,55.28 59.76,50.96 79.20,53.12C82.80,53.70 82.44,59.24 77.76,60.18C59.76,62.84 42.48,64.64 32.40,71.48C28.44,73.86 27.00,68.60 29.52,65.36Z" />
+        <group>
+            <clip-path android:pathData="M54,24h30v60h-30z" />
+            <path
+                android:pathData="M37.80,74.72Q49.32,32.96 54.00,32.96Q58.68,32.96 70.20,74.72"
+                android:strokeColor="#54FFFFFF"
+                android:strokeWidth="7.6"
+                android:strokeLineCap="round" />
+            <path
+                android:pathData="M57.2,53.2Q65.5,52.5 72.7,52.9"
+                android:strokeColor="#CCFFFFFF"
+                android:strokeWidth="0.85"
+                android:strokeLineCap="round" />
+        </group>
+    </group>
+</vector>

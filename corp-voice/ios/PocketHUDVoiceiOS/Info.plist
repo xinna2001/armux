@@ -14,6 +14,9 @@
         <dict>
             <key>CFBundleIconFiles</key>
             <array>
+                <string>AppIcon20x20</string>
+                <string>AppIcon29x29</string>
+                <string>AppIcon40x40</string>
                 <string>AppIcon60x60</string>
             </array>
             <key>UIPrerenderedIcon</key>
@@ -29,9 +32,18 @@
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.6.3</string>
+    <string>1.8.3</string>
     <key>CFBundleVersion</key>
-    <string>163</string>
+    <string>10803900</string>
+    <key>ARMuxDisplayVersion</key>
+    <string>1.8.3</string>
+    <key>CADisableMinimumFrameDurationOnPhone</key>
+    <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>UIApplicationSceneManifest</key>
     <dict>
         <key>UIApplicationSupportsMultipleScenes</key>
@@ -69,15 +81,17 @@
     </dict>
     <key>LSApplicationQueriesSchemes</key>
     <array>
-        <string>feishu</string>
-        <string>lark</string>
         <string>sidestore</string>
         <string>altstore</string>
     </array>
     <key>LSRequiresIPhoneOS</key>
     <true/>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>ARMux 需要局域网/飞连内网权限，以连接办公 Mac 屏幕共享桌面、飞书投屏回退控制与双向实时语音。</string>
+    <string>ARMux 需要局域网/飞连内网权限，以连接办公 Mac 的桌面、触控板与语音，并在你拍照或录屏时通过 USB 有线网络接收 XREAL Eye 画面。</string>
+    <key>NSPhotoLibraryAddUsageDescription</key>
+    <string>将你主动拍摄的 Eye 照片和虚实录屏添加到相册。</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>电脑端豆包输入法不可用时，按住说话可使用手机本机听写，将文字插入电脑输入框。</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>ARMux 需要麦克风权限，以通过飞连内网将您的蓝牙耳机语音实时传输至办公 Mac。</string>
     <key>UIBackgroundModes</key>

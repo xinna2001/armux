@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!--
+      Android 13+ Material You Monochrome Mark (#FFFFFF single-color).
+      Uses crisp negative-space gaps so the over-under weave (left tail tucked behind left leg,
+      right wing sweeping over right leg) reads immediately in 1-bit monochrome.
+    -->
+
+    <!-- Left Wing Tail peeking from behind Left Leg of "A" -->
+    <path
+        android:pathData="M28.6,66.2Q30.3,64.4 32.1,62.9"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="5.6"
+        android:strokeLineCap="round" />
+
+    <!-- Left Leg + Rounded Apex + Upper-Right Leg (stops cleanly above the sweeping wing) -->
+    <path
+        android:pathData="M37.8,74.7Q49.3,33.0 54.0,33.0Q57.4,33.0 61.4,46.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="7.4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round" />
+
+    <!-- Lower-Right Leg (resumes cleanly below the sweeping wing) -->
+    <path
+        android:pathData="M67.0,63.4L70.2,74.7"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="7.4"
+        android:strokeLineCap="round" />
+
+    <!-- Sweeping Wing emerging from behind Left Leg and passing OVER Right Leg -->
+    <path
+        android:pathData="M51.2,57.2C59.2,54.2 69.2,53.2 79.2,55.2"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="6.0"
+        android:strokeLineCap="round" />
+</vector>
