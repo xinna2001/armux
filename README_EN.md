@@ -16,39 +16,37 @@
 
 ## 💬 Why I Built ARMux
 
-I got tired of hunching over a laptop desk for 12 hours a day. Lightweight 80g USB-C AR glasses (XREAL, Rokid, RayNeo, VITURE) already give you a crisp 1080p floating monitor right from your phone — so I built **ARMux** (`AR` + `Multiplexer`) to turn my Mac into a true walk-around workspace:
+Lightweight 80g USB-C AR glasses (XREAL, Rokid, RayNeo, VITURE) give you a crisp 1080p floating monitor right from your phone — **ARMux** (`AR` + `Multiplexer`) turns your Mac into a walk-around spatial workspace:
 
-1. **Full-Bleed 1080p Desktop in Your Glasses**: Plug USB-C AR glasses into your iPhone or Android phone to get a dedicated `1920×1080` landscape Mac desktop (no tiny portrait phone-mirroring bars).
-2. **Pure-Black Pocket Trackpad (`🔒 Pocket` ↔ `🔓 Unlock`)**: Your phone screen drops to pure `#000000` OLED black. Glide with one finger to move the cursor, tap to left-click, long-press to right-click. Tap **`🔒 Pocket`** in the bottom-right corner before slipping the phone into your pocket — **only the phone blacks out and locks touch input while your AR glasses stay bright and live**. Tap the **exact same bottom-right spot** to unlock.
-3. **Full-Duplex AI Voice over AirPods**: Bridges your phone's Bluetooth earbuds directly into macOS via echo-free dual virtual audio channels, with one-tap **`⌥ Wake AI`** for OpenAI Realtime, Doubao, or Cursor voice coding.
-4. **0-Brightness Privacy & Auto Re-Lock**: Unlock a locked Mac remotely, automatically drop the physical Mac screen to **0 brightness** the instant you connect, and automatically re-lock your Mac the moment you unplug your glasses.
+1. **Full-Bleed 1080p Desktop in Your Glasses**: Plug USB-C AR glasses into your iPhone or Android phone to get a dedicated `1920×1080` landscape Mac desktop.
+2. **Pure-Black Pocket Trackpad (`🔒 Pocket` ↔ `🔓 Unlock`)**: Your phone screen drops to pure `#000000` OLED black. Glide with one finger to move the cursor, tap to left-click, long-press to right-click. Tap **`🔒 Pocket`** in the bottom-right corner before slipping the phone into your pocket — **only the phone locks touch input while your AR glasses stay bright and live**.
+3. **Full-Duplex AI & System Audio (Bluetooth Earbuds or AR Glasses Speakers)**: Bridges both system media audio and voice mic seamlessly through either Bluetooth earbuds or your USB-C AR glasses' built-in temple speakers, with one-tap **`⌥ Wake AI`**.
+4. **0-Brightness Privacy & Lock-Screen Confirmation**: Unlock a locked Mac remotely, drop the physical Mac display to **0 brightness** while connected, and immediately lock the Mac + briefly illuminate the Lock Screen when disconnecting so you know it locked safely.
 
 ---
 
-## 🧭 Personal Edition vs. ByteDance Safe Edition (`ARMux-Safe`)
+## 🏢 Personal Edition vs. Corporate Safe Edition (PRs Welcome!)
 
-- **🚀 ARMux Personal Edition (`v1.6.3` — Recommended for all personal Macs)**:  
-  Powered by **`Sunshine + Moonlight` hardware H.265 streaming** (`1080p 60–120fps`, ~15ms latency) + built-in cross-network P2P mesh (connect home over 5G from anywhere) + remote Apple ARD lock-screen unlocker.
-- **🏢 Why does the ByteDance Safe Edition (`ARMux-Safe` / `voice-v1.6.3`) exist?**  
-  I also use ARMux every day at work inside **ByteDance**, where corporate Macs have strict security boundaries: no third-party P2P tunneling binaries, no unauthorized streaming daemons or open local web servers, and never plugging personal phones into corporate USB ports.  
-  So **ByteDance colleagues** can install **`ARMux-Safe`**, which strips out all P2P and third-party streaming components — communicating strictly over office Wi-Fi or official **Seal (飞连) VPN** whitelisted intranet IPs using macOS's built-in Screen Sharing (`ARD :5900`) plus a one-tap **Feishu Meeting screen-share** fallback.
-  - Both editions use independent Bundle IDs (`com.pockethud.personal.ios` blue icon + `com.pockethud.voice.ios` green icon) and can **coexist side-by-side on the same iPhone** even on a free Apple ID (`SideStore` + Personal + Safe = 3 apps).
+For your own personal Mac, install the **Personal Edition (`v1.6.3`)** — it bundles cross-network P2P mesh tunneling and `60–120fps` hardware streaming so you can connect home over 5G from anywhere.
 
-### ⚡ One-Line macOS Install
+Of course, P2P NAT-traversal tools and third-party streaming daemons are a non-starter on corporate work laptops. So I stripped out every P2P and third-party streaming component to build a pure intranet **Corporate Safe Edition (`ARMux-Safe`)**.
 
-- **Personal Mac (60–120fps H.265 + Cross-Network P2P)**:
+Full disclosure: **since your humble author is currently grinding in the trenches at ByteDance 😂, I've only built and verified the ByteDance Safe Edition (`voice-v1.7.1` — just turn on Seal / 飞连 when connecting, and it coexists side-by-side with the Personal app on the same phone)**. Fellow engineers at other tech companies are super welcome to **open PRs and add compliant editions for your own workplaces**! 🙌
+
+---
+
+## ⚡ Quick Start
+
+- **Personal Mac (`v1.6.3` — 60–120fps Hardware Streaming + Cross-Network P2P)**:
   ```bash
   curl -fsSL https://github.com/xinna2001/armux/releases/download/v1.6.3/install-mac.sh | bash
   ```
-- **ByteDance Corporate Mac (`ARMux-Safe`, 100% Intranet-Compliant)**:
+- **ByteDance Safe Edition (`voice-v1.7.1` — Turn on Seal / 飞连 to connect)**:
   ```bash
-  curl -fsSL https://github.com/xinna2001/armux/releases/download/voice-v1.6.3/install-safe-mac.sh | bash
+  curl -fsSL https://github.com/xinna2001/armux/releases/download/voice-v1.7.1/install-safe-mac.sh | bash
   ```
-
-### 🍎 iPhone `SideStore 0.7.0` Visual Troubleshooting Guide (Dec 2026)
-
-Hit `No valid pairing file has been loaded`, `LocalDevVPN` missing from the App Store, or **`HTTP 404` when signing into Apple ID** inside `SideStore 0.7.0`? Follow our step-by-step red-box screenshot walkthrough:  
-👉 **[📸 Open `docs/sidestore-ios-guide.md`](./docs/sidestore-ios-guide.md)**
+- **iPhone `SideStore 0.7.0` Visual Setup & 404 Fix Guide**:  
+  👉 **[📸 Open `docs/sidestore-ios-guide.md`](./docs/sidestore-ios-guide.md)**
 
 ---
 
