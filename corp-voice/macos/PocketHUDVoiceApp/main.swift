@@ -5531,13 +5531,9 @@ final class SkydiveVoiceController {
         if now - lastWakeTime < 0.35 { return }
         lastWakeTime = now
 
+        guard let skydive = findOrLaunchSkydive(launchIfNeeded: true) else { return }
         Self.ensurePureVoiceLauncherPreference()
-
         guard ensureAxTrustPromptedOnce() else {
-            if allowFallbackShortcut && !MacSessionLockController.isScreenLocked() { Self.postRightOptionTap() }
-            return
-        }
-        guard let skydive = findOrLaunchSkydive(launchIfNeeded: true) else {
             if allowFallbackShortcut && !MacSessionLockController.isScreenLocked() { Self.postRightOptionTap() }
             return
         }

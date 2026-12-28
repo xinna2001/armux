@@ -130,6 +130,8 @@ public class VoiceDuplexService extends Service {
     private static volatile boolean serviceRunning = false;
     private static volatile boolean sessionConnected = false;
     private static volatile boolean micMuted = false;
+    private static volatile boolean dictationFnMicOverride = false;
+    private static volatile boolean phoneLocalDictationCapturing = false;
     private static volatile boolean touchGuardActive = false;
     private static volatile String statusText = "未连接";
     private static volatile String activeHost = "";
@@ -370,7 +372,17 @@ public class VoiceDuplexService extends Service {
 
     public static boolean isServiceRunning() { return serviceRunning; }
     public static boolean isSessionConnected() { return sessionConnected; }
+    public static boolean canUseEye() {
+        VoiceDuplexService svc = activeInstance;
+        SessionToken token = svc != null ? svc.currentSession : null;
+        return sessionConnected && token != null && token.isActive()
+                && !token.macLockConfirmed && !token.disconnectingForLock && !touchGuardActive;
+    }
     public static boolean isMicMuted() { return micMuted; }
+    public static boolean isDictationFnMicOverride() { return dictationFnMicOverride; }
+    public static void setDictationFnMicOverride(boolean active) { dictationFnMicOverride = active; }
+    public static boolean isPhoneLocalDictationCapturing() { return phoneLocalDictationCapturing; }
+    public static void setPhoneLocalDictationCapturing(boolean capturing) { phoneLocalDictationCapturing = capturing; }
     public static boolean isTouchGuardActive() { return touchGuardActive; }
     public static String getStatusText() { return statusText; }
     public static String getActiveHost() { return activeHost; }
@@ -379,6 +391,8 @@ public class VoiceDuplexService extends Service {
     public static long getFeishuEventSeq() { return feishuEventSeq; }
 
     public static void resetTransientState() {
+        dictationFnMicOverride = false;
+        phoneLocalDictationCapturing = false;
         if (!serviceRunning) {
             activeHost = "";
             activeMacUser = "bytedance";
@@ -1518,6 +1532,12 @@ public class VoiceDuplexService extends Service {
             runSpeakerDownlinkLoop(tok, target, sock, connOut, writeLock, linkAlive, macUser, macPass);
         } finally {
             linkAlive.set(false);
+            if (currentSession == tok) {
+                XrealEyeCameraController.get().stopRecordingIfActive();
+                mainHandler.post(() -> {
+                    if (currentSession == tok && tok.activeConnOut == connOut) VoiceDictationCoordinator.get().cancelHold();
+                });
+            }
             try { sock.close(); } catch (Throwable ignored) {}
             uplinkThread.interrupt();
             keepaliveThread.interrupt();
@@ -1562,6 +1582,10 @@ public class VoiceDuplexService extends Service {
                 if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
                     return;
                 }
+            }
+            if (phoneLocalDictationCapturing) {
+                try { Thread.sleep(40L); } catch (InterruptedException ie) { return; }
+                continue;
             }
             AudioRecord recorder = null;
             AcousticEchoCanceler aec = null;
@@ -1614,7 +1638,7 @@ public class VoiceDuplexService extends Service {
                 }
 
                 int consecutiveZeroReads = 0;
-                while (tok.isActive() && linkAlive.get() && tok.micAllowedForFgs) {
+                while (tok.isActive() && linkAlive.get() && tok.micAllowedForFgs && !phoneLocalDictationCapturing) {
                     if (currentSession != tok || serviceGen.get() != target.sessionGen) {
                         return;
                     }
@@ -1648,7 +1672,7 @@ public class VoiceDuplexService extends Service {
                     }
                     backoffMs = 250L;
 
-                    if (micMuted) {
+                    if (micMuted && !dictationFnMicOverride) {
                         continue;
                     }
 
@@ -1726,6 +1750,12 @@ public class VoiceDuplexService extends Service {
         String st = lockStateValue.trim();
         if ("LOCKED".equalsIgnoreCase(st)) {
             tok.macLockConfirmed = true;
+            if (currentSession == tok) {
+                XrealEyeCameraController.get().stopRecordingIfActive();
+                mainHandler.post(() -> {
+                    if (currentSession == tok && tok.macLockConfirmed) VoiceDictationCoordinator.get().cancelHold();
+                });
+            }
             synchronized (sessionStateLock) {
                 if (tok.disconnectingForLock && DISCONNECTED_LOCK_REQUESTED_STATUS.equals(statusText)) {
                     statusText = DISCONNECTED_LOCK_CONFIRMED_STATUS;
@@ -1857,15 +1887,55 @@ public class VoiceDuplexService extends Service {
                                 }
                             }
                         }
+                    } else if (meta.startsWith("DICT:")) {
+                        // SpeechRecognizer must be created/used on the main thread.
+                        mainHandler.post(() -> {
+                            synchronized (sessionStateLock) {
+                                if (!isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) return;
+                            }
+                            VoiceDictationCoordinator.get().onServerMeta(meta);
+                        });
+                    } else if (meta.startsWith("AI_STATE:")
+                            || meta.startsWith("SKYDIVE_STATE:")
+                            || meta.startsWith("SKYDIVE:")
+                            || meta.startsWith("ASSISTANT_STATE:")
+                            || meta.startsWith("NOTICE:")
+                            || meta.startsWith("TOAST:")) {
+                        int sep = meta.indexOf(':');
+                        String detail = sep >= 0 ? meta.substring(sep + 1).trim() : meta;
+                        if ("MISSING".equalsIgnoreCase(detail)
+                                || "NOT_FOUND".equalsIgnoreCase(detail)
+                                || "UNAVAILABLE".equalsIgnoreCase(detail)) {
+                            detail = "未检测到电脑端有语音 AI 助手（Skydive 等产品）";
+                        } else {
+                            int sub = detail.indexOf(':');
+                            if (sub > 0 && (detail.startsWith("WARN:") || detail.startsWith("INFO:") || detail.startsWith("ERR:"))) {
+                                detail = detail.substring(sub + 1).trim();
+                            }
+                        }
+                        String cleanNotice = stripLeadingWarningEmoji(detail);
+                        if (!cleanNotice.isEmpty()) {
+                            synchronized (sessionStateLock) {
+                                if (isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                                    activeFeishuStateText = cleanNotice;
+                                    feishuEventSeq++;
+                                }
+                            }
+                            VncDesktopController.get().showHudToast(cleanNotice);
+                        }
                     } else if (meta.startsWith("FEISHU_STATE:")) {
                         String rest = meta.substring("FEISHU_STATE:".length()).trim();
                         int sep = rest.indexOf(':');
                         String rawText = sep >= 0 ? rest.substring(sep + 1).trim() : rest;
+                        String cleanText = stripLeadingWarningEmoji(rawText);
                         synchronized (sessionStateLock) {
                             if (isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
-                                activeFeishuStateText = stripLeadingWarningEmoji(rawText);
+                                activeFeishuStateText = cleanText;
                                 feishuEventSeq++;
                             }
+                        }
+                        if (cleanText.contains("Skydive") || cleanText.contains("语音 AI 助手")) {
+                            VncDesktopController.get().showHudToast(cleanText);
                         }
                     }
                 }

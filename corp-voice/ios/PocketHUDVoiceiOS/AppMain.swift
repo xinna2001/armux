@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreGraphics
+import CoreImage
 import CoreMedia
 import CryptoKit
 import Darwin
@@ -2001,6 +2002,19 @@ final class DesktopCanvasUIView: UIView {
         CATransaction.setDisableActions(true)
         applyGeometryNoTransaction()
         CATransaction.commit()
+    }
+
+    func eyeDesktopImage() -> CIImage? {
+        guard window != nil, showImage, acceptsVisibleLiveVideo else { return nil }
+        if hasVideoFrame {
+            if #available(iOS 17.4, *), let frame = videoLayer.sampleBufferRenderer.displayedPixelBuffer() {
+                return CIImage(cvPixelBuffer:frame)
+            }
+        } else if hasVncFrame, let contents = imageLayer.contents,
+                  CFGetTypeID(contents as CFTypeRef) == CGImage.typeID {
+            return CIImage(cgImage:contents as! CGImage)
+        }
+        return nil
     }
 
     func currentDisplayedContentRect() -> CGRect {
@@ -5020,6 +5034,12 @@ enum DesktopCornerKeyboardSpec {
         case phoneAboveDock(isPortrait: Bool)
     }
 
+    static let videoScale: CGFloat = 0.65
+    static func visibleDesktop(bottomKeyboard: Bool) -> CGRect {
+        CGRect(x:(1-videoScale)/2, y:bottomKeyboard ? 0 : 1-videoScale,
+               width:videoScale, height:videoScale)
+    }
+
     static func miniToggleRectRight(layout: LayoutMode = .fullScreenHUD) -> CGRect {
         switch layout {
         case .fullScreenHUD:
@@ -5037,11 +5057,8 @@ enum DesktopCornerKeyboardSpec {
     static func panelNormRect(rightAligned: Bool, layout: LayoutMode = .fullScreenHUD) -> CGRect {
         switch layout {
         case .fullScreenHUD:
-            let w: CGFloat = 0.54
-            let h: CGFloat = 0.42
-            let x: CGFloat = rightAligned ? (0.988 - w) : 0.012
-            let y: CGFloat = 0.982 - h
-            return CGRect(x: x, y: y, width: w, height: h)
+            // On the external display the existing alignment flag selects bottom/top.
+            return CGRect(x:0.11, y:rightAligned ? 0.657 : 0.007, width:0.78, height:0.336)
         case .phoneAboveDock(let isPortrait):
             if isPortrait {
                 let w: CGFloat = 0.952
@@ -5064,6 +5081,9 @@ enum DesktopCornerKeyboardSpec {
         let padX: CGFloat = 0.006
         let padY: CGFloat = 0.008
         let inner = box.insetBy(dx: padX, dy: padY)
+        let horizontal = layout != .fullScreenHUD
+        let flipIcon = horizontal ? (rightAligned ? "arrow.down.left" : "arrow.down.right") : (rightAligned ? "arrow.up" : "arrow.down")
+        let flipLabel = horizontal ? (rightAligned ? "左角" : "右角") : (rightAligned ? "移到上方" : "移到下方")
         let rows: [[(id: String, sym: String?, lbl: String, wt: CGFloat, accent: Bool, danger: Bool, act: CornerVirtualKey.Action)]] = [
             [
                 ("ime", "globe", "中/英", 1.35, true, false, .combo("CTRL_SPACE")),
@@ -5074,7 +5094,7 @@ enum DesktopCornerKeyboardSpec {
                 ("cmdw", nil, "⌘W", 1.0, false, false, .combo("CMD_W")),
                 ("ctrlc", nil, "^C", 0.95, false, false, .combo("CTRL_C")),
                 ("esc", nil, "Esc", 1.0, false, false, .special(name: "ESC", keysym: 0xFF1B)),
-                ("flip", rightAligned ? "arrow.down.left" : "arrow.down.right", rightAligned ? "左角" : "右角", 1.15, false, false, .switchCorner),
+                ("flip", flipIcon, flipLabel, 1.35, false, false, .switchCorner),
                 ("close", "keyboard.chevron.compact.down", "收起", 1.15, false, true, .closeKeyboard)
             ],
             [
@@ -5242,7 +5262,7 @@ struct DesktopCornerKeyboardOverlay: View {
                     }
 
                     // Crisp glowing cursor dot bound to the exact same `hudCursorNorm` coordinate used for hit-testing!
-                    if hub.keyboardHasFocus && panel.contains(cur) {
+                    if hub.keyboardHasFocus && (layout == .fullScreenHUD || panel.contains(cur)) {
                         Circle()
                             .fill(Color.white)
                             .frame(width: 9, height: 9)
@@ -5531,6 +5551,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func markLogicalSessionUserStopped() {
+        endVoiceAndCaptureGestures()
         sessionStateLock.lock()
         logicalSessionEpoch &+= 1
         logicalSessionState = .userStopped
@@ -5778,6 +5799,22 @@ final class SharedVoiceDesktopHub: ObservableObject {
         canvasSnapLock.unlock()
     }
 
+    func eyeDesktopImage() -> CIImage? {
+        guard externalGlassesConnected, !phonePocketLocked, !isDesktopInputBlockedByLock,
+              video.hasFirstFrame || vnc.hasFirstFrame else { return nil }
+        let phone = phoneScreen ?? UIScreen.main
+        for canvas in canvases.allObjects {
+            if let screen = canvas.window?.windowScene?.screen, screen !== phone,
+               let frame = canvas.eyeDesktopImage() { return frame }
+        }
+        return nil
+    }
+
+    func endVoiceAndCaptureGestures() {
+        HoldDictation.shared.cancel()
+        EyeCapture.shared.stop()
+    }
+
     func showGlassesToast(_ text: String) {
         glassesToastClearWorkItem?.cancel()
         glassesToastText = text
@@ -5999,6 +6036,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func stopAllDesktopStreams(explicitEnd: Bool = false, reasonCode: String = "USER_BTN") {
+        endVoiceAndCaptureGestures()
         touchReleaseWorkItem?.cancel()
         touchReleaseWorkItem = nil
         pendingVncFallbackWorkItem?.cancel()
@@ -6246,6 +6284,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         lockGateLock.unlock()
 
         if effectiveLocked {
+            endVoiceAndCaptureGestures()
             if !macReportedLocked { macReportedLocked = true }
             if !awaitingUnlockedDesktopFrame { awaitingUnlockedDesktopFrame = true }
             userTouchingCursor = false
@@ -6355,7 +6394,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         let nx = max(0.0, min(1.0, desktopPt.x))
         let ny = max(0.0, min(1.0, desktopPt.y))
         if externalGlassesConnected {
-            let z = max(1.0, min(3.5, desktopZoomScale))
+            let z: CGFloat = desktopKeyboardVisible ? 1 : max(1.0, min(3.5, desktopZoomScale))
             if z > 1.001 {
                 let ox = min(0.0, max(1.0 - z, 0.5 - nx * z))
                 let oy = min(0.0, max(1.0 - z, 0.5 - ny * z))
@@ -6378,6 +6417,14 @@ final class SharedVoiceDesktopHub: ObservableObject {
     private func syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: Bool) {
         guard isOverlayDesktopVisible else {
             if keyboardHasFocus { keyboardHasFocus = false }
+            return
+        }
+        if desktopKeyboardVisible && externalGlassesConnected {
+            if keyboardHasFocus && !allowAcquiringFocus { return }
+            let visible = DesktopCornerKeyboardSpec.visibleDesktop(bottomKeyboard:keyboardRightAligned)
+            let point = computeOverlayNorm(forDesktopNorm:normCursor)
+            hudCursorNorm = CGPoint(x:visible.minX + point.x * visible.width, y:visible.minY + point.y * visible.height)
+            keyboardHasFocus = false
             return
         }
         let ovPt = computeOverlayNorm(forDesktopNorm: normCursor)
@@ -6415,6 +6462,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         if wasOpenOrFocused {
             let sz = activeLogicalSize
             for canvas in canvases.allObjects {
+                if externalGlassesConnected { canvas.setViewportZoom(scale:desktopZoomScale) }
                 canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: userTouchingCursor)
             }
         }
@@ -6562,6 +6610,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         if let exp = expectedEpoch, currentLogicalSessionEpoch() != exp {
             return
         }
+        endVoiceAndCaptureGestures()
         hadVerifiedExternalGlassesInSession = false
         externalGlassesConnected = false
         externalResolutionLabel = ""
@@ -6591,10 +6640,24 @@ final class SharedVoiceDesktopHub: ObservableObject {
         let dx = rawDx * baseGain * accel
         let dy = rawDy * baseGain * accel
 
-        let nx = max(0.0, min(1.0, normCursor.x + dx / fw))
-        let ny = max(0.0, min(1.0, normCursor.y + dy / fh))
-        normCursor = CGPoint(x: nx, y: ny)
-        syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus: true)
+        var nx = max(0.0, min(1.0, normCursor.x + dx / fw))
+        var ny = max(0.0, min(1.0, normCursor.y + dy / fh))
+        if desktopKeyboardVisible && externalGlassesConnected {
+            // The HUD pointer can leave the scaled desktop without moving the
+            // Mac mouse, panning the desktop or clicking through a key.
+            let visible = DesktopCornerKeyboardSpec.visibleDesktop(bottomKeyboard:keyboardRightAligned)
+            let pt = CGPoint(x:max(0,min(0.99999,hudCursorNorm.x + dx/fw)),
+                             y:max(0,min(0.99999,hudCursorNorm.y + dy/fh)))
+            hudCursorNorm = pt
+            keyboardHasFocus = !visible.contains(pt)
+            guard !keyboardHasFocus else { return }
+            nx = (pt.x - visible.minX) / visible.width
+            ny = (pt.y - visible.minY) / visible.height
+            normCursor = CGPoint(x:nx,y:ny)
+        } else {
+            normCursor = CGPoint(x:nx,y:ny)
+            syncAuthoritativeKeyboardOverlayCoordinate(allowAcquiringFocus:true)
+        }
 
         for canvas in canvases.allObjects {
             canvas.updateCursorState(normCursor: normCursor, logicalSize: sz, userTouching: true)
@@ -6619,6 +6682,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func setDesktopZoom(scale: CGFloat) {
+        if desktopKeyboardVisible && externalGlassesConnected { return }
         let clamped = max(1.0, min(3.5, scale))
         if abs(desktopZoomScale - clamped) > 0.004 {
             desktopZoomScale = clamped
@@ -6658,6 +6722,13 @@ final class SharedVoiceDesktopHub: ObservableObject {
         } else {
             guard isOverlayDesktopVisible else { return }
             desktopKeyboardVisible = true
+            if externalGlassesConnected {
+                let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned:keyboardRightAligned)
+                hudCursorNorm = CGPoint(x:panel.midX,y:panel.midY)
+                keyboardHasFocus = true
+                for canvas in canvases.allObjects { canvas.setViewportZoom(scale:1) }
+                return
+            }
             let ovPt = computeOverlayNorm(forDesktopNorm: normCursor)
             hudCursorNorm = ovPt
             let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned, layout: activeKeyboardLayoutMode)
@@ -6683,6 +6754,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
         case .switchCorner:
             keyboardRightAligned.toggle()
             let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned: keyboardRightAligned, layout: activeKeyboardLayoutMode)
+            if externalGlassesConnected { hudCursorNorm = CGPoint(x:panel.midX,y:panel.midY) }
             keyboardHasFocus = panel.contains(hudCursorNorm)
         case .closeKeyboard:
             cancelAllTrackpadInteractions(endActiveDrag: true)
@@ -6767,6 +6839,10 @@ final class SharedVoiceDesktopHub: ObservableObject {
                     userTouching: userTouchingCursor || isKeyboardHoldingCursorFocus
                 )
             }
+        }
+        if externalGlassesConnected && isKeyboardHoldingCursorFocus {
+            if !rightButton { _ = handleHudOverlayClickIfHit() }
+            return
         }
         // Intercept left-clicks on the Floating Desktop Corner Keyboard (or its visible corner launcher pill)!
         if !rightButton && handleHudOverlayClickIfHit() {
@@ -6903,6 +6979,8 @@ struct ExternalGlassesDesktopView: View {
                 showImage: !hub.isCanvasDecodeBlockedByLock,
                 enableHIDInput: false
             )
+            .scaleEffect(hub.desktopKeyboardVisible ? DesktopCornerKeyboardSpec.videoScale : 1,
+                         anchor:hub.keyboardRightAligned ? .top : .bottom)
             .ignoresSafeArea(.all)
 
             if (video.hasFirstFrame || vnc.hasFirstFrame) && !hub.isDesktopInputBlockedByLock {
@@ -7044,6 +7122,8 @@ struct ExternalGlassesDesktopView: View {
                     }
                 }
             }
+
+            if !hub.isDesktopInputBlockedByLock { CaptureIndicator() }
 
             if !hub.glassesToastText.isEmpty || video.axPermissionNeeded || (video.hasFirstFrame && video.decoderStalled) {
                 VStack {
@@ -7209,6 +7289,8 @@ final class PhoneSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneWillResignActive(_ scene: UIScene) {
+        HoldDictation.shared.cancel()
+        if EyeCapture.shared.phase != .requesting { EyeCapture.shared.foregroundLost() }
         // Restore phone screen brightness immediately when switching apps / pulling Control Center!
         SharedVoiceDesktopHub.shared.voice.restorePhoneScreenBrightnessOnly()
     }
@@ -7218,6 +7300,7 @@ final class PhoneSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidEnterBackground(_ scene: UIScene) {
+        EyeCapture.shared.foregroundLost()
         SharedVoiceDesktopHub.shared.setPhoneAppBackgrounded(true)
         SharedVoiceDesktopHub.shared.voice.restorePhoneScreenBrightnessOnly()
     }
@@ -9169,6 +9252,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
                 self.audioQueue.async { [weak self] in
                     guard let self = self else { return }
                     if intType == .began {
+                        DispatchQueue.main.async { HoldDictation.shared.cancel() }
                         self.interruptionRetryWorkItem?.cancel()
                         self.interruptionRetryWorkItem = nil
                         self.isAudioInterrupted = true
@@ -10586,13 +10670,22 @@ final class IOSDuplexAudioEngine: ObservableObject {
                     var carry: [Int16] = []
                     carry.reserveCapacity(640)
                     var pos = 0.0
+                    var micGeneration = -1
+                    let mic = HoldDictation.shared.mic
                     let fallbackSr = freshTapFormat.sampleRate
 
                     newInputNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
                         guard let self = self else { return }
                         let cur = self.currentLockedSession()
-                        guard cur.connected, !cur.muted, cur.attempt == attempt, cur.conn === conn,
+                        guard cur.connected, cur.attempt == attempt, cur.conn === conn,
                               buffer.format.channelCount > 0, buffer.format.sampleRate > 0 else { return }
+                        let gate = mic.consume(buffer, muted:cur.muted)
+                        if micGeneration != gate.generation || !gate.send {
+                            micGeneration = gate.generation
+                            carry.removeAll(keepingCapacity:true)
+                            pos = 0
+                        }
+                        guard gate.send else { return }
                         let n = Int(buffer.frameLength)
                         guard n > 0 else { return }
                         let liveSr = buffer.format.sampleRate > 0 ? buffer.format.sampleRate : fallbackSr
@@ -10908,7 +11001,11 @@ final class IOSDuplexAudioEngine: ObservableObject {
             return
         }
 
-        if meta == "SUPERSEDED" {
+        if meta.hasPrefix("DICT:") {
+            HoldDictation.shared.handle(meta)
+        } else if meta == "SKYDIVE_STATE:MISSING" {
+            SharedVoiceDesktopHub.shared.showGlassesToast("未检测到电脑端有语音 AI 助手（Skydive 等产品）")
+        } else if meta == "SUPERSEDED" {
             SharedVoiceDesktopHub.shared.onLogicalSessionSuperseded(
                 epoch: logicalEpoch,
                 message: "已在另一台手机接管语音，本机已自动释放"
@@ -11033,6 +11130,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     func sendCommand(_ name: String, haptic: Bool = true) {
         guard connected, let conn = connection else { return }
         if name == "LOCK_MAC_NOW" {
+            SharedVoiceDesktopHub.shared.endVoiceAndCaptureGestures()
             SharedVoiceDesktopHub.shared.latchManualMacLockForCurrentEpoch()
         }
         if haptic { UIImpactFeedbackGenerator(style: .heavy).impactOccurred() }
@@ -11044,6 +11142,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func wakeAiEnsuringUnmuted() {
+        HoldDictation.shared.cancel()
         let ep = boundLogicalEpoch
         guard SharedVoiceDesktopHub.shared.isEpochActive(ep),
               !SharedVoiceDesktopHub.shared.isDesktopInputBlockedByLock else { return }
@@ -11057,6 +11156,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func interruptAndDismissSkydive() {
+        HoldDictation.shared.cancel()
         let ep = boundLogicalEpoch
         guard SharedVoiceDesktopHub.shared.isEpochActive(ep),
               !SharedVoiceDesktopHub.shared.isDesktopInputBlockedByLock else { return }
@@ -11066,6 +11166,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     func blindMuteAndInterrupt() {
+        HoldDictation.shared.cancel()
         let ep = boundLogicalEpoch
         guard SharedVoiceDesktopHub.shared.isEpochActive(ep) else { return }
         muted = true
@@ -11255,6 +11356,7 @@ final class IOSDuplexAudioEngine: ObservableObject {
     }
 
     private func teardownActiveVoiceConnectionOnly() {
+        HoldDictation.shared.cancel()
         pingTimer?.invalidate()
         pingTimer = nil
         connectWatchdogWorkItem?.cancel()
@@ -12499,6 +12601,10 @@ struct PocketHUDVoiceRootView: View {
 
                         Spacer()
 
+                        if hasDesktopFrame && (useBlackoutTrackpad || !hub.desktopKeyboardVisible) {
+                            VoiceEyeControls()
+                        }
+
                         // Unified 5-Tile Frosted Obsidian Spatial Dock (Subtraction Aesthetics: zero noisy inactive borders!)
                         let silverFg = Color(red: 0.82, green: 0.86, blue: 0.91)
                         let mutedSlate = Color(red: 0.580, green: 0.639, blue: 0.722)
@@ -12515,6 +12621,7 @@ struct PocketHUDVoiceRootView: View {
                                 border: Color.clear
                             ) {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                HoldDictation.shared.cancel()
                                 voice.muted.toggle()
                                 if voice.muted {
                                     voice.sendCommand("MUTE_AI_NOW", haptic: false)
@@ -12574,6 +12681,7 @@ struct PocketHUDVoiceRootView: View {
                                 glidePos = nil
                                 hub.cancelAllTrackpadInteractions(endActiveDrag: true)
                                 hub.closeFloatingKeyboardAndReleaseFocus()
+                                hub.endVoiceAndCaptureGestures()
                                 pocketLocked = true
                                 hub.phonePocketLocked = true
                                 hub.reapplyPhonePowerAndBrightnessPolicy()

@@ -104,7 +104,20 @@ public class Build {
     }
 }
 """,
-        "android/os/Bundle.java": "package android.os; public class Bundle {}",
+        "android/os/Bundle.java": """
+package android.os;
+import java.util.ArrayList;
+public class Bundle {
+    public ArrayList<String> getStringArrayList(String key) { return null; }
+}
+""",
+        "android/os/Environment.java": """
+package android.os;
+public class Environment {
+    public static final String DIRECTORY_DCIM = "DCIM";
+    public static final String DIRECTORY_MOVIES = "Movies";
+}
+""",
         "android/os/IBinder.java": "package android.os; public interface IBinder {}",
         "android/os/Looper.java": """
 package android.os;
@@ -288,6 +301,8 @@ public class Intent {
     public Intent setDataAndType(Uri d, String type) { this.data = d; return this; }
     public Intent addFlags(int flags) { return this; }
     public Intent putExtra(String name, boolean value) { return this; }
+    public Intent putExtra(String name, String value) { return this; }
+    public Intent putExtra(String name, int value) { return this; }
     public boolean getBooleanExtra(String name, boolean defaultValue) { return defaultValue; }
     public void removeExtra(String name) {}
 }
@@ -323,6 +338,7 @@ public class Context {
     public static final String POWER_SERVICE = "power";
     public static final String WIFI_SERVICE = "wifi";
     public static final String NOTIFICATION_SERVICE = "notification";
+    public static final String USB_SERVICE = "usb";
     private final Resources res = new Resources();
     private final ConcurrentHashMap<String, SharedPreferences> prefsByName = new ConcurrentHashMap<>();
 
@@ -394,9 +410,41 @@ public class Context {
     public Intent startService(Intent service) { return service; }
     public Intent startForegroundService(Intent service) { return service; }
     public boolean stopService(Intent service) { return true; }
+    public ContentResolver getContentResolver() { return new ContentResolver(); }
+    public Intent registerReceiver(BroadcastReceiver receiver, IntentFilter filter) { return null; }
+    public void unregisterReceiver(BroadcastReceiver receiver) {}
 }
 """,
-        "android/content/ContentValues.java": "package android.content; public final class ContentValues {}",
+        "android/content/BroadcastReceiver.java": """
+package android.content;
+public abstract class BroadcastReceiver {
+    public abstract void onReceive(Context context, Intent intent);
+}
+""",
+        "android/content/IntentFilter.java": """
+package android.content;
+public class IntentFilter {
+    public void addAction(String action) {}
+}
+""",
+        "android/content/ContentResolver.java": """
+package android.content;
+import android.net.Uri;
+import java.io.*;
+public class ContentResolver {
+    public Uri insert(Uri url, ContentValues values) { return null; }
+    public OutputStream openOutputStream(Uri uri) throws FileNotFoundException { return null; }
+    public int update(Uri uri, ContentValues values, String where, String[] selectionArgs) { return 0; }
+    public int delete(Uri url, String where, String[] selectionArgs) { return 0; }
+}
+""",
+        "android/content/ContentValues.java": """
+package android.content;
+public final class ContentValues {
+    public void put(String key, String value) {}
+    public void put(String key, Integer value) {}
+}
+""",
         "android/content/DialogInterface.java": """
 package android.content;
 public interface DialogInterface {
@@ -506,6 +554,14 @@ public class RadialGradient extends Shader {
     public RadialGradient(float centerX, float centerY, float radius, int[] colors, float[] stops, TileMode tileMode) {}
 }
 """,
+        "android/graphics/Rect.java": """
+package android.graphics;
+public final class Rect {
+    public int left, top, right, bottom;
+    public Rect() {}
+    public Rect(int l, int t, int r, int b) { left = l; top = t; right = r; bottom = b; }
+}
+""",
         "android/graphics/RectF.java": """
 package android.graphics;
 public class RectF {
@@ -538,10 +594,11 @@ public class Paint {
     public enum Style { FILL, STROKE }
     public enum Cap { ROUND }
     public enum Join { ROUND }
-    public enum Align { CENTER }
+    public enum Align { LEFT, CENTER, RIGHT }
     public Paint() {}
     public Paint(int flags) {}
     public void setColor(int color) {}
+    public void setAlpha(int a) {}
     public void setStyle(Style style) {}
     public void setStrokeCap(Cap cap) {}
     public void setStrokeJoin(Join join) {}
@@ -555,20 +612,62 @@ public class Paint {
 """,
         "android/graphics/Bitmap.java": """
 package android.graphics;
+import java.io.OutputStream;
+import java.util.Arrays;
 public class Bitmap {
     public enum Config { ARGB_8888 }
+    public enum CompressFormat { JPEG, PNG }
     private final int w, h;
-    private Bitmap(int w, int h) { this.w = w; this.h = h; }
+    private final int[] pixels;
+    private Bitmap(int w, int h) {
+        this.w = Math.max(1, w);
+        this.h = Math.max(1, h);
+        this.pixels = new int[this.w * this.h];
+    }
     public static Bitmap createBitmap(int width, int height, Config config) { return new Bitmap(width, height); }
     public int getWidth() { return w; }
     public int getHeight() { return h; }
     public boolean isRecycled() { return false; }
-    public void setPixels(int[] pixels, int offset, int stride, int x, int y, int width, int height) {}
+    public Bitmap copy(Config config, boolean isMutable) {
+        Bitmap c = new Bitmap(w, h);
+        System.arraycopy(this.pixels, 0, c.pixels, 0, this.pixels.length);
+        return c;
+    }
+    public void setPixels(int[] src, int offset, int stride, int x, int y, int width, int height) {
+        for (int row = 0; row < height && (y + row) < h; row++) {
+            int sOff = offset + row * stride;
+            int dOff = (y + row) * w + x;
+            int n = Math.min(width, w - x);
+            if (n > 0 && sOff + n <= src.length && dOff + n <= pixels.length) {
+                System.arraycopy(src, sOff, pixels, dOff, n);
+            }
+        }
+    }
+    public void getPixels(int[] dst, int offset, int stride, int x, int y, int width, int height) {
+        for (int row = 0; row < height && (y + row) < h; row++) {
+            int sOff = (y + row) * w + x;
+            int dOff = offset + row * stride;
+            int n = Math.min(width, w - x);
+            if (n > 0 && sOff + n <= pixels.length && dOff + n <= dst.length) {
+                System.arraycopy(pixels, sOff, dst, dOff, n);
+            }
+        }
+    }
+    public boolean compress(CompressFormat format, int quality, OutputStream stream) {
+        try {
+            if (stream != null) stream.write(new byte[]{(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xD9});
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
 }
 """,
         "android/graphics/Canvas.java": """
 package android.graphics;
 public class Canvas {
+    public Canvas() {}
+    public Canvas(Bitmap bitmap) {}
     public int save() { return 1; }
     public void restore() {}
     public void translate(float dx, float dy) {}
@@ -577,10 +676,11 @@ public class Canvas {
     public void drawLine(float startX, float startY, float stopX, float stopY, Paint paint) {}
     public void drawPath(Path path, Paint paint) {}
     public void drawCircle(float cx, float cy, float radius, Paint paint) {}
+    public void drawRect(RectF rect, Paint paint) {}
     public void drawRoundRect(RectF rect, float rx, float ry, Paint paint) {}
     public void drawArc(RectF oval, float startAngle, float sweepAngle, boolean useCenter, Paint paint) {}
     public void drawText(String text, float x, float y, Paint paint) {}
-    public void drawBitmap(Bitmap bitmap, RectF src, RectF dst, Paint paint) {}
+    public void drawBitmap(Bitmap bitmap, Rect src, RectF dst, Paint paint) {}
 }
 """,
         "android/graphics/drawable/Drawable.java": "package android.graphics.drawable; public class Drawable {}",
@@ -713,6 +813,7 @@ import android.graphics.Canvas;
 import android.graphics.drawable.Drawable;
 public class View {
     public static final int VISIBLE = 0;
+    public static final int INVISIBLE = 4;
     public static final int GONE = 8;
     public interface OnClickListener { void onClick(View v); }
     public interface OnTouchListener { boolean onTouch(View v, MotionEvent event); }
@@ -1254,6 +1355,187 @@ public class JSONObject {
     public JSONArray names() { return null; }
 }
 """,
+        "android/speech/RecognitionListener.java": """
+package android.speech;
+import android.os.Bundle;
+public interface RecognitionListener {
+    void onReadyForSpeech(Bundle params);
+    void onBeginningOfSpeech();
+    void onRmsChanged(float rmsdB);
+    void onBufferReceived(byte[] buffer);
+    void onEndOfSpeech();
+    void onError(int error);
+    void onResults(Bundle results);
+    void onPartialResults(Bundle partialResults);
+    void onEvent(int eventType, Bundle params);
+}
+""",
+        "android/speech/RecognizerIntent.java": """
+package android.speech;
+public class RecognizerIntent {
+    public static final String ACTION_RECOGNIZE_SPEECH = "android.speech.action.RECOGNIZE_SPEECH";
+    public static final String EXTRA_LANGUAGE_MODEL = "android.speech.extra.LANGUAGE_MODEL";
+    public static final String LANGUAGE_MODEL_FREE_FORM = "free_form";
+    public static final String EXTRA_PREFER_OFFLINE = "android.speech.extra.PREFER_OFFLINE";
+    public static final String EXTRA_PARTIAL_RESULTS = "android.speech.extra.PARTIAL_RESULTS";
+    public static final String EXTRA_MAX_RESULTS = "android.speech.extra.MAX_RESULTS";
+}
+""",
+        "android/speech/SpeechRecognizer.java": """
+package android.speech;
+import android.content.Context;
+import android.content.Intent;
+public class SpeechRecognizer {
+    public static final String RESULTS_RECOGNITION = "results_recognition";
+    public static final int ERROR_INSUFFICIENT_PERMISSIONS = 9;
+    public static final int ERROR_LANGUAGE_NOT_SUPPORTED = 12;
+    public static final int ERROR_LANGUAGE_UNAVAILABLE = 13;
+    public static boolean isRecognitionAvailable(Context context) { return false; }
+    public static boolean isOnDeviceRecognitionAvailable(Context c) { return false; }
+    public static SpeechRecognizer createOnDeviceSpeechRecognizer(Context c) { return new SpeechRecognizer(); }
+    public static SpeechRecognizer createSpeechRecognizer(Context context) { return new SpeechRecognizer(); }
+    public void setRecognitionListener(RecognitionListener listener) {}
+    public void startListening(Intent recognizerIntent) {}
+    public void stopListening() {}
+    public void cancel() {}
+    public void destroy() {}
+}
+""",
+        "android/hardware/usb/UsbDevice.java": """
+package android.hardware.usb;
+public class UsbDevice {
+    public int getVendorId() { return 0; }
+    public int getProductId() { return 0; }
+}
+""",
+        "android/hardware/usb/UsbManager.java": """
+package android.hardware.usb;
+import java.util.*;
+public class UsbManager {
+    public static final String ACTION_USB_DEVICE_ATTACHED = "android.hardware.usb.action.USB_DEVICE_ATTACHED";
+    public static final String ACTION_USB_DEVICE_DETACHED = "android.hardware.usb.action.USB_DEVICE_DETACHED";
+    public Map<String, UsbDevice> getDeviceList() { return Collections.emptyMap(); }
+}
+""",
+        "android/provider/MediaStore.java": """
+package android.provider;
+import android.net.Uri;
+public final class MediaStore {
+    public interface MediaColumns {
+        String DISPLAY_NAME = "_display_name";
+        String MIME_TYPE = "mime_type";
+        String RELATIVE_PATH = "relative_path";
+        String IS_PENDING = "is_pending";
+    }
+    public static final class Images {
+        public static final class Media implements MediaColumns {
+            public static final Uri EXTERNAL_CONTENT_URI = Uri.parse("content://media/external/images/media");
+        }
+    }
+    public static final class Video {
+        public static final class Media implements MediaColumns {
+            public static final Uri EXTERNAL_CONTENT_URI = Uri.parse("content://media/external/video/media");
+        }
+    }
+}
+""",
+        "android/media/MediaFormat.java": """
+package android.media;
+import java.nio.ByteBuffer;
+import java.util.HashMap;
+import java.util.Map;
+public final class MediaFormat {
+    public static final String MIMETYPE_VIDEO_AVC = "video/avc";
+    public static final String MIMETYPE_VIDEO_HEVC = "video/hevc";
+    public static final String KEY_WIDTH = "width";
+    public static final String KEY_HEIGHT = "height";
+    public static final String KEY_STRIDE = "stride";
+    public static final String KEY_SLICE_HEIGHT = "slice-height";
+    public static final String KEY_BIT_RATE = "bitrate";
+    public static final String KEY_FRAME_RATE = "frame-rate";
+    public static final String KEY_I_FRAME_INTERVAL = "i-frame-interval";
+    public static final String KEY_COLOR_FORMAT = "color-format";
+    private final Map<String, Integer> ints = new HashMap<>();
+    public static MediaFormat createVideoFormat(String mime, int width, int height) {
+        MediaFormat f = new MediaFormat();
+        f.setInteger(KEY_WIDTH, width);
+        f.setInteger(KEY_HEIGHT, height);
+        return f;
+    }
+    public void setInteger(String name, int value) { ints.put(name, value); }
+    public int getInteger(String name) { Integer v = ints.get(name); return v != null ? v : 0; }
+    public boolean containsKey(String name) { return ints.containsKey(name); }
+    public void setByteBuffer(String name, ByteBuffer bytes) {}
+}
+""",
+        "android/media/MediaCodecInfo.java": """
+package android.media;
+public final class MediaCodecInfo {
+    public static final class CodecCapabilities {
+        public static final int COLOR_FormatYUV420Flexible = 0x7F420888;
+    }
+}
+""",
+        "android/media/Image.java": """
+package android.media;
+public abstract class Image {
+    public abstract Plane[] getPlanes();
+    public abstract static class Plane {
+        public abstract java.nio.ByteBuffer getBuffer();
+        public abstract int getPixelStride();
+        public abstract int getRowStride();
+    }
+}
+""",
+        "android/media/MediaCodec.java": """
+package android.media;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+public final class MediaCodec {
+    public static final int CONFIGURE_FLAG_ENCODE = 1;
+    public static final int BUFFER_FLAG_CODEC_CONFIG = 2;
+    public static final int BUFFER_FLAG_END_OF_STREAM = 4;
+    public static final int INFO_TRY_AGAIN_LATER = -1;
+    public static final int INFO_OUTPUT_FORMAT_CHANGED = -2;
+    public static final class BufferInfo {
+        public int offset;
+        public int size;
+        public long presentationTimeUs;
+        public int flags;
+    }
+    public static MediaCodec createDecoderByType(String type) throws IOException { return new MediaCodec(); }
+    public static MediaCodec createEncoderByType(String type) throws IOException { return new MediaCodec(); }
+    public void configure(MediaFormat format, Object surface, Object crypto, int flags) {}
+    public void start() {}
+    public void stop() {}
+    public void release() {}
+    public int dequeueInputBuffer(long timeoutUs) { return -1; }
+    public Image getInputImage(int i) { return null; }
+    public Image getOutputImage(int i) { return null; }
+    public ByteBuffer getInputBuffer(int index) { return null; }
+    public void queueInputBuffer(int index, int offset, int size, long presentationTimeUs, int flags) {}
+    public int dequeueOutputBuffer(BufferInfo info, long timeoutUs) { return INFO_TRY_AGAIN_LATER; }
+    public ByteBuffer getOutputBuffer(int index) { return null; }
+    public MediaFormat getOutputFormat() { return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, 1280, 720); }
+    public void releaseOutputBuffer(int index, boolean render) {}
+}
+""",
+        "android/media/MediaMuxer.java": """
+package android.media;
+import java.io.IOException;
+import java.nio.ByteBuffer;
+public final class MediaMuxer {
+    public static final class OutputFormat {
+        public static final int MUXER_OUTPUT_MPEG_4 = 0;
+    }
+    public MediaMuxer(String path, int format) throws IOException {}
+    public int addTrack(MediaFormat format) { return 0; }
+    public void start() {}
+    public void writeSampleData(int trackIndex, ByteBuffer byteBuf, MediaCodec.BufferInfo bufferInfo) {}
+    public void stop() {}
+    public void release() {}
+}
+""",
     }
     written: list[Path] = []
     for rel, code in stubs.items():
@@ -1730,7 +2012,14 @@ class CorpVoiceEditionTest(unittest.TestCase):
 
             java_pkg_dir = CORP_VOICE_DIR / "android/app/src/main/java/com/pockethud/voice"
             prod_java_files = sorted(java_pkg_dir.glob("*.java"))
-            self.assertGreaterEqual(len(prod_java_files), 8)
+            self.assertGreaterEqual(len(prod_java_files), 11)
+            # Hard privacy invariant: Android app MUST NEVER declare CAMERA permission or import phone Camera APIs!
+            and_manifest_txt = (CORP_VOICE_DIR / "android/app/src/main/AndroidManifest.xml").read_text(encoding="utf-8")
+            self.assertNotIn("android.permission.CAMERA", and_manifest_txt)
+            for jf in prod_java_files:
+                jsrc = jf.read_text(encoding="utf-8")
+                self.assertNotIn("android.hardware.Camera", jsrc, f"Forbidden phone Camera import in {jf.name}")
+                self.assertNotIn("android.hardware.camera2", jsrc, f"Forbidden phone Camera2 import in {jf.name}")
 
             driver_java = tmp_path / "AndroidV174BehavioralDriver.java"
             driver_java.write_text(
@@ -2399,6 +2688,288 @@ public final class AndroidV174BehavioralDriver {
             holdDrainLatch.countDown();
             capSvc.stopSessionForTest();
         }
+
+        // 11. Hold-to-Speak Dictation Protocol: Mac DoubaoIme Fn -> Android SpeechRecognizer -> Unavailable & Lost-Receipt Safety
+        final java.util.List<String> dictSentCmds = new java.util.ArrayList<>();
+        final boolean[] fnUnmuteState = new boolean[]{false};
+        final boolean[] phoneCapState = new boolean[]{false};
+        final java.util.Map<Runnable, Long> scheduledTasks = new java.util.LinkedHashMap<>();
+        VoiceDictationCoordinator.Scheduler manualScheduler = new VoiceDictationCoordinator.Scheduler() {
+            @Override public void postDelayed(Runnable r, long delayMs) {
+                if (r != null) scheduledTasks.put(r, delayMs);
+            }
+            @Override public void removeCallbacks(Runnable r) {
+                if (r != null) scheduledTasks.remove(r);
+            }
+        };
+        VoiceDictationCoordinator.CommandTransport mockDictTransport = new VoiceDictationCoordinator.CommandTransport() {
+            @Override public boolean isVoiceSessionConnected() { return true; }
+            @Override public boolean sendCommand(String wireCmd) {
+                dictSentCmds.add(wireCmd);
+                return true;
+            }
+            @Override public void setTemporaryFnMicUnmute(boolean active) { fnUnmuteState[0] = active; }
+            @Override public void setPhoneRecognizerCapturing(boolean capturing) { phoneCapState[0] = capturing; }
+        };
+        final boolean[] mockPhoneSpeechAvail = new boolean[]{true};
+        final VoiceDictationCoordinator.SpeechEngine.Callback[] activeSpeechCb = new VoiceDictationCoordinator.SpeechEngine.Callback[]{null};
+        VoiceDictationCoordinator.SpeechEngine mockSpeechEngine = new VoiceDictationCoordinator.SpeechEngine() {
+            @Override public boolean isRecognitionAvailable(android.content.Context context) { return mockPhoneSpeechAvail[0]; }
+            @Override public boolean startListening(android.content.Context context, Callback callback) {
+                if (!mockPhoneSpeechAvail[0]) return false;
+                activeSpeechCb[0] = callback;
+                return true;
+            }
+            @Override public void stopListening() {}
+            @Override public void cancel() { activeSpeechCb[0] = null; }
+        };
+        final java.util.List<String> dictToasts = new java.util.ArrayList<>();
+        final boolean[] kbdOpenedByDict = new boolean[]{false};
+        VoiceDictationCoordinator dictCoord = new VoiceDictationCoordinator(mockDictTransport, mockSpeechEngine, manualScheduler);
+        android.content.Context dictCtx = new android.content.Context();
+        dictCoord.attachUi(dictCtx, new VoiceDictationCoordinator.UiObserver() {
+            @Override public void onDictationStateChanged(boolean active, String modeBadge, String liveText, String releaseHint) {}
+            @Override public void onDictationToast(String message, boolean openHeadsetKeyboard) {
+                dictToasts.add(message);
+                if (openHeadsetKeyboard) kbdOpenedByDict[0] = true;
+            }
+        });
+
+        // 11a. Mac DoubaoIme Fn priority: DICT_BEGIN:id -> DICT:id:FN -> DICT_KEEP:id -> DICT_END:id (0 WAKE_OPTION!)
+        dictCoord.beginHold(dictCtx);
+        String idFn = dictCoord.getActiveDictId();
+        assertTrue(VoiceDictationCoordinator.isValidDictationIdHex(idFn), "Dictation ID must be 8-char lowercase hex: " + idFn);
+        assertTrue(dictSentCmds.size() == 1 && ("DICT_BEGIN:" + idFn).equals(dictSentCmds.get(0)),
+                "Must emit DICT_BEGIN:<id> first, got: " + dictSentCmds);
+        assertTrue(!fnUnmuteState[0], "Must not override mute until Mac confirms Fn");
+        assertTrue(dictCoord.onServerMeta("DICT:" + idFn + ":FN"), "Must consume DICT:<id>:FN");
+        assertTrue(dictCoord.getState() == VoiceDictationCoordinator.State.MAC_FN_HOLDING, "State must be MAC_FN_HOLDING");
+        assertTrue(fnUnmuteState[0], "Must temporarily enable mic uplink during confirmed Fn hold");
+        assertTrue(activeSpeechCb[0] == null, "Must NOT start phone SpeechRecognizer when Mac DoubaoIme Fn is active");
+        for (Runnable r : new java.util.ArrayList<>(scheduledTasks.keySet())) {
+            r.run();
+        }
+        assertTrue(dictSentCmds.contains("DICT_KEEP:" + idFn), "Must emit DICT_KEEP:<id> keepalive while holding Fn");
+        dictCoord.endHold();
+        assertTrue(("DICT_END:" + idFn).equals(dictSentCmds.get(dictSentCmds.size() - 1)), "Release must emit DICT_END:<id>");
+        assertTrue(!fnUnmuteState[0] && dictCoord.getState() == VoiceDictationCoordinator.State.IDLE,
+                "Release must clear temporary mic override and return to IDLE");
+        for (String c : dictSentCmds) {
+            assertTrue(!c.contains("WAKE_OPTION"), "Dictation MUST NEVER emit WAKE_OPTION: " + c);
+        }
+
+        // 11b. Phone native SpeechRecognizer fallback + <=1024B UTF-8 chunking + INSERTED & BLOCKED draft retention
+        dictSentCmds.clear();
+        dictToasts.clear();
+        scheduledTasks.clear();
+        dictCoord.beginHold(dictCtx);
+        String idPhone = dictCoord.getActiveDictId();
+        dictCoord.onServerMeta("DICT:" + idPhone + ":PHONE");
+        assertTrue(dictCoord.getState() == VoiceDictationCoordinator.State.PHONE_LISTENING, "Must enter PHONE_LISTENING");
+        assertTrue(!fnUnmuteState[0] && phoneCapState[0] && activeSpeechCb[0] != null,
+                "Must yield background AudioRecord while Android SpeechRecognizer captures");
+        StringBuilder longSpeech = new StringBuilder();
+        for (int i = 0; i < 120; i++) {
+            longSpeech.append("豆包语音回退测试🙂").append(i).append("-");
+        }
+        activeSpeechCb[0].onPartialText("豆包语音");
+        dictCoord.endHold();
+        activeSpeechCb[0].onFinalText(longSpeech.toString());
+        assertTrue(!phoneCapState[0], "Must release phone recognizer capture flag after final result");
+        assertTrue(dictCoord.getState() == VoiceDictationCoordinator.State.AWAITING_TEXT_ACK, "Must await Mac INSERTED/BLOCKED ack");
+        StringBuilder reassembledDictText = new StringBuilder();
+        int textPacketCount = 0;
+        String textPrefix = "DICT_TEXT:" + idPhone + ":";
+        for (String cmd : dictSentCmds) {
+            if (cmd.startsWith(textPrefix)) {
+                textPacketCount++;
+                byte[] wireUtf8 = cmd.getBytes(StandardCharsets.UTF_8);
+                assertTrue(wireUtf8.length <= 1024, "DICT_TEXT packet exceeded 1024 UTF-8 bytes: " + wireUtf8.length);
+                String chunkStr = cmd.substring(textPrefix.length());
+                assertTrue(!chunkStr.contains("\uFFFD"), "Surrogate/UTF-8 split corruption in DICT_TEXT");
+                reassembledDictText.append(chunkStr);
+            }
+        }
+        assertTrue(dictSentCmds.get(1).equals("DICT_SIZE:" + idPhone + ":" + longSpeech.toString().getBytes(StandardCharsets.UTF_8).length),
+                "Mac must know the full UTF8 length before any multi-part transcript");
+        assertTrue(textPacketCount >= 3 && longSpeech.toString().equals(reassembledDictText.toString()),
+                "Multi-chunk DICT_TEXT must losslessly reconstruct full speech");
+        dictCoord.onServerMeta("DICT:" + idPhone + ":BLOCKED");
+        assertTrue(longSpeech.toString().equals(dictCoord.getLastRetainedDraft()),
+                "Focus-change BLOCKED must retain full draft locally so text is never lost or mis-typed");
+
+        // A recognizer may finalize before finger-up. No text goes out before release.
+        dictSentCmds.clear();
+        scheduledTasks.clear();
+        dictCoord.beginHold(dictCtx);
+        String earlyId = dictCoord.getActiveDictId();
+        dictCoord.onServerMeta("DICT:" + earlyId + ":PHONE");
+        activeSpeechCb[0].onFinalText("确认");
+        assertTrue(dictSentCmds.size() == 1, "Early recognition must wait for release");
+        dictCoord.endHold();
+        assertTrue(dictSentCmds.contains("DICT_TEXT:" + earlyId + ":确认"), "Missing released text");
+        dictCoord.onServerMeta("DICT:" + earlyId + ":INSERTED");
+        assertTrue(dictCoord.getState() == VoiceDictationCoordinator.State.IDLE, "Expected final receipt");
+
+        // 11c. Neither Mac DoubaoIme nor Phone SpeechRecognizer available -> exact "电脑、手机听写不可用"
+        dictSentCmds.clear();
+        dictToasts.clear();
+        scheduledTasks.clear();
+        kbdOpenedByDict[0] = false;
+        mockPhoneSpeechAvail[0] = false;
+        dictCoord.beginHold(dictCtx);
+        String idNone = dictCoord.getActiveDictId();
+        dictCoord.onServerMeta("DICT:" + idNone + ":PHONE");
+        assertTrue(dictCoord.getState() == VoiceDictationCoordinator.State.IDLE, "Unavailable phone dictation must return to IDLE");
+        assertTrue(("DICT_END:" + idNone).equals(dictSentCmds.get(dictSentCmds.size() - 1)),
+                "Unavailable phone dictation must immediately send DICT_END:<id>");
+        assertTrue(dictToasts.contains(VoiceDictationCoordinator.UNAVAILABLE_MESSAGE) && kbdOpenedByDict[0],
+                "Must toast exact '电脑、手机听写不可用' and open headset keyboard, got: " + dictToasts);
+
+        // 11d. Lost receipt timeout -> sends DICT_END:<id> first, never duplicates DICT_TEXT
+        dictSentCmds.clear();
+        scheduledTasks.clear();
+        mockPhoneSpeechAvail[0] = true;
+        dictCoord.beginHold(dictCtx);
+        String idTimeout = dictCoord.getActiveDictId();
+        for (Runnable r : new java.util.ArrayList<>(scheduledTasks.keySet())) {
+            r.run();
+        }
+        assertTrue(("DICT_END:" + idTimeout).equals(dictSentCmds.get(dictSentCmds.size() - 1))
+                && dictCoord.getState() == VoiceDictationCoordinator.State.IDLE,
+                "Lost receipt timeout must emit DICT_END:<id> first and reset cleanly");
+
+        // 12. HeadsetKeyboardOverlay: Independent 35% Partition, Top/Bottom Switch & Cursor-Anchored Desktop Viewport
+        HeadsetKeyboardOverlay hmdKbd = new HeadsetKeyboardOverlay();
+        assertTrue(!hmdKbd.isVisible(), "Keyboard initially hidden");
+        hmdKbd.setVisible(true);
+        assertTrue(!hmdKbd.isDockAtTop() && hmdKbd.isPointInKeyboardBand(0.80f) && !hmdKbd.isPointInKeyboardBand(0.50f),
+                "Bottom-docked keyboard must occupy [0.65..1.0] and leave [0..0.65] for desktop");
+        float[] winBottomCursor = HeadsetKeyboardOverlay.computeDesktopVerticalWindowNorm(true, 0.82f);
+        assertTrue(winBottomCursor[1] - winBottomCursor[0] == HeadsetKeyboardOverlay.DESKTOP_BAND_FRAC
+                && 0.82f >= winBottomCursor[0] && 0.94f <= winBottomCursor[1],
+                "Cursor at y=0.82 + Chinese candidates (+0.12) must remain visible inside 65% desktop window");
+        // Tap "移到上方" -> switches keyboard to top [0..0.35] and desktop to [0.35..1.0]
+        HeadsetKeyboardOverlay.VirtualKey edgeKey = null;
+        for (HeadsetKeyboardOverlay.VirtualKey vk : hmdKbd.getKeys()) {
+            if ("移到上方".equals(vk.label)) { edgeKey = vk; break; }
+        }
+        assertTrue(edgeKey != null, "Must contain '移到上方' key");
+        assertTrue(hmdKbd.handleTap((edgeKey.normRect.left + edgeKey.normRect.right) * 0.5f,
+                (edgeKey.normRect.top + edgeKey.normRect.bottom) * 0.5f), "Tap '移到上方' must be handled");
+        assertTrue(hmdKbd.isDockAtTop() && hmdKbd.isPointInKeyboardBand(0.15f) && !hmdKbd.isPointInKeyboardBand(0.50f),
+                "Top-docked keyboard must occupy [0..0.35]");
+        // Tap "收起" -> collapses keyboard and restores 100% full-screen desktop
+        HeadsetKeyboardOverlay.VirtualKey closeKey = null;
+        for (HeadsetKeyboardOverlay.VirtualKey vk : hmdKbd.getKeys()) {
+            if ("收起".equals(vk.label)) { closeKey = vk; break; }
+        }
+        assertTrue(closeKey != null, "Must contain '收起' key");
+        hmdKbd.handleTap((closeKey.normRect.left + closeKey.normRect.right) * 0.5f,
+                (closeKey.normRect.top + closeKey.normRect.bottom) * 0.5f);
+        assertTrue(!hmdKbd.isVisible(), "Tap '收起' must collapse headset keyboard");
+
+        // 13. XrealEyeCameraController: Wired Route Filtering, 0x2781/0x2785(97B)/0x278A/0x2782 Protocol & 60% MR Compositing
+        assertTrue(XrealEyeCameraController.XREAL_USB_VENDOR_ID == 0x3318
+                && XrealEyeCameraController.XREAL_ONE_PRO_PLUS_PID == 0x0444,
+                "Must recognize XREAL VID 0x3318 and 1 Pro+ PID 0x0444");
+        assertTrue(XrealEyeCameraController.isWiredUsbEthernetInterfaceName("ncm0")
+                && XrealEyeCameraController.isWiredUsbEthernetInterfaceName("usb0")
+                && XrealEyeCameraController.isWiredUsbEthernetInterfaceName("eth1")
+                && !XrealEyeCameraController.isWiredUsbEthernetInterfaceName("wlan0")
+                && !XrealEyeCameraController.isWiredUsbEthernetInterfaceName("rmnet_data0")
+                && !XrealEyeCameraController.isWiredUsbEthernetInterfaceName("tun0")
+                && !XrealEyeCameraController.isWiredUsbEthernetInterfaceName("lo"),
+                "Eye route filter must accept only wired USB Ethernet and reject Wi-Fi/Cellular/VPN/Loopback");
+        assertTrue("169.254.2.1".equals(XrealEyeCameraController.matchEyePeerForLocalIpv4(new byte[]{(byte) 169, (byte) 254, 2, 10}))
+                && "169.254.1.1".equals(XrealEyeCameraController.matchEyePeerForLocalIpv4(new byte[]{(byte) 169, (byte) 254, 1, 10}))
+                && XrealEyeCameraController.matchEyePeerForLocalIpv4(new byte[]{(byte) 169, (byte) 254, 2, 1}) == null
+                && XrealEyeCameraController.matchEyePeerForLocalIpv4(new byte[]{(byte) 192, (byte) 168, 1, 10}) == null,
+                "Link-local NCM/ECM mapping mismatch");
+
+        byte[] startPkt = XrealEyeCameraController.buildStartRequestPacket(0x80000001);
+        byte[] expectedStart = new byte[]{0x27, (byte) 0x81, 0x00, 0x00, 0x00, 0x06, (byte) 0x80, 0x00, 0x00, 0x01, 0x1A, 0x00};
+        assertTrue(java.util.Arrays.equals(expectedStart, startPkt), "0x2781 12-byte start packet mismatch");
+
+        // Build synthetic 0x2785 frame: 6B header + 97B metadata + Annex-B HEVC (VPS=32, SPS=33, PPS=34, IDR_W_RADL=19)
+        byte[] sampleHevc = new byte[]{
+                0, 0, 0, 1, (byte) (32 << 1), 1, (byte) 0xAA,
+                0, 0, 0, 1, (byte) (33 << 1), 1, (byte) 0xBB,
+                0, 0, 0, 1, (byte) (34 << 1), 1, (byte) 0xCC,
+                0, 0, 0, 1, (byte) (19 << 1), 1, (byte) 0xDD, (byte) 0xEE
+        };
+        int bodyLen = 97 + sampleHevc.length;
+        java.io.ByteArrayOutputStream rawEyeVideoStream = new java.io.ByteArrayOutputStream();
+        rawEyeVideoStream.write(new byte[]{0x27, (byte) 0x85, 0, 0, (byte) ((bodyLen >> 8) & 0xFF), (byte) (bodyLen & 0xFF)});
+        for (int i = 0; i < 97; i++) rawEyeVideoStream.write(i & 0xFF);
+        rawEyeVideoStream.write(sampleHevc);
+        // Feed via 3-byte chunked InputStream to verify TCP split reassembly
+        final byte[] videoWire = rawEyeVideoStream.toByteArray();
+        assertTrue(videoWire.length == 103 + sampleHevc.length, "Total frame offset before HEVC must be 103 bytes");
+        java.io.InputStream dripIn = new java.io.InputStream() {
+            int pos = 0;
+            @Override public int read() { return pos < videoWire.length ? (videoWire[pos++] & 0xFF) : -1; }
+            @Override public int read(byte[] b, int off, int len) {
+                if (pos >= videoWire.length) return -1;
+                int n = Math.min(3, Math.min(len, videoWire.length - pos));
+                System.arraycopy(videoWire, pos, b, off, n);
+                pos += n;
+                return n;
+            }
+        };
+        XrealEyeCameraController.EyeMessage parsedVideo = XrealEyeCameraController.readOneEyePacket(dripIn);
+        assertTrue(parsedVideo.type == 0x2785, "Expected 0x2785 video packet");
+        byte[] extractedHevc = XrealEyeCameraController.extractHevcAnnexBFromVideoBody(parsedVideo.body);
+        assertTrue(java.util.Arrays.equals(sampleHevc, extractedHevc), "Extracted HEVC Annex-B mismatch after 97B metadata strip");
+        XrealEyeCameraController.HevcAnnexBInspector hevcInsp = new XrealEyeCameraController.HevcAnnexBInspector();
+        boolean[] isIrap = new boolean[]{false};
+        assertTrue(hevcInsp.inspectAndCollectCsd(extractedHevc, isIrap) && isIrap[0],
+                "HevcAnnexBInspector must collect VPS+SPS+PPS and detect IRAP keyframe");
+
+        // Verify Control channel stop (0x2782) ignores interleaved 0x278A telemetry & mismatched txId
+        final java.net.ServerSocket eyeCtrlSrv = new java.net.ServerSocket(0, 2, java.net.InetAddress.getByName("127.0.0.1"));
+        Thread ctrlPeerThread = new Thread(new Runnable() {
+            @Override public void run() {
+                try {
+                    java.net.Socket p = eyeCtrlSrv.accept();
+                    try {
+                        XrealEyeCameraController.EyeMessage req = XrealEyeCameraController.readOneEyePacket(p.getInputStream());
+                        if (req.type == 0x2782) {
+                            java.io.OutputStream os = p.getOutputStream();
+                            // Emit two interleaved 0x278A telemetry frames first, then 0x2782 ack with zeroed/different txId!
+                            os.write(new byte[]{0x27, (byte) 0x8A, 0, 0, 0, 4, 1, 2, 3, 4});
+                            os.write(new byte[]{0x27, (byte) 0x8A, 0, 0, 0, 2, 9, 9});
+                            os.write(new byte[]{0x27, (byte) 0x82, 0, 0, 0, 5, 0, 0, 0, 0, 0});
+                            os.flush();
+                        }
+                    } finally {
+                        p.close();
+                    }
+                } catch (Throwable ignored) {}
+            }
+        });
+        ctrlPeerThread.start();
+        try {
+            java.net.Socket ctrlCli = new java.net.Socket("127.0.0.1", eyeCtrlSrv.getLocalPort());
+            try {
+                assertTrue(XrealEyeCameraController.sendStopAndAwaitAck(ctrlCli, 0x80000999, 1500),
+                        "sendStopAndAwaitAck must skip 0x278A frames and accept 0x2782 success without echoed txId");
+            } finally {
+                ctrlCli.close();
+            }
+            ctrlPeerThread.join(1500L);
+        } finally {
+            eyeCtrlSrv.close();
+        }
+
+        // Verify 60% Mixed-Reality frame compositing produces valid 1280x720 output & NV12 buffer
+        android.graphics.Bitmap bgEye = android.graphics.Bitmap.createBitmap(1280, 720, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Bitmap fgMac = android.graphics.Bitmap.createBitmap(1440, 900, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Bitmap mrOut = XrealEyeCameraController.compositeMixedRealityFrame(
+                bgEye, fgMac, XrealEyeCameraController.DEFAULT_DESKTOP_WINDOW_WIDTH_RATIO, XrealEyeCameraController.DEFAULT_DESKTOP_WINDOW_ALPHA);
+        assertTrue(mrOut.getWidth() == 1280 && mrOut.getHeight() == 720, "Composited MR frame must be 1280x720");
+        byte[] nv12 = XrealEyeCameraController.bitmapToNv12(mrOut, 1280, 720);
+        assertTrue(nv12.length == 1280 * 720 * 3 / 2, "NV12 frame byte size must equal 1382400");
 
         System.out.println("ENVELOPE=" + sealed);
     }

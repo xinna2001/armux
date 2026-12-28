@@ -2467,6 +2467,7 @@ typedef struct voice_session {
     uint64_t bound_lease_gen;
     char disconnect_reason[40];
     bool power_save_enabled;
+    atomic_int dict_route;
     atomic_int ai_state;
     atomic_ullong last_activity_ms;
     uint64_t wake_started_ms;
@@ -3023,6 +3024,65 @@ static bool send_phv1_frame_locked(voice_session_t *sess, uint8_t ftype, const u
     }
     pthread_mutex_unlock(&sess->write_mu);
     return ok;
+}
+
+#include "phud_dictation_mac.h"
+
+/* Never hold the session lock across an AX call or a socket write. Handover
+ * releases the previous Fn before making the next connection active. */
+static pthread_mutex_t g_dict_mu = PTHREAD_MUTEX_INITIALIZER;
+static dict_press_t g_press;
+
+static void end_dictation(voice_session_t *sess, bool timeout_only, bool locked) {
+    char reply[40] = {0};
+    pthread_mutex_lock(&g_dict_mu);
+    if (g_press.route && g_press.owner == sess->session_id &&
+        (!timeout_only || locked || dict_expired(&g_press, monotonic_ms_now()))) {
+        if (timeout_only) snprintf(reply, sizeof reply, "DICT:%s:STOPPED", g_press.id);
+        atomic_store(&sess->dict_route, DICT_IDLE);
+        dict_reset(&g_press, &dict_actions);
+    }
+    pthread_mutex_unlock(&g_dict_mu);
+    if (reply[0]) (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)reply, (uint16_t)strlen(reply));
+}
+
+static void handle_dictation(voice_session_t *sess, const char *cmd, bool watchdog) {
+    char reply[40] = {0};
+    pthread_mutex_lock(&g_active_mu);
+    bool active = g_active_session == sess && atomic_load(&sess->alive);
+    bool allowed = active && watchdog && sess->ctx->manage_system_audio &&
+                   !sess->manual_lock_latched && atomic_load(&g_running);
+    pthread_mutex_lock(&g_dict_mu);
+    pthread_mutex_unlock(&g_active_mu);
+    if (active) {
+#ifdef __APPLE__
+        dict_fn_audio_ready = !atomic_load(&sess->ctx->missing_bh_cached);
+#endif
+        dict_command(&g_press, &dict_actions, sess->session_id, allowed && !is_mac_screen_locked_c(),
+                     monotonic_ms_now(), cmd, reply);
+        int route = g_press.owner == sess->session_id ? g_press.route : DICT_IDLE;
+        if (atomic_exchange(&sess->dict_route, route) != route) {
+            pthread_mutex_lock(&sess->preroll_mu);
+            preroll_clear_locked(sess);
+            sess->speech_hist_bits = 0;
+            pthread_mutex_unlock(&sess->preroll_mu);
+        }
+    }
+    pthread_mutex_unlock(&g_dict_mu);
+    if (reply[0]) (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)reply, (uint16_t)strlen(reply));
+}
+
+static bool skydive_installed(void) {
+#ifdef __APPLE__
+    if (access("/Applications/Skydive.app/Contents/Info.plist", R_OK) == 0) return true;
+    const char *home = getenv("HOME");
+    if (!home || home[0] != '/') return false;
+    char path[PATH_MAX];
+    int n = snprintf(path, sizeof path, "%s/.codex/skydive/Skydive.app/Contents/Info.plist", home);
+    return n > 0 && n < (int)sizeof path && access(path, R_OK) == 0;
+#else
+    return false;
+#endif
 }
 
 static void maybe_push_meta_file(voice_session_t *sess) {
@@ -3604,6 +3664,7 @@ static void *downlink_sender_thread(void *arg) {
             }
             if (ctx->manage_system_audio) {
                 int cur_locked = is_mac_screen_locked_c() ? 1 : 0;
+                if (atomic_load(&sess->dict_route)) end_dictation(sess, true, cur_locked != 0);
                 if (cur_locked != last_reported_lock_state) {
                     emit_session_lock_meta_locked(sess, cur_locked != 0);
                     last_reported_lock_state = cur_locked;
@@ -3911,6 +3972,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
     pthread_mutex_lock(&g_active_mu);
     voice_session_t *prev = g_active_session;
     if (prev != NULL && prev != sess) {
+        end_dictation(prev, false, false);
         const char *sup = "SUPERSEDED";
         send_phv1_frame_locked(prev, PHV1_TYPE_META, (const uint8_t *)sup, (uint16_t)strlen(sup));
         atomic_store_explicit(&prev->alive, 0, memory_order_release);
@@ -3920,6 +3982,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
         pthread_mutex_unlock(&prev->ctrl_mu);
         shutdown(prev->fd, SHUT_RDWR);
     }
+    atomic_init(&sess->dict_route, DICT_IDLE);
     sess->session_id = ++g_session_counter;
     sess->client_sess_token[0] = '\0';
     g_active_client_sess_token[0] = '\0';
@@ -3978,7 +4041,11 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
             atomic_fetch_add_explicit(&g_total_up_pkts, 1ULL, memory_order_relaxed);
             if (atomic_load_explicit(&g_active_client_fd, memory_order_relaxed) == cfd) {
                 int cur_st = atomic_load_explicit(&sess->ai_state, memory_order_acquire);
-                if (cur_st == PHUD_AI_HARD_MUTED) {
+                int route = atomic_load(&sess->dict_route);
+                if (route == DICT_FN) {
+                    /* Hold-only input, independent of standby AI wake and persisted mute. */
+                    ingest_uplink_packet_if_active(sess, payload, flen);
+                } else if (route == DICT_PHONE || cur_st == PHUD_AI_HARD_MUTED) {
                     /* User explicitly muted mic on phone: feed zero audio to BlackHole 2ch */
                 } else if (!sess->power_save_enabled) {
                     ingest_uplink_packet_if_active(sess, payload, flen);
@@ -4051,9 +4118,19 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
             }
         } else if (ftype == PHV1_TYPE_CMD_KEY) {
             const char *cmd_str = (const char *)payload;
+            if (!strncmp(cmd_str, "DICT_", 5)) {
+                if (strlen(cmd_str) == flen) handle_dictation(sess, cmd_str, sender_started);
+                continue;
+            }
+            if (!strcmp(cmd_str, "LOCK_MAC_NOW") || !strcmp(cmd_str, "MUTE_AI_NOW") ||
+                !strncmp(cmd_str, "END_SESSION", 11) || !strcmp(cmd_str, "WAKE_OPTION"))
+                end_dictation(sess, false, false);
             if (strcmp(cmd_str, "WAKE_OPTION") == 0) {
                 if (is_mac_screen_locked_c()) {
                     emit_session_lock_meta_locked(sess, true);
+                } else if (ctx->manage_system_audio && !skydive_installed()) {
+                    const char missing[] = "SKYDIVE_STATE:MISSING";
+                    (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)missing, sizeof missing - 1);
                 } else {
                     uint64_t now_ms = monotonic_ms_now();
                     atomic_store_explicit(&sess->last_activity_ms, (unsigned long long)now_ms, memory_order_relaxed);
@@ -4324,6 +4401,7 @@ static void run_voice_session(voice_session_t *sess, bool preauth_acquired) {
     }
 
     atomic_store_explicit(&sess->alive, 0, memory_order_release);
+    end_dictation(sess, false, false);
     pthread_mutex_lock(&sess->ctrl_mu);
     sess->ctrl_closed = true;
     pthread_cond_broadcast(&sess->ctrl_cv);

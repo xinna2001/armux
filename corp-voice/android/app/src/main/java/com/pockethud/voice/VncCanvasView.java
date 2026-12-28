@@ -270,6 +270,9 @@ public final class VncCanvasView extends View {
             canvas.drawText(sub, getWidth() * 0.5f, cy + 24f * d, hintPaint);
             canvas.drawText("单指移鼠 · 轻点左键 · 双指轻点右键 · 双指滚轮", getWidth() * 0.5f, cy + 44f * d, hintPaint);
             drawGlideIndicatorIfNeeded(canvas);
+            if (!ctrl.isPresentationShowing()) {
+                ctrl.drawHudStatusOverlays(canvas, getWidth(), getHeight());
+            }
             return;
         }
 
@@ -279,7 +282,8 @@ public final class VncCanvasView extends View {
         }
 
         computeDestRect(getWidth(), getHeight());
-        ctrl.drawCurrentFrame(canvas, dstRect, bmpPaint, cursorPaint);
+        ctrl.drawPartitionedWorkspaceAndHud(
+                canvas, getWidth(), getHeight(), false, dstRect, bmpPaint, cursorPaint);
     }
 
     private void updatePerFingerDrift(MotionEvent ev) {
@@ -402,11 +406,7 @@ public final class VncCanvasView extends View {
                     ctrl.moveCursorRelative(dx, dy, sens);
                     invalidate();
                 } else {
-                    int mdx = Math.round(dx * sens * 1.35f);
-                    int mdy = Math.round(dy * sens * 1.35f);
-                    if (mdx != 0 || mdy != 0) {
-                        VoiceDuplexService.sendShortcutToMac("MOUSE_REL:" + mdx + "," + mdy);
-                    }
+                    ctrl.moveHudPointerVoiceOnly(dx, dy, sens);
                     if (touchGliding) invalidate();
                 }
             }
@@ -428,11 +428,11 @@ public final class VncCanvasView extends View {
                     if (vncReady) {
                         ctrl.clickAtCurrentCursor(4);
                     } else {
-                        VoiceDuplexService.sendShortcutToMac("MOUSE_CLICK:2");
+                        ctrl.tapHudPointerVoiceOnly(2);
                     }
                 } else if (maxPointersInGesture == 1) {
                     if (vncReady) {
-                        if (!blackoutTrackpadMode) {
+                        if (!blackoutTrackpadMode && !ctrl.isHeadsetKeyboardVisible()) {
                             computeDestRect(getWidth(), getHeight());
                             if (dstRect.contains(ev.getX(), ev.getY()) && dstRect.width() > 1f && dstRect.height() > 1f) {
                                 float nx = (ev.getX() - dstRect.left) / dstRect.width();
@@ -441,10 +441,19 @@ public final class VncCanvasView extends View {
                                 resetGestureState();
                                 return true;
                             }
+                        } else if (!blackoutTrackpadMode && ctrl.isHeadsetKeyboardVisible()) {
+                            float nx = Math.max(0f, Math.min(1f, ev.getX() / Math.max(1f, getWidth())));
+                            float ny = Math.max(0f, Math.min(1f, ev.getY() / Math.max(1f, getHeight())));
+                            if (ctrl.getHeadsetKeyboard().isPointInKeyboardBand(ny)) {
+                                ctrl.getHeadsetKeyboard().handleTap(nx, ny);
+                                invalidate();
+                                resetGestureState();
+                                return true;
+                            }
                         }
                         ctrl.clickAtCurrentCursor(1);
                     } else {
-                        VoiceDuplexService.sendShortcutToMac("MOUSE_CLICK:1");
+                        ctrl.tapHudPointerVoiceOnly(1);
                     }
                 }
             }

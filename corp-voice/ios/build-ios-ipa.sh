@@ -56,8 +56,8 @@ xcrun --sdk iphoneos swiftc -O \
   -target arm64-apple-ios16.0 \
   -parse-as-library \
   -import-objc-header "${SCRIPT_DIR}/PocketHUDVoiceiOS/ObjCExceptionCatcher.h" \
-  -framework UIKit -framework SwiftUI -framework AVFoundation -framework Network -framework CryptoKit -framework Security -framework CoreGraphics -framework CoreMedia -framework VideoToolbox -framework QuartzCore \
-  "${SCRIPT_DIR}/PocketHUDVoiceiOS/AppMain.swift" \
+  -framework Speech -framework Photos -framework CoreImage -framework CoreVideo -framework UIKit -framework SwiftUI -framework AVFoundation -framework Network -framework CryptoKit -framework Security -framework CoreGraphics -framework CoreMedia -framework VideoToolbox -framework QuartzCore \
+  "${SCRIPT_DIR}/PocketHUDVoiceiOS/"*.swift \
   "${WORK}/phud_rfb_ard.o" \
   "${WORK}/ObjCExceptionCatcher.o" \
   -lz \

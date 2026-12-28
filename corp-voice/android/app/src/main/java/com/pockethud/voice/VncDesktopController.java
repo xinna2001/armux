@@ -7,6 +7,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.hardware.display.DisplayManager;
 import android.os.Build;
@@ -27,6 +28,7 @@ import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -220,6 +222,20 @@ public final class VncDesktopController {
     private int fbHeight = 800;
     private float cursorX = 640f;
     private float cursorY = 400f;
+    private float hudNormX = 0.5f;
+    private float hudNormY = 0.5f;
+    private float inputAnchorNormX = 0.5f;
+    private float inputAnchorNormY = 0.45f;
+    private final HeadsetKeyboardOverlay headsetKeyboard = new HeadsetKeyboardOverlay();
+
+    private volatile boolean hudDictationActive = false;
+    private volatile String hudDictationBadge = "";
+    private volatile String hudDictationText = "";
+    private volatile String hudDictationHint = "";
+    private volatile String hudToastText = "";
+    private volatile long hudToastExpireAtMs = 0L;
+    private volatile boolean hudMrRecording = false;
+    private volatile int hudMrRecordingSeconds = 0;
 
     private volatile boolean connected = false;
     private volatile boolean connecting = false;
@@ -341,6 +357,91 @@ public final class VncDesktopController {
     public int getFbHeight() { return fbHeight; }
     public float getCursorX() { return cursorX; }
     public float getCursorY() { return cursorY; }
+    public float getHudNormX() { return hudNormX; }
+    public float getHudNormY() { return hudNormY; }
+    public float getInputAnchorNormY() { return inputAnchorNormY; }
+    public HeadsetKeyboardOverlay getHeadsetKeyboard() { return headsetKeyboard; }
+    public boolean isHeadsetKeyboardVisible() { return headsetKeyboard.isVisible(); }
+
+    public void setHeadsetKeyboardVisible(boolean visible) {
+        boolean prev = headsetKeyboard.isVisible();
+        headsetKeyboard.setVisible(visible);
+        if (visible && !prev) {
+            hudNormX = 0.50f;
+            hudNormY = headsetKeyboard.isDockAtTop() ? 0.18f : 0.82f;
+        }
+        notifyState();
+        notifyFrame();
+    }
+
+    public boolean toggleHeadsetKeyboard() {
+        boolean next = !headsetKeyboard.isVisible();
+        setHeadsetKeyboardVisible(next);
+        return next;
+    }
+
+    public void updateHudDictationOverlay(boolean active, String badge, String text, String hint) {
+        this.hudDictationActive = active;
+        this.hudDictationBadge = badge != null ? badge : "";
+        this.hudDictationText = text != null ? text : "";
+        this.hudDictationHint = hint != null ? hint : "";
+        notifyFrame();
+    }
+
+    public void showHudToast(String message) {
+        if (message == null || message.trim().isEmpty()) return;
+        this.hudToastText = message.trim();
+        final long exp = System.currentTimeMillis() + 3400L;
+        this.hudToastExpireAtMs = exp;
+        notifyFrame();
+        mainHandler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (hudToastExpireAtMs == exp) {
+                    hudToastText = "";
+                    notifyFrame();
+                }
+            }
+        }, 3500L);
+    }
+
+    public String getActiveHudToast() {
+        if (hudToastText == null || hudToastText.isEmpty()) return "";
+        return System.currentTimeMillis() <= hudToastExpireAtMs ? hudToastText : "";
+    }
+
+    public void updateHudMrRecordingState(boolean recording, int elapsedSeconds) {
+        this.hudMrRecording = recording;
+        this.hudMrRecordingSeconds = Math.max(0, elapsedSeconds);
+        notifyFrame();
+    }
+
+    /**
+     * Thread-safe snapshot of the clean Mac desktop Bitmap (without HUD timer, toast, or keyboard)
+     * for Mixed-Reality video composition.
+     */
+    public Bitmap copyCurrentDesktopBitmap() {
+        synchronized (bmpLock) {
+            if (!connected || !hasFirstFrame || frameBitmap == null || frameBitmap.isRecycled()) {
+                return null;
+            }
+            int w = frameBitmap.getWidth();
+            int h = frameBitmap.getHeight();
+            if (w <= 0 || h <= 0) return null;
+            try {
+                // The overlay is narrower than the recording, even with a Retina Mac.
+                float scale = Math.min(1f, Math.min(900f / w, 540f / h));
+                int targetW = Math.max(1, Math.round(w * scale));
+                int targetH = Math.max(1, Math.round(h * scale));
+                Bitmap frame = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
+                new Canvas(frame).drawBitmap(frameBitmap, null, new RectF(0, 0, targetW, targetH),
+                        new Paint(Paint.FILTER_BITMAP_FLAG));
+                return frame;
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+    }
 
     /**
      * Safely records/ignores `:48021` PHDV `0x17` `IDLE_HEARTBEAT` control packets from Mac
@@ -836,6 +937,10 @@ public final class VncDesktopController {
         port5900Blocked = false;
         activeSessionToken = "";
         testInputSink = null;
+        headsetKeyboard.setVisible(false);
+        hudDictationActive = false;
+        hudMrRecording = false;
+        hudMrRecordingSeconds = 0;
         clearQueuedInputs();
         RfbArdCore c = this.core;
         this.core = null;
@@ -876,16 +981,208 @@ public final class VncDesktopController {
         }
     }
 
+    public void drawPartitionedWorkspaceAndHud(
+            Canvas canvas,
+            int vw,
+            int vh,
+            boolean fillFull,
+            RectF fallbackDstRect,
+            Paint bmpPaint,
+            Paint curPaint
+    ) {
+        if (vw <= 0 || vh <= 0) return;
+        boolean kbdVis = headsetKeyboard.isVisible();
+        boolean dockTop = headsetKeyboard.isDockAtTop();
+
+        if (!kbdVis) {
+            drawCurrentFrame(canvas, fallbackDstRect, bmpPaint, curPaint);
+        } else {
+            RectF deskViewport = HeadsetKeyboardOverlay.computeDesktopViewportRect(vw, vh, true, dockTop);
+            float[] winNorm = HeadsetKeyboardOverlay.computeDesktopVerticalWindowNorm(true, inputAnchorNormY);
+            synchronized (bmpLock) {
+                if (frameBitmap != null && !frameBitmap.isRecycled()) {
+                    int bw = frameBitmap.getWidth();
+                    int bh = frameBitmap.getHeight();
+                    int sy0 = Math.max(0, Math.min(bh - 1, Math.round(winNorm[0] * bh)));
+                    int sy1 = Math.max(sy0 + 1, Math.min(bh, Math.round(winNorm[1] * bh)));
+                    Rect srcRect = new Rect(0, sy0, bw, sy1);
+                    RectF dstFit;
+                    if (fillFull) {
+                        dstFit = deskViewport;
+                    } else {
+                        int sliceH = Math.max(1, sy1 - sy0);
+                        float scale = Math.min(deskViewport.width() / Math.max(1f, bw), deskViewport.height() / sliceH);
+                        float dw = bw * scale;
+                        float dh = sliceH * scale;
+                        float left = deskViewport.left + (deskViewport.width() - dw) * 0.5f;
+                        float top = deskViewport.top + (deskViewport.height() - dh) * 0.5f;
+                        dstFit = new RectF(left, top, left + dw, top + dh);
+                    }
+                    canvas.drawBitmap(frameBitmap, srcRect, dstFit, bmpPaint);
+                }
+            }
+            headsetKeyboard.draw(canvas, vw, vh, hudNormX, hudNormY);
+
+            // Crisp unified HUD cursor across both the 65% desktop band and 35% keyboard band
+            float px = hudNormX * vw;
+            float py = hudNormY * vh;
+            curPaint.setStyle(Paint.Style.FILL);
+            curPaint.setColor(0xEE5EEAD4);
+            canvas.drawCircle(px, py, 7.5f, curPaint);
+            curPaint.setStyle(Paint.Style.STROKE);
+            curPaint.setStrokeWidth(2.2f);
+            curPaint.setColor(Color.WHITE);
+            canvas.drawCircle(px, py, 7.5f, curPaint);
+        }
+
+        drawHudStatusOverlays(canvas, vw, vh);
+    }
+
+    public void drawHudStatusOverlays(Canvas canvas, int vw, int vh) {
+        if (vw <= 0 || vh <= 0) return;
+        Paint boxPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        strokePaint.setStyle(Paint.Style.STROKE);
+        Paint txtPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        txtPaint.setFakeBoldText(true);
+
+        // 1. Top-left Mixed-Reality Recording Timer Badge (HUD-only, never baked into MP4!)
+        if (hudMrRecording) {
+            int mins = hudMrRecordingSeconds / 60;
+            int secs = hudMrRecordingSeconds % 60;
+            String timerStr = String.format(Locale.US, "%02d:%02d", mins, secs);
+            float pillH = Math.max(28f, vh * 0.052f);
+            float pillW = pillH * 2.95f;
+            float left = vw * 0.024f;
+            float top = vh * 0.032f;
+            RectF r = new RectF(left, top, left + pillW, top + pillH);
+            boxPaint.setStyle(Paint.Style.FILL);
+            boxPaint.setColor(0xE8120E0E);
+            canvas.drawRoundRect(r, pillH * 0.5f, pillH * 0.5f, boxPaint);
+            strokePaint.setStrokeWidth(1.4f);
+            strokePaint.setColor(0x55FFFFFF);
+            canvas.drawRoundRect(r, pillH * 0.5f, pillH * 0.5f, strokePaint);
+
+            boxPaint.setColor(0xFFFF5755);
+            canvas.drawCircle(left + pillH * 0.48f, top + pillH * 0.5f, pillH * 0.16f, boxPaint);
+
+            txtPaint.setTextAlign(Paint.Align.LEFT);
+            txtPaint.setColor(Color.WHITE);
+            txtPaint.setTextSize(pillH * 0.46f);
+            canvas.drawText(timerStr, left + pillH * 0.82f, top + pillH * 0.66f, txtPaint);
+        }
+
+        // 2. Bottom-center Live Dictation `.spot` Capsule
+        if (hudDictationActive) {
+            String badge = hudDictationBadge.isEmpty() ? "正在听写" : hudDictationBadge;
+            String body = hudDictationText.isEmpty() ? "..." : hudDictationText;
+            if (body.length() > 28) {
+                body = "…" + body.substring(body.length() - 27);
+            }
+            String full = badge + "  |  " + body
+                    + (hudDictationHint.isEmpty() ? "" : ("   " + hudDictationHint));
+            float spotH = Math.max(36f, vh * 0.068f);
+            float fontPx = spotH * 0.38f;
+            txtPaint.setTextSize(fontPx);
+            txtPaint.setTextAlign(Paint.Align.CENTER);
+            float estW = Math.min(vw * 0.88f, Math.max(vw * 0.36f, full.length() * fontPx * 0.72f + spotH));
+            float left = (vw - estW) * 0.5f;
+            float bottomBase = headsetKeyboard.isVisible() && !headsetKeyboard.isDockAtTop()
+                    ? (vh * HeadsetKeyboardOverlay.DESKTOP_BAND_FRAC - spotH * 0.35f)
+                    : (vh * 0.86f);
+            RectF r = new RectF(left, bottomBase - spotH, left + estW, bottomBase);
+            boxPaint.setStyle(Paint.Style.FILL);
+            boxPaint.setColor(0xF50C1824);
+            canvas.drawRoundRect(r, spotH * 0.5f, spotH * 0.5f, boxPaint);
+            strokePaint.setStrokeWidth(1.5f);
+            strokePaint.setColor(0x587DF6D9);
+            canvas.drawRoundRect(r, spotH * 0.5f, spotH * 0.5f, strokePaint);
+            txtPaint.setColor(0xFFE6FFFA);
+            canvas.drawText(full, vw * 0.5f, r.top + spotH * 0.63f, txtPaint);
+        }
+
+        // 3. Top-center Spatial Toast Capsule
+        String toast = getActiveHudToast();
+        if (!toast.isEmpty()) {
+            float th = Math.max(34f, vh * 0.062f);
+            float fontPx = th * 0.40f;
+            txtPaint.setTextSize(fontPx);
+            txtPaint.setTextAlign(Paint.Align.CENTER);
+            float tw = Math.min(vw * 0.90f, Math.max(vw * 0.32f, toast.length() * fontPx * 0.82f + th * 1.2f));
+            float left = (vw - tw) * 0.5f;
+            float top = vh * 0.055f;
+            RectF r = new RectF(left, top, left + tw, top + th);
+            boxPaint.setStyle(Paint.Style.FILL);
+            boxPaint.setColor(0xF007141F);
+            canvas.drawRoundRect(r, th * 0.5f, th * 0.5f, boxPaint);
+            strokePaint.setStrokeWidth(1.4f);
+            strokePaint.setColor(0x66A7FAE5);
+            canvas.drawRoundRect(r, th * 0.5f, th * 0.5f, strokePaint);
+            txtPaint.setColor(0xFFF1F5F9);
+            canvas.drawText(toast, vw * 0.5f, top + th * 0.64f, txtPaint);
+        }
+    }
+
     public void moveCursorRelative(float dxScreen, float dyScreen, float sensitivity) {
         RfbArdCore c = this.core;
         long gen = sessionGen.get();
         if (c == null || !connected) return;
+
+        if (headsetKeyboard.isVisible()) {
+            float refW = Math.max(1f, fbWidth);
+            float refH = Math.max(1f, fbHeight);
+            hudNormX = Math.max(0f, Math.min(1f, hudNormX + (dxScreen * sensitivity) / refW));
+            hudNormY = Math.max(0f, Math.min(1f, hudNormY + (dyScreen * sensitivity) / refH));
+            if (!headsetKeyboard.isPointInKeyboardBand(hudNormY)) {
+                float deskNormY = HeadsetKeyboardOverlay.mapViewportYToDesktopNormY(
+                        hudNormY, true, headsetKeyboard.isDockAtTop(), inputAnchorNormY);
+                cursorX = Math.max(0f, Math.min(fbWidth - 1f, hudNormX * fbWidth));
+                cursorY = Math.max(0f, Math.min(fbHeight - 1f, deskNormY * fbHeight));
+                final int ix = Math.round(cursorX);
+                final int iy = Math.round(cursorY);
+                enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_MOVE, ix, iy, 0, null, 0, false));
+            }
+            notifyFrame();
+            return;
+        }
+
         cursorX = Math.max(0f, Math.min(fbWidth - 1f, cursorX + dxScreen * sensitivity));
         cursorY = Math.max(0f, Math.min(fbHeight - 1f, cursorY + dyScreen * sensitivity));
+        if (fbWidth > 1 && fbHeight > 1) {
+            hudNormX = cursorX / fbWidth;
+            hudNormY = cursorY / fbHeight;
+        }
         final int ix = Math.round(cursorX);
         final int iy = Math.round(cursorY);
         enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_MOVE, ix, iy, 0, null, 0, false));
         notifyFrame();
+    }
+
+    public void moveHudPointerVoiceOnly(float dxScreen, float dyScreen, float sensitivity) {
+        hudNormX = Math.max(0f, Math.min(1f, hudNormX + (dxScreen * sensitivity) / 1280f));
+        hudNormY = Math.max(0f, Math.min(1f, hudNormY + (dyScreen * sensitivity) / 800f));
+        if (!headsetKeyboard.isVisible() || !headsetKeyboard.isPointInKeyboardBand(hudNormY)) {
+            int mdx = Math.round(dxScreen * sensitivity * 1.35f);
+            int mdy = Math.round(dyScreen * sensitivity * 1.35f);
+            if (mdx != 0 || mdy != 0) {
+                VoiceDuplexService.sendShortcutToMac("MOUSE_REL:" + mdx + "," + mdy);
+            }
+        }
+        notifyFrame();
+    }
+
+    public boolean tapHudPointerVoiceOnly(int buttonMask) {
+        if (buttonMask == 1 && headsetKeyboard.isVisible() && headsetKeyboard.isPointInKeyboardBand(hudNormY)) {
+            boolean wasVis = headsetKeyboard.isVisible();
+            boolean handled = headsetKeyboard.handleTap(hudNormX, hudNormY);
+            if (wasVis != headsetKeyboard.isVisible()) {
+                notifyState();
+            }
+            notifyFrame();
+            return handled;
+        }
+        VoiceDuplexService.sendShortcutToMac(buttonMask == 2 ? "MOUSE_CLICK:2" : "MOUSE_CLICK:1");
+        return true;
     }
 
     public void moveCursorAbsoluteAndClick(float normX, float normY, final int buttonMask) {
@@ -894,6 +1191,12 @@ public final class VncDesktopController {
         if (c == null || !connected) return;
         cursorX = Math.max(0f, Math.min(fbWidth - 1f, normX * fbWidth));
         cursorY = Math.max(0f, Math.min(fbHeight - 1f, normY * fbHeight));
+        hudNormX = Math.max(0f, Math.min(1f, normX));
+        hudNormY = Math.max(0f, Math.min(1f, normY));
+        if (buttonMask == 1) {
+            inputAnchorNormX = hudNormX;
+            inputAnchorNormY = hudNormY;
+        }
         final int ix = Math.round(cursorX);
         final int iy = Math.round(cursorY);
         enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_CLICK, ix, iy, buttonMask, null, 0, false));
@@ -901,9 +1204,22 @@ public final class VncDesktopController {
     }
 
     public void clickAtCurrentCursor(final int buttonMask) {
+        if (buttonMask == 1 && headsetKeyboard.isVisible() && headsetKeyboard.isPointInKeyboardBand(hudNormY)) {
+            boolean wasVis = headsetKeyboard.isVisible();
+            headsetKeyboard.handleTap(hudNormX, hudNormY);
+            if (wasVis != headsetKeyboard.isVisible()) {
+                notifyState();
+            }
+            notifyFrame();
+            return;
+        }
         RfbArdCore c = this.core;
         long gen = sessionGen.get();
         if (c == null || !connected) return;
+        if (buttonMask == 1 && fbWidth > 1 && fbHeight > 1) {
+            inputAnchorNormX = Math.max(0f, Math.min(1f, cursorX / fbWidth));
+            inputAnchorNormY = Math.max(0f, Math.min(1f, cursorY / fbHeight));
+        }
         final int ix = Math.round(cursorX);
         final int iy = Math.round(cursorY);
         enqueueInput(new QueuedVncInput(gen, c, InputKind.POINTER_CLICK, ix, iy, buttonMask, null, 0, false));
@@ -1116,7 +1432,7 @@ public final class VncDesktopController {
                 float top = (vh - dh) * 0.5f;
                 dst.set(left, top, left + dw, top + dh);
             }
-            drawCurrentFrame(canvas, dst, bmpPaint, curPaint);
+            drawPartitionedWorkspaceAndHud(canvas, vw, vh, glassesFillFullScreen, dst, bmpPaint, curPaint);
         }
     }
 }

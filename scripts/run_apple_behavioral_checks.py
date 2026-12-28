@@ -964,6 +964,7 @@ final class Channel {{
     func moveNormalized(nx: CGFloat, ny: CGFloat) {{ moves += 1 }}
     func sendCommand(_ msg: String, haptic: Bool) {{}}
     func updateCursorState(normCursor: CGPoint, logicalSize: CGSize, userTouching: Bool) {{}}
+    func setViewportZoom(scale: CGFloat) {{}}
     func currentAuthoritativeStreamFormat() -> (streamEpoch: UInt64, formatVersion: UInt64) {{
         return (authoritativeStreamEpoch, authoritativeFormatVersion)
     }}
@@ -1120,6 +1121,8 @@ final class Hub {{
     func currentLogicalSessionEpoch() -> UInt64 {{ 1 }}
     func isEpochActive(_ epoch: UInt64) -> Bool {{ epoch == 1 }}
     func phoneDisplayedContentRect(fallbackBounds: CGSize) -> CGRect {{ CGRect(origin: .zero, size: fallbackBounds) }}
+    var gestureStops = 0
+    func endVoiceAndCaptureGestures() {{ gestureStops += 1 }}
     func cancelAllTrackpadInteractions(endActiveDrag: Bool = true) {{}}
     func syncOffMainCanvasSnapshot() {{}}
     func resetMeasuredFps() {{}}
@@ -1144,7 +1147,12 @@ for z: CGFloat in [1.0, 2.5] {{
             let key = DesktopCornerKeyboardSpec.buildKeys(rightAligned: corner, shifted: false).first(where: {{ $0.id == "a" }})!
             func invert(_ p: CGFloat) -> CGFloat {{ p >= 0.5 ? 1.0 + (p - 1.0) / z : p / z }}
             hub.normCursor = CGPoint(x: invert(key.normRect.midX) - 0.001, y: invert(key.normRect.midY))
+            let viewport = DesktopCornerKeyboardSpec.visibleDesktop(bottomKeyboard:corner)
+            precondition(!viewport.intersects(DesktopCornerKeyboardSpec.panelNormRect(rightAligned:corner)))
+            hub.hudCursorNorm = CGPoint(x:key.normRect.midX - 0.001, y:key.normRect.midY)
+            let untouched = hub.normCursor
             hub.routePointerDelta(rawDx: 1, rawDy: 0, surfaceWidth: 390)
+            precondition(hub.normCursor == untouched, "Hovering on keys must not move Mac cursor")
             hub.onFingerGestureEnded()
             RunLoop.main.run(until: Date(timeIntervalSinceNow: wait))
             if !hub.video.touch {{
@@ -1209,6 +1217,7 @@ do {{
     // 1) Dual-channel out-of-order lock gate: :48021 reports LOCKED (seq=2, minEncodeEpoch=9) while :48020 sends stale UNLOCKED (seq=1)
     hub.onVideoReportedMacLockState(true, lockSeq: 2, minEncodeEpoch: 9, epoch: 1)
     hub.onVoiceReportedMacLockState(false, lockSeq: 1, epoch: 1)
+    precondition(hub.gestureStops > 0, "Lock must end Fn and Eye")
     let clearsFromTransition = (phoneCanvas.clearedVideo, glassesCanvas.clearedVideo)
     syncRealUiBindings()
     hub.routePointerDelta(rawDx: 12, rawDy: 8, surfaceWidth: 390)
@@ -1341,7 +1350,9 @@ do {{
     hub.handleGlassesUnplugged(expectedEpoch: 1)
     precondition(hub.voice.disconnectReasons.isEmpty, "Spurious unplug without verified external glasses must NEVER disconnect session")
     hub.hadVerifiedExternalGlassesInSession = true
+    let stops = hub.gestureStops
     hub.handleGlassesUnplugged(expectedEpoch: 1)
+    precondition(hub.gestureStops == stops + 1, "Unplug must end Fn and Eye")
     print("verified glasses unplug -> reasons:", hub.voice.disconnectReasons)
     precondition(hub.voice.disconnectReasons == ["GLASSES_UNPLUG"], "Verified external glasses unplug must emit GLASSES_UNPLUG")
 }}
