@@ -535,10 +535,19 @@ public final class Insets {
     public final int left = 0, top = 0, right = 0, bottom = 0;
 }
 """,
+        "android/graphics/PorterDuff.java": """
+package android.graphics;
+public class PorterDuff {
+    public enum Mode { CLEAR }
+}
+""",
         "android/graphics/Matrix.java": """
 package android.graphics;
 public class Matrix {
     public void setTranslate(float dx, float dy) {}
+    public boolean setPolyToPoly(float[] src, int srcIndex, float[] dst, int dstIndex, int pointCount) {
+        return pointCount == 4;
+    }
 }
 """,
         "android/graphics/Shader.java": """
@@ -673,6 +682,7 @@ public class Canvas {
     public void translate(float dx, float dy) {}
     public void scale(float sx, float sy) {}
     public void drawColor(int color) {}
+    public void drawColor(int color, PorterDuff.Mode mode) {}
     public void drawLine(float startX, float startY, float stopX, float stopY, Paint paint) {}
     public void drawPath(Path path, Paint paint) {}
     public void drawCircle(float cx, float cy, float radius, Paint paint) {}
@@ -681,6 +691,7 @@ public class Canvas {
     public void drawArc(RectF oval, float startAngle, float sweepAngle, boolean useCenter, Paint paint) {}
     public void drawText(String text, float x, float y, Paint paint) {}
     public void drawBitmap(Bitmap bitmap, Rect src, RectF dst, Paint paint) {}
+    public void drawBitmap(Bitmap bitmap, Matrix matrix, Paint paint) {}
 }
 """,
         "android/graphics/drawable/Drawable.java": "package android.graphics.drawable; public class Drawable {}",
@@ -816,6 +827,7 @@ public class View {
     public static final int INVISIBLE = 4;
     public static final int GONE = 8;
     public interface OnClickListener { void onClick(View v); }
+    public interface OnLongClickListener { boolean onLongClick(View v); }
     public interface OnTouchListener { boolean onTouch(View v, MotionEvent event); }
     public interface OnApplyWindowInsetsListener { WindowInsets onApplyWindowInsets(View v, WindowInsets insets); }
     private final Context ctx;
@@ -834,6 +846,7 @@ public class View {
     public void setElevation(float elevation) {}
     public void setLayoutParams(ViewGroup.LayoutParams params) {}
     public void setOnClickListener(OnClickListener l) {}
+    public void setOnLongClickListener(OnLongClickListener l) {}
     public void setOnTouchListener(OnTouchListener l) {}
     public void setOnApplyWindowInsetsListener(OnApplyWindowInsetsListener listener) {}
     public boolean performHapticFeedback(int feedbackConstant) { return true; }
@@ -1123,6 +1136,7 @@ public class AlertDialog implements DialogInterface {
     }
     public void setOnDismissListener(DialogInterface.OnDismissListener listener) {}
     public void show() {}
+    public void dismiss() {}
 }
 """,
         "android/app/Presentation.java": """
@@ -1559,15 +1573,15 @@ class CorpVoiceEditionTest(unittest.TestCase):
 
         ver_meta = json.loads(
             subprocess.check_output(
-                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.4"],
+                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.5"],
                 text=True,
             )
         )
         exp_ver = ver_meta["display_version"]
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
-        self.assertEqual(exp_ver, "1.8.4")
-        self.assertEqual(exp_build, "10804900")
+        self.assertEqual(exp_ver, "1.8.5")
+        self.assertEqual(exp_build, "10805900")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1831,24 +1845,24 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.4 (10804900)
-        for cli_args in ([], ["1.8.4"], ["--version", "1.8.4"]):
+        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.5 (10805900)
+        for cli_args in ([], ["1.8.5"], ["--version", "1.8.5"]):
             meta = json.loads(
                 subprocess.check_output(
                     [sys.executable, str(COMPUTE_VERSION_SCRIPT), *cli_args],
                     text=True,
                 )
             )
-            self.assertEqual(meta["version"], "1.8.4")
-            self.assertEqual(meta["display_version"], "1.8.4")
-            self.assertEqual(meta["marketing_version"], "1.8.4")
-            self.assertEqual(meta["voice_tag"], "voice-v1.8.4")
+            self.assertEqual(meta["version"], "1.8.5")
+            self.assertEqual(meta["display_version"], "1.8.5")
+            self.assertEqual(meta["marketing_version"], "1.8.5")
+            self.assertEqual(meta["voice_tag"], "voice-v1.8.5")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10804900)
+            self.assertEqual(meta["build_number"], 10805900)
 
-        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900 < 10803900 < 10804900
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900 < 10803900 < 10804900 < 10805900
         self.assertTrue(
-            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900 < 10803900 < 10804900
+            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900 < 10803900 < 10804900 < 10805900
         )
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
@@ -1893,6 +1907,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
             ("1.8.3", None, 10803900),
             ("1.8.4-rc1", None, 10804500),
             ("1.8.4", None, 10804900),
+            ("1.8.5-rc1", None, 10805500),
+            ("1.8.5", None, 10805900),
         ]
         for ver, rev, expected_bnum in progression_specs:
             cmd = [sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", ver]
@@ -2815,6 +2831,28 @@ public final class AndroidV174BehavioralDriver {
         dictCoord.onServerMeta("DICT:" + earlyId + ":INSERTED");
         assertTrue(dictCoord.getState() == VoiceDictationCoordinator.State.IDLE, "Expected final receipt");
 
+        // 11b-reason. Verify DICT_REASON:<id>:<code> diagnostic mapping & unrelated-id isolation
+        String[][] reasonCases = new String[][]{
+                {"FOCUS", "光标"},
+                {"ACCESS", "辅助功能"},
+                {"SECURE", "密码框"},
+                {"CHANGED", "切换"},
+                {"LOCKED", "解锁"},
+                {"WRITE", "插入"}
+        };
+        for (String[] rc : reasonCases) {
+            dictSentCmds.clear();
+            dictToasts.clear();
+            dictCoord.beginHold(dictCtx);
+            String rid = dictCoord.getActiveDictId();
+            dictCoord.onServerMeta("DICT_REASON:deadbeef:ACCESS");
+            dictCoord.onServerMeta("DICT_REASON:" + rid + ":" + rc[0]);
+            dictCoord.onServerMeta("DICT:" + rid + ":BLOCKED");
+            assertTrue(dictCoord.getState() == VoiceDictationCoordinator.State.IDLE, "DICT_REASON+BLOCKED must return IDLE");
+            assertTrue(!dictToasts.isEmpty() && dictToasts.get(dictToasts.size() - 1).contains(rc[1]),
+                    "Expected DICT_REASON toast containing '" + rc[1] + "', got: " + dictToasts);
+        }
+
         // 11c. Neither Mac DoubaoIme nor Phone SpeechRecognizer available -> exact "电脑、手机听写不可用"
         dictSentCmds.clear();
         dictToasts.clear();
@@ -2966,14 +3004,134 @@ public final class AndroidV174BehavioralDriver {
             eyeCtrlSrv.close();
         }
 
-        // Verify 60% Mixed-Reality frame compositing produces valid 1280x720 output & NV12 buffer
+        // Verify 1080p30 A/B Mixed-Reality framing, 16:10 + 16:9 pixel parity, EyeMotionEstimator & NV12 buffer
+        assertTrue(XrealEyeCameraController.MR_WIDTH == 1920 && XrealEyeCameraController.MR_HEIGHT == 1080,
+                "MR output master must be 1920x1080");
+        assertTrue(XrealEyeCameraController.MR_FPS == 30 && XrealEyeCameraController.MR_BITRATE == 12_000_000,
+                "MR output target must be 30fps @ 12Mbps");
+
+        // Exact pixel parity with iOS EyeComposition (3456x2234 MacBook Pro & 1920x1080 16:9)
+        android.graphics.RectF rect3456A = XrealEyeCameraController.computeDesktopRect(
+                3456, 2234, XrealEyeCameraController.CompositionStyle.FIRST_PERSON);
+        assertTrue(Math.abs(rect3456A.width() - 1504f) <= 1f && Math.abs(rect3456A.height() - 972f) <= 1f,
+                "3456x2234 Style A must be 1504x972, got " + rect3456A.width() + "x" + rect3456A.height());
+        assertTrue(Math.abs((rect3456A.top + rect3456A.height() * 0.5f) - 1080f * 0.48f) <= 1f,
+                "Desktop vertical center must sit at 48% from top");
+
+        android.graphics.RectF rect3456B = XrealEyeCameraController.computeDesktopRect(
+                3456, 2234, XrealEyeCameraController.CompositionStyle.ENVIRONMENT);
+        assertTrue(Math.abs(rect3456B.width() - 1303f) <= 1f && Math.abs(rect3456B.height() - 842f) <= 1f,
+                "3456x2234 Style B must be 1303x842, got " + rect3456B.width() + "x" + rect3456B.height());
+        assertTrue(XrealEyeCameraController.CompositionStyle.FIRST_PERSON.alpha == 255
+                && XrealEyeCameraController.CompositionStyle.ENVIRONMENT.alpha == 240,
+                "Style A must be 100% opaque (255) and Style B 94% optical see-through (240)");
+
+        android.graphics.RectF rect1080A = XrealEyeCameraController.computeDesktopRect(
+                1920, 1080, XrealEyeCameraController.CompositionStyle.FIRST_PERSON);
+        assertTrue(Math.abs(rect1080A.width() - 1613f) <= 1f && Math.abs(rect1080A.height() - 907f) <= 1f,
+                "1920x1080 Style A must be 1613x907, got " + rect1080A.width() + "x" + rect1080A.height());
+
+        android.graphics.RectF rect1080B = XrealEyeCameraController.computeDesktopRect(
+                1920, 1080, XrealEyeCameraController.CompositionStyle.ENVIRONMENT);
+        assertTrue(Math.abs(rect1080B.width() - 1344f) <= 1f && Math.abs(rect1080B.height() - 756f) <= 1f,
+                "1920x1080 Style B must be 1344x756, got " + rect1080B.width() + "x" + rect1080B.height());
+
+        // Verify EyeMotionEstimator stillness, local foreground rejection, pan follow, decay recovery & 4-corner bounds
+        final int mw = XrealEyeCameraController.EyeMotionEstimator.WIDTH;
+        final int mh = XrealEyeCameraController.EyeMotionEstimator.HEIGHT;
+        int[] baseScene = new int[mw * mh];
+        long lcg = 117L;
+        for (int i = 0; i < baseScene.length; i++) {
+            lcg = (lcg * 1664525L + 1013904223L) & 0xFFFFFFFFL;
+            baseScene[i] = (int) ((lcg >>> 24) & 0xFF);
+        }
+        int[] localMoved = java.util.Arrays.copyOf(baseScene, baseScene.length);
+        int[] globalPan2 = java.util.Arrays.copyOf(baseScene, baseScene.length);
+        for (int y = 0; y < mh; y++) {
+            for (int x = 0; x < mw; x++) {
+                globalPan2[y * mw + x] = baseScene[y * mw + ((x + mw - 2) % mw)];
+                if (x > mw / 3 && x < (mw * 2) / 3 && y > mh / 3 && y < (mh * 2) / 3) {
+                    localMoved[y * mw + x] = baseScene[y * mw + ((x + mw - 4) % mw)];
+                }
+            }
+        }
+        XrealEyeCameraController.EyeMotionEstimator est = new XrealEyeCameraController.EyeMotionEstimator();
+        for (int n = 0; n < 5; n++) {
+            assertTrue(est.update(baseScene, n / 30.0).isStill(), "Still scene must yield exact 0 motion");
+        }
+        assertTrue(est.update(localMoved, 5.0 / 30.0).isStill(), "Foreground hand/cup crossing center must be ignored");
+        XrealEyeCameraController.EyeMotion panShift = est.update(globalPan2, 6.0 / 30.0);
+        assertTrue(panShift.x > 0.0 && panShift.x < 0.028 && Math.abs(panShift.y) < 0.001,
+                "Expected bounded positive pan motion, got x=" + panShift.x + " y=" + panShift.y);
+        for (int n = 7; n <= 44; n++) {
+            XrealEyeCameraController.EyeMotion settled = est.update(globalPan2, n / 30.0);
+            if (n == 44) assertTrue(settled.isStill(), "Sustained stop must decay cleanly back to exact stillness");
+        }
+        assertTrue(est.update(baseScene, 45.0 / 30.0).x < 0.0, "Reverse pan must produce opposite sign");
+        int[] flatGray = new int[mw * mh];
+        java.util.Arrays.fill(flatGray, 70);
+        for (int n = 46; n <= 67; n++) {
+            XrealEyeCameraController.EyeMotion lost = est.update(flatGray, n / 30.0);
+            if (n == 67) assertTrue(lost.isStill(), "Texture loss must settle rapidly to stillness without drift");
+        }
+        assertTrue(est.update(baseScene, 4.0).isStill(), "Stale timestamp gap (>0.18s) must reset cleanly");
+
+        int[][] aspectSources = new int[][]{{3456, 2234}, {3840, 2160}, {1920, 1080}, {1180, 2340}, {3080, 1140}};
+        for (XrealEyeCameraController.CompositionStyle st : XrealEyeCameraController.CompositionStyle.values()) {
+            for (int[] srcDim : aspectSources) {
+                android.graphics.RectF box = XrealEyeCameraController.computeDesktopRect(srcDim[0], srcDim[1], st);
+                for (double sx : new double[]{-1.0, 1.0}) {
+                    for (double sy : new double[]{-1.0, 1.0}) {
+                        for (double sr : new double[]{-1.0, 1.0}) {
+                            float[] quad = XrealEyeCameraController.computeProjectedCorners(
+                                    box, new XrealEyeCameraController.EyeMotion(sx * 0.027, sy * 0.016, sr * 0.014));
+                            for (int qi = 0; qi < 4; qi++) {
+                                float qx = quad[qi * 2], qy = quad[qi * 2 + 1];
+                                assertTrue(qx >= 9f && qx <= 1911f && qy >= 9f && qy <= 1071f,
+                                        "Projected corner out of 10px safe inset: (" + qx + "," + qy + ")");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         android.graphics.Bitmap bgEye = android.graphics.Bitmap.createBitmap(1280, 720, android.graphics.Bitmap.Config.ARGB_8888);
-        android.graphics.Bitmap fgMac = android.graphics.Bitmap.createBitmap(1440, 900, android.graphics.Bitmap.Config.ARGB_8888);
+        android.graphics.Bitmap fgMac = android.graphics.Bitmap.createBitmap(1920, 1080, android.graphics.Bitmap.Config.ARGB_8888);
         android.graphics.Bitmap mrOut = XrealEyeCameraController.compositeMixedRealityFrame(
-                bgEye, fgMac, XrealEyeCameraController.DEFAULT_DESKTOP_WINDOW_WIDTH_RATIO, XrealEyeCameraController.DEFAULT_DESKTOP_WINDOW_ALPHA);
-        assertTrue(mrOut.getWidth() == 1280 && mrOut.getHeight() == 720, "Composited MR frame must be 1280x720");
-        byte[] nv12 = XrealEyeCameraController.bitmapToNv12(mrOut, 1280, 720);
-        assertTrue(nv12.length == 1280 * 720 * 3 / 2, "NV12 frame byte size must equal 1382400");
+                bgEye, fgMac, XrealEyeCameraController.CompositionStyle.FIRST_PERSON, panShift, null);
+        assertTrue(mrOut.getWidth() == 1920 && mrOut.getHeight() == 1080, "Composited MR frame must be 1920x1080");
+        byte[] nv12 = XrealEyeCameraController.bitmapToNv12(mrOut, 1920, 1080);
+        assertTrue(nv12.length == 1920 * 1080 * 3 / 2, "NV12 frame byte size must equal 3110400");
+
+        // Verify VncDesktopController.renderEyeWorkspaceBitmap() zoom crop & 35/65 headset keyboard workspace
+        VncDesktopController wsCtrl = VncDesktopController.get();
+        java.lang.reflect.Field fbField = VncDesktopController.class.getDeclaredField("frameBitmap");
+        fbField.setAccessible(true);
+        java.lang.reflect.Field firstField = VncDesktopController.class.getDeclaredField("hasFirstFrame");
+        firstField.setAccessible(true);
+        wsCtrl.attachConnectedSinkForTest(new VncDesktopController.InputSinkForTest() {
+            @Override public void onPointer(int buttonMask, int x, int y) {}
+            @Override public void onText(String text) {}
+            @Override public void onKey(boolean down, int keysym) {}
+        }, 0L, 0L);
+        fbField.set(wsCtrl, android.graphics.Bitmap.createBitmap(3456, 2234, android.graphics.Bitmap.Config.ARGB_8888));
+        firstField.setBoolean(wsCtrl, true);
+        wsCtrl.setViewportZoomScale(2.0f);
+        android.graphics.Bitmap wsZoomed = wsCtrl.renderEyeWorkspaceBitmap();
+        assertTrue(wsZoomed != null && wsZoomed.getWidth() == 1728 && wsZoomed.getHeight() == 1117,
+                "2x zoomed 3456x2234 workspace must crop to 1728x1117, got "
+                        + (wsZoomed == null ? "null" : (wsZoomed.getWidth() + "x" + wsZoomed.getHeight())));
+        wsCtrl.setViewportZoomScale(1.0f);
+        wsCtrl.setHeadsetKeyboardVisible(true);
+        android.graphics.Bitmap wsKbdBottom = wsCtrl.renderEyeWorkspaceBitmap();
+        assertTrue(wsKbdBottom != null && wsKbdBottom.getWidth() == 1920 && wsKbdBottom.getHeight() == 1080,
+                "35/65 keyboard workspace must render 1920x1080");
+        wsCtrl.getHeadsetKeyboard().setDockAtTop(true);
+        android.graphics.Bitmap wsKbdTop = wsCtrl.renderEyeWorkspaceBitmap();
+        assertTrue(wsKbdTop != null && wsKbdTop.getWidth() == 1920 && wsKbdTop.getHeight() == 1080,
+                "Top-swapped 35/65 keyboard workspace must render 1920x1080");
+        wsCtrl.stop();
 
         System.out.println("ENVELOPE=" + sealed);
     }
@@ -3073,6 +3231,8 @@ public final class AndroidV174BehavioralDriver {
             ]
             if sys.platform == "darwin":
                 cmd += [
+                    str(CORP_VOICE_DIR / "macos/VoiceBridge/FrontmostApplication.m"),
+                    "-framework", "AppKit",
                     "-framework",
                     "CoreAudio",
                     "-framework",
@@ -4464,7 +4624,7 @@ sleep 30
                 "-Wall",
                 "-Wextra",
                 "-Werror",
-                '-DPHUD_BRIDGE_VERSION="1.8.4"',
+                '-DPHUD_BRIDGE_VERSION="1.8.5"',
                 str(CORP_VOICE_DIR / "macos/VoiceBridge/pockethud_voice_bridge.c"),
                 str(CORP_VOICE_DIR / "common/phud_rfb_ard.c"),
                 "-lpthread",
@@ -4475,6 +4635,8 @@ sleep 30
             ]
             if sys.platform == "darwin":
                 compile_cmd[6:6] = [
+                    str(CORP_VOICE_DIR / "macos/VoiceBridge/FrontmostApplication.m"),
+                    "-framework", "AppKit",
                     "-framework",
                     "CoreAudio",
                     "-framework",
@@ -4483,12 +4645,14 @@ sleep 30
                     "CoreFoundation",
                     "-framework",
                     "ApplicationServices",
+                    "-framework",
+                    "Carbon",
                 ]
             cres = subprocess.run(compile_cmd, capture_output=True, text=True)
             self.assertEqual(cres.returncode, 0, f"Bridge compile failed:\n{cres.stderr}")
             sres = subprocess.run([str(bridge_bin), "--self-test"], capture_output=True, text=True)
             self.assertEqual(sres.returncode, 0, f"Bridge self-test failed:\n{sres.stderr}\n{sres.stdout}")
-            self.assertIn("v1.8.4", sres.stdout)
+            self.assertIn("v1.8.5", sres.stdout)
 
             # 2) Compile phud_rfb_ard shared library and test non-continuous :5900 unlock lease against mock RFB server
             so_ext = ".dylib" if sys.platform == "darwin" else ".so"
@@ -4636,7 +4800,7 @@ sleep 30
             self.assertTrue(observed["sent_non_visual"])
             self.assertNotIn("unexpected_client_bytes", observed)
 
-            # 3) Emit all Swift behavioral check harnesses for v1.8.4 and run C11 audio_switch check
+            # 3) Emit all Swift behavioral check harnesses for v1.8.5 and run C11 audio_switch check
             emit_dir = tmp_path / "emitted-swift"
             emit_res = subprocess.run(
                 [
@@ -4644,7 +4808,7 @@ sleep 30
                     str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"),
                     str(REPO_ROOT),
                     "--version",
-                    "1.8.4",
+                    "1.8.5",
                     "--emit-only",
                     str(emit_dir),
                 ],
@@ -4662,7 +4826,7 @@ sleep 30
                 self.assertTrue((emit_dir / req_swift).is_file(), f"Missing emitted {req_swift}")
 
             c_chk = subprocess.run(
-                [sys.executable, str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"), str(REPO_ROOT), "--version", "1.8.4"],
+                [sys.executable, str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"), str(REPO_ROOT), "--version", "1.8.5"],
                 capture_output=True,
                 text=True,
             )
@@ -4714,6 +4878,29 @@ sleep 30
         self.assertIn("bottomUpdateCapsule.centerYAnchor.constraint(equalTo: card.bottomAnchor, constant: 23)", mac_src)
         self.assertNotIn("titlebarUpdateBtn", mac_src)
         self.assertIn("override func hitTest(_ point: NSPoint) -> NSView?", mac_src)
+        # v1.8.5 3.5K LAN cap, sticky weak-net downshift, hover scroll phase, DoubaoIme Fn & 2x2 4-char capture popover
+        dict_mac_src = (CORP_VOICE_DIR / "macos/VoiceBridge/phud_dictation_mac.h").read_text(encoding="utf-8")
+        ios_eye_cap = (CORP_VOICE_DIR / "ios/PocketHUDVoiceiOS/EyeCapture.swift").read_text(encoding="utf-8")
+        and_main_src = (CORP_VOICE_DIR / "android/app/src/main/java/com/pockethud/voice/VoiceMainActivity.java").read_text(encoding="utf-8")
+        self.assertIn("activeStreamIsRouted ? 2560 : 3456", mac_src)
+        self.assertIn("stickyRoutedCongestionUntilUptime", mac_src)
+        self.assertIn("stickyRoutedPeerUntilUptime", mac_src)
+        self.assertIn("scrollWheelEventScrollPhase", mac_src)
+        self.assertIn("typeAiSessionState: UInt8 = 0x1B", mac_src)
+        self.assertIn("AXManualAccessibility", dict_mac_src)
+        self.assertIn("IsSecureEventInputEnabled()", dict_mac_src)
+        self.assertIn("dict_classify_element_security", dict_mac_src)
+        self.assertIn("SKYDIVE_ACTIVE:", bridge_src)
+        self.assertIn("lastPartialVideoPacketProgressAt", ios_src)
+        self.assertIn("congestionDownshifted", ios_src)
+        self.assertIn("GlassesCornerFocusLayoutModifier", ios_src)
+        self.assertIn("keepAwakePulseTimer", ios_src)
+        self.assertIn("HoldDictationControl()", ios_src)
+        self.assertNotIn("VoiceEyeControls()", ios_src)
+        self.assertNotIn("workspaceLayer.addView(toolsRow", and_main_src)
+        for four_char in ("实景拍照", "虚实拍照", "实景录屏", "虚实录屏"):
+            self.assertIn(four_char, ios_eye_cap)
+            self.assertIn(four_char, and_main_src)
 
 
 

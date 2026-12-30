@@ -129,6 +129,7 @@ public class VoiceDuplexService extends Service {
 
     private static volatile boolean serviceRunning = false;
     private static volatile boolean sessionConnected = false;
+    private static volatile boolean skydiveActive = false;
     private static volatile boolean micMuted = false;
     private static volatile boolean dictationFnMicOverride = false;
     private static volatile boolean phoneLocalDictationCapturing = false;
@@ -139,6 +140,14 @@ public class VoiceDuplexService extends Service {
     private static volatile String activeFeishuStateText = "";
     private static volatile long feishuEventSeq = 0L;
     private static volatile VoiceDuplexService activeInstance = null;
+
+    public static boolean isSkydiveActive() {
+        return skydiveActive && sessionConnected;
+    }
+
+    public static void setSkydiveActiveOptimistic(boolean active) {
+        skydiveActive = active;
+    }
 
     /**
      * Immutable snapshot of target connection & credential metadata captured once at session start.
@@ -1852,6 +1861,20 @@ public class VoiceDuplexService extends Service {
                     } else if ("IDLE_HEARTBEAT".equals(meta)) {
                         VncDesktopController.get().handleControlPacket(
                                 VncDesktopController.PHDV_CTRL_IDLE_HEARTBEAT, payload, 0, flen);
+                    } else if ("SKYDIVE_ACTIVE:1".equals(meta)) {
+                        synchronized (sessionStateLock) {
+                            if (isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                                skydiveActive = true;
+                            }
+                        }
+                        VncDesktopController.get().notifyUiStateChanged();
+                    } else if ("SKYDIVE_ACTIVE:0".equals(meta)) {
+                        synchronized (sessionStateLock) {
+                            if (isSessionActiveLocked(target.sessionGen, tok, target.shortCode)) {
+                                skydiveActive = false;
+                            }
+                        }
+                        VncDesktopController.get().notifyUiStateChanged();
                     } else if (meta.startsWith("VNC_USER:")) {
                         String u = meta.substring("VNC_USER:".length()).trim();
                         int pipeIdx = u.indexOf('|');
@@ -1887,7 +1910,7 @@ public class VoiceDuplexService extends Service {
                                 }
                             }
                         }
-                    } else if (meta.startsWith("DICT:")) {
+                    } else if (meta.startsWith("DICT:") || meta.startsWith("DICT_REASON:")) {
                         // SpeechRecognizer must be created/used on the main thread.
                         mainHandler.post(() -> {
                             synchronized (sessionStateLock) {
@@ -1906,6 +1929,8 @@ public class VoiceDuplexService extends Service {
                         if ("MISSING".equalsIgnoreCase(detail)
                                 || "NOT_FOUND".equalsIgnoreCase(detail)
                                 || "UNAVAILABLE".equalsIgnoreCase(detail)) {
+                            skydiveActive = false;
+                            VncDesktopController.get().notifyUiStateChanged();
                             detail = "未检测到电脑端有语音 AI 助手（Skydive 等产品）";
                         } else {
                             int sub = detail.indexOf(':');
@@ -2308,7 +2333,7 @@ public class VoiceDuplexService extends Service {
                 : new Notification.Builder(this);
 
         b.setSmallIcon(R.drawable.ic_stat_armux)
-                .setContentTitle("ARMux 全双工语音与远程触控 v1.8.4")
+                .setContentTitle("ARMux 全双工语音与远程触控 v1.8.5")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)

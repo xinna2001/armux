@@ -38,7 +38,7 @@ extern char **environ;
 #endif
 
 #ifndef PHUD_BRIDGE_VERSION
-#define PHUD_BRIDGE_VERSION "1.8.4"
+#define PHUD_BRIDGE_VERSION "1.8.5"
 #endif
 
 /* Runtime IPC directory & legacy migration note:
@@ -2486,6 +2486,7 @@ typedef struct voice_session {
     char status_file[256];
     char meta_file[256];
     char last_sent_meta[512];
+    char last_sent_skydive_meta[32];
 } voice_session_t;
 
 static void preroll_clear_locked(voice_session_t *sess) {
@@ -3047,7 +3048,7 @@ static void end_dictation(voice_session_t *sess, bool timeout_only, bool locked)
 }
 
 static void handle_dictation(voice_session_t *sess, const char *cmd, bool watchdog) {
-    char reply[40] = {0};
+    char reply[40] = {0}, note[48] = {0};
     pthread_mutex_lock(&g_active_mu);
     bool active = g_active_session == sess && atomic_load(&sess->alive);
     bool allowed = active && watchdog && sess->ctx->manage_system_audio &&
@@ -3057,9 +3058,25 @@ static void handle_dictation(voice_session_t *sess, const char *cmd, bool watchd
     if (active) {
 #ifdef __APPLE__
         dict_fn_audio_ready = !atomic_load(&sess->ctx->missing_bh_cached);
+        dict_allow_app_fn_fallback = !strncmp(cmd, "DICT_BEGIN:", 11);
 #endif
-        dict_command(&g_press, &dict_actions, sess->session_id, allowed && !is_mac_screen_locked_c(),
+        const bool locked = is_mac_screen_locked_c();
+        dict_failure = locked ? "LOCKED" : NULL;
+        dict_command(&g_press, &dict_actions, sess->session_id, allowed && !locked,
                      monotonic_ms_now(), cmd, reply);
+#ifdef __APPLE__
+        dict_allow_app_fn_fallback = false;
+        if (g_press.owner == sess->session_id && g_press.route == DICT_PHONE && dict_target == NULL) {
+            dict_reset(&g_press, &dict_actions);
+            if (!dict_failure) dict_failure = "FOCUS";
+            if (!strncmp(cmd, "DICT_BEGIN:", 11) && strlen(cmd + 11) == 8) {
+                snprintf(reply, sizeof reply, "DICT:%.8s:BLOCKED", cmd + 11);
+            }
+        }
+#endif
+        // Preserve the exact v1.8.4 BLOCKED frame for older mobile clients.
+        if (dict_failure && !strncmp(reply, "DICT:", 5) && strstr(reply, ":BLOCKED"))
+            snprintf(note, sizeof note, "DICT_REASON:%.8s:%s", reply + 5, dict_failure);
         int route = g_press.owner == sess->session_id ? g_press.route : DICT_IDLE;
         if (atomic_exchange(&sess->dict_route, route) != route) {
             pthread_mutex_lock(&sess->preroll_mu);
@@ -3069,6 +3086,7 @@ static void handle_dictation(voice_session_t *sess, const char *cmd, bool watchd
         }
     }
     pthread_mutex_unlock(&g_dict_mu);
+    if (note[0]) (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)note, (uint16_t)strlen(note));
     if (reply[0]) (void)send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)reply, (uint16_t)strlen(reply));
 }
 
@@ -3105,6 +3123,44 @@ static void maybe_push_meta_file(voice_session_t *sess) {
     }
     if (send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)line, (uint16_t)len)) {
         snprintf(sess->last_sent_meta, sizeof(sess->last_sent_meta), "%s", line);
+    }
+}
+
+static void maybe_push_skydive_state_file(voice_session_t *sess) {
+    char skydive_path[320] = {0};
+    const char *slash = sess->meta_file[0] ? strrchr(sess->meta_file, '/') : NULL;
+    if (slash && slash > sess->meta_file) {
+        size_t dir_len = (size_t)(slash - sess->meta_file);
+        if (dir_len + strlen("/skydive-state.txt") + 1u < sizeof(skydive_path)) {
+            memcpy(skydive_path, sess->meta_file, dir_len);
+            snprintf(skydive_path + dir_len, sizeof(skydive_path) - dir_len, "/skydive-state.txt");
+        }
+    } else if (g_run_dir[0] != '\0') {
+        snprintf(skydive_path, sizeof(skydive_path), "%s/skydive-state.txt", g_run_dir);
+    }
+    if (!skydive_path[0]) return;
+
+    char raw_state[96];
+    if (!read_owned_regular_file(skydive_path, raw_state, sizeof(raw_state), NULL)) {
+        return;
+    }
+    char line[32] = {0};
+    const char *nl = strchr(raw_state, '\n');
+    size_t len = nl ? (size_t)(nl - raw_state) : strlen(raw_state);
+    if (len >= sizeof(line)) len = sizeof(line) - 1u;
+    memcpy(line, raw_state, len);
+    line[len] = '\0';
+    while (len > 0 && (line[len - 1] == '\r' || line[len - 1] == '\n' || line[len - 1] == ' ')) {
+        line[--len] = '\0';
+    }
+    if (strcmp(line, "SKYDIVE_ACTIVE:0") != 0 && strcmp(line, "SKYDIVE_ACTIVE:1") != 0) {
+        return;
+    }
+    if (strcmp(line, sess->last_sent_skydive_meta) == 0) {
+        return;
+    }
+    if (send_phv1_frame_locked(sess, PHV1_TYPE_META, (const uint8_t *)line, (uint16_t)len)) {
+        snprintf(sess->last_sent_skydive_meta, sizeof(sess->last_sent_skydive_meta), "%s", line);
     }
 }
 
@@ -3662,6 +3718,7 @@ static void *downlink_sender_thread(void *arg) {
             if ((poll_ticks - 1u) % 12u == 0u) {
                 maybe_push_meta_file(sess);
             }
+            maybe_push_skydive_state_file(sess);
             if (ctx->manage_system_audio) {
                 int cur_locked = is_mac_screen_locked_c() ? 1 : 0;
                 if (atomic_load(&sess->dict_route)) end_dictation(sess, true, cur_locked != 0);

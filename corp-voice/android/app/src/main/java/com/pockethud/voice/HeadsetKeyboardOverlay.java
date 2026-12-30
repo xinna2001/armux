@@ -140,6 +140,63 @@ public final class HeadsetKeyboardOverlay {
         keyTextPaint.setFakeBoldText(true);
     }
 
+    public void drawForMrWorkspace(Canvas canvas, int vw, int vh, float pointerNormX, float pointerNormY) {
+        List<VirtualKey> keys;
+        synchronized (this) {
+            if (!visible || vw <= 0 || vh <= 0) return;
+            keys = getKeys();
+        }
+        if (keys.isEmpty()) return;
+
+        float minL = vw, minT = vh, maxR = 0f, maxB = 0f;
+        for (VirtualKey k : keys) {
+            minL = Math.min(minL, k.normRect.left * vw);
+            minT = Math.min(minT, k.normRect.top * vh);
+            maxR = Math.max(maxR, k.normRect.right * vw);
+            maxB = Math.max(maxB, k.normRect.bottom * vh);
+        }
+        float pad = Math.max(6f, vh * 0.0065f);
+        tmpRect.set(
+                Math.max(0f, minL - pad),
+                Math.max(0f, minT - pad),
+                Math.min(vw, maxR + pad),
+                Math.min(vh, maxB + pad));
+        Paint mrPanelPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        mrPanelPaint.setStyle(Paint.Style.FILL);
+        mrPanelPaint.setColor(0xD1060B11);
+        float panelR = Math.max(12f, vh * 0.014f);
+        canvas.drawRoundRect(tmpRect, panelR, panelR, mrPanelPaint);
+
+        float cornerR = Math.max(6f, vh * 0.008f);
+        for (VirtualKey k : keys) {
+            boolean hovered = k.normRect.contains(pointerNormX, pointerNormY);
+            tmpRect.set(
+                    k.normRect.left * vw + 2f,
+                    k.normRect.top * vh + 2f,
+                    k.normRect.right * vw - 2f,
+                    k.normRect.bottom * vh - 2f);
+            if (k.isMintAccent) {
+                keyFillPaint.setColor(0xFF194733);
+            } else {
+                keyFillPaint.setColor(0xFF1A2633);
+            }
+            canvas.drawRoundRect(tmpRect, cornerR, cornerR, keyFillPaint);
+            if (hovered) {
+                keyFillPaint.setColor(0x4D40F0D4);
+                canvas.drawRoundRect(tmpRect, cornerR, cornerR, keyFillPaint);
+            }
+            float kh = tmpRect.height();
+            float textPx = Math.min(kh * 0.40f, vw * 0.018f);
+            if (k.label.length() >= 4) {
+                textPx *= 0.80f;
+            }
+            keyTextPaint.setTextSize(Math.max(10f, textPx));
+            keyTextPaint.setColor(k.isMintAccent ? 0xFF7DFCE0 : 0xFFF7FAFC);
+            float cy = tmpRect.top + kh * 0.5f + textPx * 0.34f;
+            canvas.drawText(k.label, (tmpRect.left + tmpRect.right) * 0.5f, cy, keyTextPaint);
+        }
+    }
+
     public synchronized boolean isVisible() {
         return visible;
     }

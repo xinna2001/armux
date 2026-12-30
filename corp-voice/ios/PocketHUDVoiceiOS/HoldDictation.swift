@@ -68,20 +68,22 @@ final class HoldDictation: ObservableObject {
     private var speech: SFSpeechAudioBufferRecognitionRequest?
     private var finalText: String?
     private var retryDraft = false
+    private var blockedReason: String?
 
     var label: String {
         switch mode {
         case .idle: return "按住说话"
-        case .pending: return "检测听写…"
-        case .fn: return "豆包 · 松开结束"
-        case .phone: return "手机 · 松开输入"
-        case .finishing: return "正在识别…"
-        case .inserting: return "正在输入…"
+        case .pending: return "检测中…"
+        case .fn: return "松手结束"
+        case .phone: return "松开输入"
+        case .finishing: return "识别中…"
+        case .inserting: return "输入中…"
         }
     }
     private var valid: Bool {
         hub.isEpochActive(epoch) && hub.voice.connected && !hub.phonePocketLocked &&
-        !hub.isDesktopInputBlockedByLock && (hub.video.hasFirstFrame || hub.vnc.hasFirstFrame)
+        !hub.isDesktopInputBlockedByLock &&
+        (hub.video.hasFirstFrame || hub.vnc.hasFirstFrame || hub.video.hadSessionFrameOnce)
     }
     private func send(_ command: String) { hub.voice.sendCommand(command, haptic:false) }
     func begin(recover: Bool = false) {
@@ -117,7 +119,12 @@ final class HoldDictation: ObservableObject {
 
     func handle(_ meta: String) {
         let parts = meta.split(separator:":")
-        guard mode != .idle, parts.count == 3, parts[0] == "DICT", parts[1] == id else { return }
+        guard mode != .idle, parts.count == 3, parts[1] == id else { return }
+        if parts[0] == "DICT_REASON" {
+            blockedReason = String(parts[2])
+            return
+        }
+        guard parts[0] == "DICT" else { return }
         guard valid else { cancel(); return }
         switch parts[2] {
         case "FN" where mode == .pending && !retryDraft:
@@ -131,7 +138,17 @@ final class HoldDictation: ObservableObject {
             reset(message:"已输入")
         case "BLOCKED":
             if !draft.isEmpty { recovery = draft }
-            reset(message:recovery.isEmpty ? "请点选可编辑的非密码输入框，并检查 Mac 辅助功能权限" : "未写入，草稿已保留")
+            let reason: String
+            switch blockedReason {
+            case "ACCESS": reason = "请在 Mac 隐私与安全性 → 辅助功能中允许 ARMux"
+            case "FOCUS": reason = "请先点一下 Mac 输入框，看到光标后再按住说话"
+            case "CHANGED": reason = "输入焦点已切换，听写已停止"
+            case "SECURE": reason = "密码框不支持听写，请用键盘输入"
+            case "LOCKED": reason = "请先解锁 Mac"
+            case "WRITE": reason = "当前输入框不支持插入听写文字"
+            default: reason = "未能开始听写，请重新点选 Mac 输入框"
+            }
+            reset(message:reason + (recovery.isEmpty ? "" : " · 草稿已保留"))
         case "STOPPED": reset(message:"听写已停止，请重新按住")
         default: break
         }
@@ -239,6 +256,7 @@ final class HoldDictation: ObservableObject {
         mic.set(.holding)
         if hub.isEpochActive(epoch) { send("DICT_END:" + id) }
         id = ""
+        blockedReason = nil
         timer?.invalidate()
         timer = nil
         task?.cancel()

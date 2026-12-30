@@ -7,6 +7,7 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
 import android.graphics.Paint;
+import android.graphics.Path;
 import android.graphics.Rect;
 import android.graphics.RectF;
 import android.hardware.display.DisplayManager;
@@ -47,6 +48,7 @@ public final class VncDesktopController {
     private static final VncDesktopController INSTANCE = new VncDesktopController();
     public static final int PHDV_CTRL_IDLE_HEARTBEAT = 0x17;
     public static final int PHDV_CTRL_CLIENT_SESSION = 0x19;
+    public static final int PHDV_CTRL_AI_SESSION_STATE = 0x1B;
     public static final String INPUT_QUEUE_BUSY_WARNING = "输入队列繁忙，请稍候重试";
 
     private static final int MAX_INPUT_QUEUE = 256;
@@ -236,6 +238,9 @@ public final class VncDesktopController {
     private volatile long hudToastExpireAtMs = 0L;
     private volatile boolean hudMrRecording = false;
     private volatile int hudMrRecordingSeconds = 0;
+    private volatile float viewportZoomScale = 1.0f;
+    private volatile boolean pointerTouching = false;
+    private Bitmap eyeWorkspaceScratch = null;
 
     private volatile boolean connected = false;
     private volatile boolean connecting = false;
@@ -246,6 +251,11 @@ public final class VncDesktopController {
     private volatile String lastError = "";
     private volatile boolean presentationShowing = false;
     private volatile boolean glassesFillFullScreen = true;
+    private volatile boolean glassesCornerMode = false;
+    private volatile float focusAnimFrom = 1.0f;
+    private volatile float focusAnimTo = 1.0f;
+    private volatile long focusAnimStartNs = 0L;
+    private static final long FOCUS_ANIM_DURATION_NS = 600_000_000L;
     private int failedPresentationDisplayId = -1;
 
     private DisplayManager displayManager;
@@ -353,6 +363,63 @@ public final class VncDesktopController {
         glassesFillFullScreen = !glassesFillFullScreen;
         notifyFrame();
     }
+    public boolean isGlassesCornerMode() { return glassesCornerMode; }
+
+    public float evaluateGlassesFocusProgress() {
+        long startNs = focusAnimStartNs;
+        if (startNs <= 0L) {
+            return focusAnimTo;
+        }
+        long elapsed = System.nanoTime() - startNs;
+        if (elapsed >= FOCUS_ANIM_DURATION_NS) {
+            return focusAnimTo;
+        }
+        if (elapsed <= 0L) {
+            return focusAnimFrom;
+        }
+        float u = Math.min(1f, Math.max(0f, (float) elapsed / (float) FOCUS_ANIM_DURATION_NS));
+        float inv = 1f - u;
+        float eased = 1f - (inv * inv * inv);
+        return focusAnimFrom + (focusAnimTo - focusAnimFrom) * eased;
+    }
+
+    public boolean isGlassesFocusAnimating() {
+        long startNs = focusAnimStartNs;
+        return startNs > 0L && (System.nanoTime() - startNs) < (FOCUS_ANIM_DURATION_NS + 25_000_000L);
+    }
+
+    public void setGlassesCornerMode(boolean corner, boolean animated) {
+        if (glassesCornerMode == corner && !isGlassesFocusAnimating()) {
+            return;
+        }
+        float target = corner ? 0.0f : 1.0f;
+        float current = evaluateGlassesFocusProgress();
+        if (animated && Math.abs(current - target) > 0.005f) {
+            focusAnimFrom = current;
+            focusAnimTo = target;
+            focusAnimStartNs = System.nanoTime();
+        } else {
+            focusAnimFrom = target;
+            focusAnimTo = target;
+            focusAnimStartNs = 0L;
+        }
+        glassesCornerMode = corner;
+        notifyState();
+        notifyFrame();
+    }
+
+    public void toggleGlassesCornerFocusMode() {
+        if (headsetKeyboard.isVisible() && !glassesCornerMode) {
+            headsetKeyboard.setVisible(false);
+        }
+        boolean nextCorner = !glassesCornerMode;
+        setGlassesCornerMode(nextCorner, true);
+        showHudToast(nextCorner ? "已切换至右上角小窗" : "已切换至全视野聚焦");
+    }
+
+    public void notifyUiStateChanged() {
+        notifyState();
+    }
     public int getFbWidth() { return fbWidth; }
     public int getFbHeight() { return fbHeight; }
     public float getCursorX() { return cursorX; }
@@ -416,9 +483,52 @@ public final class VncDesktopController {
         notifyFrame();
     }
 
+    public void setViewportZoomScale(float zoom) {
+        this.viewportZoomScale = Math.max(1.0f, Math.min(3.5f, zoom));
+    }
+
+    public float getViewportZoomScale() {
+        return viewportZoomScale;
+    }
+
+    public void setPointerTouching(boolean touching) {
+        this.pointerTouching = touching;
+    }
+
+    private static void drawMrPointer(Canvas canvas, float px, float py, float scale, boolean touching) {
+        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        fill.setStyle(Paint.Style.FILL);
+        Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        stroke.setStyle(Paint.Style.STROKE);
+        stroke.setStrokeJoin(Paint.Join.ROUND);
+        stroke.setStrokeCap(Paint.Cap.ROUND);
+        stroke.setStrokeWidth(Math.max(1.6f, 2.0f * scale));
+
+        if (touching) {
+            float r = Math.max(6f, 10f * scale);
+            fill.setColor(0xFF1AEBC0);
+            stroke.setColor(Color.WHITE);
+            canvas.drawCircle(px, py, r, fill);
+            canvas.drawCircle(px, py, r, stroke);
+        } else {
+            Path arrow = new Path();
+            arrow.moveTo(px, py);
+            arrow.lineTo(px, py + 30f * scale);
+            arrow.lineTo(px + 8f * scale, py + 22f * scale);
+            arrow.lineTo(px + 14f * scale, py + 35f * scale);
+            arrow.lineTo(px + 20f * scale, py + 32f * scale);
+            arrow.lineTo(px + 14f * scale, py + 19f * scale);
+            arrow.lineTo(px + 26f * scale, py + 19f * scale);
+            arrow.close();
+            fill.setColor(Color.WHITE);
+            stroke.setColor(0xF2101418);
+            canvas.drawPath(arrow, fill);
+            canvas.drawPath(arrow, stroke);
+        }
+    }
+
     /**
-     * Thread-safe snapshot of the clean Mac desktop Bitmap (without HUD timer, toast, or keyboard)
-     * for Mixed-Reality video composition.
+     * Thread-safe snapshot of the clean Mac desktop Bitmap (preserving Full-HD detail up to 1920x1240).
      */
     public Bitmap copyCurrentDesktopBitmap() {
         synchronized (bmpLock) {
@@ -429,8 +539,7 @@ public final class VncDesktopController {
             int h = frameBitmap.getHeight();
             if (w <= 0 || h <= 0) return null;
             try {
-                // The overlay is narrower than the recording, even with a Retina Mac.
-                float scale = Math.min(1f, Math.min(900f / w, 540f / h));
+                float scale = Math.min(1f, Math.min(1920f / w, 1240f / h));
                 int targetW = Math.max(1, Math.round(w * scale));
                 int targetH = Math.max(1, Math.round(h * scale));
                 Bitmap frame = Bitmap.createBitmap(targetW, targetH, Bitmap.Config.ARGB_8888);
@@ -444,13 +553,114 @@ public final class VncDesktopController {
     }
 
     /**
+     * Renders the headset workspace for Mixed-Reality video recording:
+     * - Includes the zoomed desktop viewport, headset pointer, and optional 35/65 partitioned keyboard
+     *   (keeping side margins beside the reduced 65% desktop 100% transparent to real-world scenery).
+     * - Strictly excludes phone buttons, recording timer, transient toast, and dictation draft overlays.
+     */
+    public Bitmap renderEyeWorkspaceBitmap() {
+        boolean kbdVis = headsetKeyboard.isVisible();
+        boolean dockTop = headsetKeyboard.isDockAtTop();
+        float zoom = viewportZoomScale;
+        boolean touching = pointerTouching || kbdVis;
+
+        synchronized (bmpLock) {
+            if (!connected || !hasFirstFrame || frameBitmap == null || frameBitmap.isRecycled()) {
+                return null;
+            }
+            int w = frameBitmap.getWidth();
+            int h = frameBitmap.getHeight();
+            if (w <= 0 || h <= 0) return null;
+
+            float normCurX = Math.max(0f, Math.min(1f, cursorX / Math.max(1f, w)));
+            float normCurY = Math.max(0f, Math.min(1f, cursorY / Math.max(1f, h)));
+
+            Rect srcCrop;
+            float relCurX = normCurX;
+            float relCurY = normCurY;
+            if (!kbdVis && zoom > 1.001f) {
+                int cropW = Math.max(1, Math.round(w / zoom));
+                int cropH = Math.max(1, Math.round(h / zoom));
+                int cx = Math.max(0, Math.min(w - cropW, Math.round(w * normCurX - cropW * 0.5f)));
+                int cy = Math.max(0, Math.min(h - cropH, Math.round(h * normCurY - cropH * 0.5f)));
+                srcCrop = new Rect(cx, cy, cx + cropW, cy + cropH);
+                relCurX = Math.max(0f, Math.min(1f, (w * normCurX - cx) / Math.max(1f, cropW)));
+                relCurY = Math.max(0f, Math.min(1f, (h * normCurY - cy) / Math.max(1f, cropH)));
+            } else {
+                srcCrop = new Rect(0, 0, w, h);
+            }
+
+            try {
+                Paint filterPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+                if (!kbdVis) {
+                    int cw = Math.max(1, srcCrop.right - srcCrop.left);
+                    int ch = Math.max(1, srcCrop.bottom - srcCrop.top);
+                    float scale = Math.min(1f, Math.min(1920f / cw, 1240f / ch));
+                    int outW = Math.max(1, Math.round(cw * scale));
+                    int outH = Math.max(1, Math.round(ch * scale));
+                    if (eyeWorkspaceScratch == null
+                            || eyeWorkspaceScratch.isRecycled()
+                            || eyeWorkspaceScratch.getWidth() != outW
+                            || eyeWorkspaceScratch.getHeight() != outH) {
+                        eyeWorkspaceScratch = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888);
+                    }
+                    Canvas c = new Canvas(eyeWorkspaceScratch);
+                    c.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR);
+                    c.drawBitmap(frameBitmap, srcCrop, new RectF(0f, 0f, outW, outH), filterPaint);
+                    float ptrScale = Math.max(0.55f, outW / 1920f);
+                    drawMrPointer(c, relCurX * outW, relCurY * outH, ptrScale, touching);
+                    return eyeWorkspaceScratch;
+                }
+
+                int wsW = XrealEyeCameraController.MR_WIDTH;
+                int wsH = XrealEyeCameraController.MR_HEIGHT;
+                if (eyeWorkspaceScratch == null
+                        || eyeWorkspaceScratch.isRecycled()
+                        || eyeWorkspaceScratch.getWidth() != wsW
+                        || eyeWorkspaceScratch.getHeight() != wsH) {
+                    eyeWorkspaceScratch = Bitmap.createBitmap(wsW, wsH, Bitmap.Config.ARGB_8888);
+                }
+                Canvas c = new Canvas(eyeWorkspaceScratch);
+                // Keep side margins beside the reduced 65% desktop transparent to real-world Eye scenery!
+                c.drawColor(Color.TRANSPARENT, android.graphics.PorterDuff.Mode.CLEAR);
+
+                RectF deskBand = HeadsetKeyboardOverlay.computeDesktopViewportRect(wsW, wsH, true, dockTop);
+                float[] winNorm = HeadsetKeyboardOverlay.computeDesktopVerticalWindowNorm(true, inputAnchorNormY);
+                int sy0 = Math.max(0, Math.min(h - 1, Math.round(winNorm[0] * h)));
+                int sy1 = Math.max(sy0 + 1, Math.min(h, Math.round(winNorm[1] * h)));
+                int sliceH = Math.max(1, sy1 - sy0);
+                float fit = Math.min(deskBand.width() / Math.max(1f, w), deskBand.height() / sliceH);
+                float dw = w * fit;
+                float dh = sliceH * fit;
+                float dLeft = deskBand.left + (deskBand.width() - dw) * 0.5f;
+                float dTop = deskBand.top + (deskBand.height() - dh) * 0.5f;
+                c.drawBitmap(frameBitmap, new Rect(0, sy0, w, sy1), new RectF(dLeft, dTop, dLeft + dw, dTop + dh), filterPaint);
+
+                headsetKeyboard.drawForMrWorkspace(c, wsW, wsH, hudNormX, hudNormY);
+                drawMrPointer(c, hudNormX * wsW, hudNormY * wsH, 1.0f, true);
+                return eyeWorkspaceScratch;
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+    }
+
+    /**
      * Safely records/ignores `:48021` PHDV `0x17` `IDLE_HEARTBEAT` control packets from Mac
      * so idle desktop keepalive packets never trigger an unknown-frame error or disconnect.
      */
     public boolean handleControlPacket(int packetType, byte[] payload, int offset, int length) {
-        if ((packetType & 0xFF) == PHDV_CTRL_IDLE_HEARTBEAT) {
+        int pt = packetType & 0xFF;
+        if (pt == PHDV_CTRL_IDLE_HEARTBEAT) {
             idleHeartbeatCount.incrementAndGet();
             lastIdleHeartbeatAtMs = System.currentTimeMillis();
+            return true;
+        }
+        if (pt == PHDV_CTRL_AI_SESSION_STATE) {
+            if (payload != null && offset >= 0 && length >= 1 && offset + 1 <= payload.length) {
+                VoiceDuplexService.setSkydiveActiveOptimistic(payload[offset] != 0);
+                notifyState();
+            }
             return true;
         }
         return false;
@@ -1344,6 +1554,10 @@ public final class VncDesktopController {
 
     public void dismissPresentation() {
         presentationShowing = false;
+        glassesCornerMode = false;
+        focusAnimFrom = 1.0f;
+        focusAnimTo = 1.0f;
+        focusAnimStartNs = 0L;
         HmdPresentation p = activePresentation;
         activePresentation = null;
         presentationView = null;
@@ -1420,19 +1634,48 @@ public final class VncDesktopController {
             canvas.drawColor(Color.BLACK);
             int vw = getWidth();
             int vh = getHeight();
-            if (glassesFillFullScreen) {
-                dst.set(0f, 0f, vw, vh);
-            } else {
-                int fw = Math.max(1, fbWidth);
-                int fh = Math.max(1, fbHeight);
+            int fw = Math.max(1, fbWidth);
+            int fh = Math.max(1, fbHeight);
+            float focusLeft = 0f, focusTop = 0f, focusRight = vw, focusBottom = vh;
+            if (!glassesFillFullScreen) {
                 float scale = Math.min((float) vw / fw, (float) vh / fh);
                 float dw = fw * scale;
                 float dh = fh * scale;
-                float left = (vw - dw) * 0.5f;
-                float top = (vh - dh) * 0.5f;
-                dst.set(left, top, left + dw, top + dh);
+                focusLeft = (vw - dw) * 0.5f;
+                focusTop = (vh - dh) * 0.5f;
+                focusRight = focusLeft + dw;
+                focusBottom = focusTop + dh;
             }
-            drawPartitionedWorkspaceAndHud(canvas, vw, vh, glassesFillFullScreen, dst, bmpPaint, curPaint);
+            float t = evaluateGlassesFocusProgress();
+            if (t >= 0.999f) {
+                dst.set(focusLeft, focusTop, focusRight, focusBottom);
+                bmpPaint.setAlpha(255);
+                drawPartitionedWorkspaceAndHud(canvas, vw, vh, glassesFillFullScreen, dst, bmpPaint, curPaint);
+            } else {
+                float cornerTargetW = vw * 0.30f;
+                float kCorner = Math.min(cornerTargetW / fw, (vh * 0.42f) / fh);
+                float cw = fw * kCorner;
+                float ch = fh * kCorner;
+                float cLeft = vw - (vw * 0.026f) - cw;
+                float cTop = vh * 0.036f;
+                float cRight = cLeft + cw;
+                float cBottom = cTop + ch;
+                dst.set(
+                        cLeft + (focusLeft - cLeft) * t,
+                        cTop + (focusTop - cTop) * t,
+                        cRight + (focusRight - cRight) * t,
+                        cBottom + (focusBottom - cBottom) * t);
+                bmpPaint.setAlpha(Math.round(238f + 17f * t));
+                drawCurrentFrame(canvas, dst, bmpPaint, curPaint);
+            }
+            if (isGlassesFocusAnimating()) {
+                mainHandler.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        postInvalidate();
+                    }
+                }, 16L);
+            }
         }
     }
 }

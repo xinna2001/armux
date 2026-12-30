@@ -14,9 +14,9 @@ name: Build and Release ARMux Safe (Corp & iPhone Suite)
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version number without leading prefix (e.g. 1.8.4 or 1.8.4-beta1)'
+        description: 'Version number without leading prefix (e.g. 1.8.5 or 1.8.5-beta1)'
         required: false
-        default: '1.8.4'
+        default: '1.8.5'
       mode:
         description: 'Execution mode: build candidate, rehearse promotion (read-only), or publish approved candidate'
         required: false
@@ -94,7 +94,7 @@ jobs:
           ARMUX_ANDROID_KEYSTORE_PASS: ${{ secrets.ARMUX_ANDROID_KEYSTORE_PASS }}
           ARMUX_ANDROID_KEY_ALIAS: ${{ secrets.ARMUX_ANDROID_KEY_ALIAS }}
           ARMUX_ANDROID_KEY_PASS: ${{ secrets.ARMUX_ANDROID_KEY_PASS }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.8.4' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.8.5' }}
         run: |
           set -euo pipefail
           RAW_VER="${REQUESTED_VERSION}"
@@ -242,7 +242,7 @@ jobs:
 
       - name: Build & Verify macOS PKG + App ZIP + Native iOS IPA (arm64)
         env:
-          REQUESTED_VERSION: ${{ inputs.version || '1.8.4' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.8.5' }}
           MAC_CSC_LINK: ${{ secrets.MAC_CSC_LINK }}
           MAC_CSC_KEY_PASSWORD: ${{ secrets.MAC_CSC_KEY_PASSWORD }}
         run: |
@@ -273,7 +273,8 @@ jobs:
           echo "[arch-audit] Host runner architecture: ${HOST_ARCH}. Note: on macos-15-intel (x86_64), build-time --self-test executes the ${HOST_ARCH} host-verification binary slice, while lipo -archs below strictly enforces that all packaged .ipa / .app / .pkg release binaries are arm64."
 
           OUT_IPA="voice-artifacts/ARMux-Safe-${VER}-ios-arm64.ipa"
-          chmod +x corp-voice/ios/build-ios-ipa.sh
+          chmod +x scripts/check-eye-input.sh corp-voice/ios/build-ios-ipa.sh
+          bash -x scripts/check-eye-input.sh
           bash -x corp-voice/ios/build-ios-ipa.sh "$OUT_IPA"
           unzip -l "$OUT_IPA" | grep -q "Payload/PocketHUDVoiceiOS.app/PocketHUDVoiceiOS"
 
@@ -369,7 +370,7 @@ jobs:
 
       - name: Verify All Candidate Assets, Cert Digest & Generate Manifest
         env:
-          REQUESTED_VERSION: ${{ inputs.version || '1.8.4' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.8.5' }}
           ARMUX_MANIFEST_ED25519_PRIV_B64: ${{ secrets.ARMUX_MANIFEST_ED25519_PRIV_B64 }}
         run: |
           set -euo pipefail
@@ -588,7 +589,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.8.4' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.8.5' }}
         run: |
           set -euo pipefail
           REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
@@ -626,7 +627,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CANDIDATE_RUN_ID: ${{ inputs.candidate_run_id }}
-          REQUESTED_VERSION: ${{ inputs.version || '1.8.4' }}
+          REQUESTED_VERSION: ${{ inputs.version || '1.8.5' }}
         run: |
           set -euo pipefail
           REPO_ROOT_DIR="${ARMUX_REPO_ROOT_OVERRIDE:-$(pwd)}"
