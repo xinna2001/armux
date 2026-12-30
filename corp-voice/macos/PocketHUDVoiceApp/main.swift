@@ -1393,11 +1393,13 @@ final class VoiceBridgeSupervisor {
     private var bridgeProcess: Process?
     private var isShuttingDown: Bool = false
     private var lastWrittenMetaLine: String = ""
+    private var lastWrittenSkydiveLine: String = ""
 
     let runDir: String
     let statusFile: String
     let appStatusFile: String
     let metaFile: String
+    let skydiveStateFile: String
     let sckAudioSockPath: String
 
     init() {
@@ -1406,6 +1408,7 @@ final class VoiceBridgeSupervisor {
         self.statusFile = "\(resolved)/voice-session.json"
         self.appStatusFile = "\(resolved)/app-status.json"
         self.metaFile = "\(resolved)/voice-meta.txt"
+        self.skydiveStateFile = "\(resolved)/skydive-state.txt"
         self.sckAudioSockPath = "\(resolved)/sck-audio.sock"
     }
 
@@ -1433,11 +1436,13 @@ final class VoiceBridgeSupervisor {
             return
         }
         lastWrittenMetaLine = ""
+        lastWrittenSkydiveLine = ""
         procLock.unlock()
 
         _ = statusFile.withCString { Darwin.unlink($0) }
         let detected = detectIntranetIpv4s(preferLanOverSeal: true)
         writeVncUserMeta(allIps: detected.all)
+        writeSkydiveStateMeta(active: false)
 
         guard FileManager.default.isExecutableFile(atPath: bridgeBinaryPath) else { return }
         // Do NOT hijack Mac physical speakers on idle startup, and NEVER restore physical speakers mid-session!
@@ -1487,6 +1492,21 @@ final class VoiceBridgeSupervisor {
         if RuntimeIpcDirectory.writeOwnedAtomic0600(path: metaFile, data: Data(line.utf8)) {
             procLock.lock()
             lastWrittenMetaLine = line
+            procLock.unlock()
+        }
+    }
+
+    func writeSkydiveStateMeta(active: Bool) {
+        let line = active ? "SKYDIVE_ACTIVE:1\n" : "SKYDIVE_ACTIVE:0\n"
+        procLock.lock()
+        let unchanged = (line == lastWrittenSkydiveLine) && FileManager.default.fileExists(atPath: skydiveStateFile)
+        procLock.unlock()
+        guard !unchanged else { return }
+
+        _ = RuntimeIpcDirectory.ensureOwned0700Directory(runDir)
+        if RuntimeIpcDirectory.writeOwnedAtomic0600(path: skydiveStateFile, data: Data(line.utf8)) {
+            procLock.lock()
+            lastWrittenSkydiveLine = line
             procLock.unlock()
         }
     }
@@ -1765,6 +1785,7 @@ enum PhdvWireCodec {
     static let typeLockState: UInt8 = 0x18 // Server -> Client explicit lock confirmation state ("LOCK_STATE:PENDING|LOCKED|UNLOCKED|DISABLED")
     static let typeClientSession: UInt8 = 0x19 // Client -> Server logical cross-channel session token (16..64 ASCII hex/alnum)
     static let typeLockSync: UInt8 = 0x1A // Server -> Client 17-byte monotonic lock sync [stateByte(1), lockSeq_u64_be(8), minEncodeEpoch_u64_be(8)]
+    static let typeAiSessionState: UInt8 = 0x1B // Server -> Client 1-byte Skydive voice session state (0 = idle, 1 = active)
 
     static func sanitizeSessionToken(_ payload: [UInt8]) -> String? {
         guard let str = String(bytes: payload, encoding: .utf8) else { return nil }
@@ -2258,6 +2279,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var currentEncodeEpoch: UInt64 = 0
     private var lockStateSeq: UInt64 = 0
     private var currentClientIsRouted: Bool = false
+    private var currentAiSessionActive: Bool = false
     private var preAuthHandshakesInFlight: Int = 0
     private var otaTransfersInFlight: Int = 0
     private var didPromptScreenCaptureOnce = false
@@ -2295,10 +2317,16 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var upshiftBaselineDrops: UInt64 = 0
     private var lastWidthScaleChangeUptime: TimeInterval = 0
     private var didDownshiftWidthForCongestion: Bool = false
+    private var stickyRoutedCongestionUntilUptime: TimeInterval = 0
+    private var stickyRoutedPeerUntilUptime: [String: TimeInterval] = [:]
+    private var lastRoutedPeerAttachUptime: [String: TimeInterval] = [:]
+    private var lastRoutedPeerUnexpectedDropUptime: [String: TimeInterval] = [:]
+    private var lastRoutedActivePeerIp: String = ""
+    private var lastRoutedClientAttachUptime: TimeInterval = 0
     private var encodeErrorStreak: Int = 0
     private var currentDisplayId: CGDirectDisplayID = CGMainDisplayID()
-    private var nativeRawDisplayWidth: Int = 3024
-    private var nativeRawDisplayHeight: Int = 1964
+    private var nativeRawDisplayWidth: Int = 3456
+    private var nativeRawDisplayHeight: Int = 2234
     private var encWidth: Int = 1920
     private var encHeight: Int = 1080
     private var logicalWidth: Int = 1440
@@ -2322,6 +2350,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var lastSentCursorY: UInt16 = 0xFFFF
     private var sentPermNeededForCurrentClient = false
     private var lastSentPermBits: UInt8 = 0xFF
+    private var lastSentAiStateByte: UInt8 = 0xFF
 
     // ScreenCaptureKit 24kHz mono audio -> private 0700 Unix datagram IPC state (owned by scAudioQueue)
     private var sckAudioFd: Int32 = -1
@@ -2331,13 +2360,18 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var sckAudioAccum: [Float] = []
     private var sckResamplePos: Double = 0.0
 
-    // Click & drag state (owned by hidQueue, bound to originating VideoClientConn.identity)
+    // Click, drag & trackpad scroll-phase state (owned by hidQueue, bound to originating VideoClientConn.identity)
     private var lastLeftClickTime: CFAbsoluteTime = 0
     private var lastLeftClickPt: CGPoint = .zero
     private var leftClickCount: Int = 1
     private var isLeftDragging: Bool = false
     private var hidDraggingOrigin: UUID? = nil
     private var lastPointerPt: CGPoint = CGPoint(x: 640, y: 400)
+    private var hasRemotePointerPt: Bool = false
+    private var isHidPixelScrolling: Bool = false
+    private var lastHidScrollUptime: TimeInterval = 0
+    private var lastHidScrollAnchorPt: CGPoint = .zero
+    private var hidScrollEndWorkItem: DispatchWorkItem? = nil
 
     // Bounded send slot & byte/age pressure accounting (lock order: stateLock -> sendSlotLock)
     // `sendSlotEncodeEpoch` tracks `currentEncodeEpoch` (NOT `currentClientEpoch`), while `sendSlotTargetClient` isolates client identity!
@@ -2350,6 +2384,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
     private var awaitingFirstKeyframe: Bool = true
     private var forceNextKeyframe: Bool = true
+    private var keyframeEncodeInFlightEpoch: UInt64 = 0
+    private var pendingQueueHasKeyframe: Bool = false
+    private var inFlightWriteIsKeyframe: Bool = false
+    private(set) var idrRequestsReceivedCount: UInt64 = 0
+    private(set) var idrFramesEncodedCount: UInt64 = 0
+    private(set) var idrFramesSentCount: UInt64 = 0
     private var phoneTouchActive: Bool = false
     private var isDrainingSendQueue: Bool = false
     private var isWritingVideoNow: Bool = false
@@ -2360,6 +2400,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private var queueDroppedFrames: UInt64 = 0
     private var pendingControlPackets: [Data] = []
     private var pendingVideoFrames: [Data] = []
+    private var pendingVideoFrameIsKeyframe: [Bool] = []
     private var pendingVideoFrameEnqueuedUptime: [TimeInterval] = []
     private var pendingVideoBytes: Int = 0
     private var pendingCursorPacket: Data?
@@ -2406,6 +2447,20 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         if let expected = onlyIfOrigin, cli.identity != expected { return }
         let frame = PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeLockState, payload: Data(stateText.utf8))
         cli.trySendControlFrameIfIdle(frame)
+    }
+
+    func updateAiSessionActive(_ active: Bool) {
+        stateLock.lock()
+        currentAiSessionActive = active
+        stateLock.unlock()
+        captureQueue.async { [weak self] in
+            guard let self = self, self.hasActiveClient else { return }
+            let aiByte: UInt8 = active ? 1 : 0
+            if aiByte != self.lastSentAiStateByte {
+                self.lastSentAiStateByte = aiByte
+                self.enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeAiSessionState, payload: Data([aiByte])))
+            }
+        }
     }
 
     func start(config: PocketHudVoiceConfig, runDir: String? = nil) {
@@ -2805,12 +2860,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     private static func expectedOtaBuildAndMarketingVersion() -> (marketingVersion: String, buildNumber: Int) {
-        var marketing = "1.8.4"
+        var marketing = "1.8.5"
         if let v = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String {
             let clean = v.trimmingCharacters(in: .whitespacesAndNewlines)
             if !clean.isEmpty { marketing = clean }
         }
-        var buildNum = 10804900
+        var buildNum = 10805900
         if let bStr = Bundle.main.infoDictionary?["CFBundleVersion"] as? String,
            let parsed = Int(bStr.trimmingCharacters(in: .whitespacesAndNewlines)),
            parsed > 0 {
@@ -3159,6 +3214,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         client.shutdownSocket()
         stateLock.lock()
         let wasCurrent = (activeClient === client)
+        let explicitEndHandled = handledEndSessionOrigins.contains(client.identity)
         let epochAtExit = currentClientEpoch
         if wasCurrent {
             activeClient = nil
@@ -3174,8 +3230,23 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
 
         releaseHeldInputOnHidQueue(forOrigin: client.identity, forceBeforeNewOrigin: nil)
         if wasCurrent {
+            let exitedPeerKey = client.peerIp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let exitedWasRouted = isRoutedPeer
             captureQueue.async { [weak self] in
                 guard let self = self else { return }
+                let dropUp = ProcessInfo.processInfo.systemUptime
+                if exitedWasRouted && !exitedPeerKey.isEmpty {
+                    if explicitEndHandled {
+                        self.stickyRoutedPeerUntilUptime.removeValue(forKey: exitedPeerKey)
+                        self.lastRoutedPeerAttachUptime.removeValue(forKey: exitedPeerKey)
+                        self.lastRoutedPeerUnexpectedDropUptime.removeValue(forKey: exitedPeerKey)
+                    } else if self.didDownshiftWidthForCongestion || self.effectiveAbrTier >= 2 {
+                        self.lastRoutedPeerUnexpectedDropUptime[exitedPeerKey] = dropUp
+                        let until = max(self.stickyRoutedPeerUntilUptime[exitedPeerKey] ?? 0, dropUp + 60.0)
+                        self.stickyRoutedPeerUntilUptime[exitedPeerKey] = until
+                        self.stickyRoutedCongestionUntilUptime = max(self.stickyRoutedCongestionUntilUptime, until)
+                    }
+                }
                 self.stateLock.lock()
                 let stillSameIdleEpoch = (self.activeClient == nil && self.currentClientEpoch == epochAtExit)
                 self.stateLock.unlock()
@@ -3194,10 +3265,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         sendSlotEncodeEpoch = encodeEpoch
         awaitingFirstKeyframe = true
         forceNextKeyframe = true
+        keyframeEncodeInFlightEpoch = 0
+        pendingQueueHasKeyframe = false
         phoneTouchActive = false
         droppedReferenceFrame = false
         pendingControlPackets.removeAll()
         pendingVideoFrames.removeAll()
+        pendingVideoFrameIsKeyframe.removeAll()
         pendingVideoFrameEnqueuedUptime.removeAll()
         pendingVideoBytes = 0
         pendingCursorPacket = nil
@@ -3254,6 +3328,38 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         return true
     }
 
+    /// Coalesces `0x10` IDR requests within the current `encodeEpoch`: if an IDR for `currentEncodeEpoch` is already
+    /// encoding, queued in `pendingVideoFrames`, or actively writing on `videoSendQueue`, never encode a duplicate IDR!
+    @discardableResult
+    func handleKeyframeRequestOnCaptureQueue(now: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()) -> Bool {
+        guard hasActiveClient, !MacSessionLockController.isScreenLocked() else { return false }
+        stateLock.lock()
+        let curActive = activeClient
+        let curEncEpoch = currentEncodeEpoch
+        sendSlotLock.lock()
+        idrRequestsReceivedCount &+= 1
+        let sameTarget = (curActive != nil && sendSlotTargetClient === curActive && sendSlotEncodeEpoch == curEncEpoch)
+        let idrAlreadyActiveForEpoch = sameTarget && (
+            keyframeEncodeInFlightEpoch == curEncEpoch ||
+            pendingQueueHasKeyframe ||
+            (isWritingVideoNow && inFlightWriteIsKeyframe && inFlightWriteClient === curActive) ||
+            (forceNextKeyframe && (vtSession == nil || lastPixelBuffer == nil))
+        )
+        sendSlotLock.unlock()
+        stateLock.unlock()
+        if idrAlreadyActiveForEpoch {
+            return false
+        }
+        guard now - lastIdrReqTime >= 0.16 else { return false }
+        lastIdrReqTime = now
+        if vtSession != nil && lastPixelBuffer != nil {
+            reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
+        } else {
+            setForceNextKeyframe(true)
+        }
+        return true
+    }
+
     private func handleUpstreamPacket(type: UInt8, payload: [UInt8], origin: UUID) {
         switch type {
         case PhdvWireCodec.typeReqIdr:
@@ -3261,14 +3367,21 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 guard let self = self,
                       self.isCurrentClient(origin),
                       !MacSessionLockController.isScreenLocked() else { return }
-                let now = CFAbsoluteTimeGetCurrent()
-                guard now - self.lastIdrReqTime >= 0.16 else { return }
-                self.lastIdrReqTime = now
-                self.setForceNextKeyframe(true)
-                self.reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
+                _ = self.handleKeyframeRequestOnCaptureQueue()
             }
         case PhdvWireCodec.typeEndSession:
+            stateLock.lock()
+            let endPeerKey = (activeClient?.identity == origin ? activeClient?.peerIp : nil)?
+                .trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+            stateLock.unlock()
             guard consumeExplicitEndSessionIfValid(origin) else { return }
+            if !endPeerKey.isEmpty {
+                captureQueue.async { [weak self] in
+                    self?.stickyRoutedPeerUntilUptime.removeValue(forKey: endPeerKey)
+                    self?.lastRoutedPeerAttachUptime.removeValue(forKey: endPeerKey)
+                    self?.lastRoutedPeerUnexpectedDropUptime.removeValue(forKey: endPeerKey)
+                }
+            }
             let cleanReason = PhdvWireCodec.sanitizeDisconnectReason(payload)
             let effReason = cleanReason.isEmpty ? "VIDEO_END_SESSION" : cleanReason
             DispatchQueue.main.async { [weak self] in
@@ -3336,9 +3449,27 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         }
     }
 
+    private func finishHidPixelScrollOnHidQueue() {
+        hidScrollEndWorkItem?.cancel()
+        hidScrollEndWorkItem = nil
+        guard isHidPixelScrolling else { return }
+        isHidPixelScrolling = false
+        guard !MacSessionLockController.isScreenLocked(),
+              let scEnd = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: 0, wheel2: 0, wheel3: 0) else {
+            return
+        }
+        // End the previous scroll gesture at its own pane anchor before starting a new phase on another pane!
+        scEnd.location = lastHidScrollAnchorPt
+        scEnd.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+        scEnd.setIntegerValueField(.scrollWheelEventScrollPhase, value: Int64(CGScrollPhase.ended.rawValue))
+        scEnd.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+        scEnd.post(tap: .cghidEventTap)
+    }
+
     private func releaseHeldInputOnHidQueue(forOrigin origin: UUID?, forceBeforeNewOrigin newOrigin: UUID?) {
         hidQueue.async { [weak self] in
             guard let self = self else { return }
+            self.finishHidPixelScrollOnHidQueue()
             if let newOrig = newOrigin {
                 // Preemption barrier on hidQueue: release any held mouse drag belonging to prior client BEFORE new client input!
                 if self.isLeftDragging && self.hidDraggingOrigin != newOrig {
@@ -3348,6 +3479,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                         up.post(tap: .cghidEventTap)
                     }
                 }
+                self.hasRemotePointerPt = false
                 self.leftClickCount = 1
                 self.lastLeftClickTime = 0
                 return
@@ -3451,6 +3583,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     private func handlePointerOpOnHidQueue(op: UInt8, arg: UInt8, normX: UInt16, normY: UInt16, origin: UUID) {
         guard isCurrentClient(origin) else { return }
         if MacSessionLockController.isScreenLocked() {
+            finishHidPixelScrollOnHidQueue()
             if isLeftDragging {
                 isLeftDragging = false
                 hidDraggingOrigin = nil
@@ -3467,17 +3600,51 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         if op == 5 {
             let dyPx = Int32(Int16(bitPattern: normX))
             let dxPx = Int32(Int16(bitPattern: normY))
-            if dyPx != 0 || dxPx != 0,
-               let sc = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dyPx, wheel2: dxPx, wheel3: 0) {
-                sc.location = lastPointerPt
-                sc.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
-                sc.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(dyPx))
-                sc.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(dxPx))
-                let lineY: Int64 = dyPx == 0 ? 0 : (dyPx > 0 ? max(1, Int64(dyPx) / 8) : min(-1, Int64(dyPx) / 8))
-                let lineX: Int64 = dxPx == 0 ? 0 : (dxPx > 0 ? max(1, Int64(dxPx) / 8) : min(-1, Int64(dxPx) / 8))
-                sc.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: lineY)
-                sc.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: lineX)
-                sc.post(tap: .cghidEventTap)
+            if dyPx != 0 || dxPx != 0 {
+                if !hasRemotePointerPt, let liveLoc = CGEvent(source: nil)?.location {
+                    lastPointerPt = liveLoc
+                    hasRemotePointerPt = true
+                }
+                let nowUp = ProcessInfo.processInfo.systemUptime
+                let movedAnchor = hypot(lastPointerPt.x - lastHidScrollAnchorPt.x, lastPointerPt.y - lastHidScrollAnchorPt.y) > 6.0
+                let beginNewPhase = !isHidPixelScrolling || (nowUp - lastHidScrollUptime) > 0.14 || movedAnchor
+                if beginNewPhase {
+                    if isHidPixelScrolling {
+                        finishHidPixelScrollOnHidQueue()
+                    }
+                    if !isLeftDragging {
+                        CGWarpMouseCursorPosition(lastPointerPt)
+                        CGAssociateMouseAndMouseCursorPosition(1)
+                        if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: lastPointerPt, mouseButton: .left) {
+                            mv.post(tap: .cghidEventTap)
+                        }
+                    }
+                    isHidPixelScrolling = true
+                    lastHidScrollAnchorPt = lastPointerPt
+                }
+                lastHidScrollUptime = nowUp
+                if let sc = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dyPx, wheel2: dxPx, wheel3: 0) {
+                    sc.location = lastPointerPt
+                    sc.setIntegerValueField(.scrollWheelEventIsContinuous, value: 1)
+                    sc.setIntegerValueField(
+                        .scrollWheelEventScrollPhase,
+                        value: Int64((beginNewPhase ? CGScrollPhase.began : CGScrollPhase.changed).rawValue)
+                    )
+                    sc.setIntegerValueField(.scrollWheelEventMomentumPhase, value: 0)
+                    sc.setIntegerValueField(.scrollWheelEventPointDeltaAxis1, value: Int64(dyPx))
+                    sc.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: Int64(dxPx))
+                    let lineY: Int64 = dyPx == 0 ? 0 : (dyPx > 0 ? max(1, Int64(dyPx) / 8) : min(-1, Int64(dyPx) / 8))
+                    let lineX: Int64 = dxPx == 0 ? 0 : (dxPx > 0 ? max(1, Int64(dxPx) / 8) : min(-1, Int64(dxPx) / 8))
+                    sc.setIntegerValueField(.scrollWheelEventDeltaAxis1, value: lineY)
+                    sc.setIntegerValueField(.scrollWheelEventDeltaAxis2, value: lineX)
+                    sc.post(tap: .cghidEventTap)
+                }
+                hidScrollEndWorkItem?.cancel()
+                let endWork = DispatchWorkItem { [weak self] in
+                    self?.finishHidPixelScrollOnHidQueue()
+                }
+                hidScrollEndWorkItem = endWork
+                hidQueue.asyncAfter(deadline: .now() + 0.13, execute: endWork)
             }
             return
         }
@@ -3492,14 +3659,21 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         guard px.isFinite, py.isFinite else { return }
         let pt = CGPoint(x: px, y: py)
         lastPointerPt = pt
+        hasRemotePointerPt = true
 
         switch op {
         case 0: // Move (or Drag if left button is held by this client)
-            let mType: CGEventType = (isLeftDragging && hidDraggingOrigin == origin) ? .leftMouseDragged : .mouseMoved
+            let draggingByClient = (isLeftDragging && hidDraggingOrigin == origin)
+            if !draggingByClient {
+                CGWarpMouseCursorPosition(pt)
+                CGAssociateMouseAndMouseCursorPosition(1)
+            }
+            let mType: CGEventType = draggingByClient ? .leftMouseDragged : .mouseMoved
             if let ev = CGEvent(mouseEventSource: nil, mouseType: mType, mouseCursorPosition: pt, mouseButton: .left) {
                 ev.post(tap: .cghidEventTap)
             }
         case 1: // Click (arg: 1 = left, 2 = right)
+            finishHidPixelScrollOnHidQueue()
             if isLeftDragging {
                 isLeftDragging = false
                 hidDraggingOrigin = nil
@@ -3542,6 +3716,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 sc.post(tap: .cghidEventTap)
             }
         case 3: // Begin left-button drag (double-tap & hold on iPhone trackpad)
+            finishHidPixelScrollOnHidQueue()
             if !isLeftDragging {
                 if let mv = CGEvent(mouseEventSource: nil, mouseType: .mouseMoved, mouseCursorPosition: pt, mouseButton: .left) {
                     mv.post(tap: .cghidEventTap)
@@ -3575,9 +3750,32 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         guard isCurrent else { return }
 
         let wasDownshifted = didDownshiftWidthForCongestion
-        didDownshiftWidthForCongestion = false
+        let nowUp = ProcessInfo.processInfo.systemUptime
+        let peerKey = client.peerIp.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let prevAttachUp = peerKey.isEmpty ? 0 : (lastRoutedPeerAttachUptime[peerKey] ?? 0)
+        let prevDropUp = peerKey.isEmpty ? 0 : (lastRoutedPeerUnexpectedDropUptime[peerKey] ?? 0)
+        let peerStickyUntil = peerKey.isEmpty ? 0 : (stickyRoutedPeerUntilUptime[peerKey] ?? 0)
+        let rapidSameRoutedReconnect = wantRouted &&
+            !peerKey.isEmpty &&
+            ((prevAttachUp > 0 && (nowUp - prevAttachUp) < 12.0) || (prevDropUp > 0 && (nowUp - prevDropUp) < 15.0))
+        let stickyWeakRouted = wantRouted && ((nowUp < peerStickyUntil) || rapidSameRoutedReconnect)
+        if wantRouted && !peerKey.isEmpty {
+            lastRoutedActivePeerIp = peerKey
+            lastRoutedClientAttachUptime = nowUp
+            lastRoutedPeerAttachUptime[peerKey] = nowUp
+            if stickyWeakRouted {
+                let until = max(peerStickyUntil, nowUp + 60.0)
+                stickyRoutedPeerUntilUptime[peerKey] = until
+                stickyRoutedCongestionUntilUptime = max(stickyRoutedCongestionUntilUptime, until)
+            }
+            if stickyRoutedPeerUntilUptime.count > 16 {
+                stickyRoutedPeerUntilUptime = stickyRoutedPeerUntilUptime.filter { $0.value > nowUp }
+            }
+        }
+        didDownshiftWidthForCongestion = stickyWeakRouted
         sentPermNeededForCurrentClient = false
         lastSentPermBits = 0xFF
+        lastSentAiStateByte = 0xFF
         lastSentCursorX = 0xFFFF
         lastSentCursorY = 0xFFFF
         pacingSkipToggle = false
@@ -3588,26 +3786,27 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         uncongestedSinceUptime = nil
         tier3SevereCongestionSinceUptime = nil
         tier0SustainedSinceUptime = nil
-        lastWidthScaleChangeUptime = 0
+        lastWidthScaleChangeUptime = stickyWeakRouted ? nowUp : 0
         encodeErrorStreak = 0
         consecutiveVtRebuildCount = 0
         nextAllowedVtRebuildUptime = 0
         pendingAsyncVtRebuildTier = nil
         lastIdrReqTime = 0
-        let nowUp = ProcessInfo.processInfo.systemUptime
         lastHandoverIdrAttemptUptime = nowUp
         lastOutboundPacketUptime = nowUp
 
-        let initialTier = wantRouted ? 1 : 0
+        let initialTier = stickyWeakRouted ? 3 : (wantRouted ? 1 : 0)
         if MacSessionLockController.isScreenLocked(), scStream != nil {
             teardownCaptureOnCaptureQueue()
         }
+        didDownshiftWidthForCongestion = stickyWeakRouted
         pushPermStateIfChangedOnCaptureQueue()
         startPollTimerOnCaptureQueue()
 
         if scStream != nil && !MacSessionLockController.isScreenLocked() {
-            if activeStreamIsRouted != wantRouted || wasDownshifted {
+            if activeStreamIsRouted != wantRouted || wasDownshifted != stickyWeakRouted {
                 teardownCaptureOnCaptureQueue()
+                didDownshiftWidthForCongestion = stickyWeakRouted
                 attemptStartCaptureOrNotifyPermOnCaptureQueue()
             } else {
                 _ = applyAbrTierToVtSessionOnCaptureQueue(initialTier)
@@ -3809,8 +4008,20 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         if desiredTier > effectiveAbrTier {
             uncongestedSinceUptime = nil
             tier0SustainedSinceUptime = nil
+            if activeStreamIsRouted && desiredTier >= 2 {
+                let until = nowUptime + 60.0
+                stickyRoutedCongestionUntilUptime = max(stickyRoutedCongestionUntilUptime, until)
+                if !lastRoutedActivePeerIp.isEmpty {
+                    stickyRoutedPeerUntilUptime[lastRoutedActivePeerIp] = max(stickyRoutedPeerUntilUptime[lastRoutedActivePeerIp] ?? 0, until)
+                }
+            }
             _ = applyAbrTierToVtSessionOnCaptureQueue(desiredTier)
-        } else {
+        } else if activeStreamIsRouted && (didDownshiftWidthForCongestion || effectiveAbrTier >= 3) && !lastRoutedActivePeerIp.isEmpty {
+            let until = nowUptime + 60.0
+            stickyRoutedCongestionUntilUptime = max(stickyRoutedCongestionUntilUptime, until)
+            stickyRoutedPeerUntilUptime[lastRoutedActivePeerIp] = max(stickyRoutedPeerUntilUptime[lastRoutedActivePeerIp] ?? 0, until)
+        }
+        if !(desiredTier > effectiveAbrTier) {
             // 2. Slow step-up: requires valid SO_NWRITE, >= 1.0s uncongested dwell, and hysteresis
             let isUncongested = (sample.soNwrite != nil) &&
                 sample.totalBacklogBytes <= 48 * 1024 &&
@@ -3934,7 +4145,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             sendSlotEncodeEpoch = nextEpoch
             awaitingFirstKeyframe = true
             forceNextKeyframe = true
+            keyframeEncodeInFlightEpoch = 0
+            pendingQueueHasKeyframe = false
             pendingVideoFrames.removeAll(keepingCapacity: true)
+            pendingVideoFrameIsKeyframe.removeAll(keepingCapacity: true)
             pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
             pendingVideoBytes = 0
             droppedReferenceFrame = false
@@ -3943,7 +4157,16 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         stateLock.unlock()
 
         didDownshiftWidthForCongestion = true
-        lastWidthScaleChangeUptime = ProcessInfo.processInfo.systemUptime
+        let downshiftNowUp = ProcessInfo.processInfo.systemUptime
+        lastWidthScaleChangeUptime = downshiftNowUp
+        if activeStreamIsRouted {
+            let until = downshiftNowUp + 60.0
+            stickyRoutedCongestionUntilUptime = max(stickyRoutedCongestionUntilUptime, until)
+            if !lastRoutedActivePeerIp.isEmpty {
+                stickyRoutedPeerUntilUptime[lastRoutedActivePeerIp] = max(stickyRoutedPeerUntilUptime[lastRoutedActivePeerIp] ?? 0, until)
+            }
+        }
+        pushPermStateIfChangedOnCaptureQueue()
         tier3SevereCongestionSinceUptime = nil
         tier0SustainedSinceUptime = nil
         pendingStaticRefinementGen = 0
@@ -4003,7 +4226,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
     }
 
     private func upshiftCaptureWidthToNativeOnCaptureQueue() {
-        let maxCapW = activeStreamIsRouted ? 2560 : 3024
+        let maxCapW = activeStreamIsRouted ? 2560 : 3456
         let nativeDims = Self.computeTargetEncodeDimensions(
             rawW: max(1920, nativeRawDisplayWidth),
             rawH: max(1080, nativeRawDisplayHeight),
@@ -4032,7 +4255,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             sendSlotEncodeEpoch = nextEpoch
             awaitingFirstKeyframe = true
             forceNextKeyframe = true
+            keyframeEncodeInFlightEpoch = 0
+            pendingQueueHasKeyframe = false
             pendingVideoFrames.removeAll(keepingCapacity: true)
+            pendingVideoFrameIsKeyframe.removeAll(keepingCapacity: true)
             pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
             pendingVideoBytes = 0
             droppedReferenceFrame = false
@@ -4041,6 +4267,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         stateLock.unlock()
 
         didDownshiftWidthForCongestion = false
+        stickyRoutedCongestionUntilUptime = 0
+        if !lastRoutedActivePeerIp.isEmpty {
+            stickyRoutedPeerUntilUptime.removeValue(forKey: lastRoutedActivePeerIp)
+            lastRoutedPeerUnexpectedDropUptime.removeValue(forKey: lastRoutedActivePeerIp)
+        }
+        pushPermStateIfChangedOnCaptureQueue()
         tier0SustainedSinceUptime = nil
         lastWidthScaleChangeUptime = ProcessInfo.processInfo.systemUptime
         pendingStaticRefinementGen = 0
@@ -4168,7 +4400,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             sendSlotEncodeEpoch = nextEpoch
             awaitingFirstKeyframe = true
             forceNextKeyframe = true
+            keyframeEncodeInFlightEpoch = 0
+            pendingQueueHasKeyframe = false
             pendingVideoFrames.removeAll(keepingCapacity: true)
+            pendingVideoFrameIsKeyframe.removeAll(keepingCapacity: true)
             pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
             pendingVideoBytes = 0
             droppedReferenceFrame = false
@@ -4231,14 +4466,19 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         let sample = evaluateAbrStateMachineOnCaptureQueue(nowUptime: nowUptime)
 
         // Guarantee immediate SPS/PPS + IDR delivery on static-desktop handover when capture is reused
+        stateLock.lock()
+        let curPollEpoch = currentEncodeEpoch
         sendSlotLock.lock()
         let waitingInitialKf = awaitingFirstKeyframe
-        let sendIdleForKf = pendingVideoFrames.isEmpty && !isWritingVideoNow
+        let sendIdleForKf = pendingVideoFrames.isEmpty &&
+            !pendingQueueHasKeyframe &&
+            !isWritingVideoNow &&
+            keyframeEncodeInFlightEpoch != curPollEpoch
         sendSlotLock.unlock()
+        stateLock.unlock()
         if waitingInitialKf && sendIdleForKf && scStream != nil && vtSession != nil && lastPixelBuffer != nil &&
            (nowUptime - lastHandoverIdrAttemptUptime) >= 0.20 {
             lastHandoverIdrAttemptUptime = nowUptime
-            setForceNextKeyframe(true)
             reencodeLastPixelBufferAsKeyframeOnCaptureQueue()
         }
 
@@ -4309,6 +4549,11 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 if ux != lastSentCursorX || uy != lastSentCursorY {
                     lastSentCursorX = ux
                     lastSentCursorY = uy
+                    hidQueue.async { [weak self] in
+                        guard let self = self, !self.isPhoneTouchActiveNow(), !self.isLeftDragging else { return }
+                        self.lastPointerPt = loc
+                        self.hasRemotePointerPt = true
+                    }
                     let payload = Data([
                         UInt8((ux >> 8) & 0xFF), UInt8(ux & 0xFF),
                         UInt8((uy >> 8) & 0xFF), UInt8(uy & 0xFF)
@@ -4329,6 +4574,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             let hbFlags: UInt8 = (scStream != nil ? 0x01 : 0x00)
                 | (!waitingInitialKf ? 0x02 : 0x00)
                 | (macLockedNow ? 0x04 : 0x00)
+                | (didDownshiftWidthForCongestion ? 0x08 : 0x00)
             enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeIdleHeartbeat, flags: hbFlags))
         }
     }
@@ -4355,7 +4601,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             sendSlotEncodeEpoch = nextEncEpoch
             awaitingFirstKeyframe = true
             forceNextKeyframe = true
+            keyframeEncodeInFlightEpoch = 0
+            pendingQueueHasKeyframe = false
             pendingVideoFrames.removeAll(keepingCapacity: true)
+            pendingVideoFrameIsKeyframe.removeAll(keepingCapacity: true)
             pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
             pendingVideoBytes = 0
             pendingCursorPacket = nil
@@ -4380,7 +4629,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         let scMissing = !CGPreflightScreenCaptureAccess()
         let axMissing = !AXIsProcessTrusted()
         let macLocked = MacSessionLockController.isScreenLocked()
-        let bits: UInt8 = (scMissing ? 0x01 : 0x00) | (axMissing ? 0x02 : 0x00) | (macLocked ? 0x04 : 0x00)
+        let bits: UInt8 = (scMissing ? 0x01 : 0x00) | (axMissing ? 0x02 : 0x00) | (macLocked ? 0x04 : 0x00) | (didDownshiftWidthForCongestion ? 0x08 : 0x00)
         if bits != lastSentPermBits {
             let wasInitial = (lastSentPermBits == 0xFF)
             let prevLocked = !wasInitial && ((lastSentPermBits & 0x04) != 0)
@@ -4410,6 +4659,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             } else {
                 enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typePermState, flags: bits))
             }
+        }
+        stateLock.lock()
+        let aiByte: UInt8 = (!macLocked && currentAiSessionActive) ? 1 : 0
+        stateLock.unlock()
+        if aiByte != lastSentAiStateByte {
+            lastSentAiStateByte = aiByte
+            enqueueControlPacket(PhdvWireCodec.buildFrame(type: PhdvWireCodec.typeAiSessionState, payload: Data([aiByte])))
         }
     }
 
@@ -4501,7 +4757,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         nativeRawDisplayWidth = rawW
         nativeRawDisplayHeight = rawH
 
-        let maxCapW = didDownshiftWidthForCongestion ? 1920 : (isRouted ? 2560 : 3024)
+        let maxCapW = didDownshiftWidthForCongestion ? 1920 : (isRouted ? 2560 : 3456)
         let dims = Self.computeTargetEncodeDimensions(rawW: rawW, rawH: rawH, maxCapW: maxCapW)
         let targetW = dims.width
         let targetH = dims.height
@@ -4522,7 +4778,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             sendSlotEncodeEpoch = nextEpoch
             awaitingFirstKeyframe = true
             forceNextKeyframe = true
+            keyframeEncodeInFlightEpoch = 0
+            pendingQueueHasKeyframe = false
             pendingVideoFrames.removeAll(keepingCapacity: true)
+            pendingVideoFrameIsKeyframe.removeAll(keepingCapacity: true)
             pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
             pendingVideoBytes = 0
             droppedReferenceFrame = false
@@ -5009,7 +5268,10 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         let pbWidth = CVPixelBufferGetWidth(pixelBuffer)
         let dimsChanged = (lastEncodedBufferWidth != 0 && lastEncodedBufferWidth != pbWidth)
         lastEncodedBufferWidth = pbWidth
-        let wantKf = forceIdrOverride || dimsChanged || consumeForceKeyframeFlag()
+        // Always consume `forceNextKeyframe` unconditionally BEFORE `||` so `forceIdrOverride == true`
+        // NEVER leaves `forceNextKeyframe == true` to force a duplicate IDR on the next normal frame!
+        let consumedForce = consumeForceKeyframeFlag()
+        let wantKf = forceIdrOverride || dimsChanged || consumedForce
         let frameProps: CFDictionary? = wantKf
             ? ([kVTEncodeFrameOptionKey_ForceKeyFrame: true] as CFDictionary)
             : nil
@@ -5027,6 +5289,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
 
         stateLock.lock()
         let epochTag = currentEncodeEpoch
+        if wantKf {
+            sendSlotLock.lock()
+            if sendSlotEncodeEpoch == epochTag {
+                keyframeEncodeInFlightEpoch = epochTag
+            }
+            sendSlotLock.unlock()
+        }
         stateLock.unlock()
 
         var flagsOut = VTEncodeInfoFlags()
@@ -5040,12 +5309,22 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             infoFlagsOut: &flagsOut
         )
         if st != noErr {
-            setForceNextKeyframe(true)
+            sendSlotLock.lock()
+            if keyframeEncodeInFlightEpoch == epochTag {
+                keyframeEncodeInFlightEpoch = 0
+            }
+            forceNextKeyframe = true
+            sendSlotLock.unlock()
             encodeErrorStreak += 1
             if st == kVTInvalidSessionErr || encodeErrorStreak >= 2 {
                 scheduleBoundedVtRebuildOnCaptureQueue(targetTier: effectiveAbrTier)
             }
             return
+        }
+        if wantKf {
+            sendSlotLock.lock()
+            idrFramesEncodedCount &+= 1
+            sendSlotLock.unlock()
         }
         encodeErrorStreak = 0
 
@@ -5064,7 +5343,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         guard isMatchingEpoch else { return }
 
         if status != noErr {
-            setForceNextKeyframe(true)
+            sendSlotLock.lock()
+            if keyframeEncodeInFlightEpoch == frameEpoch {
+                keyframeEncodeInFlightEpoch = 0
+            }
+            forceNextKeyframe = true
+            sendSlotLock.unlock()
             captureQueue.async { [weak self] in
                 guard let self = self else { return }
                 self.stateLock.lock()
@@ -5076,7 +5360,14 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             return
         }
 
-        guard let sbuf = sampleBuffer, CMSampleBufferDataIsReady(sbuf) else { return }
+        guard let sbuf = sampleBuffer, CMSampleBufferDataIsReady(sbuf) else {
+            sendSlotLock.lock()
+            if keyframeEncodeInFlightEpoch == frameEpoch {
+                keyframeEncodeInFlightEpoch = 0
+            }
+            sendSlotLock.unlock()
+            return
+        }
         captureQueue.async { [weak self] in
             self?.consecutiveVtRebuildCount = 0
         }
@@ -5231,11 +5522,17 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         lastOutboundPacketUptime = nowUptime
         if isKeyframe {
             // Keyframe supersedes any stale queued P-frames and heals reference chain cleanly
+            if keyframeEncodeInFlightEpoch == frameEpoch {
+                keyframeEncodeInFlightEpoch = 0
+            }
             awaitingFirstKeyframe = false
             pendingVideoFrames.removeAll(keepingCapacity: true)
+            pendingVideoFrameIsKeyframe.removeAll(keepingCapacity: true)
             pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
             pendingVideoFrames.append(bundle)
+            pendingVideoFrameIsKeyframe.append(true)
             pendingVideoFrameEnqueuedUptime.append(nowUptime)
+            pendingQueueHasKeyframe = true
             pendingVideoBytes = bundle.count
             droppedReferenceFrame = false
             if !isDrainingSendQueue {
@@ -5249,13 +5546,16 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             if droppedReferenceFrame || pendingVideoFrames.count >= 16 || pendingVideoBytes >= 2 * 1024 * 1024 {
                 queueDroppedFrames &+= UInt64(pendingVideoFrames.count + 1)
                 pendingVideoFrames.removeAll(keepingCapacity: true)
+                pendingVideoFrameIsKeyframe.removeAll(keepingCapacity: true)
                 pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
+                pendingQueueHasKeyframe = false
                 pendingVideoBytes = 0
                 droppedReferenceFrame = true
                 forceNextKeyframe = true
                 triggerImmediateIdr = true
             } else {
                 pendingVideoFrames.append(bundle)
+                pendingVideoFrameIsKeyframe.append(false)
                 pendingVideoFrameEnqueuedUptime.append(nowUptime)
                 pendingVideoBytes += bundle.count
                 if !isDrainingSendQueue {
@@ -5284,6 +5584,7 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
         while true {
             var nextControl: Data?
             var nextVideo: Data?
+            var nextVideoWasKeyframe = false
             var nextCursor: Data?
             var slotClient: VideoClientConn?
 
@@ -5292,10 +5593,13 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
             guard let targetCli = slotClient else {
                 pendingControlPackets.removeAll()
                 pendingVideoFrames.removeAll()
+                pendingVideoFrameIsKeyframe.removeAll()
                 pendingVideoFrameEnqueuedUptime.removeAll()
+                pendingQueueHasKeyframe = false
                 pendingVideoBytes = 0
                 pendingCursorPacket = nil
                 isWritingVideoNow = false
+                inFlightWriteIsKeyframe = false
                 inFlightWriteClient = nil
                 inFlightWriteBytes = 0
                 isDrainingSendQueue = false
@@ -5315,13 +5619,17 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 }
             } else if !pendingVideoFrames.isEmpty {
                 let vf = pendingVideoFrames.removeFirst()
+                let vfKf = pendingVideoFrameIsKeyframe.isEmpty ? false : pendingVideoFrameIsKeyframe.removeFirst()
+                pendingQueueHasKeyframe = pendingVideoFrameIsKeyframe.contains(true)
                 let enqT = pendingVideoFrameEnqueuedUptime.isEmpty
                     ? ProcessInfo.processInfo.systemUptime
                     : pendingVideoFrameEnqueuedUptime.removeFirst()
                 pendingVideoBytes = max(0, pendingVideoBytes - vf.count)
                 if MacSessionLockController.isScreenLocked() {
                     pendingVideoFrames.removeAll(keepingCapacity: true)
+                    pendingVideoFrameIsKeyframe.removeAll(keepingCapacity: true)
                     pendingVideoFrameEnqueuedUptime.removeAll(keepingCapacity: true)
+                    pendingQueueHasKeyframe = false
                     pendingVideoBytes = 0
                     awaitingFirstKeyframe = true
                     forceNextKeyframe = true
@@ -5329,7 +5637,9 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                     continue
                 }
                 nextVideo = vf
+                nextVideoWasKeyframe = vfKf
                 isWritingVideoNow = true
+                inFlightWriteIsKeyframe = vfKf
                 inFlightWriteClient = targetCli
                 inFlightWriteBytes = vf.count
                 inFlightWriteStartUptime = enqT
@@ -5348,13 +5658,16 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                 sendSlotLock.lock()
                 if inFlightWriteClient === targetCli {
                     isWritingVideoNow = false
+                    inFlightWriteIsKeyframe = false
                     inFlightWriteClient = nil
                     inFlightWriteBytes = 0
                 }
                 if sendSlotTargetClient === targetCli {
                     pendingControlPackets.removeAll()
                     pendingVideoFrames.removeAll()
+                    pendingVideoFrameIsKeyframe.removeAll()
                     pendingVideoFrameEnqueuedUptime.removeAll()
+                    pendingQueueHasKeyframe = false
                     pendingVideoBytes = 0
                     pendingCursorPacket = nil
                     isDrainingSendQueue = false
@@ -5371,8 +5684,12 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
 
             if nextVideo != nil {
                 sendSlotLock.lock()
+                if ok && nextVideoWasKeyframe {
+                    idrFramesSentCount &+= 1
+                }
                 if inFlightWriteClient === targetCli {
                     isWritingVideoNow = false
+                    inFlightWriteIsKeyframe = false
                     inFlightWriteClient = nil
                     inFlightWriteBytes = 0
                 }
@@ -5390,7 +5707,9 @@ final class IntranetH264DesktopServer: NSObject, SCStreamOutput, SCStreamDelegat
                     isDrainingSendQueue = false
                     pendingControlPackets.removeAll()
                     pendingVideoFrames.removeAll()
+                    pendingVideoFrameIsKeyframe.removeAll()
                     pendingVideoFrameEnqueuedUptime.removeAll()
+                    pendingQueueHasKeyframe = false
                     pendingVideoBytes = 0
                     pendingCursorPacket = nil
                     sendSlotLock.unlock()
@@ -5423,6 +5742,68 @@ final class SkydiveVoiceController {
         queue.async { [weak self] in
             self?.dismissToIdleSync()
         }
+    }
+
+    func queryVoiceSessionActive(completion: @escaping (Bool?) -> Void) {
+        queue.async {
+            let active = Self.queryVoiceSessionActiveSync()
+            DispatchQueue.main.async {
+                completion(active)
+            }
+        }
+    }
+
+    private static func isStopMenuItemTitle(_ loweredTitle: String) -> Bool {
+        return loweredTitle == "stop voice" ||
+            loweredTitle == "stop skydive" ||
+            loweredTitle.contains("stop voice") ||
+            loweredTitle.contains("stop skydive") ||
+            loweredTitle.contains("停止语音") ||
+            loweredTitle.contains("结束语音") ||
+            loweredTitle.contains("停止 skydive") ||
+            loweredTitle.contains("结束对话")
+    }
+
+    /// Tri-state Skydive session query:
+    /// - `false`: Mac locked, Skydive not running/terminated, or menu explicitly shows Start Voice enabled without Stop Voice
+    /// - `true`: Stop Voice / Stop Skydive (EN/ZH) is enabled and Start Voice is not enabled
+    /// - `nil`: AX untrusted or menu bar unreadable/initializing (preserve last known state!)
+    private static func queryVoiceSessionActiveSync() -> Bool? {
+        if MacSessionLockController.isScreenLocked() {
+            return false
+        }
+        guard let skydive = NSRunningApplication.runningApplications(withBundleIdentifier: "com.openai.sky.dive").first,
+              !skydive.isTerminated else {
+            return false
+        }
+        guard AXIsProcessTrusted() else {
+            return nil
+        }
+        let appEl = AXUIElementCreateApplication(skydive.processIdentifier)
+        AXUIElementSetMessagingTimeout(appEl, 0.12)
+        let items = sessionMenuItems(appEl: appEl)
+        guard !items.isEmpty else { return nil }
+        var hasEnabledStartVoice = false
+        var hasEnabledStopVoice = false
+        for item in items {
+            AXUIElementSetMessagingTimeout(item, 0.10)
+            guard axBool(item, kAXEnabledAttribute, default: false) else { continue }
+            let low = axString(item, kAXTitleAttribute).lowercased()
+            if low == "start voice" || low.contains("start voice") || low.contains("resume voice") ||
+               low.contains("开启语音") || low.contains("开始语音") || low.contains("继续语音") {
+                hasEnabledStartVoice = true
+            }
+            if isStopMenuItemTitle(low) {
+                hasEnabledStopVoice = true
+            }
+        }
+        if hasEnabledStopVoice && !hasEnabledStartVoice {
+            return true
+        }
+        if hasEnabledStartVoice && !hasEnabledStopVoice {
+            return false
+        }
+        return false
     }
 
     private func ensureAxTrustPromptedOnce() -> Bool {
@@ -5568,7 +5949,9 @@ final class SkydiveVoiceController {
         // 1. Primary 1-shot clean dismiss verified on macOS: "Stop Skydive and Hide Composer" -> 0 windows immediately!
         for item in items where Self.axBool(item, kAXEnabledAttribute, default: false) {
             let low = Self.axString(item, kAXTitleAttribute).lowercased()
-            if low.contains("stop skydive and hide composer") || (low.contains("stop") && low.contains("hide")) {
+            if low.contains("stop skydive and hide composer") ||
+               (low.contains("stop") && low.contains("hide")) ||
+               ((low.contains("停止") || low.contains("结束")) && low.contains("隐藏")) {
                 _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
                 return
             }
@@ -5578,7 +5961,7 @@ final class SkydiveVoiceController {
         var clickedStop = false
         for item in items where Self.axBool(item, kAXEnabledAttribute, default: false) {
             let low = Self.axString(item, kAXTitleAttribute).lowercased()
-            if low == "stop skydive" || low == "stop voice" || low.contains("stop skydive") || low.contains("stop voice") {
+            if Self.isStopMenuItemTitle(low) {
                 _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
                 clickedStop = true
                 break
@@ -6350,7 +6733,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 return clean
             }
         }
-        return "1.8.4"
+        return "1.8.5"
     }
 
     static var appBuildNumber: Int {
@@ -6359,7 +6742,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
            parsed > 0 {
             return parsed
         }
-        return 10804900
+        return 10805900
     }
 
     private static let menuBarIdleImage: NSImage = buildMenuBarBrandImage(connected: false)
@@ -6482,6 +6865,9 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     private var terminationWatchTimer: Timer? = nil
     private var lastDisconnectReason: String = ""
     private var lastDisconnectReasonKey: String = ""
+    private var isSkydiveVoiceActive: Bool = false
+    private var isQueryingSkydiveState: Bool = false
+    private var lastSkydiveStatePollUptime: TimeInterval = 0
 
     private var statusItem: NSStatusItem!
     private var settingsMenu: NSMenu!
@@ -6589,11 +6975,15 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         videoServer.onWakeAiRequested = { [weak self] in
             guard let self = self, !MacSessionLockController.isScreenLocked() else { return }
             self.requestAudioIsolationSerial(isolated: true)
+            // Do NOT broadcast unconfirmed `active=true` before Skydive actually wakes; let `scheduleSkydiveStateReconcile()` confirm via AX!
             self.skydiveController.wakeVoice(allowFallbackShortcut: true)
+            self.scheduleSkydiveStateReconcile()
         }
         videoServer.onStopAiRequested = { [weak self] in
             guard let self = self, !MacSessionLockController.isScreenLocked() else { return }
+            self.applySkydiveSessionActiveState(false)
             self.skydiveController.sleepVoice()
+            self.scheduleSkydiveStateReconcile()
         }
 
         caffeinate.setEnabled(config.isKeepAwakeEnabled)
@@ -7053,6 +7443,60 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
     }
 
+    private func applySkydiveSessionActiveState(_ active: Bool) {
+        let effective = MacSessionLockController.isScreenLocked() ? false : active
+        isSkydiveVoiceActive = effective
+        videoServer.updateAiSessionActive(effective)
+        supervisor.writeSkydiveStateMeta(active: effective)
+    }
+
+    private func scheduleSkydiveStateReconcile() {
+        for delay in [0.35, 0.90, 1.80] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self = self else { return }
+                let nowUp = ProcessInfo.processInfo.systemUptime
+                self.pollSkydiveActiveStateIfNeeded(
+                    activeSession: self.wasConnected,
+                    lockedNow: MacSessionLockController.isScreenLocked(),
+                    nowUptime: nowUp,
+                    force: true
+                )
+            }
+        }
+    }
+
+    private func pollSkydiveActiveStateIfNeeded(activeSession: Bool, lockedNow: Bool, nowUptime: TimeInterval, force: Bool = false) {
+        if !activeSession || lockedNow {
+            if isSkydiveVoiceActive {
+                applySkydiveSessionActiveState(false)
+            }
+            return
+        }
+        guard !isQueryingSkydiveState else { return }
+        let minInterval: TimeInterval = force ? 0.12 : 0.48
+        guard nowUptime - lastSkydiveStatePollUptime >= minInterval else { return }
+        lastSkydiveStatePollUptime = nowUptime
+        isQueryingSkydiveState = true
+        skydiveController.queryVoiceSessionActive { [weak self] liveActive in
+            guard let self = self else { return }
+            self.isQueryingSkydiveState = false
+            guard self.wasConnected && !MacSessionLockController.isScreenLocked() else {
+                if self.isSkydiveVoiceActive {
+                    self.applySkydiveSessionActiveState(false)
+                }
+                return
+            }
+            // Tri-state: `nil` means AX untrusted or Skydive menu still initializing -> keep current state untouched!
+            guard let confirmedActive = liveActive else { return }
+            if confirmedActive != self.isSkydiveVoiceActive {
+                self.applySkydiveSessionActiveState(confirmedActive)
+            } else {
+                self.videoServer.updateAiSessionActive(confirmedActive)
+                self.supervisor.writeSkydiveStateMeta(active: confirmedActive)
+            }
+        }
+    }
+
     private func pollSessionEventsAndStatus() {
         let snap = supervisor.readSessionSnapshot()
         if snap.bridgePid > 0 && snap.bridgePid != lastObservedBridgePid {
@@ -7176,13 +7620,17 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                     guard !MacSessionLockController.isScreenLocked() else { break }
                     requestAudioIsolationSerial(isolated: true)
                     skydiveController.wakeVoice(allowFallbackShortcut: false)
+                    scheduleSkydiveStateReconcile()
                 case "AI_MANUAL_WAKE":
                     guard !MacSessionLockController.isScreenLocked() else { break }
                     requestAudioIsolationSerial(isolated: true)
                     skydiveController.wakeVoice(allowFallbackShortcut: true)
+                    scheduleSkydiveStateReconcile()
                 case "AI_AUTO_SLEEP", "AI_STOP_SKYDIVE":
                     guard !MacSessionLockController.isScreenLocked() else { break }
+                    applySkydiveSessionActiveState(false)
                     skydiveController.sleepVoice()
+                    scheduleSkydiveStateReconcile()
                 case "END_SESSION":
                     // Strict token-bound cross-channel ownership gate:
                     // Unbound or superseded voice sessions NEVER disconnect an unbound active video stream or lock Mac!
@@ -7232,6 +7680,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             videoServer.notifyScreenLockStateChanged()
         }
         wasScreenLocked = lockedNow
+        pollSkydiveActiveStateIfNeeded(activeSession: activeNow, lockedNow: lockedNow, nowUptime: nowUptime)
 
         // Privacy ironclad rule: throughout the entire connected session (and during disconnect auto-lock grace window),
         // intercept hardware brightness keys, show pure-black shield (excluded from SCK), AND continuously clamp physical Mac brightness to 0.0!
@@ -7280,6 +7729,7 @@ final class VoiceAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                 wasConnected = false
                 manualRevealOverride = false
                 caffeinate.setSessionDisplayAwake(false)
+                applySkydiveSessionActiveState(false)
                 skydiveController.sleepVoice()
                 // Monotonic systemUptime relock grace: 6.0s grace + 8.0s hard cap even if remote :5900 VNC is active!
                 if config.isAutoLockOnDisconnectEnabled {
@@ -8480,10 +8930,44 @@ extension IntranetH264DesktopServer {
         streamSetupSim() // A after rebuild: client=3, encoder=6, slot=6
         guard checkIdrAccepted() else { return false }
 
-        // Verify congestion width downshift flag is cleared on teardown so subsequent LAN connection gets 3024!
+        // Verify congestion width downshift flag is cleared on teardown so subsequent LAN connection gets 3456!
         didDownshiftWidthForCongestion = true
         teardownCaptureOnCaptureQueue()
         guard !didDownshiftWidthForCongestion else { return false }
+
+        // Verify busy-send 0x10 IDR request coalescing + unconditional consumeForceKeyframeFlag():
+        // When an IDR for currentEncodeEpoch is already queued (or in-flight), repeated 0x10 requests MUST coalesce!
+        attachSim(a)
+        sendSlotLock.lock()
+        isDrainingSendQueue = true
+        forceNextKeyframe = false
+        awaitingFirstKeyframe = false
+        idrRequestsReceivedCount = 0
+        sendSlotLock.unlock()
+        lastIdrReqTime = 0
+        let firstAccepted = handleKeyframeRequestOnCaptureQueue(now: 100.0)
+        // With vtSession == nil, forceNextKeyframe is now armed; second request in same epoch must coalesce!
+        let dupWhileArmed = handleKeyframeRequestOnCaptureQueue(now: 102.0)
+        guard firstAccepted && !dupWhileArmed else { return false }
+
+        stateLock.lock()
+        let coalesceEpoch = currentEncodeEpoch
+        stateLock.unlock()
+        _ = consumeForceKeyframeFlag()
+        enqueueEncodedVideoBundle(Data([0x11, 0x22, 0x33]), isKeyframe: true, frameEpoch: coalesceEpoch)
+        enqueueEncodedVideoBundle(Data([0x44, 0x55]), isKeyframe: false, frameEpoch: coalesceEpoch)
+        let dupWhileQueued = handleKeyframeRequestOnCaptureQueue(now: 104.0)
+        sendSlotLock.lock()
+        let queuedCount = pendingVideoFrames.count
+        let forceStillClear = !forceNextKeyframe
+        let reqTotal = idrRequestsReceivedCount
+        sendSlotLock.unlock()
+        guard !dupWhileQueued && queuedCount == 2 && forceStillClear && reqTotal == 3 else { return false }
+
+        // Verify per-peer sticky weak-network isolation (Peer A weak VPN never downshifts Peer B!)
+        stickyRoutedPeerUntilUptime["100.64.12.8"] = ProcessInfo.processInfo.systemUptime + 60.0
+        guard stickyRoutedPeerUntilUptime["100.64.99.9"] == nil else { return false }
+        stickyRoutedPeerUntilUptime.removeAll()
 
         stateLock.lock()
         activeClient = nil
@@ -8811,7 +9295,7 @@ func runSelfTest() -> Int32 {
         }
     }
 
-    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.4 build 10804900; rejects <= 10803900 & 10802900 & 10704907)
+    // OTA IPA Info.plist ZIP validation + HMAC<SHA256> formula check (v1.8.5 build 10805900; rejects <= 10804900 & 10803900 & 10704907)
     let validPlistXml = """
     <?xml version="1.0" encoding="UTF-8"?>
     <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -8820,18 +9304,18 @@ func runSelfTest() -> Int32 {
         <key>CFBundleIdentifier</key>
         <string>com.pockethud.voice.ios</string>
         <key>CFBundleShortVersionString</key>
-        <string>1.8.4</string>
+        <string>1.8.5</string>
         <key>CFBundleVersion</key>
-        <string>10804900</string>
+        <string>10805900</string>
     </dict>
     </plist>
     """
     let staleC1PlistXml = validPlistXml
-        .replacingOccurrences(of: "<string>1.8.4</string>", with: "<string>1.8.3</string>")
-        .replacingOccurrences(of: "<string>10804900</string>", with: "<string>10803900</string>")
+        .replacingOccurrences(of: "<string>1.8.5</string>", with: "<string>1.8.4</string>")
+        .replacingOccurrences(of: "<string>10805900</string>", with: "<string>10804900</string>")
     let stale174PlistXml = validPlistXml
-        .replacingOccurrences(of: "<string>1.8.4</string>", with: "<string>1.7.4</string>")
-        .replacingOccurrences(of: "<string>10804900</string>", with: "<string>10704907</string>")
+        .replacingOccurrences(of: "<string>1.8.5</string>", with: "<string>1.7.4</string>")
+        .replacingOccurrences(of: "<string>10805900</string>", with: "<string>10704907</string>")
     let validZip = buildMinimalStoredZipForSelfTest(
         entryPath: "Payload/PocketHUDVoiceiOS.app/Info.plist",
         content: Data(validPlistXml.utf8)
@@ -8850,19 +9334,19 @@ func runSelfTest() -> Int32 {
     )
     let otaMac = PhdvWireCodec.computeOtaManifestHmacHex(
         authHex: authHex,
-        version: "1.8.4",
-        build: 10804900,
+        version: "1.8.5",
+        build: 10805900,
         size: validZip.count,
         sha256Hex: String(repeating: "a", count: 64)
     )
-    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10804900),
-          parsedIpa.version == "1.8.4",
-          parsedIpa.buildNumber == 10804900,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10803900) == nil,
-          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10704907) == nil,
-          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10804900) == nil,
-          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10804900) == nil,
-          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.4", expectedBuildNumber: 10804900) == nil,
+    guard let parsedIpa = OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.5", expectedBuildNumber: 10805900),
+          parsedIpa.version == "1.8.5",
+          parsedIpa.buildNumber == 10805900,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.5", expectedBuildNumber: 10804900) == nil,
+          OtaIpaValidator.validateIpaArchive(validZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.5", expectedBuildNumber: 10704907) == nil,
+          OtaIpaValidator.validateIpaArchive(staleC1Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.5", expectedBuildNumber: 10805900) == nil,
+          OtaIpaValidator.validateIpaArchive(stale174Zip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.5", expectedBuildNumber: 10805900) == nil,
+          OtaIpaValidator.validateIpaArchive(traversalZip, expectedBundleId: "com.pockethud.voice.ios", expectedMarketingVersion: "1.8.5", expectedBuildNumber: 10805900) == nil,
           otaMac.count == 64 else {
         fputs("[FAIL] OtaIpaValidator / OTA HMAC self-test failed\n", stderr)
         return 1

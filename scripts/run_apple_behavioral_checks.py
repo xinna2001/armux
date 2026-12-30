@@ -3,7 +3,7 @@
 
 Covers all 6 reviewer counterexamples directly against the real repository source functions:
   1. mkcases + handoff: A->B->A same-subnet capture reuse & rebuild IDR acceptance (`sendSlotEncodeEpoch`),
-     congestion width downshift teardown reset (`3024`), old-client write-failure isolation, and OTA HTTP 200/206/404.
+     congestion width downshift teardown reset (`3456`), old-client write-failure isolation, and OTA HTTP 200/206/404.
   2. pair: URL canonical target roundtrip (`?ips=...&port=49998`, `65534 -> 65535`), transactional Keychain-first
      rollback on write failure, and `KeychainSecretEnvelopeV3` owner-binding isolation.
   3. repro: VNC `beginClose()` in-flight close lease (`destroy` strictly after `phud_rfb_close` returns),
@@ -242,9 +242,9 @@ extension IntranetH264DesktopServer {{
 
             didDownshiftWidthForCongestion = true
             teardownCaptureOnCaptureQueue()
-            let capWidth = didDownshiftWidthForCongestion ? 1920 : 3024
+            let capWidth = didDownshiftWidthForCongestion ? 1920 : 3456
             print("cap after teardown", capWidth)
-            precondition(capWidth == 3024, "Expected cap after teardown == 3024")
+            precondition(capWidth == 3456, "Expected cap after teardown == 3456")
 
             stateLock.lock()
             activeClient = nil
@@ -509,9 +509,9 @@ enum UpdaterRoutePolicyCheck {{
 
 {vault_block}
 
-let builtMirrorUrl = UpdaterRoutePolicyCheck.buildConfiguredDomesticMirrorIpaUrl(version: "1.8.4")
+let builtMirrorUrl = UpdaterRoutePolicyCheck.buildConfiguredDomesticMirrorIpaUrl(version: "1.8.5")
 precondition(
-    builtMirrorUrl == "https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.8.4/com.pockethud.voice.ios.ipa",
+    builtMirrorUrl == "https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.8.5/com.pockethud.voice.ios.ipa",
     "Unexpected built-in iOS CNB mirror SideStore URL: \\(builtMirrorUrl)"
 )
 precondition(
@@ -2038,7 +2038,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path, help="Path to pocket-mac-hud repository root")
     parser.add_argument("--ipa", type=Path, default=None, help="Optional built iOS IPA for OTA HTTP verification")
-    parser.add_argument("--version", default="1.8.4", help="Expected marketing version string")
+    parser.add_argument("--version", default="1.8.5", help="Expected marketing version string")
     parser.add_argument("--emit-only", type=Path, default=None, help="Emit generated sources to directory without running swiftc")
     parser.add_argument("--out", type=Path, default=None, help="Optional output log path")
     args = parser.parse_args()

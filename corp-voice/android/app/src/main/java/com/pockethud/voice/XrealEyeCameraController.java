@@ -6,7 +6,9 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Matrix;
 import android.graphics.Paint;
+import android.graphics.Rect;
 import android.graphics.RectF;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
@@ -38,6 +40,7 @@ import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Date;
 import java.util.Enumeration;
 import java.util.List;
@@ -79,12 +82,306 @@ public final class XrealEyeCameraController {
     public static final int EYE_HEVC_TOTAL_OFFSET = EYE_HEADER_BYTES + EYE_VIDEO_METADATA_BYTES; // 103
     public static final int MAX_EYE_BODY_BYTES = 4 * 1024 * 1024;
 
-    public static final int MR_WIDTH = 1280;
-    public static final int MR_HEIGHT = 720;
+    public static final int EYE_CAMERA_WIDTH = 1280;
+    public static final int EYE_CAMERA_HEIGHT = 720;
+
+    public static final int MR_WIDTH = 1920;
+    public static final int MR_HEIGHT = 1080;
     public static final int MR_FPS = 30;
-    public static final int MR_BITRATE = 4_500_000;
-    public static final float DEFAULT_DESKTOP_WINDOW_WIDTH_RATIO = 0.60f;
-    public static final int DEFAULT_DESKTOP_WINDOW_ALPHA = 242; // ~95% near-opaque floating window (Option A)
+    public static final int MR_BITRATE = 12_000_000;
+    public static final float MR_DESKTOP_CENTER_Y_FRAC = 0.48f;
+    public static final float DEFAULT_DESKTOP_WINDOW_WIDTH_RATIO = 0.84f;
+    public static final int DEFAULT_DESKTOP_WINDOW_ALPHA = 255;
+
+    public enum CompositionStyle {
+        FIRST_PERSON("第一视角 · 清晰大屏", 0.84f, 0.90f, 255),
+        ENVIRONMENT("全景展示 · 微透", 0.70f, 0.78f, Math.round(255f * 0.94f));
+
+        public final String title;
+        public final float maxWidthFraction;
+        public final float maxHeightFraction;
+        public final int alpha;
+
+        CompositionStyle(String title, float maxWidthFraction, float maxHeightFraction, int alpha) {
+            this.title = title;
+            this.maxWidthFraction = maxWidthFraction;
+            this.maxHeightFraction = maxHeightFraction;
+            this.alpha = alpha;
+        }
+    }
+
+    public static final class EyeMotion {
+        public static final EyeMotion STILL = new EyeMotion(0.0, 0.0, 0.0);
+        public final double x;
+        public final double y;
+        public final double roll;
+
+        public EyeMotion(double x, double y, double roll) {
+            this.x = x;
+            this.y = y;
+            this.roll = roll;
+        }
+
+        public boolean isStill() {
+            return x == 0.0 && y == 0.0 && roll == 0.0;
+        }
+    }
+
+    /**
+     * Estimates short-lived relative head/scene motion directly from consecutive XREAL Eye luma frames
+     * (never using phone IMU so pocketed-phone operation works identically), filtering out moving foreground
+     * hands/cups via two-stage median + rigid-roll outlier rejection and settling smoothly back to center.
+     */
+    public static final class EyeMotionEstimator {
+        public static final int WIDTH = 192;
+        public static final int HEIGHT = 108;
+        private static final int[] PATCH_Y = new int[]{12, 32, 54, 76, 95};
+        private static final int[] PATCH_X = new int[]{12, 32, 53, 75, 96, 117, 139, 160, 179};
+        private static final int SEARCH_RADIUS = 7;
+
+        private int[] previous = null;
+        private final int[] scratch = new int[WIDTH * HEIGHT];
+        private double lastTimeSec = Double.NaN;
+        private double lagX = 0.0, lagY = 0.0, lagRoll = 0.0;
+        private double resX = 0.0, resY = 0.0, resRoll = 0.0;
+
+        public EyeMotion reset() {
+            previous = null;
+            lastTimeSec = Double.NaN;
+            lagX = lagY = lagRoll = 0.0;
+            resX = resY = resRoll = 0.0;
+            return EyeMotion.STILL;
+        }
+
+        public EyeMotion updateFromBitmap(Bitmap eyeFrame, double timeSec) {
+            if (eyeFrame == null || eyeFrame.isRecycled()) return reset();
+            int w = eyeFrame.getWidth();
+            int h = eyeFrame.getHeight();
+            int cropW = Math.min(w, h * 16 / 9);
+            int cropH = Math.min(h, w * 9 / 16);
+            if (cropW < WIDTH || cropH < HEIGHT) return reset();
+            int ox = (w - cropW) / 2;
+            int oy = (h - cropH) / 2;
+            int[] rowBuf = new int[cropW];
+            for (int gy = 0; gy < HEIGHT; gy++) {
+                int sy = Math.min(h - 1, oy + (gy * cropH + cropH / 2) / HEIGHT);
+                eyeFrame.getPixels(rowBuf, 0, cropW, ox, sy, cropW, 1);
+                int dstBase = gy * WIDTH;
+                for (int gx = 0; gx < WIDTH; gx++) {
+                    int sx = Math.min(cropW - 1, (gx * cropW + cropW / 2) / WIDTH);
+                    int c = rowBuf[sx];
+                    int r = (c >> 16) & 0xFF;
+                    int g = (c >> 8) & 0xFF;
+                    int b = c & 0xFF;
+                    scratch[dstBase + gx] = (77 * r + 150 * g + 29 * b + 128) >> 8;
+                }
+            }
+            return update(scratch, timeSec);
+        }
+
+        public EyeMotion updateFromNv12Luma(ByteBuffer yPlane, int basePos, int width, int height, int rowStride, double timeSec) {
+            if (yPlane == null) return reset();
+            int cropW = Math.min(width, height * 16 / 9);
+            int cropH = Math.min(height, width * 9 / 16);
+            if (cropW < WIDTH || cropH < HEIGHT) return reset();
+            int ox = (width - cropW) / 2;
+            int oy = (height - cropH) / 2;
+            int lim = yPlane.limit();
+            for (int gy = 0; gy < HEIGHT; gy++) {
+                int sy = oy + (gy * cropH + cropH / 2) / HEIGHT;
+                int srcRow = basePos + sy * rowStride;
+                int dstBase = gy * WIDTH;
+                for (int gx = 0; gx < WIDTH; gx++) {
+                    int sx = ox + (gx * cropW + cropW / 2) / WIDTH;
+                    int idx = srcRow + sx;
+                    scratch[dstBase + gx] = idx < lim ? (yPlane.get(idx) & 0xFF) : 16;
+                }
+            }
+            return update(scratch, timeSec);
+        }
+
+        public EyeMotion update(int[] luma, double timeSec) {
+            if (luma == null || luma.length != WIDTH * HEIGHT || !Double.isFinite(timeSec)) {
+                return reset();
+            }
+            double dt = Double.isNaN(lastTimeSec) ? 0.0 : (timeSec - lastTimeSec);
+            if (previous == null || dt <= 0.0 || dt > 0.18) {
+                reset();
+                previous = Arrays.copyOf(luma, luma.length);
+                lastTimeSec = timeSec;
+                return EyeMotion.STILL;
+            }
+            EyeMotion flow = estimateGlobalMotion(previous, luma);
+            System.arraycopy(luma, 0, previous, 0, luma.length);
+            lastTimeSec = timeSec;
+
+            double decay = Math.exp(-dt / (flow == null ? 0.075 : 0.185));
+            double blend = 1.0 - Math.exp(-dt / 0.042);
+            EyeMotion m = (flow != null) ? flow : EyeMotion.STILL;
+
+            lagX = clampFollow(lagX, m.x, decay, 0.027);
+            lagY = clampFollow(lagY, m.y, decay, 0.016);
+            lagRoll = clampFollow(lagRoll, m.roll, decay, 0.014);
+
+            resX += (lagX - resX) * blend;
+            resY += (lagY - resY) * blend;
+            resRoll += (lagRoll - resRoll) * blend;
+
+            if (Math.abs(resX) < 0.00025 && Math.abs(resY) < 0.0004 && Math.abs(resRoll) < 0.0005) {
+                return EyeMotion.STILL;
+            }
+            return new EyeMotion(resX, resY, resRoll);
+        }
+
+        private static double clampFollow(double last, double step, double decay, double limit) {
+            double v = last * decay + step * 0.64;
+            return Math.max(-limit, Math.min(limit, v));
+        }
+
+        private static int patchSsd(int[] a, int[] b, int origin, int dx, int dy) {
+            int cost = 0;
+            int delta = dy * WIDTH + dx;
+            for (int j = -3; j <= 3; j++) {
+                int row = origin + j * WIDTH;
+                for (int i = -3; i <= 3; i++) {
+                    int diff = a[row + i] - b[row + i + delta];
+                    cost += diff * diff;
+                }
+            }
+            return cost;
+        }
+
+        private static double subpixelOffset(int leftCost, int bestCost, int rightCost) {
+            int curv = leftCost + rightCost - 2 * bestCost;
+            if (curv <= 60 || bestCost <= 49) return 0.0;
+            return Math.max(-0.5, Math.min(0.5, (double) (leftCost - rightCost) / (2.0 * curv)));
+        }
+
+        private static double medianOf(double[] vals, int len) {
+            double[] copy = Arrays.copyOf(vals, len);
+            Arrays.sort(copy);
+            return copy[len / 2];
+        }
+
+        private static EyeMotion estimateGlobalMotion(int[] a, int[] b) {
+            double[] vx = new double[45];
+            double[] vy = new double[45];
+            double[] vdx = new double[45];
+            double[] vdy = new double[45];
+            int count = 0;
+
+            for (int cy : PATCH_Y) {
+                for (int cx : PATCH_X) {
+                    int origin = cy * WIDTH + cx;
+                    int minV = 255, maxV = 0;
+                    for (int j = -3; j <= 3; j++) {
+                        int row = origin + j * WIDTH;
+                        for (int i = -3; i <= 3; i++) {
+                            int v = a[row + i];
+                            if (v < minV) minV = v;
+                            if (v > maxV) maxV = v;
+                        }
+                    }
+                    if (maxV - minV < 23) continue;
+
+                    int bx = 0, by = 0;
+                    int best = patchSsd(a, b, origin, 0, 0);
+                    int second = Integer.MAX_VALUE;
+                    if (best > 49) {
+                        for (int dy = -SEARCH_RADIUS; dy <= SEARCH_RADIUS; dy++) {
+                            for (int dx = -SEARCH_RADIUS; dx <= SEARCH_RADIUS; dx++) {
+                                if (dx == 0 && dy == 0) continue;
+                                int cost = patchSsd(a, b, origin, dx, dy);
+                                if (cost < best) {
+                                    second = best;
+                                    best = cost;
+                                    bx = dx;
+                                    by = dy;
+                                } else if (cost < second) {
+                                    second = cost;
+                                }
+                            }
+                        }
+                    }
+                    if (Math.abs(bx) >= SEARCH_RADIUS || Math.abs(by) >= SEARCH_RADIUS || best >= 49 * 24 * 24) {
+                        continue;
+                    }
+                    if (second != Integer.MAX_VALUE && !(best < second * 0.96)) {
+                        continue;
+                    }
+                    double subX = subpixelOffset(
+                            patchSsd(a, b, origin, bx - 1, by),
+                            best,
+                            patchSsd(a, b, origin, bx + 1, by));
+                    double subY = subpixelOffset(
+                            patchSsd(a, b, origin, bx, by - 1),
+                            best,
+                            patchSsd(a, b, origin, bx, by + 1));
+                    vx[count] = cx - WIDTH * 0.5;
+                    vy[count] = cy - HEIGHT * 0.5;
+                    vdx[count] = bx + subX;
+                    vdy[count] = by + subY;
+                    count++;
+                }
+            }
+            if (count < 6) return null;
+
+            double dx = medianOf(vdx, count);
+            double dy = medianOf(vdy, count);
+            double r = 0.0;
+            double[] thresholds = new double[]{2.2, 0.95};
+            int[] keepIdx = new int[count];
+            double[] tmpVals = new double[count];
+
+            for (double th : thresholds) {
+                int kCount = 0;
+                for (int i = 0; i < count; i++) {
+                    if (Math.abs(vdx[i] - dx + r * vy[i]) < th && Math.abs(vdy[i] - dy - r * vx[i]) < th) {
+                        keepIdx[kCount++] = i;
+                    }
+                }
+                if (kCount < Math.max(5, (count * 2) / 5)) return null;
+
+                double mx = 0.0, my = 0.0;
+                for (int k = 0; k < kCount; k++) {
+                    int idx = keepIdx[k];
+                    mx += vx[idx];
+                    my += vy[idx];
+                }
+                mx /= kCount;
+                my /= kCount;
+
+                double num = 0.0, den = 0.0;
+                for (int k = 0; k < kCount; k++) {
+                    int idx = keepIdx[k];
+                    double px = vx[idx] - mx;
+                    double py = vy[idx] - my;
+                    num += px * vdy[idx] - py * vdx[idx];
+                    den += px * px + py * py;
+                }
+                if (den / kCount <= 550.0) return null;
+                r = num / den;
+
+                for (int k = 0; k < kCount; k++) {
+                    int idx = keepIdx[k];
+                    tmpVals[k] = vdx[idx] + r * vy[idx];
+                }
+                dx = medianOf(tmpVals, kCount);
+
+                for (int k = 0; k < kCount; k++) {
+                    int idx = keepIdx[k];
+                    tmpVals[k] = vdy[idx] - r * vx[idx];
+                }
+                dy = medianOf(tmpVals, kCount);
+            }
+            if (Math.abs(r) >= 0.07) return null;
+
+            double outX = Math.abs(dx) < 0.033 ? 0.0 : (dx / WIDTH);
+            double outY = Math.abs(dy) < 0.033 ? 0.0 : (dy / HEIGHT);
+            double outRoll = Math.abs(r) < 0.0005 ? 0.0 : r;
+            return new EyeMotion(outX, outY, outRoll);
+        }
+    }
 
     public static final class EyeWiredRoute {
         public final String interfaceName;
@@ -137,6 +434,7 @@ public final class XrealEyeCameraController {
     private volatile EyeWiredRoute activeRoute = null;
     private volatile long lastRouteProbeAtMs = 0L;
     private volatile long recordingStartedAtMs = 0L;
+    private volatile CompositionStyle compositionStyle = CompositionStyle.FIRST_PERSON;
     private Listener uiListener = null;
     private DesktopFrameProvider desktopProvider = null;
     private EyeWiredRoute testOverrideRoute = null;
@@ -180,6 +478,16 @@ public final class XrealEyeCameraController {
 
     public boolean isRecording() {
         return recordingActive.get();
+    }
+
+    public CompositionStyle getCompositionStyle() {
+        return compositionStyle;
+    }
+
+    public void setCompositionStyle(CompositionStyle style) {
+        if (style != null && !recordingActive.get()) {
+            this.compositionStyle = style;
+        }
     }
 
     public int getRecordingElapsedSeconds() {
@@ -440,53 +748,194 @@ public final class XrealEyeCameraController {
     }
 
     /**
-     * Composites a 1280x720 real-world Eye frame with the live Mac desktop window (60% width upper-center
-     * floating spatial window by default, excluding phone buttons and recording timer).
+     * Computes the aspect-preserving Full-HD (`1920x1080`) desktop placement rectangle:
+     * - Style A (`FIRST_PERSON`): max `84%` width, `90%` height (`3456x2234 -> 1504x972`, `1920x1080 -> 1613x907`)
+     * - Style B (`ENVIRONMENT`): max `70%` width, `78%` height (`3456x2234 -> 1303x842`, `1920x1080 -> 1344x756`)
+     * - Vertical center fixed at `48%` from top (`518.4px` on `1080p`), leaving natural bottom hand/keyboard room.
      */
+    public static RectF computeDesktopRect(int srcW, int srcH, CompositionStyle style) {
+        CompositionStyle eff = style != null ? style : CompositionStyle.FIRST_PERSON;
+        int sw = Math.max(1, srcW);
+        int sh = Math.max(1, srcH);
+        double kx = (MR_WIDTH * (double) eff.maxWidthFraction) / sw;
+        double ky = (MR_HEIGHT * (double) eff.maxHeightFraction) / sh;
+        double k = Math.min(kx, ky);
+        float w = (float) Math.round(sw * k);
+        float h = (float) Math.round(sh * k);
+        float centerY = MR_HEIGHT * MR_DESKTOP_CENTER_Y_FRAC;
+        float left = Math.round(MR_WIDTH * 0.5f - w * 0.5f);
+        float top = Math.round(centerY - h * 0.5f);
+        return new RectF(left, top, left + w, top + h);
+    }
+
+    public static RectF computeDesktopRect(int srcW, int srcH, CompositionStyle style, float focusProgress) {
+        RectF focusRect = computeDesktopRect(srcW, srcH, style);
+        float t = Math.max(0f, Math.min(1f, focusProgress));
+        if (t >= 0.999f) {
+            return focusRect;
+        }
+        int sw = Math.max(1, srcW);
+        int sh = Math.max(1, srcH);
+        float cornerTargetW = Math.round(MR_WIDTH * 0.30f);
+        double kCorner = Math.min(cornerTargetW / (double) sw, (MR_HEIGHT * 0.42) / (double) sh);
+        float cw = (float) Math.round(sw * kCorner);
+        float ch = (float) Math.round(sh * kCorner);
+        float cLeft = Math.round(MR_WIDTH - 52f - cw);
+        float cTop = Math.round(42f);
+        RectF cornerRect = new RectF(cLeft, cTop, cLeft + cw, cTop + ch);
+        if (t <= 0.001f) {
+            return cornerRect;
+        }
+        return new RectF(
+                cornerRect.left + (focusRect.left - cornerRect.left) * t,
+                cornerRect.top + (focusRect.top - cornerRect.top) * t,
+                cornerRect.right + (focusRect.right - cornerRect.right) * t,
+                cornerRect.bottom + (focusRect.bottom - cornerRect.bottom) * t);
+    }
+
+    /**
+     * Projects the 4 corners `[TLx, TLy, TRx, TRy, BRx, BRy, BLx, BLy]` under short-lived camera motion
+     * with subtle flat-panel perspective depth and strict `10px` canvas inset clamping so all 4 corners
+     * stay inside `[10, 1910] x [10, 1070]` across every Mac aspect ratio.
+     */
+    public static float[] computeProjectedCorners(RectF rect, EyeMotion motion) {
+        EyeMotion m = motion != null ? motion : EyeMotion.STILL;
+        double f = MR_WIDTH * 0.88;
+        double dx = m.x * MR_WIDTH;
+        double dy = m.y * MR_HEIGHT;
+        double c = Math.cos(m.roll);
+        double s = Math.sin(m.roll);
+        double hw = rect.width() * 0.5;
+        double hh = rect.height() * 0.5;
+        double midX = rect.left + hw;
+        double midY = rect.top + hh;
+
+        double[] ox = new double[]{-hw, hw, hw, -hw};
+        double[] oy = new double[]{-hh, -hh, hh, hh};
+        double[] px = new double[4];
+        double[] py = new double[4];
+        double minX = Double.POSITIVE_INFINITY, maxX = Double.NEGATIVE_INFINITY;
+        double minY = Double.POSITIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY;
+
+        for (int i = 0; i < 4; i++) {
+            double u = ox[i] * c - oy[i] * s;
+            double v = ox[i] * s + oy[i] * c;
+            double depth = Math.max(0.9, 1.0 - (dx * u + dy * v) / (f * f));
+            double x = midX + (u + dx) / depth;
+            double y = midY + (v + dy) / depth;
+            px[i] = x;
+            py[i] = y;
+            if (x < minX) minX = x;
+            if (x > maxX) maxX = x;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+        }
+
+        double tx = Math.max(0.0, 10.0 - minX) - Math.max(0.0, maxX + 10.0 - MR_WIDTH);
+        double ty = Math.max(0.0, 10.0 - minY) - Math.max(0.0, maxY + 10.0 - MR_HEIGHT);
+
+        float[] out = new float[8];
+        for (int i = 0; i < 4; i++) {
+            out[i * 2] = (float) (px[i] + tx);
+            out[i * 2 + 1] = (float) (py[i] + ty);
+        }
+        return out;
+    }
+
+    private static void drawEyeBackgroundCover(Canvas canvas, Bitmap eyeBackground, Paint bmpPaint) {
+        if (eyeBackground == null || eyeBackground.isRecycled()
+                || eyeBackground.getWidth() <= 0 || eyeBackground.getHeight() <= 0) {
+            canvas.drawColor(0xFF0A1018);
+            return;
+        }
+        int ew = eyeBackground.getWidth();
+        int eh = eyeBackground.getHeight();
+        float scale = Math.max((float) MR_WIDTH / ew, (float) MR_HEIGHT / eh);
+        float dw = ew * scale;
+        float dh = eh * scale;
+        float left = (MR_WIDTH - dw) * 0.5f;
+        float top = (MR_HEIGHT - dh) * 0.5f;
+        canvas.drawBitmap(eyeBackground, null, new RectF(left, top, left + dw, top + dh), bmpPaint);
+    }
+
+    /**
+     * Composites a `1920x1080` Full-HD Mixed-Reality frame using the selected `CompositionStyle` and `EyeMotion`:
+     * - Style A (`FIRST_PERSON`): `84% x 90%`, `centerY = 48%`, opaque crisp text (`alpha = 255`)
+     * - Style B (`ENVIRONMENT`): `70% x 78%`, `centerY = 48%`, optical see-through (`alpha = 94%`)
+     * - No artificial border rim or dark drop-shadow; preserves transparent side margins when 35/65 keyboard is open.
+     */
+    public static Bitmap compositeMixedRealityFrame(
+            Bitmap eyeBackground,
+            Bitmap macDesktop,
+            CompositionStyle style,
+            EyeMotion motion,
+            Bitmap reuseTarget
+    ) {
+        return compositeMixedRealityFrame(eyeBackground, macDesktop, style, motion, 1.0f, reuseTarget);
+    }
+
+    public static Bitmap compositeMixedRealityFrame(
+            Bitmap eyeBackground,
+            Bitmap macDesktop,
+            CompositionStyle style,
+            EyeMotion motion,
+            float focusProgress,
+            Bitmap reuseTarget
+    ) {
+        Bitmap out = (reuseTarget != null
+                && !reuseTarget.isRecycled()
+                && reuseTarget.getWidth() == MR_WIDTH
+                && reuseTarget.getHeight() == MR_HEIGHT)
+                ? reuseTarget
+                : Bitmap.createBitmap(MR_WIDTH, MR_HEIGHT, Bitmap.Config.ARGB_8888);
+        Canvas canvas = new Canvas(out);
+        Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+
+        drawEyeBackgroundCover(canvas, eyeBackground, bmpPaint);
+
+        if (macDesktop != null && !macDesktop.isRecycled() && macDesktop.getWidth() > 0 && macDesktop.getHeight() > 0) {
+            CompositionStyle effStyle = style != null ? style : CompositionStyle.FIRST_PERSON;
+            EyeMotion rawMotion = motion != null ? motion : EyeMotion.STILL;
+            float t = Math.max(0f, Math.min(1f, focusProgress));
+            float mScale = 0.45f + 0.55f * t;
+            EyeMotion effMotion = rawMotion.isStill()
+                    ? EyeMotion.STILL
+                    : new EyeMotion(rawMotion.x * mScale, rawMotion.y * mScale, rawMotion.roll * mScale);
+            RectF winRect = computeDesktopRect(macDesktop.getWidth(), macDesktop.getHeight(), effStyle, t);
+
+            Paint desktopPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
+            int focusAlpha = Math.max(80, Math.min(255, effStyle.alpha));
+            int cornerAlpha = 237;
+            desktopPaint.setAlpha(Math.round(cornerAlpha + (focusAlpha - cornerAlpha) * t));
+
+            if (effMotion.isStill()) {
+                canvas.drawBitmap(macDesktop, null, winRect, desktopPaint);
+            } else {
+                int sw = macDesktop.getWidth();
+                int sh = macDesktop.getHeight();
+                float[] srcQuad = new float[]{0f, 0f, sw, 0f, sw, sh, 0f, sh};
+                float[] dstQuad = computeProjectedCorners(winRect, effMotion);
+                Matrix warp = new Matrix();
+                if (warp.setPolyToPoly(srcQuad, 0, dstQuad, 0, 4)) {
+                    canvas.drawBitmap(macDesktop, warp, desktopPaint);
+                } else {
+                    canvas.drawBitmap(macDesktop, null, winRect, desktopPaint);
+                }
+            }
+        }
+        return out;
+    }
+
     public static Bitmap compositeMixedRealityFrame(
             Bitmap eyeBackground,
             Bitmap macDesktop,
             float windowWidthRatio,
             int windowAlpha
     ) {
-        Bitmap out = Bitmap.createBitmap(MR_WIDTH, MR_HEIGHT, Bitmap.Config.ARGB_8888);
-        Canvas canvas = new Canvas(out);
-        Paint bmpPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
-
-        if (eyeBackground != null && !eyeBackground.isRecycled()) {
-            canvas.drawBitmap(eyeBackground, null, new RectF(0f, 0f, MR_WIDTH, MR_HEIGHT), bmpPaint);
-        } else {
-            canvas.drawColor(0xFF0A1018);
-        }
-
-        if (macDesktop != null && !macDesktop.isRecycled() && macDesktop.getWidth() > 0 && macDesktop.getHeight() > 0) {
-            float ratio = Math.max(0.40f, Math.min(0.88f, windowWidthRatio));
-            float winW = MR_WIDTH * ratio;
-            float aspect = (float) macDesktop.getHeight() / Math.max(1f, (float) macDesktop.getWidth());
-            float winH = Math.min(MR_HEIGHT * 0.74f, winW * aspect);
-            winW = winH / Math.max(0.1f, aspect);
-
-            float left = (MR_WIDTH - winW) * 0.5f;
-            float top = MR_HEIGHT * 0.45f - winH * 0.5f;
-            RectF winRect = new RectF(left, top, left + winW, top + winH);
-
-            Paint framePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-            framePaint.setStyle(Paint.Style.FILL);
-            framePaint.setColor(0x66060B14);
-            RectF shadowRect = new RectF(left - 4f, top - 3f, left + winW + 4f, top + winH + 6f);
-            canvas.drawRoundRect(shadowRect, 18f, 18f, framePaint);
-
-            Paint desktopPaint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.ANTI_ALIAS_FLAG);
-            desktopPaint.setAlpha(Math.max(80, Math.min(255, windowAlpha)));
-            canvas.drawBitmap(macDesktop, null, winRect, desktopPaint);
-
-            Paint borderPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-            borderPaint.setStyle(Paint.Style.STROKE);
-            borderPaint.setStrokeWidth(1.8f);
-            borderPaint.setColor(0x669CEFE0);
-            canvas.drawRoundRect(winRect, 14f, 14f, borderPaint);
-        }
-        return out;
+        CompositionStyle mapped = (windowWidthRatio <= 0.75f && windowAlpha < 250)
+                ? CompositionStyle.ENVIRONMENT
+                : CompositionStyle.FIRST_PERSON;
+        return compositeMixedRealityFrame(eyeBackground, macDesktop, mapped, EyeMotion.STILL, null);
     }
 
     /**
@@ -552,9 +1001,13 @@ public final class XrealEyeCameraController {
     }
 
     public void capturePhotoToGallery(final Context context) {
+        capturePhotoToGallery(context, false);
+    }
+
+    public void capturePhotoToGallery(final Context context, final boolean includeDesktop) {
         if (context == null) return;
         if (recordingActive.get()) {
-            notifyToastOnMain("正在虚实录屏中，请先停止录制再单独拍照");
+            notifyToastOnMain("正在录屏中，请先停止录制再拍照");
             return;
         }
         if (!captureInFlight.compareAndSet(false, true)) {
@@ -562,7 +1015,8 @@ public final class XrealEyeCameraController {
         }
         stopRecordingRequested.set(false);
         final Context appCtx = context.getApplicationContext();
-        notifyToastOnMain("正在拍摄第一视角照片...");
+        final float snapshotFocusProgress = VncDesktopController.get().evaluateGlassesFocusProgress();
+        notifyToastOnMain(includeDesktop ? "正在拍摄虚实照片..." : "正在拍摄实景照片...");
 
         Thread worker = new Thread(new Runnable() {
             @Override
@@ -605,7 +1059,8 @@ public final class XrealEyeCameraController {
                         if (!decoderConfigured) {
                             if (!hasCsd || !isKf[0]) continue;
                             decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC);
-                            MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, MR_WIDTH, MR_HEIGHT);
+                            MediaFormat fmt = MediaFormat.createVideoFormat(
+                                    MediaFormat.MIMETYPE_VIDEO_HEVC, EYE_CAMERA_WIDTH, EYE_CAMERA_HEIGHT);
                             fmt.setByteBuffer("csd-0", ByteBuffer.wrap(inspector.getCsdBytes()));
                             fmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
                             decoder.configure(fmt, null, null, 0);
@@ -613,7 +1068,7 @@ public final class XrealEyeCameraController {
                             decoderConfigured = true;
                         }
 
-                        Bitmap frame = feedAndDrainHevcDecoder(decoder, hevc, decodedCount * 33_333L);
+                        Bitmap frame = feedAndDrainHevcDecoder(decoder, hevc, decodedCount * 33_333L, null, 0.0, null);
                         if (frame != null) {
                             latestDecoded = frame;
                             decodedCount++;
@@ -629,8 +1084,27 @@ public final class XrealEyeCameraController {
                         notifyToastOnMain("Eye 取景超时，请重试");
                         return;
                     }
-                    boolean saved = saveJpegToMediaStore(appCtx, latestDecoded);
-                    notifyToastOnMain(saved ? "照片已保存到相册" : "保存照片到相册失败");
+                    Bitmap toSave = latestDecoded;
+                    if (includeDesktop) {
+                        DesktopFrameProvider provider;
+                        synchronized (stateLock) {
+                            provider = desktopProvider;
+                        }
+                        Bitmap macBmp = provider != null ? provider.copyCurrentDesktopBitmap() : null;
+                        if (macBmp == null || macBmp.isRecycled()) {
+                            notifyToastOnMain("等待电脑画面，暂时无法虚实拍照");
+                            return;
+                        }
+                        toSave = compositeMixedRealityFrame(
+                                latestDecoded,
+                                macBmp,
+                                compositionStyle,
+                                EyeMotion.STILL,
+                                snapshotFocusProgress,
+                                null);
+                    }
+                    boolean saved = saveJpegToMediaStore(appCtx, toSave);
+                    notifyToastOnMain(saved ? (includeDesktop ? "虚实照片已保存到相册" : "实景照片已保存到相册") : "保存照片到相册失败");
                 } catch (Throwable t) {
                     notifyToastOnMain("Eye 拍照失败，请检查头显连接");
                 } finally {
@@ -652,6 +1126,10 @@ public final class XrealEyeCameraController {
     }
 
     public void toggleMixedRealityRecording(final Context context) {
+        toggleRecording(context, true);
+    }
+
+    public void toggleRecording(final Context context, final boolean includeDesktop) {
         if (recordingActive.get()) {
             stopRecordingRequested.set(true);
             return;
@@ -713,6 +1191,12 @@ public final class XrealEyeCameraController {
 
                     InputStream vis = videoSock.getInputStream();
                     HevcAnnexBInspector inspector = new HevcAnnexBInspector();
+                    final CompositionStyle lockedStyle = compositionStyle;
+                    final EyeMotionEstimator motionEstimator = new EyeMotionEstimator();
+                    final EyeMotion[] latestMotionHolder = new EyeMotion[]{EyeMotion.STILL};
+                    Bitmap compositedScratch = Bitmap.createBitmap(MR_WIDTH, MR_HEIGHT, Bitmap.Config.ARGB_8888);
+                    int[] mrArgbScratch = new int[MR_WIDTH * MR_HEIGHT];
+                    byte[] mrNv12Scratch = new byte[MR_WIDTH * MR_HEIGHT * 3 / 2];
                     boolean decoderConfigured = false;
                     long lastEncodeWallMs = 0L;
                     long startPtsUs = -1L;
@@ -730,7 +1214,8 @@ public final class XrealEyeCameraController {
                         if (!decoderConfigured) {
                             if (!hasCsd || !isKf[0]) continue;
                             decoder = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_HEVC);
-                            MediaFormat decFmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_HEVC, MR_WIDTH, MR_HEIGHT);
+                            MediaFormat decFmt = MediaFormat.createVideoFormat(
+                                    MediaFormat.MIMETYPE_VIDEO_HEVC, EYE_CAMERA_WIDTH, EYE_CAMERA_HEIGHT);
                             decFmt.setByteBuffer("csd-0", ByteBuffer.wrap(inspector.getCsdBytes()));
                             decFmt.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
                             decoder.configure(decFmt, null, null, 0);
@@ -738,8 +1223,11 @@ public final class XrealEyeCameraController {
                             decoderConfigured = true;
                         }
 
-                        long nowMs = System.nanoTime() / 1_000_000L;
-                        Bitmap eyeBmp = feedAndDrainHevcDecoder(decoder, hevc, nowMs * 1000L);
+                        long nowNs = System.nanoTime();
+                        long nowMs = nowNs / 1_000_000L;
+                        double nowSec = nowNs / 1_000_000_000.0;
+                        Bitmap eyeBmp = feedAndDrainHevcDecoder(
+                                decoder, hevc, nowMs * 1000L, motionEstimator, nowSec, latestMotionHolder);
                         if (eyeBmp == null) continue;
 
                         // Thermal & headset smoothness budget: cap MR encoding at 30fps (~32ms interval)
@@ -748,28 +1236,45 @@ public final class XrealEyeCameraController {
                         }
                         lastEncodeWallMs = nowMs;
 
-                        DesktopFrameProvider provider;
-                        synchronized (stateLock) {
-                            provider = desktopProvider;
+                        Bitmap composited;
+                        if (includeDesktop) {
+                            DesktopFrameProvider provider;
+                            synchronized (stateLock) {
+                                provider = desktopProvider;
+                            }
+                            Bitmap macBmp = provider != null ? provider.copyCurrentDesktopBitmap() : null;
+                            if (stopRecordingRequested.get() || !VoiceDuplexService.canUseEye()
+                                    || macBmp == null || macBmp.isRecycled()) {
+                                if (encodedFrames == 0) notifyToastOnMain("电脑画面不可用，录制已停止");
+                                break;
+                            }
+                            float liveFocusProgress = VncDesktopController.get().evaluateGlassesFocusProgress();
+                            composited = compositeMixedRealityFrame(
+                                    eyeBmp,
+                                    macBmp,
+                                    lockedStyle,
+                                    latestMotionHolder[0],
+                                    liveFocusProgress,
+                                    compositedScratch);
+                        } else {
+                            if (stopRecordingRequested.get() || !VoiceDuplexService.canUseEye()) {
+                                break;
+                            }
+                            composited = compositeMixedRealityFrame(
+                                    eyeBmp,
+                                    null,
+                                    lockedStyle,
+                                    EyeMotion.STILL,
+                                    1.0f,
+                                    compositedScratch);
                         }
-                        Bitmap macBmp = provider != null ? provider.copyCurrentDesktopBitmap() : null;
-                        if (stopRecordingRequested.get() || !VoiceDuplexService.canUseEye()
-                                || macBmp == null || macBmp.isRecycled()) {
-                            if (encodedFrames == 0) notifyToastOnMain("电脑画面不可用，录制已停止");
-                            break;
-                        }
-                        Bitmap composited = compositeMixedRealityFrame(
-                                eyeBmp,
-                                macBmp,
-                                DEFAULT_DESKTOP_WINDOW_WIDTH_RATIO,
-                                DEFAULT_DESKTOP_WINDOW_ALPHA);
 
                         if (startPtsUs < 0L) startPtsUs = nowMs * 1000L;
                         long ptsUs = Math.max(encodedFrames * 33_333L, (nowMs * 1000L) - startPtsUs);
 
                         int inIdx = encoder.dequeueInputBuffer(12_000L);
                         if (inIdx >= 0) {
-                            byte[] nv12 = bitmapToNv12(composited, MR_WIDTH, MR_HEIGHT);
+                            byte[] nv12 = bitmapToNv12Into(composited, MR_WIDTH, MR_HEIGHT, mrArgbScratch, mrNv12Scratch);
                             Image raw = encoder.getInputImage(inIdx);
                             if (raw != null) {
                                 transfer420(raw, nv12, MR_WIDTH, MR_HEIGHT, true);
@@ -837,7 +1342,9 @@ public final class XrealEyeCameraController {
 
                     if (muxerStarted && encodedFrames >= 2 && tempMp4.exists() && tempMp4.length() > 1024L) {
                         boolean saved = saveMp4ToMediaStore(appCtx, tempMp4);
-                        notifyToastOnMain(saved ? "虚实录屏已保存到相册" : "视频写入系统相册失败");
+                        notifyToastOnMain(saved
+                                ? (includeDesktop ? "虚实录屏已保存到相册" : "实景录屏已保存到相册")
+                                : "视频写入系统相册失败");
                     }
                     // Clean up temporary MP4 cache file
                     if (tempMp4.exists()) {
@@ -876,7 +1383,14 @@ public final class XrealEyeCameraController {
                 (VoiceDuplexService.canUseEye() && hasConnectedXrealUsbDevice(ctx)));
     }
 
-    private static Bitmap feedAndDrainHevcDecoder(MediaCodec decoder, byte[] annexB, long ptsUs) {
+    private static Bitmap feedAndDrainHevcDecoder(
+            MediaCodec decoder,
+            byte[] annexB,
+            long ptsUs,
+            EyeMotionEstimator motionEstimator,
+            double nowSec,
+            EyeMotion[] outMotion
+    ) {
         int inIdx = decoder.dequeueInputBuffer(15_000L);
         if (inIdx >= 0) {
             ByteBuffer ib = decoder.getInputBuffer(inIdx);
@@ -896,8 +1410,8 @@ public final class XrealEyeCameraController {
             try {
                 Image raw = decoder.getOutputImage(outIdx);
                 MediaFormat outFmt = decoder.getOutputFormat();
-                int w = outFmt.containsKey(MediaFormat.KEY_WIDTH) ? outFmt.getInteger(MediaFormat.KEY_WIDTH) : MR_WIDTH;
-                int h = outFmt.containsKey(MediaFormat.KEY_HEIGHT) ? outFmt.getInteger(MediaFormat.KEY_HEIGHT) : MR_HEIGHT;
+                int w = outFmt.containsKey(MediaFormat.KEY_WIDTH) ? outFmt.getInteger(MediaFormat.KEY_WIDTH) : EYE_CAMERA_WIDTH;
+                int h = outFmt.containsKey(MediaFormat.KEY_HEIGHT) ? outFmt.getInteger(MediaFormat.KEY_HEIGHT) : EYE_CAMERA_HEIGHT;
                 int stride = outFmt.containsKey(MediaFormat.KEY_STRIDE) ? outFmt.getInteger(MediaFormat.KEY_STRIDE) : w;
                 int sliceH = outFmt.containsKey(MediaFormat.KEY_SLICE_HEIGHT) ? outFmt.getInteger(MediaFormat.KEY_SLICE_HEIGHT) : h;
                 if (w <= 0 || h <= 0 || w > 4096 || h > 2160 || (w & 1) != 0 || (h & 1) != 0) {
@@ -906,11 +1420,19 @@ public final class XrealEyeCameraController {
                 if (raw != null) {
                     byte[] nv12 = new byte[w * h * 3 / 2];
                     transfer420(raw, nv12, w, h, false);
-                    latest = nv12BufferToBitmap(ByteBuffer.wrap(nv12), w, h, w, h);
+                    ByteBuffer wrapped = ByteBuffer.wrap(nv12);
+                    if (motionEstimator != null && outMotion != null && outMotion.length > 0) {
+                        outMotion[0] = motionEstimator.updateFromNv12Luma(wrapped, 0, w, h, w, nowSec);
+                    }
+                    latest = nv12BufferToBitmap(wrapped, w, h, w, h);
                 } else {
                     ByteBuffer ob = decoder.getOutputBuffer(outIdx);
                     if (ob != null && info.size >= w * h) {
-                        latest = nv12BufferToBitmap(ob, w, h, Math.max(w, stride), Math.max(h, sliceH));
+                        int effStride = Math.max(w, stride);
+                        if (motionEstimator != null && outMotion != null && outMotion.length > 0) {
+                            outMotion[0] = motionEstimator.updateFromNv12Luma(ob, ob.position(), w, h, effStride, nowSec);
+                        }
+                        latest = nv12BufferToBitmap(ob, w, h, effStride, Math.max(h, sliceH));
                     }
                 }
             } finally {
@@ -1021,9 +1543,13 @@ public final class XrealEyeCameraController {
     }
 
     public static byte[] bitmapToNv12(Bitmap bmp, int w, int h) {
-        int[] argb = new int[w * h];
+        return bitmapToNv12Into(bmp, w, h, new int[w * h], new byte[w * h * 3 / 2]);
+    }
+
+    public static byte[] bitmapToNv12Into(Bitmap bmp, int w, int h, int[] argbBuf, byte[] yuvBuf) {
+        int[] argb = (argbBuf != null && argbBuf.length >= w * h) ? argbBuf : new int[w * h];
+        byte[] yuv = (yuvBuf != null && yuvBuf.length >= w * h * 3 / 2) ? yuvBuf : new byte[w * h * 3 / 2];
         bmp.getPixels(argb, 0, w, 0, 0, w, h);
-        byte[] yuv = new byte[w * h * 3 / 2];
         int yIndex = 0;
         int uvIndex = w * h;
         for (int j = 0; j < h; j++) {

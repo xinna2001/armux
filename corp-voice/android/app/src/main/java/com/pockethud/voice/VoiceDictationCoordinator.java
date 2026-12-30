@@ -53,6 +53,7 @@ public final class VoiceDictationCoordinator {
     private static final String DICT_END_PREFIX = "DICT_END:";
     private static final String DICT_TEXT_PREFIX = "DICT_TEXT:";
     private static final String DICT_META_PREFIX = "DICT:";
+    private static final String DICT_REASON_PREFIX = "DICT_REASON:";
 
     private static final SecureRandom RNG = new SecureRandom();
     private static final char[] LOWER_HEX = "0123456789abcdef".toCharArray();
@@ -270,6 +271,7 @@ public final class VoiceDictationCoordinator {
     private String livePartialTranscript = "";
     private String pendingSentTranscript = "";
     private String lastRetainedDraft = "";
+    private String activeBlockedReason = null;
 
     private final Runnable keepaliveRunnable = new Runnable() {
         @Override
@@ -514,6 +516,7 @@ public final class VoiceDictationCoordinator {
             this.endSentForActiveId = false;
             this.livePartialTranscript = "";
             this.pendingSentTranscript = "";
+            this.activeBlockedReason = null;
             this.state = State.AWAITING_BEGIN_ACK;
         }
 
@@ -596,8 +599,57 @@ public final class VoiceDictationCoordinator {
         notifyStateIdle();
     }
 
+    private static String mapBlockedReasonMessage(String reasonCode, boolean hadPendingText) {
+        if (reasonCode == null || reasonCode.isEmpty()) {
+            return hadPendingText ? DRAFT_SAVED_ON_BLOCKED_MESSAGE : BLOCKED_FOCUS_MESSAGE;
+        }
+        String base;
+        switch (reasonCode) {
+            case "ACCESS":
+                base = "请在 Mac 隐私与安全性 → 辅助功能中允许 ARMux";
+                break;
+            case "FOCUS":
+                base = "请先点一下 Mac 输入框，看到光标后再按住说话";
+                break;
+            case "CHANGED":
+                base = "输入焦点已切换，听写已停止";
+                break;
+            case "SECURE":
+                base = "密码框不支持听写，请用键盘输入";
+                break;
+            case "LOCKED":
+                base = "请先解锁 Mac";
+                break;
+            case "WRITE":
+                base = "当前输入框不支持插入听写文字";
+                break;
+            default:
+                base = "未能开始听写，请重新点选 Mac 输入框";
+                break;
+        }
+        return hadPendingText ? (base + " · 草稿已保留") : base;
+    }
+
     public boolean onServerMeta(String meta) {
-        if (meta == null || !meta.startsWith(DICT_META_PREFIX)) {
+        if (meta == null) {
+            return false;
+        }
+        if (meta.startsWith(DICT_REASON_PREFIX)) {
+            String restReason = meta.substring(DICT_REASON_PREFIX.length()).trim();
+            int rSep = restReason.indexOf(':');
+            if (rSep <= 0) {
+                return true;
+            }
+            String rid = restReason.substring(0, rSep).trim().toLowerCase();
+            String code = restReason.substring(rSep + 1).trim().toUpperCase();
+            synchronized (lock) {
+                if (state != State.IDLE && !activeDictId.isEmpty() && activeDictId.equals(rid)) {
+                    activeBlockedReason = code;
+                }
+            }
+            return true;
+        }
+        if (!meta.startsWith(DICT_META_PREFIX)) {
             return false;
         }
         String rest = meta.substring(DICT_META_PREFIX.length()).trim();
@@ -775,12 +827,14 @@ public final class VoiceDictationCoordinator {
 
         if ("BLOCKED".equals(action)) {
             boolean hadPendingText;
+            String reasonSnapshot;
             synchronized (lock) {
                 if (pendingSentTranscript.isEmpty()) pendingSentTranscript = livePartialTranscript;
                 hadPendingText = !pendingSentTranscript.isEmpty();
                 if (hadPendingText) {
                     lastRetainedDraft = pendingSentTranscript;
                 }
+                reasonSnapshot = activeBlockedReason;
                 cancelAllTimersLocked();
                 markIdleAndPrepareEndLocked();
             }
@@ -789,7 +843,7 @@ public final class VoiceDictationCoordinator {
             transport.setPhoneRecognizerCapturing(false);
             transport.sendCommand(DICT_END_PREFIX + id);
             notifyStateIdle();
-            notifyToast(hadPendingText ? DRAFT_SAVED_ON_BLOCKED_MESSAGE : BLOCKED_FOCUS_MESSAGE, false);
+            notifyToast(mapBlockedReasonMessage(reasonSnapshot, hadPendingText), false);
             return true;
         }
 
@@ -888,6 +942,7 @@ public final class VoiceDictationCoordinator {
         earlyFinal = null;
         livePartialTranscript = "";
         pendingSentTranscript = "";
+        activeBlockedReason = null;
     }
 
     private void notifyStateIdle() {

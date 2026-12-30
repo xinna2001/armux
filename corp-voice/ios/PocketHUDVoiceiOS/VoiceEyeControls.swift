@@ -3,7 +3,7 @@ import UIKit
 
 // A real touch lifecycle, including system/gesture cancellation. Re-rendering
 // the caption during the press must not recreate the target under the finger.
-private struct HoldControl: UIViewRepresentable {
+struct HoldDictationControl: UIViewRepresentable {
     final class Target: NSObject {
         @objc func down() {
             UIImpactFeedbackGenerator(style:.light).impactOccurred()
@@ -23,6 +23,8 @@ private struct HoldControl: UIViewRepresentable {
     }
     func updateUIView(_ uiView: UIButton, context: Context) {}
 }
+
+private typealias HoldControl = HoldDictationControl
 
 struct VoiceEyeControls: View {
     @ObservedObject private var speech = HoldDictation.shared
@@ -60,11 +62,12 @@ struct VoiceEyeControls: View {
                         }
                         .disabled(!eye.running && (eye.phase != .idle || speech.mode != .idle))
                         .contextMenu {
-                            Button { eye.wide = false } label: {
-                                Label("悬浮窗口 · 60%",systemImage:eye.wide ? "rectangle" : "checkmark")
-                            }
-                            Button { eye.wide = true } label: {
-                                Label("半透明大窗 · 70%",systemImage:eye.wide ? "checkmark" : "rectangle")
+                            if eye.phase == .idle {
+                                ForEach(EyeComposition.Style.allCases, id:\.rawValue) { style in
+                                    Button { eye.style = style } label: {
+                                        Label(style.title,systemImage:eye.style == style ? "checkmark" : "rectangle")
+                                    }
+                                }
                             }
                         }
                     }
@@ -108,7 +111,7 @@ struct CaptureIndicator: View {
                         Circle().fill(Color.red).frame(width:9,height:9)
                         switch eye.phase {
                         case .recording: Text(eye.since,style:.timer).monospacedDigit().fixedSize()
-                        case .photo: Text("Eye 拍照")
+                        case .photo: Text(eye.activeMode.shortTitle)
                         case .saving: Text("保存中")
                         case .requesting: Text("等待相册权限")
                         default: Text("连接 Eye")

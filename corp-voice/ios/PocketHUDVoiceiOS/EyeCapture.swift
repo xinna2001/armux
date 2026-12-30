@@ -13,10 +13,12 @@ import UIKit
 final class EyePlane {
     private let lock = NSLock()
     private var value: CIImage?
+    private var focusProgress: CGFloat = 1.0
     private var updated: TimeInterval = 0
-    func put(_ image: CIImage?) {
+    func put(_ image: CIImage?, focusProgress: CGFloat = 1.0) {
         lock.lock()
         value = image
+        self.focusProgress = max(0, min(1, focusProgress))
         updated = CACurrentMediaTime()
         lock.unlock()
     }
@@ -25,12 +27,18 @@ final class EyePlane {
         defer { lock.unlock() }
         return time - updated < 0.45 ? value : nil
     }
+    func currentSnapshot(at time: TimeInterval) -> (image: CIImage?, focusProgress: CGFloat) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (time - updated < 0.45 ? value : nil, focusProgress)
+    }
 }
 
 private final class EyeJob {
     private let queue = DispatchQueue(label:"com.pockethud.eye", qos:.userInitiated, autoreleaseFrequency:.workItem)
     private let plane: EyePlane
     private let recording: Bool
+    private let includeDesktop: Bool
     private let layout: EyeComposition
     private let onRecording: () -> Void
     private let completion: (String) -> Void
@@ -41,16 +49,18 @@ private final class EyeJob {
     private var routes: [EyeRoute]
     private var firstFrame: TimeInterval?
     private var lastFrame: TimeInterval = 0
+    private var lastValidDesktopAt: TimeInterval = 0
     private var timeout: DispatchSourceTimer?
     private var finished = false
     private let cancelLock = NSLock()
     private var cancelled = false
 
-    init(plane: EyePlane, recording: Bool, layout: EyeComposition, routes: [EyeRoute],
+    init(plane: EyePlane, recording: Bool, includeDesktop: Bool, layout: EyeComposition, routes: [EyeRoute],
          canCapture: @escaping () -> Bool, onRecording: @escaping () -> Void,
          completion: @escaping (String) -> Void) {
         self.plane = plane
         self.recording = recording
+        self.includeDesktop = includeDesktop
         self.layout = layout
         self.routes = routes
         self.canCapture = canCapture
@@ -102,7 +112,7 @@ private final class EyeJob {
         guard allowed else { end(reason:"已停止取景"); return }
         let now = CACurrentMediaTime()
         if now - lastFrame > 3 { lostLink(); return }
-        if let firstFrame, recording, now-firstFrame > 3, (movie?.frames ?? 0) == 0 {
+        if let firstFrame, recording, includeDesktop, now-firstFrame > 3, (movie?.frames ?? 0) == 0 {
             end(reason:"未获取到电脑画面")
         }
         if ProcessInfo.processInfo.thermalState == .critical { end(reason:"手机过热，已停止取景") }
@@ -115,12 +125,33 @@ private final class EyeJob {
         if !recording {
             // A short warm-up avoids the initial exposure ramp on the 1 Pro+.
             guard time - (firstFrame ?? time) >= 0.22 else { return }
-            end(reason:"拍照失败", photo:image)
+            if includeDesktop {
+                let snap = plane.currentSnapshot(at: time)
+                guard let desktop = snap.image else {
+                    if time - (firstFrame ?? time) >= 1.4 { end(reason:"未获取到电脑画面") }
+                    return
+                }
+                var shotLayout = layout
+                shotLayout.focusProgress = snap.focusProgress
+                let composed = shotLayout.composite(eye: image, desktop: desktop, motion: .still)
+                end(reason:"拍照失败", photo:composed)
+            } else {
+                end(reason:"拍照失败", photo:layout.sceneOnly(eye: image))
+            }
             return
         }
-        guard let desktop = plane.current(at:time) else {
-            if (movie?.frames ?? 0) > 0 { end(reason:"电脑画面中断") }
-            return
+        let snap = plane.currentSnapshot(at: time)
+        if includeDesktop {
+            if snap.image != nil {
+                lastValidDesktopAt = time
+            } else {
+                // Skip brief < 1.5s desktop frame gaps (e.g. corner/focus or stream reconfigure) while unlocked & active;
+                // Mac lock or session end flips `allowed == false` and stops immediately.
+                if (movie?.frames ?? 0) > 0 && (lastValidDesktopAt <= 0 || (time - lastValidDesktopAt) >= 1.5) {
+                    end(reason:"电脑画面中断")
+                }
+                return
+            }
         }
         do {
             if movie == nil {
@@ -129,7 +160,13 @@ private final class EyeJob {
                 catch { try? FileManager.default.removeItem(at:url); throw error }
             }
             let wasEmpty = movie?.frames == 0
-            try movie?.append(eye:image, desktop:desktop, at:time)
+            try movie?.append(
+                eye: image,
+                desktop: includeDesktop ? snap.image : nil,
+                at: time,
+                camera: pixel,
+                focusProgress: includeDesktop ? snap.focusProgress : nil
+            )
             if wasEmpty && movie?.frames == 1 { DispatchQueue.main.async(execute:onRecording) }
         } catch { end(reason:"录制失败，请检查可用空间") }
     }
@@ -166,7 +203,13 @@ private final class EyeJob {
             }
         }, completionHandler:{ [self] ok, _ in
             if let video { try? FileManager.default.removeItem(at:video) }
-            complete(ok ? (video == nil ? "照片已保存到相册" : "虚实录屏已保存到相册") : "相册写入失败，请检查权限和可用空间")
+            let okText: String
+            if video == nil {
+                okText = includeDesktop ? "虚实照片已保存到相册" : "实景照片已保存到相册"
+            } else {
+                okText = includeDesktop ? "虚实录屏已保存到相册" : "实景录屏已保存到相册"
+            }
+            complete(ok ? okText : "相册写入失败，请检查权限和可用空间")
         })
     }
     private func complete(_ message: String) {
@@ -179,10 +222,28 @@ private final class EyeJob {
 final class EyeCapture: ObservableObject {
     static let shared = EyeCapture()
     enum Phase { case idle, requesting, photo, starting, recording, saving }
+    enum CaptureMode: String, CaseIterable {
+        case scenePhoto
+        case mrPhoto
+        case sceneVideo
+        case mrVideo
+
+        var isRecording: Bool { self == .sceneVideo || self == .mrVideo }
+        var includesDesktop: Bool { self == .mrPhoto || self == .mrVideo }
+        var shortTitle: String {
+            switch self {
+            case .scenePhoto: return "实景拍照"
+            case .mrPhoto: return "虚实拍照"
+            case .sceneVideo: return "实景录屏"
+            case .mrVideo: return "虚实录屏"
+            }
+        }
+    }
     @Published private(set) var phase: Phase = .idle
+    @Published private(set) var activeMode: CaptureMode = .mrVideo
     @Published private(set) var attached = false
     @Published private(set) var since = Date()
-    @Published var wide = false
+    @Published var style: EyeComposition.Style = .firstPerson
     private var job: EyeJob?
     private let plane = EyePlane()
     private var sampling: Timer?
@@ -212,16 +273,22 @@ final class EyeCapture: ObservableObject {
     }
 
     func take(recording: Bool) {
-        if recording && running { stop(); return }
+        trigger(recording ? .mrVideo : .scenePhoto)
+    }
+
+    func trigger(_ mode: CaptureMode) {
+        if running { stop(); return }
         guard phase == .idle, attached, !hub.isDesktopInputBlockedByLock,
               !hub.phonePocketLocked, hub.externalGlassesConnected,
               hub.isEpochActive(hub.currentLogicalSessionEpoch()) else { return }
-        if recording && (!canRecord || hub.eyeDesktopImage() == nil) {
-            hub.showGlassesToast("等待电脑画面，暂时无法合录"); return
+        if mode.includesDesktop && ((!canRecord && mode.isRecording) || hub.eyeDesktopImage() == nil) {
+            hub.showGlassesToast(mode.isRecording ? "等待电脑画面，暂时无法合录" : "等待电脑画面，暂时无法虚实拍照")
+            return
         }
         let epoch = hub.currentLogicalSessionEpoch()
         let request = UUID()
         generation = request
+        activeMode = mode
         phase = .requesting
         let authorized: (PHAuthorizationStatus) -> Void = { [weak self] status in
             DispatchQueue.main.async {
@@ -235,10 +302,10 @@ final class EyeCapture: ObservableObject {
                       !self.hub.isDesktopInputBlockedByLock,
                       UIApplication.shared.applicationState == .active else {
                     self.phase = .idle
-                    self.hub.showGlassesToast("请再点一次开始取景")
+                    self.hub.showGlassesToast("请再点一次开始拍摄")
                     return
                 }
-                self.start(recording:recording, epoch:epoch)
+                self.start(mode: mode, epoch: epoch)
             }
         }
         let status = PHPhotoLibrary.authorizationStatus(for:.addOnly)
@@ -246,19 +313,25 @@ final class EyeCapture: ObservableObject {
         else { authorized(status) }
     }
 
-    private func start(recording: Bool, epoch: UInt64) {
-        phase = recording ? .starting : .photo
-        if recording {
-            plane.put(hub.eyeDesktopImage())
+    private func start(mode: CaptureMode, epoch: UInt64) {
+        activeMode = mode
+        phase = mode.isRecording ? .starting : .photo
+        if mode.includesDesktop {
+            plane.put(hub.eyeDesktopImage(), focusProgress: hub.currentGlassesFocusProgress())
             let t = Timer(timeInterval:1.0/30.0, repeats:true) { [weak self] _ in
                 guard let self else { return }
-                self.plane.put(self.hub.eyeDesktopImage())
+                self.plane.put(self.hub.eyeDesktopImage(), focusProgress: self.hub.currentGlassesFocusProgress())
             }
             sampling = t
             RunLoop.main.add(t, forMode:.common)
         }
-        let layout = wide ? EyeComposition(width:0.7,opacity:0.84) : EyeComposition()
-        let job = EyeJob(plane:plane, recording:recording, layout:layout, routes:EyeRoute.attached(),
+        let layout = EyeComposition(style:style, focusProgress:hub.currentGlassesFocusProgress())
+        let job = EyeJob(
+            plane:plane,
+            recording:mode.isRecording,
+            includeDesktop:mode.includesDesktop,
+            layout:layout,
+            routes:EyeRoute.attached(),
             canCapture:{
                 let h = SharedVoiceDesktopHub.shared
                 let gate = h.atomicLockGateSnapshot()
@@ -292,6 +365,9 @@ final class EyeCapture: ObservableObject {
         job.stop()
     }
     func foregroundLost() {
+        if phase == .requesting && UIApplication.shared.applicationState != .background {
+            return
+        }
         if job != nil && background == .invalid {
             background = UIApplication.shared.beginBackgroundTask(withName:"保存虚实录屏") { [weak self] in
                 self?.finishBackgroundTask()

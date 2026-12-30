@@ -49,16 +49,30 @@ public final class VncCanvasView extends View {
     private int safeInsetRight = 0;
     private int safeInsetBottom = 0;
 
+    public interface ExternalGestureListener {
+        void onTrackpadTouchDown();
+        void onThreeFingerTap();
+    }
+
+    private ExternalGestureListener externalGestureListener;
+
+    public void setExternalGestureListener(ExternalGestureListener listener) {
+        this.externalGestureListener = listener;
+    }
+
     private float lastTouchX;
     private float lastTouchY;
     private long downTimeMs;
     private int maxPointersInGesture = 0;
     private int p0Id = MotionEvent.INVALID_POINTER_ID;
     private int p1Id = MotionEvent.INVALID_POINTER_ID;
+    private int p2Id = MotionEvent.INVALID_POINTER_ID;
     private float p0DownX;
     private float p0DownY;
     private float p1DownX;
     private float p1DownY;
+    private float p2DownX;
+    private float p2DownY;
     private float maxFingerDriftPx = 0f;
     private boolean gestureConsumedByScrollOrPinch = false;
     private float scrollAccumY = 0f;
@@ -106,7 +120,7 @@ public final class VncCanvasView extends View {
         scaleDetector = new ScaleGestureDetector(context, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
             @Override
             public boolean onScale(ScaleGestureDetector detector) {
-                if (blackoutTrackpadMode) return false;
+                if (blackoutTrackpadMode || maxPointersInGesture >= 3) return false;
                 float factor = detector.getScaleFactor();
                 if (Math.abs(factor - 1.0f) > 0.015f) {
                     gestureConsumedByScrollOrPinch = true;
@@ -120,6 +134,7 @@ public final class VncCanvasView extends View {
                 }
                 if (Math.abs(zoomScale - prev) > 0.005f) {
                     gestureConsumedByScrollOrPinch = true;
+                    VncDesktopController.get().setViewportZoomScale(zoomScale);
                     if (onZoomChangedListener != null) {
                         onZoomChangedListener.run();
                     }
@@ -160,6 +175,7 @@ public final class VncCanvasView extends View {
         zoomScale = 1.0f;
         panX = 0f;
         panY = 0f;
+        VncDesktopController.get().setViewportZoomScale(1.0f);
         if (onZoomChangedListener != null) {
             onZoomChangedListener.run();
         }
@@ -298,12 +314,18 @@ public final class VncCanvasView extends View {
             } else if (pid == p1Id) {
                 float dist = (float) Math.hypot(x - p1DownX, y - p1DownY);
                 if (dist > maxFingerDriftPx) maxFingerDriftPx = dist;
+            } else if (pid == p2Id) {
+                float dist = (float) Math.hypot(x - p2DownX, y - p2DownY);
+                if (dist > maxFingerDriftPx) maxFingerDriftPx = dist;
             }
         }
     }
 
     @Override
     public boolean onTouchEvent(MotionEvent ev) {
+        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN && externalGestureListener != null) {
+            externalGestureListener.onTrackpadTouchDown();
+        }
         scaleDetector.onTouchEvent(ev);
         VncDesktopController ctrl = VncDesktopController.get();
         boolean vncReady = ctrl.isConnected();
@@ -320,11 +342,13 @@ public final class VncCanvasView extends View {
             p0DownX = lastTouchX = ev.getX(0);
             p0DownY = lastTouchY = ev.getY(0);
             p1Id = MotionEvent.INVALID_POINTER_ID;
+            p2Id = MotionEvent.INVALID_POINTER_ID;
             maxFingerDriftPx = 0f;
             gestureConsumedByScrollOrPinch = false;
             downTimeMs = System.currentTimeMillis();
             scrollAccumY = 0f;
             touchGliding = blackoutTrackpadMode || voiceBridgeTrackpad;
+            ctrl.setPointerTouching(true);
             if (touchGliding) invalidate();
             return true;
         }
@@ -335,12 +359,20 @@ public final class VncCanvasView extends View {
                 p1Id = ev.getPointerId(idx);
                 p1DownX = ev.getX(idx);
                 p1DownY = ev.getY(idx);
+            } else if (pCount == 3 && p2Id == MotionEvent.INVALID_POINTER_ID) {
+                p2Id = ev.getPointerId(idx);
+                p2DownX = ev.getX(idx);
+                p2DownY = ev.getY(idx);
             }
+            updatePerFingerDrift(ev);
+            if (pCount >= 3 || maxPointersInGesture >= 3) {
+                return true;
+            }
+
             if (pCount >= 2) {
                 lastTouchX = (ev.getX(0) + ev.getX(1)) * 0.5f;
                 lastTouchY = (ev.getY(0) + ev.getY(1)) * 0.5f;
             }
-            updatePerFingerDrift(ev);
             return true;
         }
 
@@ -359,6 +391,10 @@ public final class VncCanvasView extends View {
             updatePerFingerDrift(ev);
             float density = getResources().getDisplayMetrics().density;
             float tapSlop = 14f * density;
+
+            if (pCount >= 3 || maxPointersInGesture >= 3) {
+                return true;
+            }
 
             if (pCount >= 2) {
                 float mx = (ev.getX(0) + ev.getX(1)) * 0.5f;
@@ -414,6 +450,7 @@ public final class VncCanvasView extends View {
         }
 
         if (action == MotionEvent.ACTION_UP) {
+            ctrl.setPointerTouching(false);
             updatePerFingerDrift(ev);
             if (touchGliding) {
                 touchGliding = false;
@@ -423,6 +460,18 @@ public final class VncCanvasView extends View {
             float tapSlop = 14f * getResources().getDisplayMetrics().density;
 
             if (!gestureConsumedByScrollOrPinch && elapsed < 280L && maxFingerDriftPx < tapSlop) {
+                if (maxPointersInGesture == 3) {
+                    if (ctrl.isPresentationShowing() && !ctrl.isHeadsetKeyboardVisible()) {
+                        performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                        if (externalGestureListener != null) {
+                            externalGestureListener.onThreeFingerTap();
+                        } else {
+                            ctrl.toggleGlassesCornerFocusMode();
+                        }
+                    }
+                    resetGestureState();
+                    return true;
+                }
                 performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
                 if (maxPointersInGesture == 2) {
                     if (vncReady) {
@@ -462,6 +511,7 @@ public final class VncCanvasView extends View {
         }
 
         if (action == MotionEvent.ACTION_CANCEL) {
+            ctrl.setPointerTouching(false);
             if (touchGliding) {
                 touchGliding = false;
                 invalidate();
@@ -475,6 +525,7 @@ public final class VncCanvasView extends View {
         maxPointersInGesture = 0;
         p0Id = MotionEvent.INVALID_POINTER_ID;
         p1Id = MotionEvent.INVALID_POINTER_ID;
+        p2Id = MotionEvent.INVALID_POINTER_ID;
         maxFingerDriftPx = 0f;
         gestureConsumedByScrollOrPinch = false;
         scrollAccumY = 0f;

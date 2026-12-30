@@ -90,7 +90,9 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             POWER_DISCONNECT,
             CAMERA,
             VIDEO,
-            WAVE
+            WAVE,
+            CORNER_PIP,
+            FOCUS_EXPAND
         }
 
         private Icon icon;
@@ -355,6 +357,22 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                     canvas.drawLine(19.0f, 9.8f, 19.0f, 14.2f, paint);
                     break;
                 }
+                case CORNER_PIP: {
+                    oval.set(3.2f, 5.0f, 20.8f, 19.0f);
+                    canvas.drawRoundRect(oval, 2.5f, 2.5f, paint);
+                    oval.set(12.2f, 7.0f, 18.8f, 11.8f);
+                    canvas.drawRoundRect(oval, 1.4f, 1.4f, paint);
+                    break;
+                }
+                case FOCUS_EXPAND: {
+                    path.reset();
+                    path.moveTo(3.8f, 8.8f); path.lineTo(3.8f, 4.2f); path.lineTo(8.4f, 4.2f);
+                    path.moveTo(15.6f, 4.2f); path.lineTo(20.2f, 4.2f); path.lineTo(20.2f, 8.8f);
+                    path.moveTo(3.8f, 15.2f); path.lineTo(3.8f, 19.8f); path.lineTo(8.4f, 19.8f);
+                    path.moveTo(15.6f, 19.8f); path.lineTo(20.2f, 19.8f); path.lineTo(20.2f, 15.2f);
+                    canvas.drawPath(path, paint);
+                    break;
+                }
             }
 
             canvas.restore();
@@ -381,6 +399,20 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     private TextView hudTopBadge;
     private LinearLayout zoomResetPill;
     private TextView zoomResetLabel;
+    private LinearLayout captureMenuPill;
+    private SpatialIconView captureMenuIcon;
+    private TextView captureMenuLabel;
+    private LinearLayout capturePopoverPanel;
+    private boolean capturePopoverVisible = false;
+    private final Runnable autoDismissCapturePopoverRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (capturePopoverVisible) {
+                capturePopoverVisible = false;
+                refreshUiState();
+            }
+        }
+    };
     private LinearLayout screenModePill;
     private SpatialIconView screenModeIcon;
     private TextView screenModeLabel;
@@ -390,17 +422,14 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
     private SpatialIconView micTileIcon;
     private TextView micTileLabel;
 
+    private LinearLayout wakeTile;
+    private SpatialIconView wakeTileIcon;
+    private TextView wakeTileLabel;
+
     private LinearLayout kbdTile;
     private SpatialIconView kbdTileIcon;
     private TextView kbdTileLabel;
 
-    private LinearLayout toolsRow;
-    private LinearLayout photoTile;
-    private SpatialIconView photoTileIcon;
-    private TextView photoTileLabel;
-    private LinearLayout mrRecTile;
-    private SpatialIconView mrRecTileIcon;
-    private TextView mrRecTileLabel;
     private LinearLayout holdTalkTile;
     private SpatialIconView holdTalkTileIcon;
     private TextView holdTalkTileLabel;
@@ -536,7 +565,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         XrealEyeCameraController.get().attach(eyeUiListener, new XrealEyeCameraController.DesktopFrameProvider() {
             @Override
             public Bitmap copyCurrentDesktopBitmap() {
-                return VncDesktopController.get().copyCurrentDesktopBitmap();
+                return VncDesktopController.get().renderEyeWorkspaceBitmap();
             }
         });
         registerUsbReceiverSafely();
@@ -1171,6 +1200,19 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 refreshUiState();
             }
         });
+        vncCanvas.setExternalGestureListener(new VncCanvasView.ExternalGestureListener() {
+            @Override
+            public void onTrackpadTouchDown() {
+                dismissCapturePopoverIfVisible();
+            }
+
+            @Override
+            public void onThreeFingerTap() {
+                dismissCapturePopoverIfVisible();
+                VncDesktopController.get().toggleGlassesCornerFocusMode();
+                refreshUiState();
+            }
+        });
         workspaceLayer.addView(vncCanvas, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
@@ -1230,6 +1272,38 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         zrLp.rightMargin = dp(6);
         topBar.addView(zoomResetPill, zrLp);
 
+        captureMenuIcon = new SpatialIconView(this, SpatialIconView.Icon.CAMERA, 0xFFCBD5E1);
+        captureMenuLabel = new TextView(this);
+        captureMenuLabel.setText("拍摄");
+        captureMenuPill = buildTopMiniPill(captureMenuIcon, captureMenuLabel, false);
+        captureMenuPill.setVisibility(View.GONE);
+        captureMenuPill.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                XrealEyeCameraController eye = XrealEyeCameraController.get();
+                if (eye.isRecording()) {
+                    dismissCapturePopoverIfVisible();
+                    eye.stopRecordingIfActive();
+                    refreshUiState();
+                    return;
+                }
+                if (VoiceDictationCoordinator.get().isActive()) {
+                    return;
+                }
+                capturePopoverVisible = !capturePopoverVisible;
+                uiHandler.removeCallbacks(autoDismissCapturePopoverRunnable);
+                if (capturePopoverVisible) {
+                    uiHandler.postDelayed(autoDismissCapturePopoverRunnable, 3500L);
+                }
+                refreshUiState();
+            }
+        });
+        LinearLayout.LayoutParams cmLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cmLp.rightMargin = dp(6);
+        topBar.addView(captureMenuPill, cmLp);
+
         screenModeIcon = new SpatialIconView(this, SpatialIconView.Icon.TRACKPAD, 0xFFCBD5E1);
         screenModeLabel = new TextView(this);
         screenModeLabel.setText("触控板");
@@ -1237,11 +1311,14 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         screenModePill.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                if (!VncDesktopController.get().isPresentationShowing()) {
-                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                dismissCapturePopoverIfVisible();
+                if (VncDesktopController.get().isPresentationShowing()) {
+                    VncDesktopController.get().toggleGlassesCornerFocusMode();
+                } else {
                     manualPhoneBlackout = !manualPhoneBlackout;
-                    refreshUiState();
                 }
+                refreshUiState();
             }
         });
         LinearLayout.LayoutParams smLp = new LinearLayout.LayoutParams(
@@ -1257,12 +1334,20 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                dismissCapturePopoverIfVisible();
                 disconnectEverything();
             }
         });
         topBar.addView(disconnectPill);
         topAreaCol.addView(topBar, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        capturePopoverPanel = buildCaptureFourGridPopover();
+        capturePopoverPanel.setVisibility(View.GONE);
+        LinearLayout.LayoutParams cpLp = new LinearLayout.LayoutParams(dp(188), ViewGroup.LayoutParams.WRAP_CONTENT);
+        cpLp.gravity = Gravity.END;
+        cpLp.topMargin = dp(6);
+        topAreaCol.addView(capturePopoverPanel, cpLp);
 
         workspaceWarnBanner = new TextView(this);
         workspaceWarnBanner.setTextSize(11f);
@@ -1315,51 +1400,80 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         });
         bottomDock.addView(micTile, new LinearLayout.LayoutParams(0, dp(46), 1f));
 
-        // Tile 2: 唤醒 AI
-        SpatialIconView wakeIcon = new SpatialIconView(this, SpatialIconView.Icon.WAKE_STAR_WING, 0xFFF0FDFA);
-        TextView wakeLabel = new TextView(this);
-        wakeLabel.setText("唤醒 AI");
-        wakeLabel.setTextColor(0xFFF0FDFA);
-        LinearLayout wakeTile = buildDockTile(wakeIcon, wakeLabel);
-        wakeTile.setBackground(gradientBox(
-                GradientDrawable.Orientation.TL_BR,
-                0x3E0EA5E9,
-                0x3810B981,
-                dp(1),
-                0x5C38BDF8,
-                dp(17)));
+        // Tile 2: Smart merged [唤醒 AI] <-> [打断] (long-press always force-sends STOP_SKYDIVE)
+        wakeTileIcon = new SpatialIconView(this, SpatialIconView.Icon.WAKE_STAR_WING, 0xFFF0FDFA);
+        wakeTileLabel = new TextView(this);
+        wakeTileLabel.setText("唤醒 AI");
+        wakeTileLabel.setTextColor(0xFFF0FDFA);
+        wakeTile = buildDockTile(wakeTileIcon, wakeTileLabel);
+        styleSmartAiDockTile(false);
         wakeTile.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                if (VoiceDuplexService.isMicMuted()) {
-                    VoiceDuplexService.setMicMuted(false);
-                    refreshUiState();
+                dismissCapturePopoverIfVisible();
+                VoiceDictationCoordinator.get().cancelHold();
+                if (VoiceDuplexService.isSkydiveActive()) {
+                    VoiceDuplexService.setSkydiveActiveOptimistic(false);
+                    VoiceDuplexService.sendShortcutToMac("STOP_SKYDIVE");
+                } else {
+                    if (VoiceDuplexService.isMicMuted()) {
+                        VoiceDuplexService.setMicMuted(false);
+                    }
+                    VoiceDuplexService.setSkydiveActiveOptimistic(true);
+                    VoiceDuplexService.sendShortcutToMac("WAKE_OPTION");
                 }
-                VoiceDuplexService.sendShortcutToMac("WAKE_OPTION");
+                refreshUiState();
             }
         });
-        LinearLayout.LayoutParams wkLp = new LinearLayout.LayoutParams(0, dp(46), 1.15f);
+        wakeTile.setOnLongClickListener(new View.OnLongClickListener() {
+            @Override
+            public boolean onLongClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                dismissCapturePopoverIfVisible();
+                VoiceDictationCoordinator.get().cancelHold();
+                VoiceDuplexService.setSkydiveActiveOptimistic(false);
+                VoiceDuplexService.sendShortcutToMac("STOP_SKYDIVE");
+                refreshUiState();
+                return true;
+            }
+        });
+        LinearLayout.LayoutParams wkLp = new LinearLayout.LayoutParams(0, dp(46), 1.08f);
         wkLp.leftMargin = dp(6);
         bottomDock.addView(wakeTile, wkLp);
 
-        // Tile 3: 打断
-        SpatialIconView stopIcon = new SpatialIconView(this, SpatialIconView.Icon.STOP_SQUARE, 0xFFCBD5E1);
-        TextView stopLabel = new TextView(this);
-        stopLabel.setText("打断");
-        LinearLayout stopTile = buildDockTile(stopIcon, stopLabel);
-        styleIdleDockTile(stopTile, stopIcon, stopLabel);
-        stopTile.setOnClickListener(new View.OnClickListener() {
+        // Tile 3 (Center): 按住说话 (real press-and-hold dictation right inside 5-tile dock; zero floating trackpad buttons!)
+        holdTalkTileIcon = new SpatialIconView(this, SpatialIconView.Icon.WAVE, 0xFFB1FFEB);
+        holdTalkTileLabel = new TextView(this);
+        holdTalkTileLabel.setText("按住说话");
+        holdTalkTile = buildDockTile(holdTalkTileIcon, holdTalkTileLabel);
+        styleHoldTalkCapsule(false);
+        holdTalkTile.setOnTouchListener(new View.OnTouchListener() {
             @Override
-            public void onClick(View v) {
-                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                VoiceDictationCoordinator.get().cancelHold();
-                VoiceDuplexService.sendShortcutToMac("STOP_SKYDIVE");
+            public boolean onTouch(View v, MotionEvent ev) {
+                int act = ev.getActionMasked();
+                if (act == MotionEvent.ACTION_DOWN) {
+                    dismissCapturePopoverIfVisible();
+                    v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                    VoiceDictationCoordinator.get().beginHold(VoiceMainActivity.this);
+                    refreshUiState();
+                    return true;
+                } else if (act == MotionEvent.ACTION_UP) {
+                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                    VoiceDictationCoordinator.get().endHold();
+                    refreshUiState();
+                    return true;
+                } else if (act == MotionEvent.ACTION_CANCEL) {
+                    VoiceDictationCoordinator.get().cancelHold();
+                    refreshUiState();
+                    return true;
+                }
+                return true;
             }
         });
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(0, dp(46), 1f);
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(0, dp(46), 1.08f);
         spLp.leftMargin = dp(6);
-        bottomDock.addView(stopTile, spLp);
+        bottomDock.addView(holdTalkTile, spLp);
 
         // Tile 4: 键盘 (toggles Headset Partitioned Virtual Keyboard without popping phone input box!)
         kbdTileIcon = new SpatialIconView(this, SpatialIconView.Icon.KEYBOARD, 0xFFCBD5E1);
@@ -1371,9 +1485,11 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                if (XrealEyeCameraController.get().isRecording()) {
-                    Toast.makeText(VoiceMainActivity.this, "请先结束虚实录屏，再切换键盘", Toast.LENGTH_SHORT).show();
-                    return;
+                dismissCapturePopoverIfVisible();
+                if (VncDesktopController.get().isPresentationShowing()
+                        && VncDesktopController.get().isGlassesCornerMode()
+                        && !VncDesktopController.get().isHeadsetKeyboardVisible()) {
+                    VncDesktopController.get().setGlassesCornerMode(false, true);
                 }
                 VncDesktopController.get().toggleHeadsetKeyboard();
                 refreshUiState();
@@ -1393,95 +1509,13 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
             @Override
             public void onClick(View v) {
                 v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                dismissCapturePopoverIfVisible();
                 engagePocketLockOverlay(true);
             }
         });
         LinearLayout.LayoutParams pkLp = new LinearLayout.LayoutParams(dp(64), dp(46));
         pkLp.leftMargin = dp(6);
         bottomDock.addView(pocketTile, pkLp);
-
-        // 2c. Secondary Spatial Tools Bar right above Dock: [拍照] [虚实录屏] [按住说话]
-        // Capture buttons hide with View.INVISIBLE when Eye is absent so [按住说话] NEVER shifts above [揣兜]!
-        toolsRow = new LinearLayout(this);
-        toolsRow.setOrientation(LinearLayout.HORIZONTAL);
-        toolsRow.setGravity(Gravity.CENTER_VERTICAL);
-        toolsRow.setPadding(dp(2), 0, dp(2), 0);
-
-        photoTileIcon = new SpatialIconView(this, SpatialIconView.Icon.CAMERA, 0xFFE7EDF4);
-        photoTileLabel = new TextView(this);
-        photoTileLabel.setText("拍照");
-        photoTile = buildHorizontalToolCapsule(photoTileIcon, photoTileLabel);
-        photoTile.setBackground(roundedBox(0xF0151B22, dp(1), 0xFF323B46, dp(19)));
-        photoTileLabel.setTextColor(0xFFE7EDF4);
-        photoTile.setVisibility(View.INVISIBLE);
-        photoTile.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                if (canSaveEye()) XrealEyeCameraController.get().capturePhotoToGallery(VoiceMainActivity.this);
-            }
-        });
-        toolsRow.addView(photoTile, new LinearLayout.LayoutParams(0, dp(46), 0.82f));
-
-        mrRecTileIcon = new SpatialIconView(this, SpatialIconView.Icon.VIDEO, 0xFFFF897E);
-        mrRecTileLabel = new TextView(this);
-        mrRecTileLabel.setText("虚实录屏");
-        mrRecTile = buildHorizontalToolCapsule(mrRecTileIcon, mrRecTileLabel);
-        mrRecTile.setBackground(roundedBox(0xF0151B22, dp(1), 0xFF323B46, dp(19)));
-        mrRecTileLabel.setTextColor(0xFFE7EDF4);
-        mrRecTile.setVisibility(View.INVISIBLE);
-        mrRecTile.setOnClickListener(new View.OnClickListener() {
-            @Override
-            public void onClick(View v) {
-                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                if (XrealEyeCameraController.get().isRecording() || canSaveEye()) {
-                    XrealEyeCameraController.get().toggleMixedRealityRecording(VoiceMainActivity.this);
-                }
-                refreshUiState();
-            }
-        });
-        LinearLayout.LayoutParams mrLp = new LinearLayout.LayoutParams(0, dp(46), 1.09f);
-        mrLp.leftMargin = dp(7);
-        toolsRow.addView(mrRecTile, mrLp);
-
-        holdTalkTileIcon = new SpatialIconView(this, SpatialIconView.Icon.WAVE, 0xFFB1FFEB);
-        holdTalkTileLabel = new TextView(this);
-        holdTalkTileLabel.setText("按住说话");
-        holdTalkTile = buildHorizontalToolCapsule(holdTalkTileIcon, holdTalkTileLabel);
-        styleHoldTalkCapsule(false);
-        holdTalkTile.setOnTouchListener(new View.OnTouchListener() {
-            @Override
-            public boolean onTouch(View v, MotionEvent ev) {
-                int act = ev.getActionMasked();
-                if (act == MotionEvent.ACTION_DOWN) {
-                    v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
-                    VoiceDictationCoordinator.get().beginHold(VoiceMainActivity.this);
-                    refreshUiState();
-                    return true;
-                } else if (act == MotionEvent.ACTION_UP) {
-                    v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
-                    VoiceDictationCoordinator.get().endHold();
-                    refreshUiState();
-                    return true;
-                } else if (act == MotionEvent.ACTION_CANCEL) {
-                    VoiceDictationCoordinator.get().cancelHold();
-                    refreshUiState();
-                    return true;
-                }
-                return true;
-            }
-        });
-        LinearLayout.LayoutParams htLp = new LinearLayout.LayoutParams(0, dp(46), 1.42f);
-        htLp.leftMargin = dp(7);
-        toolsRow.addView(holdTalkTile, htLp);
-
-        final FrameLayout.LayoutParams toolsLp = new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        toolsLp.gravity = Gravity.BOTTOM;
-        toolsLp.leftMargin = dp(12);
-        toolsLp.rightMargin = dp(12);
-        toolsLp.bottomMargin = dp(80);
-        workspaceLayer.addView(toolsRow, toolsLp);
 
         final FrameLayout.LayoutParams barLp = new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1680,12 +1714,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 topLp.rightMargin = rightInset + dp(12);
                 topAreaCol.setLayoutParams(topLp);
 
-                // Add identical bottomSysInset + rightInset to toolsRow, bottomDock and sameSpotUnlockTile!
-                toolsLp.leftMargin = leftInset + dp(12);
-                toolsLp.rightMargin = rightInset + dp(12);
-                toolsLp.bottomMargin = bottomSysInset + dp(80);
-                toolsRow.setLayoutParams(toolsLp);
-
+                // Add identical bottomSysInset + rightInset to bottomDock and sameSpotUnlockTile!
                 barLp.leftMargin = leftInset + dp(12);
                 barLp.rightMargin = rightInset + dp(12);
                 barLp.bottomMargin = bottomSysInset + dp(12);
@@ -1977,40 +2006,186 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         return box;
     }
 
+    private void dismissCapturePopoverIfVisible() {
+        uiHandler.removeCallbacks(autoDismissCapturePopoverRunnable);
+        if (capturePopoverVisible) {
+            capturePopoverVisible = false;
+            if (capturePopoverPanel != null) {
+                capturePopoverPanel.setVisibility(View.GONE);
+            }
+        }
+    }
+
+    private TextView buildCaptureFourCharButton(String label, final boolean isRecordingMode, View.OnClickListener onClick) {
+        TextView btn = new TextView(this);
+        btn.setText(label);
+        btn.setTextSize(12.5f);
+        btn.setTypeface(Typeface.DEFAULT_BOLD);
+        btn.setGravity(Gravity.CENTER);
+        btn.setSingleLine(true);
+        btn.setTextColor(isRecordingMode ? 0xFF6EE7B7 : 0xFFE2E8F0);
+        btn.setBackground(roundedBox(
+                isRecordingMode ? 0x2610B981 : 0x12FFFFFF,
+                dp(1),
+                isRecordingMode ? 0x476EE7B7 : 0x1AFFFFFF,
+                dp(11)));
+        btn.setOnClickListener(onClick);
+        return btn;
+    }
+
+    private LinearLayout buildCaptureFourGridPopover() {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(8), dp(8), dp(8), dp(8));
+        card.setBackground(roundedBox(0xF20D1622, dp(1), 0x22FFFFFF, dp(16)));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
+            card.setElevation(dp(12));
+        }
+
+        LinearLayout row1 = new LinearLayout(this);
+        row1.setOrientation(LinearLayout.HORIZONTAL);
+        TextView scenePhotoBtn = buildCaptureFourCharButton("实景拍照", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                dismissCapturePopoverIfVisible();
+                if (canSaveEye()) {
+                    XrealEyeCameraController.get().capturePhotoToGallery(VoiceMainActivity.this, false);
+                }
+                refreshUiState();
+            }
+        });
+        TextView mrPhotoBtn = buildCaptureFourCharButton("虚实拍照", false, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY);
+                dismissCapturePopoverIfVisible();
+                if (canSaveEye()) {
+                    XrealEyeCameraController.get().capturePhotoToGallery(VoiceMainActivity.this, true);
+                }
+                refreshUiState();
+            }
+        });
+        row1.addView(scenePhotoBtn, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        LinearLayout.LayoutParams r1RightLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        r1RightLp.leftMargin = dp(6);
+        row1.addView(mrPhotoBtn, r1RightLp);
+        card.addView(row1, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        LinearLayout row2 = new LinearLayout(this);
+        row2.setOrientation(LinearLayout.HORIZONTAL);
+        TextView sceneVideoBtn = buildCaptureFourCharButton("实景录屏", true, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                dismissCapturePopoverIfVisible();
+                if (canSaveEye()) {
+                    XrealEyeCameraController.get().toggleRecording(VoiceMainActivity.this, false);
+                }
+                refreshUiState();
+            }
+        });
+        TextView mrVideoBtn = buildCaptureFourCharButton("虚实录屏", true, new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                v.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+                dismissCapturePopoverIfVisible();
+                if (canSaveEye()) {
+                    XrealEyeCameraController.get().toggleRecording(VoiceMainActivity.this, true);
+                }
+                refreshUiState();
+            }
+        });
+        row2.addView(sceneVideoBtn, new LinearLayout.LayoutParams(0, dp(36), 1f));
+        LinearLayout.LayoutParams r2RightLp = new LinearLayout.LayoutParams(0, dp(36), 1f);
+        r2RightLp.leftMargin = dp(6);
+        row2.addView(mrVideoBtn, r2RightLp);
+        LinearLayout.LayoutParams row2Lp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        row2Lp.topMargin = dp(6);
+        card.addView(row2, row2Lp);
+        return card;
+    }
+
+    private void styleSmartAiDockTile(boolean aiActive) {
+        if (wakeTile == null || wakeTileIcon == null || wakeTileLabel == null) return;
+        if (aiActive) {
+            wakeTileIcon.setIcon(SpatialIconView.Icon.STOP_SQUARE);
+            wakeTileIcon.setIconColor(0xFFFFC29E);
+            wakeTileLabel.setText("打断");
+            wakeTileLabel.setTextColor(0xFFFFC29E);
+            wakeTile.setBackground(roundedBox(0x2EF56B4D, dp(1), 0x61FA8561, dp(17)));
+        } else {
+            wakeTileIcon.setIcon(SpatialIconView.Icon.WAKE_STAR_WING);
+            wakeTileIcon.setIconColor(0xFFF0FDFA);
+            wakeTileLabel.setText("唤醒 AI");
+            wakeTileLabel.setTextColor(0xFFF0FDFA);
+            wakeTile.setBackground(gradientBox(
+                    GradientDrawable.Orientation.TL_BR,
+                    0x3E0EA5E9,
+                    0x3810B981,
+                    dp(1),
+                    0x5C38BDF8,
+                    dp(17)));
+        }
+    }
+
     private void styleHoldTalkCapsule(boolean holding) {
         if (holdTalkTile == null || holdTalkTileIcon == null || holdTalkTileLabel == null) return;
         if (holding) {
-            holdTalkTile.setBackground(roundedBox(0xFF88F6DB, dp(1), 0xFFB8FFEE, dp(19)));
-            holdTalkTileIcon.setIconColor(0xFF082C28);
-            holdTalkTileLabel.setTextColor(0xFF082C28);
-            holdTalkTileLabel.setText("松开输入");
+            holdTalkTile.setBackground(roundedBox(0x476EE7B7, dp(1), 0x9E6EE7B7, dp(17)));
+            holdTalkTileIcon.setIconColor(0xFFFFFFFF);
+            holdTalkTileLabel.setTextColor(0xFFFFFFFF);
+            holdTalkTileLabel.setText("松手结束");
         } else {
-            holdTalkTile.setBackground(gradientBox(
-                    GradientDrawable.Orientation.TL_BR,
-                    0xF00D3632,
-                    0xF010353E,
-                    dp(1),
-                    0xFF297B77,
-                    dp(19)));
-            holdTalkTileIcon.setIconColor(0xFFB1FFEB);
-            holdTalkTileLabel.setTextColor(0xFFB1FFEB);
+            holdTalkTile.setBackground(roundedBox(0x1810B981, dp(1), 0x336EE7B7, dp(17)));
+            holdTalkTileIcon.setIconColor(0xFF6EE7B7);
+            holdTalkTileLabel.setTextColor(0xFF6EE7B7);
             holdTalkTileLabel.setText("按住说话");
         }
     }
 
-    private void styleMrRecordCapsule(boolean recording) {
-        if (mrRecTile == null || mrRecTileIcon == null || mrRecTileLabel == null) return;
-        if (recording) {
-            mrRecTile.setBackground(roundedBox(0xF2371D21, dp(1), 0xFFA45048, dp(19)));
-            mrRecTileIcon.setIconColor(0xFFFF897E);
-            mrRecTileLabel.setTextColor(0xFFFF9B94);
-            mrRecTileLabel.setText("停止录制");
-        } else {
-            mrRecTile.setBackground(roundedBox(0xF0151B22, dp(1), 0xFF323B46, dp(19)));
-            mrRecTileIcon.setIconColor(0xFFFF897E);
-            mrRecTileLabel.setTextColor(0xFFE7EDF4);
-            mrRecTileLabel.setText("虚实录屏");
+    private void showMrCompositionStylePicker() {
+        final XrealEyeCameraController eye = XrealEyeCameraController.get();
+        final XrealEyeCameraController.CompositionStyle cur = eye.getCompositionStyle();
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(18), dp(10), dp(18), dp(6));
+
+        final AlertDialog[] holder = new AlertDialog[]{null};
+        for (final XrealEyeCameraController.CompositionStyle st : XrealEyeCameraController.CompositionStyle.values()) {
+            boolean active = (st == cur);
+            Button item = styledButton(
+                    (active ? "✓  " : "    ") + st.title,
+                    active ? 0xFF133A38 : 0xFF121A28,
+                    13.5f,
+                    11);
+            item.setTextColor(active ? 0xFF7DFCE0 : 0xFFE2E8F0);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(8);
+            item.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    eye.setCompositionStyle(st);
+                    Toast.makeText(VoiceMainActivity.this, "已切换录屏构图：" + st.title, Toast.LENGTH_SHORT).show();
+                    if (holder[0] != null) {
+                        try { holder[0].dismiss(); } catch (Throwable ignored) {}
+                    }
+                    refreshUiState();
+                }
+            });
+            box.addView(item, lp);
         }
+
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("虚实录屏构图预设（1080p 30fps）")
+                .setView(box)
+                .setNegativeButton("关闭", null)
+                .create();
+        holder[0] = dlg;
+        dlg.show();
     }
 
     private void disconnectEverything() {
@@ -2018,6 +2193,8 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
         pendingPermConnectEpoch = 0L;
         manualPhoneBlackout = false;
         keyboardDialogShowing = false;
+        dismissCapturePopoverIfVisible();
+        VoiceDuplexService.setSkydiveActiveOptimistic(false);
         VoiceDictationCoordinator.get().cancelHold();
         XrealEyeCameraController.get().stopRecordingIfActive();
         engagePocketLockOverlay(false);
@@ -2331,13 +2508,16 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
 
             GradientDrawable dotBg = new GradientDrawable();
             dotBg.setShape(GradientDrawable.OVAL);
+            int curW = vnc.getFbWidth();
+            String tierText = curW >= 3200 ? "3.5K" : (curW >= 2800 ? "3K" : (curW >= 2200 ? "2.5K" : "1080p"));
             if (!vncConn && !voiceConn) {
                 dotBg.setColor(0xFF38BDF8);
                 hudTopBadge.setText("正在连接...");
                 hudTopBadge.setTextColor(0xFFCBD5E1);
             } else if (vncConn && voiceConn) {
-                dotBg.setColor(0xFF34D399);
-                hudTopBadge.setText(extHmd ? "头显桌面+语音在线" : "桌面+语音在线");
+                boolean downshifted = curW > 0 && curW <= 1920;
+                dotBg.setColor(downshifted ? 0xFFFBBF24 : 0xFF34D399);
+                hudTopBadge.setText(tierText + " · 60fps");
                 hudTopBadge.setTextColor(0xFFE2E8F0);
             } else if (voiceConn) {
                 if (vncConnecting || vncReconnecting) {
@@ -2351,7 +2531,7 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 }
             } else {
                 dotBg.setColor(voiceRun ? 0xFFFBBF24 : 0xFF34D399);
-                hudTopBadge.setText(voiceRun ? "桌面在线 · 语音重连中" : "桌面在线");
+                hudTopBadge.setText(voiceRun ? (tierText + " · 语音重连中") : (tierText + " · 60fps"));
                 hudTopBadge.setTextColor(0xFFE2E8F0);
             }
             statusDot.setBackground(dotBg);
@@ -2364,9 +2544,59 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 zoomResetPill.setVisibility(View.GONE);
             }
 
-            screenModePill.setVisibility(extHmd ? View.GONE : View.VISIBLE);
-            screenModeIcon.setIcon(useBlackoutTrackpad ? SpatialIconView.Icon.DISPLAY : SpatialIconView.Icon.TRACKPAD);
-            screenModeLabel.setText(useBlackoutTrackpad ? "看画面" : "触控板");
+            XrealEyeCameraController eye = XrealEyeCameraController.get();
+            boolean eyeAvail = eye.isEyeAvailable() && VoiceDuplexService.canUseEye();
+            boolean mrRec = eye.isRecording();
+            if (captureMenuPill != null) {
+                if (extHmd && (eyeAvail || mrRec)) {
+                    captureMenuPill.setVisibility(View.VISIBLE);
+                    if (mrRec) {
+                        int sec = eye.getRecordingElapsedSeconds();
+                        captureMenuIcon.setIcon(SpatialIconView.Icon.STOP_SQUARE);
+                        captureMenuIcon.setIconColor(0xFFFF9B94);
+                        captureMenuLabel.setText(String.format(Locale.US, "%02d:%02d 停止", sec / 60, sec % 60));
+                        captureMenuLabel.setTextColor(0xFFFFB4B4);
+                        captureMenuPill.setBackground(roundedBox(0xEA47151A, dp(1), 0x8CF87171, dp(999)));
+                    } else {
+                        captureMenuIcon.setIcon(SpatialIconView.Icon.CAMERA);
+                        captureMenuIcon.setIconColor(capturePopoverVisible ? 0xFF6EE7B7 : 0xFFCBD5E1);
+                        captureMenuLabel.setText("拍摄");
+                        captureMenuLabel.setTextColor(capturePopoverVisible ? 0xFF6EE7B7 : 0xFFCBD5E1);
+                        captureMenuPill.setBackground(roundedBox(
+                                capturePopoverVisible ? 0x2910B981 : 0xCC0B111C,
+                                dp(1),
+                                capturePopoverVisible ? 0x6B6EE7B7 : 0x1AFFFFFF,
+                                dp(999)));
+                    }
+                } else {
+                    captureMenuPill.setVisibility(View.GONE);
+                    dismissCapturePopoverIfVisible();
+                }
+            }
+            if (capturePopoverPanel != null) {
+                capturePopoverPanel.setVisibility((capturePopoverVisible && extHmd && eyeAvail && !mrRec && !pocketLocked)
+                        ? View.VISIBLE : View.GONE);
+            }
+
+            screenModePill.setVisibility(View.VISIBLE);
+            if (extHmd) {
+                boolean cornerMode = vnc.isGlassesCornerMode();
+                screenModeIcon.setIcon(cornerMode ? SpatialIconView.Icon.FOCUS_EXPAND : SpatialIconView.Icon.CORNER_PIP);
+                screenModeIcon.setIconColor(cornerMode ? 0xFF6EE7B7 : 0xFFCBD5E1);
+                screenModeLabel.setText(cornerMode ? "聚焦" : "小窗");
+                screenModeLabel.setTextColor(cornerMode ? 0xFF6EE7B7 : 0xFFCBD5E1);
+                screenModePill.setBackground(roundedBox(
+                        cornerMode ? 0x2910B981 : 0xCC0B111C,
+                        dp(1),
+                        cornerMode ? 0x6B6EE7B7 : 0x1AFFFFFF,
+                        dp(999)));
+            } else {
+                screenModeIcon.setIcon(useBlackoutTrackpad ? SpatialIconView.Icon.DISPLAY : SpatialIconView.Icon.TRACKPAD);
+                screenModeIcon.setIconColor(0xFFCBD5E1);
+                screenModeLabel.setText(useBlackoutTrackpad ? "看画面" : "触控板");
+                screenModeLabel.setTextColor(0xFFCBD5E1);
+                screenModePill.setBackground(roundedBox(0xCC0B111C, dp(1), 0x1AFFFFFF, dp(999)));
+            }
 
             String warnMsg = VoiceDuplexService.getActiveFeishuStateText();
             if (warnMsg != null && !warnMsg.isEmpty()) {
@@ -2385,6 +2615,8 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 styleActiveMintDockTile(micTile, micTileIcon, micTileLabel);
             }
 
+            styleSmartAiDockTile(VoiceDuplexService.isSkydiveActive());
+
             boolean kbdActive = vnc.isHeadsetKeyboardVisible() || keyboardDialogShowing;
             kbdTileLabel.setText(kbdActive ? "收键盘" : "键盘");
             if (kbdActive) {
@@ -2393,16 +2625,6 @@ public class VoiceMainActivity extends Activity implements VncDesktopController.
                 styleIdleDockTile(kbdTile, kbdTileIcon, kbdTileLabel);
             }
 
-            boolean eyeAvail = XrealEyeCameraController.get().isEyeAvailable()
-                    && VoiceDuplexService.canUseEye() && vnc.hasFirstFrame();
-            boolean mrRec = XrealEyeCameraController.get().isRecording();
-            if (photoTile != null) {
-                photoTile.setVisibility((eyeAvail && !mrRec) ? View.VISIBLE : View.INVISIBLE);
-            }
-            if (mrRecTile != null) {
-                mrRecTile.setVisibility((eyeAvail || mrRec) ? View.VISIBLE : View.INVISIBLE);
-                styleMrRecordCapsule(mrRec);
-            }
             styleHoldTalkCapsule(VoiceDictationCoordinator.get().isActive());
         } else {
             workspaceLayer.setVisibility(View.GONE);

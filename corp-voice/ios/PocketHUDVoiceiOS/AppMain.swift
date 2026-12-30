@@ -2008,11 +2008,11 @@ final class DesktopCanvasUIView: UIView {
         guard window != nil, showImage, acceptsVisibleLiveVideo else { return nil }
         if hasVideoFrame {
             if #available(iOS 17.4, *), let frame = videoLayer.sampleBufferRenderer.displayedPixelBuffer() {
-                return CIImage(cvPixelBuffer:frame)
+                return EyeComposition.viewport(CIImage(cvPixelBuffer:frame), zoom:viewportZoomScale, cursor:normCursor)
             }
         } else if hasVncFrame, let contents = imageLayer.contents,
                   CFGetTypeID(contents as CFTypeRef) == CGImage.typeID {
-            return CIImage(cgImage:contents as! CGImage)
+            return EyeComposition.viewport(CIImage(cgImage:contents as! CGImage), zoom:viewportZoomScale, cursor:normCursor)
         }
         return nil
     }
@@ -2188,6 +2188,9 @@ final class MultiTouchTrackpadUIView: UIView {
     private var pinchAnchorZoom: CGFloat = 1.0
     private var lastScrollMoveTime: CFAbsoluteTime = 0
     private var lastScrollVelocityY: CGFloat = 0
+    private var threeFingerDownTime: CFAbsoluteTime = 0
+    private var threeFingerAnchors: [ObjectIdentifier: CGPoint] = [:]
+    private var threeFingerMaxDrift: CGFloat = 0
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -2247,10 +2250,16 @@ final class MultiTouchTrackpadUIView: UIView {
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        SharedVoiceDesktopHub.shared.dismissCapturePopoverIfNeeded()
         cancelInertialScrollOnly()
         let active = liveTouches(from: touches, event: event)
         if active.count <= touches.count {
             gestureInvalidatedUntilAllLift = false
+            maxSimultaneousTouches = 0
+            maxMoveDist = 0
+            twoFingerMode = .undecided
+            threeFingerAnchors.removeAll()
+            threeFingerMaxDrift = 0
         }
         activeTouchesCount = active.count
         maxSimultaneousTouches = max(maxSimultaneousTouches, activeTouchesCount)
@@ -2258,6 +2267,32 @@ final class MultiTouchTrackpadUIView: UIView {
 
         if gestureInvalidatedUntilAllLift {
             cancelTimers()
+            return
+        }
+
+        if activeTouchesCount >= 3 {
+            let canArmCleanThreeFingerTap = (twoFingerMode == .undecided && maxMoveDist < 10.0 && !isLeftDragActive)
+            cancelTimers()
+            potentialDoubleTapDrag = false
+            twoFingerMode = .undecided
+            lastSinglePos = nil
+            onGlidePointChanged?(nil)
+            if isLeftDragActive {
+                isLeftDragActive = false
+                SharedVoiceDesktopHub.shared.routeMouseDragEnd()
+            }
+            if activeTouchesCount == 3 && threeFingerAnchors.isEmpty {
+                if canArmCleanThreeFingerTap {
+                    threeFingerDownTime = now
+                    threeFingerMaxDrift = 0
+                    for t in active {
+                        threeFingerAnchors[ObjectIdentifier(t)] = t.location(in: self)
+                    }
+                } else {
+                    threeFingerDownTime = 0
+                    threeFingerMaxDrift = 999.0
+                }
+            }
             return
         }
 
@@ -2341,7 +2376,25 @@ final class MultiTouchTrackpadUIView: UIView {
             return
         }
 
-        if activeTouchesCount >= 2 {
+        if activeTouchesCount >= 3 {
+            cancelTimers()
+            lastSinglePos = nil
+            onGlidePointChanged?(nil)
+            for t in active {
+                let cur = t.location(in: self)
+                if let start = threeFingerAnchors[ObjectIdentifier(t)] {
+                    let drift = hypot(cur.x - start.x, cur.y - start.y)
+                    if drift > threeFingerMaxDrift {
+                        threeFingerMaxDrift = drift
+                    }
+                } else {
+                    threeFingerAnchors[ObjectIdentifier(t)] = cur
+                }
+            }
+            return
+        }
+
+        if activeTouchesCount >= 2 && maxSimultaneousTouches == 2 {
             cancelTimers()
             lastSinglePos = nil
             onGlidePointChanged?(nil)
@@ -2450,6 +2503,27 @@ final class MultiTouchTrackpadUIView: UIView {
             potentialDoubleTapDrag = false
             SharedVoiceDesktopHub.shared.routeMouseDragEnd()
             maxSimultaneousTouches = 0
+            threeFingerAnchors.removeAll()
+            threeFingerMaxDrift = 0
+            return
+        }
+
+        if maxSimultaneousTouches == 3 {
+            let hub = SharedVoiceDesktopHub.shared
+            if (now - threeFingerDownTime) < 0.28 &&
+               threeFingerMaxDrift < 18.0 &&
+               hub.externalGlassesConnected &&
+               !hub.desktopKeyboardVisible &&
+               !hub.phonePocketLocked &&
+               !hub.isDesktopInputBlockedByLock {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                hub.toggleGlassesCornerFocusMode()
+            }
+            twoFingerMode = .undecided
+            maxSimultaneousTouches = 0
+            didFireLongPressRightClick = false
+            threeFingerAnchors.removeAll()
+            threeFingerMaxDrift = 0
             return
         }
 
@@ -2760,6 +2834,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
     @Published var decoderStalled = false
     @Published var permissionNeeded = false
     @Published var axPermissionNeeded = false
+    @Published var congestionDownshifted = false
     @Published var logicalSize = CGSize(width: 1440, height: 900)
     @Published var encodedSize = CGSize(width: 1920, height: 1080)
 
@@ -2769,6 +2844,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
     private var lockedLogicalEpoch: UInt64 = 0
     private var _connection: NWConnection?
     private var lastInboundPacketTime: CFAbsoluteTime = 0
+    private var lastPartialVideoPacketProgressAt: CFAbsoluteTime = 0
     private var lastVideoFrameRxAt: CFAbsoluteTime = 0
     private var lastServerIdleHeartbeatAt: CFAbsoluteTime = 0
     private var videoFramesRxCount: UInt64 = 0
@@ -2800,6 +2876,13 @@ final class IOSHardwareVideoEngine: ObservableObject {
         return old
     }
 
+    private func updatePartialVideoPacketProgress(activeIncompleteVideoPacket: Bool) {
+        let now = CFAbsoluteTimeGetCurrent()
+        videoSessionLock.lock()
+        lastPartialVideoPacketProgressAt = activeIncompleteVideoPacket ? now : 0
+        videoSessionLock.unlock()
+    }
+
     private func recordInboundVideoPacket(isVideoFrame: Bool = false, isIdleHeartbeat: Bool = false) {
         let now = CFAbsoluteTimeGetCurrent()
         videoSessionLock.lock()
@@ -2814,9 +2897,16 @@ final class IOSHardwareVideoEngine: ObservableObject {
         videoSessionLock.unlock()
     }
 
-    private func currentVideoHealthSnapshot() -> (lastPacketAt: CFAbsoluteTime, lastVideoRxAt: CFAbsoluteTime, lastIdleHeartbeatAt: CFAbsoluteTime, videoRxCount: UInt64) {
+    var isIdleHeartbeatFresh: Bool {
         videoSessionLock.lock()
-        let snap = (lastInboundPacketTime, lastVideoFrameRxAt, lastServerIdleHeartbeatAt, videoFramesRxCount)
+        let hb = lastServerIdleHeartbeatAt
+        videoSessionLock.unlock()
+        return hb > 0 && (CFAbsoluteTimeGetCurrent() - hb) <= 2.6
+    }
+
+    private func currentVideoHealthSnapshot() -> (lastPacketAt: CFAbsoluteTime, lastPartialVideoAt: CFAbsoluteTime, lastVideoRxAt: CFAbsoluteTime, lastIdleHeartbeatAt: CFAbsoluteTime, videoRxCount: UInt64) {
+        videoSessionLock.lock()
+        let snap = (lastInboundPacketTime, lastPartialVideoPacketProgressAt, lastVideoFrameRxAt, lastServerIdleHeartbeatAt, videoFramesRxCount)
         videoSessionLock.unlock()
         return snap
     }
@@ -2896,6 +2986,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
     private let moveLock = NSLock()
     private var moveInFlight = false
     private var pendingMoveNorm: (CGFloat, CGFloat)?
+    private var lastSentPointerNorm = CGPoint(x: -1, y: -1)
 
     func start(hosts: [String], port: UInt16, secret: String, logicalEpoch: UInt64) {
         let cleanHosts = IOSVoiceCodeParser.sanitizeHostList(hosts, maxCount: 6)
@@ -2906,6 +2997,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
         sessionDesired = true
         hadSessionFrameOnce = false
         decoderStalled = false
+        congestionDownshifted = false
         rapidCleanEofCount = 0
         savedHosts = cleanHosts
         savedPort = port
@@ -2949,6 +3041,12 @@ final class IOSHardwareVideoEngine: ObservableObject {
         connecting = true
         connected = false
         decoderStalled = false
+        congestionDownshifted = false
+        moveLock.lock()
+        lastSentPointerNorm = CGPoint(x: -1, y: -1)
+        pendingMoveNorm = nil
+        moveInFlight = false
+        moveLock.unlock()
 
         decoderLock.lock()
         currentFormatDesc = nil
@@ -3229,6 +3327,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     self.videoSessionLock.lock()
                     self._connection = conn
                     self.lastInboundPacketTime = now
+                    self.lastPartialVideoPacketProgressAt = 0
                     self.lastVideoFrameRxAt = 0
                     self.lastServerIdleHeartbeatAt = now
                     self.videoFramesRxCount = 0
@@ -3313,6 +3412,10 @@ final class IOSHardwareVideoEngine: ObservableObject {
             let hasVisibleCanvas = hub.hasVisibleLiveVideoCanvas()
             let waitingInitial = !self.hasFirstFrame && !self.permissionNeeded && !hub.macReportedLocked
             let idleSec = now - snap.lastPacketAt
+            let silenceSinceAnyProgress = now - max(snap.lastPacketAt, snap.lastPartialVideoAt)
+            // ONLY an actively streaming multi-chunk `0x01 VIDEO_AU` / `0x02 VIDEO_CONFIG` suppresses recovery IDR;
+            // `0x17` heartbeats and `0x03` cursor packets NEVER mask an unfulfilled keyframe request!
+            let partialVideoStreaming = (snap.lastPartialVideoAt > 0) && ((now - snap.lastPartialVideoAt) < 2.5)
 
             // 1. Track unfulfilled keyframe / initial-frame demand (> 1.5s triggers recovery IDR; prolonged silence reconnects)
             if anyCanvasNeedsIdr || waitingInitial {
@@ -3320,16 +3423,16 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     self.healthNeedsKeyframeSince = now
                 }
                 let unfulfilledSec = now - self.healthNeedsKeyframeSince
-                if anyCanvasNeedsIdr || unfulfilledSec > 0.85 {
+                if !partialVideoStreaming && (anyCanvasNeedsIdr || unfulfilledSec > 0.85) {
                     self.requestImmediateKeyframe()
                 }
-                if anyCanvasNeedsIdr && unfulfilledSec > 1.5 {
+                if !partialVideoStreaming && anyCanvasNeedsIdr && unfulfilledSec > 1.5 {
                     hub.forceRecoverVisibleCanvasesNeedingKeyframe()
                 }
-                if unfulfilledSec > 5.0 && !self.decoderStalled {
+                if unfulfilledSec > (partialVideoStreaming ? 9.0 : 5.0) && !self.decoderStalled {
                     self.decoderStalled = true
                 }
-                if unfulfilledSec > 8.5 {
+                if unfulfilledSec > 18.0 || (!partialVideoStreaming && unfulfilledSec > 8.5 && silenceSinceAnyProgress > 6.5) {
                     self.handleStreamDisconnected(attempt: attempt, logicalEpoch: logicalEpoch, cleanServerEOF: false)
                     return
                 }
@@ -3355,24 +3458,24 @@ final class IOSHardwareVideoEngine: ObservableObject {
                 self.healthDecoderStallTicks = 0
             }
 
-            // 3. Distinguish static desktop (`0x17 IDLE_HEARTBEAT` / `:48021` traffic alive) from dead/half-open post-first-frame stream!
+            // 3. Distinguish static desktop (`0x17 IDLE_HEARTBEAT` / incomplete video packet progress alive) from dead/half-open stream!
             if self.hasFirstFrame && !self.permissionNeeded && !hub.macReportedLocked {
-                if idleSec > 3.5 {
+                if !partialVideoStreaming && idleSec > 3.5 {
                     // No video frames AND no `0x17 IDLE_HEARTBEAT` on `:48021`: probe pipeline with IDR request first!
                     self.requestImmediateKeyframe()
                 }
-                if idleSec > 6.0 {
+                if !partialVideoStreaming && idleSec > 6.0 {
                     if !self.decoderStalled {
                         self.decoderStalled = true
                     }
                 }
-                if idleSec > 8.5 {
+                if idleSec > 18.0 || (!partialVideoStreaming && idleSec > 8.5 && silenceSinceAnyProgress > 6.5) {
                     self.handleStreamDisconnected(attempt: attempt, logicalEpoch: logicalEpoch, cleanServerEOF: false)
                     return
                 }
             }
 
-            if self.decoderStalled && !anyCanvasNeedsIdr && self.healthDecoderStallTicks == 0 && idleSec <= 3.5 {
+            if self.decoderStalled && !anyCanvasNeedsIdr && self.healthDecoderStallTicks == 0 && (partialVideoStreaming || idleSec <= 3.5) {
                 self.decoderStalled = false
             }
         }
@@ -3417,8 +3520,9 @@ final class IOSHardwareVideoEngine: ObservableObject {
             if plen == 0 {
                 rxStreamBuf.removeFirst(10)
                 if ptype == 0x17 {
-                    // `0x17 IDLE_HEARTBEAT` (0-byte payload): static desktop keepalive + authoritative bit 0x04 Mac lock flag!
+                    // `0x17 IDLE_HEARTBEAT` (0-byte payload): static desktop keepalive + authoritative bit 0x04 Mac lock + bit 0x08 congestion downshift!
                     let macLocked = (pflags & 0x04) != 0
+                    let downshifted = (pflags & 0x08) != 0
                     if macLocked {
                         decoderLock.lock()
                         videoLockedAtomic = true
@@ -3426,6 +3530,9 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     }
                     DispatchQueue.main.async { [weak self] in
                         guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                        if self.congestionDownshifted != downshifted {
+                            self.congestionDownshifted = downshifted
+                        }
                         SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(
                             macLocked,
                             lockSeq: 0,
@@ -3452,6 +3559,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     let scNeed = (pflags & 0x01) != 0
                     let axNeed = (pflags & 0x02) != 0
                     let macLocked = (pflags & 0x04) != 0
+                    let downshifted = (pflags & 0x08) != 0
                     if macLocked {
                         decoderLock.lock()
                         videoLockedAtomic = true
@@ -3461,6 +3569,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
                         guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
                         self.permissionNeeded = scNeed
                         self.axPermissionNeeded = axNeed
+                        self.congestionDownshifted = downshifted
                         SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(
                             macLocked,
                             lockSeq: 0,
@@ -3492,6 +3601,21 @@ final class IOSHardwareVideoEngine: ObservableObject {
                 processDownstreamPacket(type: ptype, flags: pflags, payload: payload, attempt: attempt, logicalEpoch: logicalEpoch)
             }
         }
+
+        // Track byte-level progress ONLY when rxStreamBuf currently holds an incomplete `0x01 VIDEO_AU` or `0x02 VIDEO_CONFIG` packet!
+        var hasIncompleteVideoFrame = false
+        if rxStreamBuf.count >= 10 {
+            let b0 = rxStreamBuf.startIndex
+            let remType = rxStreamBuf[b0 + 4]
+            let remLen = (Int(rxStreamBuf[b0 + 6]) << 24) |
+                         (Int(rxStreamBuf[b0 + 7]) << 16) |
+                         (Int(rxStreamBuf[b0 + 8]) << 8) |
+                         Int(rxStreamBuf[b0 + 9])
+            if (remType == 0x01 || remType == 0x02) && remLen > 0 && remLen <= 8 * 1024 * 1024 && rxStreamBuf.count < 10 + remLen {
+                hasIncompleteVideoFrame = true
+            }
+        }
+        updatePartialVideoPacketProgress(activeIncompleteVideoPacket: hasIncompleteVideoFrame)
 
         conn.receive(minimumIncompleteLength: 1, maximumLength: 262144) { [weak self] chunk, _, isComplete, err in
             guard let self = self, self.isCurrentActiveVideoConn(conn, attempt: attempt, logicalEpoch: logicalEpoch) else { return }
@@ -3547,8 +3671,9 @@ final class IOSHardwareVideoEngine: ObservableObject {
                     )
                 }
             }
-        case 0x17: // IDLE_HEARTBEAT (optional timestamp/metrics payload + bit 0x04 lock flag)
+        case 0x17: // IDLE_HEARTBEAT (optional timestamp/metrics payload + bit 0x04 lock flag + bit 0x08 congestion downshift)
             let macLocked = (flags & 0x04) != 0
+            let downshifted = (flags & 0x08) != 0
             if macLocked {
                 decoderLock.lock()
                 videoLockedAtomic = true
@@ -3556,6 +3681,9 @@ final class IOSHardwareVideoEngine: ObservableObject {
             }
             DispatchQueue.main.async { [weak self] in
                 guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                if self.congestionDownshifted != downshifted {
+                    self.congestionDownshifted = downshifted
+                }
                 SharedVoiceDesktopHub.shared.onVideoReportedMacLockState(
                     macLocked,
                     lockSeq: 0,
@@ -3618,6 +3746,13 @@ final class IOSHardwareVideoEngine: ObservableObject {
                         epoch: logicalEpoch
                     )
                 }
+            }
+        case 0x1B: // AI_SESSION_STATE (1 byte: 0 = Skydive idle, 1 = Skydive active)
+            guard let first = payload.first else { return }
+            let aiActive = (first != 0)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, self.attemptId == attempt, self.boundLogicalEpoch == logicalEpoch else { return }
+                SharedVoiceDesktopHub.shared.voice.updateRemoteSkydiveActive(aiActive, epoch: logicalEpoch)
             }
         default:
             break
@@ -4030,6 +4165,7 @@ final class IOSHardwareVideoEngine: ObservableObject {
         moveLock.lock()
         let pending = pendingMoveNorm
         pendingMoveNorm = nil
+        lastSentPointerNorm = CGPoint(x: cx, y: cy)
         moveLock.unlock()
         if let pm = pending {
             let mPkt = Self.encodePointerOpPacket(op: 0, arg: 0, normX: pm.0, normY: pm.1)
@@ -4040,6 +4176,9 @@ final class IOSHardwareVideoEngine: ObservableObject {
     }
 
     private func sendMovePacket(conn: NWConnection, normX: CGFloat, normY: CGFloat) {
+        moveLock.lock()
+        lastSentPointerNorm = CGPoint(x: normX, y: normY)
+        moveLock.unlock()
         let pkt = Self.encodePointerOpPacket(op: 0, arg: 0, normX: normX, normY: normY)
         conn.send(content: pkt, completion: .contentProcessed { [weak self] _ in
             guard let self = self else { return }
@@ -4074,8 +4213,28 @@ final class IOSHardwareVideoEngine: ObservableObject {
         ])
     }
 
-    func sendPixelScroll(dyPx: Int16, dxPx: Int16) {
+    func sendPixelScroll(dyPx: Int16, dxPx: Int16, normX: CGFloat? = nil, normY: CGFloat? = nil) {
         guard let conn = currentLockedVideoConn() else { return }
+        // Flush latest pointer coordinate BEFORE pixel scroll so rapid cross-pane hover + 2-finger scroll targets the exact pane!
+        moveLock.lock()
+        let pending = pendingMoveNorm
+        pendingMoveNorm = nil
+        var flushTarget: (CGFloat, CGFloat)? = pending
+        if flushTarget == nil, let nx = normX, let ny = normY {
+            let cx = max(0.0, min(1.0, nx))
+            let cy = max(0.0, min(1.0, ny))
+            if lastSentPointerNorm.x < 0 || hypot(cx - lastSentPointerNorm.x, cy - lastSentPointerNorm.y) > 0.0001 {
+                flushTarget = (cx, cy)
+            }
+        }
+        if let ft = flushTarget {
+            lastSentPointerNorm = CGPoint(x: ft.0, y: ft.1)
+        }
+        moveLock.unlock()
+        if let ft = flushTarget {
+            let mPkt = Self.encodePointerOpPacket(op: 0, arg: 0, normX: ft.0, normY: ft.1)
+            conn.send(content: mPkt, completion: .contentProcessed { _ in })
+        }
         let uy = UInt16(bitPattern: dyPx)
         let ux = UInt16(bitPattern: dxPx)
         let pkt = Data([
@@ -4130,6 +4289,10 @@ final class IOSHardwareVideoEngine: ObservableObject {
         connecting = false
         hasFirstFrame = false
         decoderStalled = false
+        congestionDownshifted = false
+        if !SharedVoiceDesktopHub.shared.voice.connected {
+            SharedVoiceDesktopHub.shared.voice.skydiveVoiceActive = false
+        }
         SharedVoiceDesktopHub.shared.onHardwareVideoStopped()
 
         guard SharedVoiceDesktopHub.shared.isEpochActive(logicalEpoch) else {
@@ -5329,6 +5492,10 @@ final class SharedVoiceDesktopHub: ObservableObject {
     @Published var externalGlassesConnected: Bool = (UIScreen.screens.count > 1)
     @Published var externalResolutionLabel: String = ""
     let glassesFillFullScreen: Bool = true
+    @Published var glassesCornerMode: Bool = false
+    @Published var glassesFocusAnimTick: UInt64 = 0
+    @Published var capturePopoverPresented: Bool = false
+    @Published var isLowPowerModeEnabled: Bool = ProcessInfo.processInfo.isLowPowerModeEnabled
     @Published var desktopZoomScale: CGFloat = 1.0
     @Published var desktopKeyboardVisible: Bool = false
     @Published var keyboardRightAligned: Bool = true
@@ -5397,8 +5564,101 @@ final class SharedVoiceDesktopHub: ObservableObject {
     weak var phoneHostingController: UIViewController?
     weak var activeUpdater: IOSGitHubUpdater?
     private var pendingUnplugWorkItem: DispatchWorkItem?
+    private var glassesFocusAnimFrom: CGFloat = 1.0
+    private var glassesFocusAnimTo: CGFloat = 1.0
+    private var glassesFocusAnimStartRef: TimeInterval = 0
+    private let glassesFocusAnimDuration: TimeInterval = 0.60
+    private var glassesFocusSettleWorkItem: DispatchWorkItem?
+    private var capturePopoverAutoDismissWorkItem: DispatchWorkItem?
+    private var keepAwakePulseTimer: Timer?
+    private var didRegisterPowerStateObserver: Bool = false
+    private var didWarnLowPowerModeInSession: Bool = false
 
     private init() {}
+
+    func currentGlassesFocusProgress(at refTime: TimeInterval = Date().timeIntervalSinceReferenceDate) -> CGFloat {
+        let elapsed = refTime - glassesFocusAnimStartRef
+        if elapsed >= glassesFocusAnimDuration || glassesFocusAnimStartRef <= 0 {
+            return glassesFocusAnimTo
+        }
+        if elapsed <= 0 {
+            return glassesFocusAnimFrom
+        }
+        let u = min(1.0, max(0.0, elapsed / glassesFocusAnimDuration))
+        let oneMinusU = 1.0 - u
+        let eased = 1.0 - (oneMinusU * oneMinusU * oneMinusU)
+        return glassesFocusAnimFrom + (glassesFocusAnimTo - glassesFocusAnimFrom) * CGFloat(eased)
+    }
+
+    var isGlassesFocusTransitioning: Bool {
+        guard glassesFocusAnimStartRef > 0 else { return false }
+        return Date().timeIntervalSinceReferenceDate < (glassesFocusAnimStartRef + glassesFocusAnimDuration + 0.04)
+    }
+
+    func setGlassesCornerMode(_ corner: Bool, animated: Bool = true) {
+        let target: CGFloat = corner ? 0.0 : 1.0
+        let nowRef = Date().timeIntervalSinceReferenceDate
+        let current = currentGlassesFocusProgress(at: nowRef)
+        glassesFocusSettleWorkItem?.cancel()
+        glassesFocusSettleWorkItem = nil
+        if animated && abs(current - target) > 0.005 {
+            glassesFocusAnimFrom = current
+            glassesFocusAnimTo = target
+            glassesFocusAnimStartRef = nowRef
+            let settle = DispatchWorkItem { [weak self] in
+                guard let self = self else { return }
+                self.glassesFocusAnimFrom = self.glassesFocusAnimTo
+                self.glassesFocusAnimStartRef = 0
+                self.glassesFocusAnimTick &+= 1
+            }
+            glassesFocusSettleWorkItem = settle
+            DispatchQueue.main.asyncAfter(deadline: .now() + glassesFocusAnimDuration + 0.03, execute: settle)
+        } else {
+            glassesFocusAnimFrom = target
+            glassesFocusAnimTo = target
+            glassesFocusAnimStartRef = 0
+        }
+        if glassesCornerMode != corner {
+            glassesCornerMode = corner
+        }
+        glassesFocusAnimTick &+= 1
+    }
+
+    func toggleGlassesCornerFocusMode() {
+        dismissCapturePopoverIfNeeded()
+        if desktopKeyboardVisible && !glassesCornerMode {
+            closeFloatingKeyboardAndReleaseFocus()
+        }
+        let nextCorner = !glassesCornerMode
+        setGlassesCornerMode(nextCorner, animated: true)
+        showGlassesToast(nextCorner ? "已切换至右上角小窗" : "已切换至全视野聚焦")
+    }
+
+    func toggleCapturePopover() {
+        if capturePopoverPresented {
+            dismissCapturePopoverIfNeeded()
+        } else {
+            capturePopoverPresented = true
+            scheduleCapturePopoverAutoDismiss()
+        }
+    }
+
+    func scheduleCapturePopoverAutoDismiss() {
+        capturePopoverAutoDismissWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.capturePopoverPresented = false
+        }
+        capturePopoverAutoDismissWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: work)
+    }
+
+    func dismissCapturePopoverIfNeeded() {
+        capturePopoverAutoDismissWorkItem?.cancel()
+        capturePopoverAutoDismissWorkItem = nil
+        if capturePopoverPresented {
+            capturePopoverPresented = false
+        }
+    }
 
     func currentLogicalSessionEpoch() -> UInt64 {
         sessionStateLock.lock()
@@ -5799,18 +6059,32 @@ final class SharedVoiceDesktopHub: ObservableObject {
         canvasSnapLock.unlock()
     }
 
+    private let eyeWorkspace = EyeWorkspace()
+
     func eyeDesktopImage() -> CIImage? {
         guard externalGlassesConnected, !phonePocketLocked, !isDesktopInputBlockedByLock,
               video.hasFirstFrame || vnc.hasFirstFrame else { return nil }
         let phone = phoneScreen ?? UIScreen.main
         for canvas in canvases.allObjects {
             if let screen = canvas.window?.windowScene?.screen, screen !== phone,
-               let frame = canvas.eyeDesktopImage() { return frame }
+               let frame = canvas.eyeDesktopImage() {
+                let showKeys = desktopKeyboardVisible
+                let point = showKeys ? hudCursorNorm : computeOverlayNorm(forDesktopNorm:normCursor)
+                return eyeWorkspace.render(frame, cursor:point, touching:userTouchingCursor || keyboardHasFocus,
+                    keyboardVisible:showKeys, bottom:keyboardRightAligned, shifted:keyboardShifted,
+                    screen:DesktopCornerKeyboardSpec.visibleDesktop(bottomKeyboard:keyboardRightAligned)) {
+                        DesktopCornerKeyboardSpec.buildKeys(rightAligned:keyboardRightAligned,shifted:keyboardShifted).map { key in
+                            let fallback = key.id == "bksp" ? "⌫" : (key.id == "shf" ? "⇧" : " ")
+                            return EyeWorkspace.Key(frame:key.normRect,legend:key.label.isEmpty ? fallback : key.label,accent:key.isAccent)
+                        }
+                    }
+            }
         }
         return nil
     }
 
     func endVoiceAndCaptureGestures() {
+        dismissCapturePopoverIfNeeded()
         HoldDictation.shared.cancel()
         EyeCapture.shared.stop()
     }
@@ -6538,9 +6812,45 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 
     func reapplyPhonePowerAndBrightnessPolicy() {
+        if !didRegisterPowerStateObserver {
+            didRegisterPowerStateObserver = true
+            NotificationCenter.default.addObserver(
+                forName: .NSProcessInfoPowerStateDidChange,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                let low = ProcessInfo.processInfo.isLowPowerModeEnabled
+                self.isLowPowerModeEnabled = low
+                if low && (self.isAnySessionActive || self.externalGlassesConnected) {
+                    self.showGlassesToast("手机已开启低电量模式，系统可能在 30 秒后自动锁屏")
+                }
+                self.reapplyPhonePowerAndBrightnessPolicy()
+            }
+        }
+        isLowPowerModeEnabled = ProcessInfo.processInfo.isLowPowerModeEnabled
         if isAnySessionActive || externalGlassesConnected {
             UIApplication.shared.isIdleTimerDisabled = true
+            if keepAwakePulseTimer == nil {
+                let pulse = Timer(timeInterval: 12.0, repeats: true) { [weak self] _ in
+                    guard let self = self else { return }
+                    guard self.isAnySessionActive || self.externalGlassesConnected else { return }
+                    if UIApplication.shared.applicationState == .active {
+                        UIApplication.shared.isIdleTimerDisabled = false
+                        UIApplication.shared.isIdleTimerDisabled = true
+                    }
+                }
+                keepAwakePulseTimer = pulse
+                RunLoop.main.add(pulse, forMode: .common)
+            }
+            if isLowPowerModeEnabled && !didWarnLowPowerModeInSession {
+                didWarnLowPowerModeInSession = true
+                showGlassesToast("低电量模式下 iPhone 可能强制 30 秒息屏，建议关闭低电量")
+            }
         } else {
+            keepAwakePulseTimer?.invalidate()
+            keepAwakePulseTimer = nil
+            didWarnLowPowerModeInSession = false
             UIApplication.shared.isIdleTimerDisabled = false
         }
         if !isOverlayDesktopVisible && desktopKeyboardVisible {
@@ -6721,6 +7031,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
             closeFloatingKeyboardAndReleaseFocus()
         } else {
             guard isOverlayDesktopVisible else { return }
+            if externalGlassesConnected && glassesCornerMode {
+                setGlassesCornerMode(false, animated: true)
+            }
             desktopKeyboardVisible = true
             if externalGlassesConnected {
                 let panel = DesktopCornerKeyboardSpec.panelNormRect(rightAligned:keyboardRightAligned)
@@ -6891,7 +7204,7 @@ final class SharedVoiceDesktopHub: ObservableObject {
     func routePixelScroll(dyPx: Int16, dxPx: Int16) {
         guard !isDesktopInputBlockedByLock, !isKeyboardHoldingCursorFocus else { return }
         if video.connected {
-            video.sendPixelScroll(dyPx: dyPx, dxPx: dxPx)
+            video.sendPixelScroll(dyPx: dyPx, dxPx: dxPx, normX: normCursor.x, normY: normCursor.y)
         } else {
             vncScrollAccumY += CGFloat(dyPx)
             while abs(vncScrollAccumY) >= 24.0 {
@@ -6964,6 +7277,27 @@ final class SharedVoiceDesktopHub: ObservableObject {
     }
 }
 
+private struct GlassesCornerFocusLayoutModifier: ViewModifier {
+    @ObservedObject var hub: SharedVoiceDesktopHub
+
+    func body(content: Content) -> some View {
+        let animating = hub.isGlassesFocusTransitioning
+        // Always wrap `content` in a single TimelineView (paused at t=1.0 when settled in Focus mode)
+        // so toggling Corner <-> Focus NEVER changes structural SwiftUI view identity or recreates DesktopCanvasUIView!
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !animating)) { context in
+            let _ = hub.glassesFocusAnimTick
+            let t: CGFloat = animating
+                ? hub.currentGlassesFocusProgress(at: context.date.timeIntervalSinceReferenceDate)
+                : (hub.glassesCornerMode ? 0.0 : 1.0)
+            let scale = 0.30 + 0.70 * t
+            content
+                .scaleEffect(scale, anchor: .topTrailing)
+                .offset(x: -38.0 * (1.0 - t), y: 32.0 * (1.0 - t))
+                .opacity(Double(0.94 + 0.06 * t))
+        }
+    }
+}
+
 struct ExternalGlassesDesktopView: View {
     @ObservedObject var hub: SharedVoiceDesktopHub
     @ObservedObject var voice: IOSDuplexAudioEngine
@@ -6982,6 +7316,7 @@ struct ExternalGlassesDesktopView: View {
             .scaleEffect(hub.desktopKeyboardVisible ? DesktopCornerKeyboardSpec.videoScale : 1,
                          anchor:hub.keyboardRightAligned ? .top : .bottom)
             .ignoresSafeArea(.all)
+            .modifier(GlassesCornerFocusLayoutModifier(hub: hub))
 
             if (video.hasFirstFrame || vnc.hasFirstFrame) && !hub.isDesktopInputBlockedByLock {
                 DesktopCornerKeyboardOverlay(hub: hub)
@@ -7614,8 +7949,8 @@ final class IOSGitHubUpdater: ObservableObject {
         let updateEpoch: UInt64
     }
 
-    static let fallbackVersion = "1.8.4"
-    static let fallbackBuildNumber: Int = 10804900
+    static let fallbackVersion = "1.8.5"
+    static let fallbackBuildNumber: Int = 10805900
     static let sideStoreDirectIpaAssetName = "com.pockethud.voice.ios.ipa"
 
     /// Official verified first-party CNB domestic release mirror (`https://cnb.cool/xinna2001/armux`),
@@ -9080,6 +9415,20 @@ final class IOSDuplexAudioEngine: ObservableObject {
     @Published var macVncUser = UserDefaults.standard.string(forKey: "saved_mac_user") ?? "bytedance"
     @Published var discoveredCodeUpdate = ""
     @Published var micPermissionDenied = false
+    @Published var skydiveVoiceActive = false
+    private var hasAuthoritativeSkydiveActive = false
+    private var optimisticSkydiveExpireWorkItem: DispatchWorkItem?
+
+    func updateRemoteSkydiveActive(_ active: Bool, epoch: UInt64) {
+        guard SharedVoiceDesktopHub.shared.isEpochActive(epoch) else { return }
+        optimisticSkydiveExpireWorkItem?.cancel()
+        optimisticSkydiveExpireWorkItem = nil
+        let eff = SharedVoiceDesktopHub.shared.isDesktopInputBlockedByLock ? false : active
+        hasAuthoritativeSkydiveActive = eff
+        if skydiveVoiceActive != eff {
+            skydiveVoiceActive = eff
+        }
+    }
 
     private let stateLock = NSLock()
     private var lockedConnected = false
@@ -11001,9 +11350,14 @@ final class IOSDuplexAudioEngine: ObservableObject {
             return
         }
 
-        if meta.hasPrefix("DICT:") {
+        if meta.hasPrefix("DICT:") || meta.hasPrefix("DICT_REASON:") {
             HoldDictation.shared.handle(meta)
+        } else if meta == "SKYDIVE_ACTIVE:1" {
+            updateRemoteSkydiveActive(true, epoch: logicalEpoch)
+        } else if meta == "SKYDIVE_ACTIVE:0" {
+            updateRemoteSkydiveActive(false, epoch: logicalEpoch)
         } else if meta == "SKYDIVE_STATE:MISSING" {
+            skydiveVoiceActive = false
             SharedVoiceDesktopHub.shared.showGlassesToast("未检测到电脑端有语音 AI 助手（Skydive 等产品）")
         } else if meta == "SUPERSEDED" {
             SharedVoiceDesktopHub.shared.onLogicalSessionSuperseded(
@@ -11151,6 +11505,17 @@ final class IOSDuplexAudioEngine: ObservableObject {
             muted = false
             sendCommand("UNMUTE_STANDBY", haptic: false)
         }
+        hasAuthoritativeSkydiveActive = false
+        skydiveVoiceActive = true
+        optimisticSkydiveExpireWorkItem?.cancel()
+        let expireWork = DispatchWorkItem { [weak self] in
+            guard let self = self,
+                  self.boundLogicalEpoch == ep,
+                  !self.hasAuthoritativeSkydiveActive else { return }
+            self.skydiveVoiceActive = false
+        }
+        optimisticSkydiveExpireWorkItem = expireWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5, execute: expireWork)
         SharedVoiceDesktopHub.shared.video.sendWakeAi()
         sendCommand("WAKE_OPTION", haptic: false)
     }
@@ -11161,6 +11526,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
         guard SharedVoiceDesktopHub.shared.isEpochActive(ep),
               !SharedVoiceDesktopHub.shared.isDesktopInputBlockedByLock else { return }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        optimisticSkydiveExpireWorkItem?.cancel()
+        optimisticSkydiveExpireWorkItem = nil
+        hasAuthoritativeSkydiveActive = false
+        skydiveVoiceActive = false
         SharedVoiceDesktopHub.shared.video.sendStopAi()
         sendCommand("STOP_SKYDIVE", haptic: false)
     }
@@ -11170,6 +11539,10 @@ final class IOSDuplexAudioEngine: ObservableObject {
         let ep = boundLogicalEpoch
         guard SharedVoiceDesktopHub.shared.isEpochActive(ep) else { return }
         muted = true
+        optimisticSkydiveExpireWorkItem?.cancel()
+        optimisticSkydiveExpireWorkItem = nil
+        hasAuthoritativeSkydiveActive = false
+        skydiveVoiceActive = false
         sendCommand("MUTE_AI_NOW", haptic: false)
         guard !SharedVoiceDesktopHub.shared.isDesktopInputBlockedByLock else { return }
         SharedVoiceDesktopHub.shared.video.sendStopAi()
@@ -11444,6 +11817,13 @@ final class IOSDuplexAudioEngine: ObservableObject {
         teardownActiveVoiceConnectionOnly()
         connecting = false
         connected = false
+        // Preserve `skydiveVoiceActive` across a transient `:48020` voice reconnect if `:48021` video (`0x1B`) is still connected!
+        if !voiceSessionDesired || !SharedVoiceDesktopHub.shared.video.connected {
+            optimisticSkydiveExpireWorkItem?.cancel()
+            optimisticSkydiveExpireWorkItem = nil
+            hasAuthoritativeSkydiveActive = false
+            skydiveVoiceActive = false
+        }
         activeSrvNonceHex = ""
         activeSrvEphPubHex = ""
         if !voiceSessionDesired {
@@ -11605,6 +11985,10 @@ struct SpatialGlyph: View {
         case mic(muted: Bool)
         case wakeAi
         case interruptStop
+        case waveformSpeak
+        case cameraCapture
+        case cornerPip
+        case focusExpand
         case keyboard
         case padlockClosed
         case padlockOpen
@@ -11699,6 +12083,52 @@ struct SpatialGlyph: View {
                 let sqPath = Path(roundedRect: sq, cornerRadius: 2.2 * scale)
                 ctx.fill(sqPath, with: .color(color.opacity(0.14)))
                 ctx.stroke(sqPath, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+
+            case .waveformSpeak:
+                var bars = Path()
+                let specs: [(CGFloat, CGFloat, CGFloat)] = [
+                    (3.4, 7.1, 10.9),
+                    (6.2, 4.7, 13.3),
+                    (9.0, 2.8, 15.2),
+                    (11.8, 5.1, 12.9),
+                    (14.6, 7.1, 10.9)
+                ]
+                for (bx, y0, y1) in specs {
+                    bars.move(to: CGPoint(x: bx * scale, y: y0 * scale))
+                    bars.addLine(to: CGPoint(x: bx * scale, y: y1 * scale))
+                }
+                ctx.stroke(bars, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round))
+
+            case .cameraCapture:
+                let body = CGRect(x: 2.3 * scale, y: 5.2 * scale, width: 13.4 * scale, height: 9.6 * scale)
+                ctx.stroke(Path(roundedRect: body, cornerRadius: 2.1 * scale), with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+                var topArch = Path()
+                topArch.move(to: CGPoint(x: 6.1 * scale, y: 5.2 * scale))
+                topArch.addLine(to: CGPoint(x: 7.2 * scale, y: 3.3 * scale))
+                topArch.addLine(to: CGPoint(x: 10.8 * scale, y: 3.3 * scale))
+                topArch.addLine(to: CGPoint(x: 11.9 * scale, y: 5.2 * scale))
+                ctx.stroke(topArch, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
+                let lens = CGRect(x: 6.6 * scale, y: 7.6 * scale, width: 4.8 * scale, height: 4.8 * scale)
+                ctx.stroke(Path(ellipseIn: lens), with: .color(color), style: StrokeStyle(lineWidth: 1.55 * scale))
+
+            case .cornerPip:
+                let outer = CGRect(x: 2.2 * scale, y: 3.6 * scale, width: 13.6 * scale, height: 10.8 * scale)
+                ctx.stroke(Path(roundedRect: outer, cornerRadius: 2.1 * scale), with: .color(color.opacity(0.62)), style: StrokeStyle(lineWidth: 1.5 * scale))
+                let pip = CGRect(x: 9.2 * scale, y: 5.1 * scale, width: 5.2 * scale, height: 3.8 * scale)
+                let pipPath = Path(roundedRect: pip, cornerRadius: 1.0 * scale)
+                ctx.fill(pipPath, with: .color(color.opacity(0.24)))
+                ctx.stroke(pipPath, with: .color(color), style: StrokeStyle(lineWidth: 1.55 * scale))
+
+            case .focusExpand:
+                var br = Path()
+                let d: CGFloat = 3.6 * scale
+                let m: CGFloat = 2.6 * scale
+                let mx: CGFloat = 15.4 * scale
+                br.move(to: CGPoint(x: m, y: m + d)); br.addLine(to: CGPoint(x: m, y: m)); br.addLine(to: CGPoint(x: m + d, y: m))
+                br.move(to: CGPoint(x: mx - d, y: m)); br.addLine(to: CGPoint(x: mx, y: m)); br.addLine(to: CGPoint(x: mx, y: m + d))
+                br.move(to: CGPoint(x: m, y: mx - d)); br.addLine(to: CGPoint(x: m, y: mx)); br.addLine(to: CGPoint(x: m + d, y: mx))
+                br.move(to: CGPoint(x: mx - d, y: mx)); br.addLine(to: CGPoint(x: mx, y: mx)); br.addLine(to: CGPoint(x: mx, y: mx - d))
+                ctx.stroke(br, with: .color(color), style: StrokeStyle(lineWidth: stroke175, lineCap: .round, lineJoin: .round))
 
             case .keyboard:
                 let kb = CGRect(x: 1.8 * scale, y: 3.9 * scale, width: 14.4 * scale, height: 10.2 * scale)
@@ -11885,6 +12315,8 @@ struct PocketHUDVoiceRootView: View {
     @ObservedObject private var voice = SharedVoiceDesktopHub.shared.voice
     @ObservedObject private var video = SharedVoiceDesktopHub.shared.video
     @ObservedObject private var vnc = SharedVoiceDesktopHub.shared.vnc
+    @ObservedObject private var eye = EyeCapture.shared
+    @ObservedObject private var speech = HoldDictation.shared
     @StateObject private var updater = IOSGitHubUpdater()
 
     @State private var codeText: String = UserDefaults.standard.string(forKey: "saved_voice_code") ?? ""
@@ -11898,6 +12330,7 @@ struct PocketHUDVoiceRootView: View {
     @State private var dismissStatusCard = false
     @State private var showScreenPermHint = false
     @State private var pocketLocked = false
+    @State private var wakePressing = false
     @State private var glidePos: CGPoint?
     @State private var pendingDeepLinkPrompt: PendingDeepLinkPrompt? = nil
 
@@ -11922,8 +12355,17 @@ struct PocketHUDVoiceRootView: View {
         hub.externalGlassesConnected || manualBlackoutPad
     }
 
-    /// Split Status Display: strictly separates `:48020` voice state, `:48021` video transport state, and real measured frame rendering!
-    /// - Only shows `<N>fps` when frames are actively rendered in the current window (static desktop is healthy idle, never fake `"60fps"`!).
+    private var resolutionTierLabel: String {
+        let encW = Int(max(video.encodedSize.width, video.encodedSize.height).rounded())
+        if encW >= 3200 { return "3.5K" }
+        if encW >= 2800 { return "3K" }
+        if encW >= 2200 { return "2.5K" }
+        return "1080p"
+    }
+
+    /// Top-Left Live Tier + FPS Capsule:
+    /// - Shows live resolution tier (`3.5K` / `3K` / `2.5K` / `1080p`) + real rendered FPS (or `60fps` on healthy static desktop heartbeat).
+    /// - Uses amber dot when downshifted to `1080p` under weak network, green dot at native high tier.
     /// - If `:48021` disconnects/stalls while `:48020` voice stays connected, explicitly reports `"语音在线 · 桌面重连中"`!
     private var dualChannelStatusSpec: (dotColor: Color, text: String, tappableScreenHint: Bool) {
         let greenColor = Color(red: 0.204, green: 0.827, blue: 0.600) // #34D399
@@ -11931,18 +12373,17 @@ struct PocketHUDVoiceRootView: View {
         let cyanColor = Color(red: 0.220, green: 0.741, blue: 0.973)  // #38BDF8
 
         if video.connected && video.hasFirstFrame && !video.decoderStalled {
-            let fps = hub.measuredRenderFps
-            if fps > 0 {
-                let lbl = voice.connected
-                    ? "视频 \(fps)fps · 语音在线"
-                    : (voice.connecting ? "视频 \(fps)fps · 语音重连中" : "视频 \(fps)fps")
-                return (greenColor, lbl, false)
+            let dot = video.congestionDownshifted ? amberColor : greenColor
+            let tierText: String
+            if hub.measuredRenderFps > 0 {
+                tierText = "\(resolutionTierLabel) · \(hub.measuredRenderFps)fps"
+            } else if video.isIdleHeartbeatFresh {
+                tierText = "\(resolutionTierLabel) · 静止"
             } else {
-                let lbl = voice.connected
-                    ? "桌面就绪 · 语音在线"
-                    : (voice.connecting ? "桌面就绪 · 语音重连中" : "桌面在线（静止待机）")
-                return (greenColor, lbl, false)
+                tierText = "\(resolutionTierLabel) · 就绪"
             }
+            let lbl = (!voice.connected && voice.connecting) ? "\(tierText) · 语音重连中" : tierText
+            return (dot, lbl, false)
         }
 
         if vnc.connected && vnc.hasFirstFrame {
@@ -12278,8 +12719,8 @@ struct PocketHUDVoiceRootView: View {
                                 .tracking(1.6)
                                 .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.24))
                             Text(hub.externalGlassesConnected
-                                 ? "眼镜满屏桌面 · 手机盲操触控板\n单指移鼠/双击 · 双指滚轮/捏合缩放 · 点下方「键盘」开悬浮键盘"
-                                 : "纯黑无背光触控板 · 单指移鼠/双击 · 双指滚轮/捏合缩放\n轻点左键 · 双指点/长按右键 · 连点按住拖拽")
+                                 ? "眼镜投屏在线 · 手机全屏纯黑防误触触控板\n单指移鼠/双击 · 双指悬停滚轮/缩放 · 三指轻点切小窗/聚焦"
+                                 : "纯黑无背光触控板 · 单指移鼠/双击 · 双指悬停滚轮/缩放\n轻点左键 · 双指点/长按右键 · 连点按住拖拽")
                                 .font(.system(size: 11.5))
                                 .foregroundColor(Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.19))
                                 .multilineTextAlignment(.center)
@@ -12521,7 +12962,120 @@ struct PocketHUDVoiceRootView: View {
                                 }
                             }
 
-                            if !hub.externalGlassesConnected {
+                            if hub.externalGlassesConnected && (eye.attached || eye.phase != .idle) {
+                                if eye.running {
+                                    Button(action: {
+                                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                        hub.dismissCapturePopoverIfNeeded()
+                                        eye.stop()
+                                    }) {
+                                        HStack(spacing: 5) {
+                                            Circle()
+                                                .fill(Color(red: 0.97, green: 0.35, blue: 0.35))
+                                                .frame(width: 6.5, height: 6.5)
+                                            if eye.phase == .recording {
+                                                Text(eye.since, style: .timer)
+                                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                                    .fixedSize()
+                                            }
+                                            Text("停止")
+                                                .font(.system(size: 11, weight: .semibold))
+                                        }
+                                        .foregroundColor(Color(red: 1.0, green: 0.72, blue: 0.72))
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(Capsule().fill(Color(red: 0.28, green: 0.08, blue: 0.10).opacity(0.92)))
+                                        .overlay(Capsule().stroke(Color(red: 0.97, green: 0.44, blue: 0.44).opacity(0.55), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                } else {
+                                    Button(action: {
+                                        guard eye.phase == .idle, speech.mode == .idle else { return }
+                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                        hub.toggleCapturePopover()
+                                    }) {
+                                        HStack(spacing: 4.5) {
+                                            SpatialGlyph(
+                                                kind: .cameraCapture,
+                                                size: 12.5,
+                                                color: hub.capturePopoverPresented
+                                                    ? Color(red: 0.43, green: 0.91, blue: 0.72)
+                                                    : Color(red: 0.78, green: 0.84, blue: 0.90)
+                                            )
+                                            Text(eye.phase == .saving ? "保存中" : (eye.phase == .photo ? "拍摄中" : "拍摄"))
+                                                .font(.system(size: 11, weight: .medium))
+                                                .lineLimit(1)
+                                        }
+                                        .foregroundColor(
+                                            hub.capturePopoverPresented
+                                                ? Color(red: 0.43, green: 0.91, blue: 0.72)
+                                                : Color(red: 0.78, green: 0.84, blue: 0.90)
+                                        )
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 6)
+                                        .background(
+                                            Capsule().fill(
+                                                hub.capturePopoverPresented
+                                                    ? Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.16)
+                                                    : Color(red: 0.06, green: 0.09, blue: 0.13).opacity(0.84)
+                                            )
+                                        )
+                                        .overlay(
+                                            Capsule().stroke(
+                                                hub.capturePopoverPresented
+                                                    ? Color(red: 0.43, green: 0.91, blue: 0.72).opacity(0.42)
+                                                    : Color.white.opacity(0.10),
+                                                lineWidth: 1
+                                            )
+                                        )
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(eye.phase != .idle || speech.mode != .idle)
+                                }
+                            }
+
+                            if hub.externalGlassesConnected {
+                                Button(action: {
+                                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                    hub.toggleGlassesCornerFocusMode()
+                                }) {
+                                    HStack(spacing: 4.5) {
+                                        SpatialGlyph(
+                                            kind: hub.glassesCornerMode ? .focusExpand : .cornerPip,
+                                            size: 12.5,
+                                            color: hub.glassesCornerMode
+                                                ? Color(red: 0.43, green: 0.91, blue: 0.72)
+                                                : Color(red: 0.78, green: 0.84, blue: 0.90)
+                                        )
+                                        Text(hub.glassesCornerMode ? "聚焦" : "小窗")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundColor(
+                                        hub.glassesCornerMode
+                                            ? Color(red: 0.43, green: 0.91, blue: 0.72)
+                                            : Color(red: 0.78, green: 0.84, blue: 0.90)
+                                    )
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        Capsule().fill(
+                                            hub.glassesCornerMode
+                                                ? Color(red: 0.06, green: 0.73, blue: 0.51).opacity(0.16)
+                                                : Color(red: 0.06, green: 0.09, blue: 0.13).opacity(0.84)
+                                        )
+                                    )
+                                    .overlay(
+                                        Capsule().stroke(
+                                            hub.glassesCornerMode
+                                                ? Color(red: 0.43, green: 0.91, blue: 0.72).opacity(0.42)
+                                                : Color.white.opacity(0.10),
+                                            lineWidth: 1
+                                        )
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            } else {
                                 topMiniPill(
                                     icon: useBlackoutTrackpad ? "display" : "viewfinder",
                                     label: useBlackoutTrackpad ? "看画面" : "触控板",
@@ -12539,6 +13093,8 @@ struct PocketHUDVoiceRootView: View {
                                 manualBlackoutPad = false
                                 pocketLocked = false
                                 showScreenPermHint = false
+                                hub.dismissCapturePopoverIfNeeded()
+                                hub.setGlassesCornerMode(false, animated: false)
                                 hub.closeFloatingKeyboardAndReleaseFocus()
                                 hub.setDesktopZoom(scale: 1.0)
                                 hub.phoneManualBlackout = false
@@ -12550,6 +13106,47 @@ struct PocketHUDVoiceRootView: View {
                         }
                         .padding(.horizontal, 14)
                         .padding(.top, 6)
+
+                        if hub.capturePopoverPresented && hub.externalGlassesConnected && !eye.running {
+                            HStack {
+                                Spacer()
+                                VStack(spacing: 6) {
+                                    HStack(spacing: 6) {
+                                        captureModeCell(.scenePhoto)
+                                        captureModeCell(.mrPhoto)
+                                    }
+                                    HStack(spacing: 6) {
+                                        captureModeCell(.sceneVideo)
+                                        captureModeCell(.mrVideo)
+                                    }
+                                }
+                                .padding(8)
+                                .frame(width: 184)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .fill(Color(red: 0.05, green: 0.09, blue: 0.13).opacity(0.95))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                        .stroke(Color.white.opacity(0.12), lineWidth: 1)
+                                )
+                                .shadow(color: Color.black.opacity(0.65), radius: 12, x: 0, y: 6)
+                            }
+                            .padding(.horizontal, 14)
+                            .padding(.top, 6)
+                        }
+
+                        if !hub.glassesToastText.isEmpty {
+                            Text(hub.glassesToastText)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .foregroundColor(Color(red: 0.43, green: 0.91, blue: 0.72))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 5)
+                                .background(Capsule().fill(Color.black.opacity(0.80)))
+                                .overlay(Capsule().stroke(Color(red: 0.43, green: 0.91, blue: 0.72).opacity(0.24), lineWidth: 1))
+                                .padding(.top, 6)
+                                .allowsHitTesting(false)
+                        }
 
                         if showScreenPermHint && (video.permissionNeeded || (vnc.hasFirstFrame && !video.hasFirstFrame)) {
                             Button(action: {
@@ -12601,16 +13198,14 @@ struct PocketHUDVoiceRootView: View {
 
                         Spacer()
 
-                        if hasDesktopFrame && (useBlackoutTrackpad || !hub.desktopKeyboardVisible) {
-                            VoiceEyeControls()
-                        }
-
-                        // Unified 5-Tile Frosted Obsidian Spatial Dock (Subtraction Aesthetics: zero noisy inactive borders!)
+                        // Unified 5-Tile Frosted Obsidian Spatial Dock (Zero floating trackpad buttons -> Zero mistouches!)
                         let silverFg = Color(red: 0.82, green: 0.86, blue: 0.91)
                         let mutedSlate = Color(red: 0.580, green: 0.639, blue: 0.722)
                         let litMint = Color(red: 0.431, green: 0.906, blue: 0.718)
                         let litMintBg = Color(red: 0.063, green: 0.725, blue: 0.506).opacity(0.13)
                         let idleTileBg = Color.white.opacity(0.025)
+                        let aiActive = voice.skydiveVoiceActive
+                        let holdActive = speech.mode != .idle
 
                         HStack(spacing: 6) {
                             dockTileButton(
@@ -12621,6 +13216,7 @@ struct PocketHUDVoiceRootView: View {
                                 border: Color.clear
                             ) {
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                hub.dismissCapturePopoverIfNeeded()
                                 HoldDictation.shared.cancel()
                                 voice.muted.toggle()
                                 if voice.muted {
@@ -12630,9 +13226,19 @@ struct PocketHUDVoiceRootView: View {
                                 }
                             }
 
-                            Button(action: {
-                                voice.wakeAiEnsuringUnmuted()
-                            }) {
+                            // Tile 2: Smart merged [唤醒 AI] <-> [打断] (long-press always force-sends interrupt)
+                            if aiActive {
+                                dockTileButton(
+                                    glyph: .interruptStop,
+                                    label: "打断",
+                                    fg: Color(red: 1.0, green: 0.76, blue: 0.62),
+                                    bg: Color(red: 0.96, green: 0.42, blue: 0.30).opacity(0.18),
+                                    border: Color(red: 0.98, green: 0.52, blue: 0.38).opacity(0.38)
+                                ) {
+                                    hub.dismissCapturePopoverIfNeeded()
+                                    voice.interruptAndDismissSkydive()
+                                }
+                            } else {
                                 VStack(spacing: 2.5) {
                                     SpatialGlyph(
                                         kind: .wakeAi,
@@ -12645,19 +13251,105 @@ struct PocketHUDVoiceRootView: View {
                                         .minimumScaleFactor(0.8)
                                 }
                                 .foregroundColor(Color(red: 0.93, green: 0.98, blue: 0.97))
-                                .frame(minWidth: 78, maxWidth: .infinity)
+                                .frame(minWidth: 68, maxWidth: .infinity)
                                 .frame(height: 46)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .fill(
+                                            LinearGradient(
+                                                colors: [
+                                                    Color(red: 0.05, green: 0.65, blue: 0.91).opacity(wakePressing ? 0.34 : 0.16),
+                                                    Color(red: 0.06, green: 0.73, blue: 0.51).opacity(wakePressing ? 0.34 : 0.16)
+                                                ],
+                                                startPoint: .topLeading,
+                                                endPoint: .bottomTrailing
+                                            )
+                                        )
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .stroke(
+                                            Color(red: 0.28, green: 0.84, blue: 0.88).opacity(wakePressing ? 0.52 : 0.22),
+                                            lineWidth: 1
+                                        )
+                                )
+                                .shadow(
+                                    color: Color(red: 0.06, green: 0.73, blue: 0.65).opacity(wakePressing ? 0.28 : 0.10),
+                                    radius: wakePressing ? 10 : 6
+                                )
+                                .scaleEffect(wakePressing ? 0.97 : 1.0)
+                                .contentShape(RoundedRectangle(cornerRadius: 17, style: .continuous))
+                                .accessibilityElement(children: .combine)
+                                .accessibilityAddTraits(.isButton)
+                                .onTapGesture {
+                                    hub.dismissCapturePopoverIfNeeded()
+                                    voice.wakeAiEnsuringUnmuted()
+                                }
+                                .onLongPressGesture(minimumDuration: 0.48, maximumDistance: 28, pressing: { isPressing in
+                                    wakePressing = isPressing
+                                }) {
+                                    hub.dismissCapturePopoverIfNeeded()
+                                    voice.interruptAndDismissSkydive()
+                                }
                             }
-                            .buttonStyle(SpatialHeroDockButtonStyle())
 
-                            dockTileButton(
-                                glyph: .interruptStop,
-                                label: "打断",
-                                fg: Color(red: 0.796, green: 0.835, blue: 0.882),
-                                bg: idleTileBg,
-                                border: Color.clear
-                            ) {
-                                voice.interruptAndDismissSkydive()
+                            // Tile 3 (Center): [按住说话] (real UIKit HoldDictationControl press-and-hold; draft menu if unsent recovery exists)
+                            if !speech.recovery.isEmpty && speech.mode == .idle {
+                                Menu {
+                                    Button("插入当前输入框") { speech.begin(recover: true) }
+                                    Button("丢弃草稿", role: .destructive) { speech.discard() }
+                                } label: {
+                                    VStack(spacing: 2.5) {
+                                        SpatialGlyph(kind: .waveformSpeak, size: 17.5, color: litMint)
+                                        Text("草稿")
+                                            .font(.system(size: 10.5, weight: .semibold))
+                                            .lineLimit(1)
+                                    }
+                                    .foregroundColor(litMint)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 46)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                            .fill(litMintBg)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                            .stroke(litMint.opacity(0.32), lineWidth: 1)
+                                    )
+                                }
+                                .buttonStyle(.plain)
+                            } else {
+                                ZStack {
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .fill(
+                                            holdActive
+                                                ? litMint.opacity(0.28)
+                                                : Color(red: 0.06, green: 0.72, blue: 0.56).opacity(0.09)
+                                        )
+                                    RoundedRectangle(cornerRadius: 17, style: .continuous)
+                                        .stroke(
+                                            holdActive ? litMint.opacity(0.62) : litMint.opacity(0.20),
+                                            lineWidth: 1
+                                        )
+                                    VStack(spacing: 2.5) {
+                                        SpatialGlyph(
+                                            kind: .waveformSpeak,
+                                            size: 17.5,
+                                            color: holdActive ? Color.white : litMint
+                                        )
+                                        Text(speech.label)
+                                            .font(.system(size: 10.5, weight: holdActive ? .semibold : .medium))
+                                            .lineLimit(1)
+                                            .minimumScaleFactor(0.75)
+                                    }
+                                    .foregroundColor(holdActive ? Color.white : litMint)
+                                    .padding(.horizontal, 4)
+                                    .allowsHitTesting(false)
+
+                                    HoldDictationControl()
+                                }
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 46)
                             }
 
                             dockTileButton(
@@ -12667,6 +13359,10 @@ struct PocketHUDVoiceRootView: View {
                                 bg: hub.desktopKeyboardVisible ? litMintBg : idleTileBg,
                                 border: Color.clear
                             ) {
+                                hub.dismissCapturePopoverIfNeeded()
+                                if hub.externalGlassesConnected && hub.glassesCornerMode && !hub.desktopKeyboardVisible {
+                                    hub.setGlassesCornerMode(false, animated: true)
+                                }
                                 if !hub.externalGlassesConnected && manualBlackoutPad {
                                     manualBlackoutPad = false
                                     hub.phoneManualBlackout = false
@@ -12826,6 +13522,7 @@ struct PocketHUDVoiceRootView: View {
             )
         }
         .onAppear {
+            eye.monitor(hub.externalGlassesConnected)
             hub.activeUpdater = updater
             if !loadedVaultOnce {
                 loadedVaultOnce = true
@@ -12872,6 +13569,11 @@ struct PocketHUDVoiceRootView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willEnterForegroundNotification)) { _ in
             updater.check(safeEdition: true)
+            hub.reapplyPhonePowerAndBrightnessPolicy()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
+            hub.dismissCapturePopoverIfNeeded()
+            speech.cancel(clearDraft: false)
         }
         .onChange(of: hub.confirmedPairingSecret) { confirmedSec in
             if !confirmedSec.isEmpty {
@@ -12905,7 +13607,12 @@ struct PocketHUDVoiceRootView: View {
                 }
             }
         }
-        .onChange(of: hub.externalGlassesConnected) { _ in
+        .onChange(of: hub.externalGlassesConnected) { extConnected in
+            eye.monitor(extConnected)
+            if !extConnected {
+                hub.dismissCapturePopoverIfNeeded()
+                hub.setGlassesCornerMode(false, animated: false)
+            }
             hub.reapplyPhonePowerAndBrightnessPolicy()
         }
         .onChange(of: video.connected) { _ in
@@ -12917,8 +13624,12 @@ struct PocketHUDVoiceRootView: View {
         .onChange(of: isWorkspaceActive) { active in
             if !active {
                 pocketLocked = false
+                wakePressing = false
                 manualBlackoutPad = false
                 showScreenPermHint = false
+                hub.dismissCapturePopoverIfNeeded()
+                hub.setGlassesCornerMode(false, animated: false)
+                hub.endVoiceAndCaptureGestures()
                 hub.closeFloatingKeyboardAndReleaseFocus()
                 hub.setDesktopZoom(scale: 1.0)
                 hub.phonePocketLocked = false
@@ -12982,6 +13693,44 @@ struct PocketHUDVoiceRootView: View {
         pocketLocked = false
         hub.phonePocketLocked = false
         hub.reapplyPhonePowerAndBrightnessPolicy()
+    }
+
+    private func captureModeCell(_ mode: EyeCapture.CaptureMode) -> some View {
+        let isRecMode = mode.isRecording
+        return Button(action: {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            hub.dismissCapturePopoverIfNeeded()
+            eye.trigger(mode)
+        }) {
+            Text(mode.shortTitle)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundColor(
+                    isRecMode
+                        ? Color(red: 0.43, green: 0.91, blue: 0.72)
+                        : Color(red: 0.90, green: 0.94, blue: 0.98)
+                )
+                .lineLimit(1)
+                .frame(maxWidth: .infinity)
+                .frame(height: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .fill(
+                            isRecMode
+                                ? Color(red: 0.06, green: 0.72, blue: 0.54).opacity(0.14)
+                                : Color.white.opacity(0.055)
+                        )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                        .stroke(
+                            isRecMode
+                                ? Color(red: 0.43, green: 0.91, blue: 0.72).opacity(0.28)
+                                : Color.white.opacity(0.10),
+                            lineWidth: 1
+                        )
+                )
+        }
+        .buttonStyle(.plain)
     }
 
     private func topMiniPill(icon: String, label: String, danger: Bool, action: @escaping () -> Void) -> some View {
