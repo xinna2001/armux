@@ -3899,6 +3899,20 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                     self.assertNotEqual(rc2_nover, 0, f"Missing CFBundleVersion in Info.plist must fail closed under {loc}")
                     self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out2_nover)
 
+                    for bad_build_val in ("invalid", True):
+                        with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                            plistlib.dump(
+                                {"CFBundleIdentifier": "com.pockethud.voice.macos", "CFBundleVersion": bad_build_val},
+                                pf,
+                            )
+                        rc2_badb, out2_badb, _ = run_install_helper(loc)
+                        self.assertNotEqual(
+                            rc2_badb,
+                            0,
+                            f"Non-numeric CFBundleVersion {bad_build_val!r} must fail closed under {loc}",
+                        )
+                        self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out2_badb)
+
                     # Restore legacy 1.7.3 Info.plist for the saved-brightness check below
                     with (fake_app / "Contents/Info.plist").open("wb") as pf:
                         plistlib.dump({"CFBundleIdentifier": "com.pockethud.voice", "CFBundleVersion": "173"}, pf)

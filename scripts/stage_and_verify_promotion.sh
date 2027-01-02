@@ -340,6 +340,7 @@ download_with_speed_guarded_mirror() {
   fi
 
   if [[ -n "${perl_bin}" ]]; then
+    local dl_rc=0
     "${perl_bin}" -e '
 use Time::HiRes ();
 my ($primary_url, $mirror_url, $out_file, $ttfb_limit, $win_sec, $min_bps) = @ARGV;
@@ -382,7 +383,8 @@ my $fallback_to_mirror = sub {
   close($rd);
   if ($pid && $pid > 0) {
     kill(9, $pid);
-    waitpid($pid, 1);
+    waitpid($pid, 0);
+    $pid = 0;
   }
   unlink($out_file);
   print STDOUT "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载...\n";
@@ -464,17 +466,15 @@ while (!$eof) {
 
 close($out_fh) or exit(1);
 close($rd);
-waitpid($pid, 0);
-if ($? == 0 && defined($first_body_t) && $sz > 0) {
+my $reaped = waitpid($pid, 0);
+my $primary_ok = ($reaped == $pid && $? == 0);
+$pid = 0;
+if ($primary_ok && defined($first_body_t) && $sz > 0) {
   exit(0);
 }
 $fallback_to_mirror->();
-' -- "${primary_url}" "${mirror_url}" "${out_file}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}" &
-    ACTIVE_CURL_PID="${!}"
-    local wait_rc=0
-    wait "${ACTIVE_CURL_PID}" || wait_rc="${?}"
-    ACTIVE_CURL_PID=""
-    return "${wait_rc}"
+' -- "${primary_url}" "${mirror_url}" "${out_file}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}" || dl_rc="${?}"
+    return "${dl_rc}"
   fi
 
   if ! LC_ALL=C curl -fL -sS --noproxy "127.0.0.1,localhost" --connect-timeout 3 --speed-time 2 --speed-limit 102400 --max-time 600 "${primary_url}" -o "${out_file}"; then
@@ -526,17 +526,22 @@ if [[ -d "/System/Library/Frameworks" ]]; then
   HOST_OS="Darwin"
 fi
 FAST_PYTHON3=""
-for _py_cand in \
-  "/Library/Developer/CommandLineTools/usr/bin/python3" \
-  "/Applications/Xcode.app/Contents/Developer/usr/bin/python3" \
-  "/usr/bin/python3"; do
-  if [[ -x "${_py_cand}" ]]; then
-    FAST_PYTHON3="${_py_cand}"
-    break
-  fi
-done
-if [[ -z "${FAST_PYTHON3}" ]]; then
+resolve_fast_python3() {
+  [[ -n "${FAST_PYTHON3}" ]] && return 0
+  local _py_cand=""
+  for _py_cand in \
+    "/Library/Developer/CommandLineTools/usr/bin/python3" \
+    "/Applications/Xcode.app/Contents/Developer/usr/bin/python3" \
+    "/usr/bin/python3"; do
+    if [[ -x "${_py_cand}" ]]; then
+      FAST_PYTHON3="${_py_cand}"
+      return 0
+    fi
+  done
   FAST_PYTHON3="$(command -v python3 2>/dev/null || true)"
+}
+if [[ ! -x "/usr/bin/plutil" ]]; then
+  resolve_fast_python3
 fi
 
 CUR_UID="${EUID:-$(id -u)}"
@@ -587,7 +592,7 @@ if not isinstance(pl, dict):
     sys.exit(1)
 bid = pl.get("CFBundleIdentifier", "")
 bver = pl.get("CFBundleVersion", "")
-if not isinstance(bid, str) or not isinstance(bver, (str, int)):
+if not isinstance(bid, str) or isinstance(bver, bool) or not isinstance(bver, (str, int)):
     sys.exit(1)
 if "\n" in bid or "|" in bid or "\n" in str(bver):
     sys.exit(1)
@@ -604,8 +609,8 @@ sys.stdout.write(f"{bid.strip()}|{str(bver).strip()}")
     BUNDLE_ID="${BUNDLE_META_PAIR%%|*}"
     BUNDLE_VERSION_RAW="${BUNDLE_META_PAIR#*|}"
   fi
-  if [[ -z "${BUNDLE_ID}" || -z "${BUNDLE_VERSION_RAW}" ]]; then
-    echo "❌ 无法结构化解析现有应用 Info.plist 的 CFBundleIdentifier 或 CFBundleVersion（${INFO_PLIST}），已中止安装！" >&2
+  if [[ -z "${BUNDLE_ID}" || ! "${BUNDLE_VERSION_RAW}" =~ ^[0-9]+$ ]]; then
+    echo "❌ 无法结构化解析现有应用 Info.plist 的 CFBundleIdentifier 或纯数字 CFBundleVersion（${INFO_PLIST}），已中止安装！" >&2
     exit 1
   fi
   if [[ "${BUNDLE_ID}" != "com.pockethud.voice.macos" && "${BUNDLE_ID}" != "com.pockethud.voice" && "${BUNDLE_ID}" != "com.pockethud.voice.mac" ]]; then
@@ -626,6 +631,7 @@ SAW_IPC_STATUS_JSON=0
 
 if [[ -e "${APP_BUNDLE}" && -x "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" && "${BUNDLE_VERSION_RAW}" =~ ^[0-9]+$ && "${BUNDLE_VERSION_RAW}" -ge 10704902 ]]; then
   if LC_ALL=C grep -aq -- "--status-json" "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" 2>/dev/null; then
+    resolve_fast_python3
     LIVE_STATUS_RAW=""
     if [[ -n "${FAST_PYTHON3}" ]]; then
       LIVE_STATUS_RAW="$(ARMUX_IPC_RUN_DIR_OVERRIDE="${ARMUX_IPC_RUN_DIR_OVERRIDE:-}" ARMUX_STATUS_RUN_DIRS_OVERRIDE="${ARMUX_STATUS_RUN_DIRS_OVERRIDE:-}" "${FAST_PYTHON3}" -c '

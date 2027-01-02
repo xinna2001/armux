@@ -580,9 +580,10 @@ func testMovie() throws {
     ]
     precondition(CVPixelBufferPoolCreate(nil, abaPoolAttrs, abaPxAttrs as CFDictionary, &abaPool) == kCVReturnSuccess)
     let reusePlane = EyePlane()
+    let abaLimitTwo = [kCVPixelBufferPoolAllocationThresholdKey: 2] as CFDictionary
     func fillPoolBuffer(_ bgra: UInt32) -> CVPixelBuffer {
         var pb: CVPixelBuffer?
-        precondition(CVPixelBufferPoolCreatePixelBuffer(nil, abaPool!, &pb) == kCVReturnSuccess)
+        precondition(CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, abaPool!, abaLimitTwo, &pb) == kCVReturnSuccess)
         let b = pb!
         CVPixelBufferLockBaseAddress(b, [])
         let words = CVPixelBufferGetBaseAddress(b)!.assumingMemoryBound(to:UInt32.self)
