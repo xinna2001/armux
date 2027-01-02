@@ -200,30 +200,90 @@ func testMovie() throws {
     let field = CIImage(color:CIColor(red:0.9,green:0,blue:0)).cropped(to:rect)
     let screen = CIImage(color:CIColor(red:0,green:0,blue:1)).cropped(to:rect)
     let mix = EyeComposition().composite(eye:field,desktop:screen)
-    func rgb(_ x:Int,_ y:Int) -> [UInt8] {
+    func rgb(_ img:CIImage,_ x:Int,_ y:Int) -> [UInt8] {
         var bytes = [UInt8](repeating:0,count:4)
-        ctx.render(mix,toBitmap:&bytes,rowBytes:4,bounds:CGRect(x:x,y:y,width:1,height:1),
+        ctx.render(img,toBitmap:&bytes,rowBytes:4,bounds:CGRect(x:x,y:y,width:1,height:1),
                    format:.RGBA8,colorSpace:EyeComposition.colorSpace)
         return bytes
     }
-    precondition(rgb(1,1)[0] > 200 && rgb(640,360)[2] > 200)
+    precondition(rgb(mix,1,1)[0] > 200 && rgb(mix,640,360)[2] > 200)
     let pureScene = EyeComposition().sceneOnly(eye:field)
     precondition(pureScene.extent == rect)
     precondition(ctx.jpegRepresentation(of:pureScene,colorSpace:EyeComposition.colorSpace) != nil)
+
+    // Verify detached EyePlane downscales 3.5K source to <= 1920x1240 and deduplicates identical state keys
+    let plane = EyePlane()
+    let bigSrc = CIImage(color:CIColor(red:0.2,green:0.7,blue:0.9)).cropped(to:CGRect(x:0,y:0,width:3456,height:2234))
+    var buildCalls = 0
+    let key1 = EyePlane.SnapshotStateKey(
+        sourceToken:0x1234, width:3456, height:2234, zoomMilli:1000,
+        cursorXPermille:500, cursorYPermille:500, touching:false,
+        keyboardVisible:false, keyboardBottom:true, keyboardShifted:false
+    )
+    plane.updateDetached(key:key1, focusProgress:1.0) { buildCalls += 1; return bigSrc }
+    plane.updateDetached(key:key1, focusProgress:0.5) { buildCalls += 1; return bigSrc }
+    let snap = plane.currentSnapshot(at:CACurrentMediaTime())
+    precondition(buildCalls == 1, "Identical SnapshotStateKey must skip redundant GPU render")
+    precondition(snap.image != nil && snap.image!.extent.width <= 1920 && snap.image!.extent.height <= 1240)
+    precondition(abs(snap.focusProgress - 0.5) < 0.001)
+
+    // Verify universal 24x18 EyeSceneStabilizer suppresses rolling-shutter row bands & preserves Y orientation
+    let stab = EyeSceneStabilizer()
+    let neutralWorld = CIImage(color:CIColor(red:0.5,green:0.5,blue:0.5)).cropped(to:rect)
+    let baseGrid = [Float](repeating:128.0, count:EyeSceneStabilizer.gridW * EyeSceneStabilizer.gridH)
+    _ = stab.stabilizeWithLumaGrid(world:neutralWorld, lumaGrid:baseGrid, motion:.still)
+    // Simulate bright top-band / dark bottom-band rolling-shutter wave on a steady scene
+    var waveGrid = baseGrid
+    for gy in 0..<EyeSceneStabilizer.gridH {
+        let v: Float = gy < (EyeSceneStabilizer.gridH / 2) ? 180.0 : 84.0
+        for gx in 0..<EyeSceneStabilizer.gridW {
+            waveGrid[gy * EyeSceneStabilizer.gridW + gx] = v
+        }
+    }
+    let waveWorldTopBright = CIImage(color:CIColor(red:0.70,green:0.70,blue:0.70)).cropped(to:CGRect(x:0,y:540,width:1920,height:540))
+        .composited(over:CIImage(color:CIColor(red:0.33,green:0.33,blue:0.33)).cropped(to:rect))
+    let corrected = stab.stabilizeWithLumaGrid(world:waveWorldTopBright, lumaGrid:waveGrid, motion:.still)
+    let rawSpread = abs(Int(rgb(waveWorldTopBright, 960, 900)[0]) - Int(rgb(waveWorldTopBright, 960, 180)[0]))
+    let fixedSpread = abs(Int(rgb(corrected, 960, 900)[0]) - Int(rgb(corrected, 960, 180)[0]))
+    precondition(fixedSpread < rawSpread / 2, "EyeSceneStabilizer must suppress stationary vertical illumination wave (raw=\(rawSpread), fixed=\(fixedSpread))")
+
+    // Verify EyeAudioTap mixes 16kHz mic + 24kHz Mac downlink onto 48kHz with soft-knee limiting
+    let tap = EyeAudioTap()
+    tap.beginRecording()
+    let micFmt = AVAudioFormat(standardFormatWithSampleRate:16000, channels:1)!
+    let micBuf = AVAudioPCMBuffer(pcmFormat:micFmt, frameCapacity:320)!
+    micBuf.frameLength = 320
+    for i in 0..<320 { micBuf.floatChannelData![0][i] = 0.45 }
+    tap.pushMicBuffer(micBuf)
+    let downSamples = [Float](repeating:0.40, count:480)
+    downSamples.withUnsafeBufferPointer { tap.pushDownlink24k($0) }
+    let mixed = tap.drainMixedInt16(count:960)
+    precondition(mixed.count == 960 && mixed.dropFirst(8).allSatisfy { $0 > 20000 && $0 <= 32767 })
+    tap.endRecording()
+
     let sceneTarget = FileManager.default.temporaryDirectory.appendingPathComponent("armux-scene-\(UUID()).mp4")
     defer { try? FileManager.default.removeItem(at:sceneTarget) }
-    let sceneMovie = try EyeMovie(url:sceneTarget,context:ctx)
+    let sceneTap = EyeAudioTap()
+    sceneTap.beginRecording()
+    let sceneMovie = try EyeMovie(url:sceneTarget,context:ctx,audioTap:sceneTap)
     for tick in 0..<6 {
+        sceneTap.pushTestSamples48k(mic:[Float](repeating:0.15,count:1600), downlink:[Float](repeating:0.10,count:1600))
         try sceneMovie.append(eye:field,desktop:nil,at:Double(tick)/30)
         Thread.sleep(forTimeInterval:0.015)
     }
     let sceneDone = DispatchSemaphore(value:0)
     sceneMovie.finish { ok in precondition(ok); sceneDone.signal() }
     precondition(sceneDone.wait(timeout:.now()+6) == .success)
+    sceneTap.endRecording()
+
     let target = FileManager.default.temporaryDirectory.appendingPathComponent("armux-test-\(UUID()).mp4")
     defer { try? FileManager.default.removeItem(at:target) }
-    let movie = try EyeMovie(url:target,context:ctx)
+    let movieTap = EyeAudioTap()
+    movieTap.beginRecording()
+    let movie = try EyeMovie(url:target,context:ctx,audioTap:movieTap)
     for tick in 0..<24 {
+        let tone = (0..<1600).map { Float(sin(Double($0 + tick * 1600) * 2.0 * .pi * 440.0 / 48000.0) * 0.35) }
+        movieTap.pushTestSamples48k(mic:tone, downlink:tone)
         try movie.append(eye:field,desktop:screen,at:Double(tick)/30)
         try movie.append(eye:field,desktop:screen,at:Double(tick)/30)
         Thread.sleep(forTimeInterval:0.022)
@@ -231,14 +291,15 @@ func testMovie() throws {
     let done = DispatchSemaphore(value:0)
     movie.finish { ok in precondition(ok); done.signal() }
     precondition(done.wait(timeout:.now()+6) == .success)
+    movieTap.endRecording()
     precondition((2...24).contains(movie.frames))
     let file = AVURLAsset(url:target)
     precondition(file.tracks(withMediaType:.video).first?.naturalSize == rect.size)
-    precondition(file.tracks(withMediaType:.audio).isEmpty)
+    precondition(!file.tracks(withMediaType:.audio).isEmpty, "Recorded MP4 must include synchronized AAC audio track")
 }
 
 testPress()
 try testWire()
 testScreenMovement()
 try testMovie()
-print("PASS: mobile hold/mute, Eye framing, alpha composite, JPEG, H.264 MP4 without audio")
+print("PASS: mobile hold/mute, Eye framing, detached desktop pool, illumination stabilizer, JPEG, H.264+AAC MP4")

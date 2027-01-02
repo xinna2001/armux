@@ -2004,6 +2004,44 @@ final class DesktopCanvasUIView: UIView {
         CATransaction.commit()
     }
 
+    func hasAvailableEyeDesktopFrame() -> Bool {
+        guard window != nil, showImage, acceptsVisibleLiveVideo else { return false }
+        if hasVideoFrame {
+            if #available(iOS 17.4, *) {
+                return videoLayer.sampleBufferRenderer.displayedPixelBuffer() != nil
+            }
+            return false
+        }
+        if hasVncFrame, let contents = imageLayer.contents,
+           CFGetTypeID(contents as CFTypeRef) == CGImage.typeID {
+            return true
+        }
+        return false
+    }
+
+    func withTransientEyeDesktopSource<R>(
+        _ body: (_ cropped: CIImage, _ sourceToken: UInt, _ zoomMilli: Int) -> R
+    ) -> R? {
+        guard window != nil, showImage, acceptsVisibleLiveVideo else { return nil }
+        let zMilli = Int((viewportZoomScale * 1000.0).rounded())
+        return autoreleasepool {
+            if hasVideoFrame {
+                if #available(iOS 17.4, *), let frame = videoLayer.sampleBufferRenderer.displayedPixelBuffer() {
+                    let tok = UInt(bitPattern: Unmanaged.passUnretained(frame).toOpaque())
+                    let cropped = EyeComposition.viewport(CIImage(cvPixelBuffer: frame), zoom: viewportZoomScale, cursor: normCursor)
+                    return body(cropped, tok, zMilli)
+                }
+            } else if hasVncFrame, let contents = imageLayer.contents,
+                      CFGetTypeID(contents as CFTypeRef) == CGImage.typeID {
+                let cg = contents as! CGImage
+                let tok = UInt(bitPattern: Unmanaged.passUnretained(cg).toOpaque())
+                let cropped = EyeComposition.viewport(CIImage(cgImage: cg), zoom: viewportZoomScale, cursor: normCursor)
+                return body(cropped, tok, zMilli)
+            }
+            return nil
+        }
+    }
+
     func eyeDesktopImage() -> CIImage? {
         guard window != nil, showImage, acceptsVisibleLiveVideo else { return nil }
         if hasVideoFrame {
@@ -6061,6 +6099,69 @@ final class SharedVoiceDesktopHub: ObservableObject {
 
     private let eyeWorkspace = EyeWorkspace()
 
+    func hasAvailableEyeDesktopSource() -> Bool {
+        guard externalGlassesConnected, !phonePocketLocked, !isDesktopInputBlockedByLock,
+              video.hasFirstFrame || vnc.hasFirstFrame else { return false }
+        let phone = phoneScreen ?? UIScreen.main
+        for canvas in canvases.allObjects {
+            if let screen = canvas.window?.windowScene?.screen, screen !== phone,
+               canvas.hasAvailableEyeDesktopFrame() {
+                return true
+            }
+        }
+        return false
+    }
+
+    func sampleDetachedEyeDesktop(into plane: EyePlane) {
+        guard externalGlassesConnected, !phonePocketLocked, !isDesktopInputBlockedByLock,
+              video.hasFirstFrame || vnc.hasFirstFrame else { return }
+        let phone = phoneScreen ?? UIScreen.main
+        let showKeys = desktopKeyboardVisible
+        let point = showKeys ? hudCursorNorm : computeOverlayNorm(forDesktopNorm: normCursor)
+        let touchingNow = userTouchingCursor || keyboardHasFocus
+        let bottomNow = keyboardRightAligned
+        let shiftedNow = keyboardShifted
+        let screenRect = DesktopCornerKeyboardSpec.visibleDesktop(bottomKeyboard: bottomNow)
+        let focusNow = currentGlassesFocusProgress()
+        for canvas in canvases.allObjects {
+            if let screen = canvas.window?.windowScene?.screen, screen !== phone {
+                let didSample: Bool = canvas.withTransientEyeDesktopSource { cropped, tok, zoomMilli in
+                    let ext = cropped.extent
+                    let key = EyePlane.SnapshotStateKey(
+                        sourceToken: tok,
+                        width: Int(ext.width.rounded()),
+                        height: Int(ext.height.rounded()),
+                        zoomMilli: zoomMilli,
+                        cursorXPermille: Int((point.x * 1000.0).rounded()),
+                        cursorYPermille: Int((point.y * 1000.0).rounded()),
+                        touching: touchingNow,
+                        keyboardVisible: showKeys,
+                        keyboardBottom: bottomNow,
+                        keyboardShifted: shiftedNow
+                    )
+                    plane.updateDetached(key: key, focusProgress: focusNow) {
+                        self.eyeWorkspace.render(
+                            cropped,
+                            cursor: point,
+                            touching: touchingNow,
+                            keyboardVisible: showKeys,
+                            bottom: bottomNow,
+                            shifted: shiftedNow,
+                            screen: screenRect
+                        ) {
+                            DesktopCornerKeyboardSpec.buildKeys(rightAligned: bottomNow, shifted: shiftedNow).map { key in
+                                let fallback = key.id == "bksp" ? "⌫" : (key.id == "shf" ? "⇧" : " ")
+                                return EyeWorkspace.Key(frame: key.normRect, legend: key.label.isEmpty ? fallback : key.label, accent: key.isAccent)
+                            }
+                        }
+                    }
+                    return true
+                } ?? false
+                if didSample { return }
+            }
+        }
+    }
+
     func eyeDesktopImage() -> CIImage? {
         guard externalGlassesConnected, !phonePocketLocked, !isDesktopInputBlockedByLock,
               video.hasFirstFrame || vnc.hasFirstFrame else { return nil }
@@ -7949,8 +8050,8 @@ final class IOSGitHubUpdater: ObservableObject {
         let updateEpoch: UInt64
     }
 
-    static let fallbackVersion = "1.8.5"
-    static let fallbackBuildNumber: Int = 10805900
+    static let fallbackVersion = "1.8.6"
+    static let fallbackBuildNumber: Int = 10806900
     static let sideStoreDirectIpaAssetName = "com.pockethud.voice.ios.ipa"
 
     /// Official verified first-party CNB domestic release mirror (`https://cnb.cool/xinna2001/armux`),
@@ -11028,6 +11129,9 @@ final class IOSDuplexAudioEngine: ObservableObject {
                         let cur = self.currentLockedSession()
                         guard cur.connected, cur.attempt == attempt, cur.conn === conn,
                               buffer.format.channelCount > 0, buffer.format.sampleRate > 0 else { return }
+                        if EyeAudioTap.shared.isActive {
+                            EyeAudioTap.shared.pushMicBuffer(buffer)
+                        }
                         let gate = mic.consume(buffer, muted:cur.muted)
                         if micGeneration != gate.generation || !gate.send {
                             micGeneration = gate.generation
@@ -11462,6 +11566,9 @@ final class IOSDuplexAudioEngine: ObservableObject {
             let hi = UInt16(bytes[12 + i * 2 + 1]) << 8
             let s = Int16(bitPattern: lo | hi)
             dst[i] = Float(s) / 32768.0
+        }
+        if EyeAudioTap.shared.isActive {
+            EyeAudioTap.shared.pushDownlink24k(UnsafeBufferPointer(start: dst, count: sampleCount))
         }
         audioQueue.async { [weak self] in
             guard let self = self else { return }

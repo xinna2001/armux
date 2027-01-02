@@ -2,31 +2,169 @@ import Foundation
 import Combine
 import AVFoundation
 import CoreImage
+import CoreVideo
 import Photos
 import QuartzCore
 #if os(iOS)
 import UIKit
 #endif
 
-// One latest rendered desktop only. Never snapshot the phone UI, record the
-// microphone, or decode the Mac's H.264 a second time.
+// Zero-pin detached desktop snapshot buffer:
+// Immediately copies & downscales any live `AVSampleBufferVideoRenderer` 3.5K surface into a private
+// <= 1920x1240 4-surface pool (and skips GPU work completely when the displayed surface + cursor state
+// has not changed), so the live AR glasses hardware decode pool is NEVER retained across frames or starved!
 final class EyePlane {
+    struct SnapshotStateKey: Equatable {
+        let sourceToken: UInt
+        let width: Int
+        let height: Int
+        let zoomMilli: Int
+        let cursorXPermille: Int
+        let cursorYPermille: Int
+        let touching: Bool
+        let keyboardVisible: Bool
+        let keyboardBottom: Bool
+        let keyboardShifted: Bool
+    }
+
     private let lock = NSLock()
+    private let snapQueue = DispatchQueue(label: "com.pockethud.eye.desktopsnap", qos: .userInteractive)
+    private lazy var snapContext = CIContext(options: [.cacheIntermediates: false])
+    private var pool: CVPixelBufferPool?
+    private var poolWidth: Int = 0
+    private var poolHeight: Int = 0
+    private var lastKey: SnapshotStateKey?
+    private var snapInFlight = false
     private var value: CIImage?
     private var focusProgress: CGFloat = 1.0
     private var updated: TimeInterval = 0
+
     func put(_ image: CIImage?, focusProgress: CGFloat = 1.0) {
         lock.lock()
         value = image
+        if image == nil {
+            lastKey = nil
+        }
         self.focusProgress = max(0, min(1, focusProgress))
         updated = CACurrentMediaTime()
         lock.unlock()
     }
+
+    func updateDetached(
+        key: SnapshotStateKey,
+        focusProgress: CGFloat,
+        buildWorkspaceImage: () -> CIImage
+    ) {
+        let clampedFocus = max(0, min(1, focusProgress))
+        lock.lock()
+        if lastKey == key, value != nil {
+            self.focusProgress = clampedFocus
+            self.updated = CACurrentMediaTime()
+            lock.unlock()
+            return
+        }
+        if snapInFlight {
+            self.focusProgress = clampedFocus
+            lock.unlock()
+            return
+        }
+        snapInFlight = true
+        lock.unlock()
+
+        let renderedWorkspace = buildWorkspaceImage()
+        let srcExtent = renderedWorkspace.extent
+        guard srcExtent.width > 1, srcExtent.height > 1 else {
+            lock.lock()
+            snapInFlight = false
+            lock.unlock()
+            return
+        }
+
+        let maxW: CGFloat = 1920
+        let maxH: CGFloat = 1240
+        let scale = min(1.0, min(maxW / srcExtent.width, maxH / srcExtent.height))
+        let outW = max(2, Int((srcExtent.width * scale).rounded()) & ~1)
+        let outH = max(2, Int((srcExtent.height * scale).rounded()) & ~1)
+        let targetBounds = CGRect(x: 0, y: 0, width: outW, height: outH)
+        let sx = CGFloat(outW) / srcExtent.width
+        let sy = CGFloat(outH) / srcExtent.height
+        let preScaled = renderedWorkspace
+            .transformed(by: CGAffineTransform(translationX: -srcExtent.minX, y: -srcExtent.minY))
+            .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
+            .cropped(to: targetBounds)
+
+        let wasEmpty: Bool = {
+            lock.lock()
+            let empty = (value == nil)
+            lock.unlock()
+            return empty
+        }()
+        let performRender = { [weak self] in
+            guard let self else { return }
+            var outBuf: CVPixelBuffer?
+            self.lock.lock()
+            let activePool = self.ensurePoolLocked(width: outW, height: outH)
+            self.lock.unlock()
+
+            if let activePool {
+                let aux = [kCVPixelBufferPoolAllocationThresholdKey: 4] as CFDictionary
+                _ = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, activePool, aux, &outBuf)
+            }
+            if let outBuf {
+                self.snapContext.render(preScaled, to: outBuf, bounds: targetBounds, colorSpace: EyeComposition.colorSpace)
+                let detachedImage = CIImage(cvPixelBuffer: outBuf)
+                self.lock.lock()
+                self.value = detachedImage
+                self.lastKey = key
+                self.focusProgress = clampedFocus
+                self.updated = CACurrentMediaTime()
+                self.snapInFlight = false
+                self.lock.unlock()
+            } else {
+                self.lock.lock()
+                self.snapInFlight = false
+                self.lock.unlock()
+            }
+        }
+        if wasEmpty {
+            snapQueue.sync(execute: performRender)
+        } else {
+            snapQueue.async(execute: performRender)
+        }
+    }
+
+    private func ensurePoolLocked(width: Int, height: Int) -> CVPixelBufferPool? {
+        if let pool, poolWidth == width, poolHeight == height {
+            return pool
+        }
+        pool = nil
+        poolWidth = 0
+        poolHeight = 0
+        let poolAttrs = [kCVPixelBufferPoolMinimumBufferCountKey: 2] as CFDictionary
+        let pixelAttrs: [String: Any] = [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var created: CVPixelBufferPool?
+        if CVPixelBufferPoolCreate(nil, poolAttrs, pixelAttrs as CFDictionary, &created) == kCVReturnSuccess,
+           let created {
+            pool = created
+            poolWidth = width
+            poolHeight = height
+            return created
+        }
+        return nil
+    }
+
     func current(at time: TimeInterval) -> CIImage? {
         lock.lock()
         defer { lock.unlock() }
         return time - updated < 0.45 ? value : nil
     }
+
     func currentSnapshot(at time: TimeInterval) -> (image: CIImage?, focusProgress: CGFloat) {
         lock.lock()
         defer { lock.unlock() }
@@ -49,9 +187,11 @@ private final class EyeJob {
     private var routes: [EyeRoute]
     private var firstFrame: TimeInterval?
     private var lastFrame: TimeInterval = 0
+    private var lastPacedCameraTime: TimeInterval = 0
     private var lastValidDesktopAt: TimeInterval = 0
     private var timeout: DispatchSourceTimer?
     private var finished = false
+    private var audioTapActive = false
     private let cancelLock = NSLock()
     private var cancelled = false
 
@@ -70,6 +210,10 @@ private final class EyeJob {
 
     func start() {
         queue.async { [self] in
+            if recording && !audioTapActive {
+                EyeAudioTap.shared.beginRecording()
+                audioTapActive = true
+            }
             let timer = DispatchSource.makeTimerSource(queue: queue)
             timer.schedule(deadline:.now()+0.25, repeating:0.25)
             timer.setEventHandler { [weak self] in self?.tick() }
@@ -95,6 +239,7 @@ private final class EyeJob {
         guard !routes.isEmpty else { end(reason:"Eye 未返回画面，请检查镜头和有线连接"); return }
         let route = routes.removeFirst()
         lastFrame = CACurrentMediaTime()
+        lastPacedCameraTime = 0
         let source = EyeLink(queue:queue)
         link = source
         source.onFrame = { [weak self] pixel,time in self?.accept(pixel, at:time) }
@@ -117,16 +262,28 @@ private final class EyeJob {
         }
         if ProcessInfo.processInfo.thermalState == .critical { end(reason:"手机过热，已停止取景") }
     }
-    private func accept(_ pixel: CVPixelBuffer, at time: TimeInterval) {
+    private func accept(_ pixel: CVPixelBuffer, at rawTime: TimeInterval) {
         guard allowed, !finished else { return }
+        // Smooth out USB-C NCM TCP receive bursts so 2 camera packets coalesced in a single TCP read
+        // preserve monotonic camera cadence without drifting away from real-time wall clock!
+        let time: TimeInterval
+        if lastPacedCameraTime <= 0 {
+            time = rawTime
+        } else {
+            let minStep = lastPacedCameraTime + (1.0 / 60.0)
+            let maxLead = rawTime + 0.032
+            time = min(maxLead, max(rawTime, minStep))
+        }
+        lastPacedCameraTime = time
+
         if firstFrame == nil { firstFrame = time }
-        lastFrame = time
+        lastFrame = rawTime
         let image = CIImage(cvPixelBuffer:pixel)
         if !recording {
             // A short warm-up avoids the initial exposure ramp on the 1 Pro+.
             guard time - (firstFrame ?? time) >= 0.22 else { return }
             if includeDesktop {
-                let snap = plane.currentSnapshot(at: time)
+                let snap = plane.currentSnapshot(at: rawTime)
                 guard let desktop = snap.image else {
                     if time - (firstFrame ?? time) >= 1.4 { end(reason:"未获取到电脑画面") }
                     return
@@ -140,14 +297,14 @@ private final class EyeJob {
             }
             return
         }
-        let snap = plane.currentSnapshot(at: time)
+        let snap = plane.currentSnapshot(at: rawTime)
         if includeDesktop {
             if snap.image != nil {
-                lastValidDesktopAt = time
+                lastValidDesktopAt = rawTime
             } else {
                 // Skip brief < 1.5s desktop frame gaps (e.g. corner/focus or stream reconfigure) while unlocked & active;
                 // Mac lock or session end flips `allowed == false` and stops immediately.
-                if (movie?.frames ?? 0) > 0 && (lastValidDesktopAt <= 0 || (time - lastValidDesktopAt) >= 1.5) {
+                if (movie?.frames ?? 0) > 0 && (lastValidDesktopAt <= 0 || (rawTime - lastValidDesktopAt) >= 1.5) {
                     end(reason:"电脑画面中断")
                 }
                 return
@@ -171,6 +328,13 @@ private final class EyeJob {
         } catch { end(reason:"录制失败，请检查可用空间") }
     }
 
+    private func releaseAudioTapIfNeeded() {
+        if audioTapActive {
+            audioTapActive = false
+            EyeAudioTap.shared.endRecording()
+        }
+    }
+
     private func end(reason: String, photo: CIImage? = nil) {
         guard !finished else { return }
         finished = true
@@ -180,16 +344,21 @@ private final class EyeJob {
         link = nil
         let save = { [self] in
             if let photo {
+                releaseAudioTapIfNeeded()
                 guard let jpeg = context.jpegRepresentation(of:photo,colorSpace:EyeComposition.colorSpace) else {
                     complete(reason); return
                 }
                 addToPhotos(data:jpeg, video:nil)
             } else if let movie {
                 movie.finish { [self] ok in
+                    releaseAudioTapIfNeeded()
                     if ok { addToPhotos(data:nil,video:movie.url) }
                     else { movie.cancel(); complete(movie.frames < 2 ? "录制太短，未保存" : reason) }
                 }
-            } else { complete(reason) }
+            } else {
+                releaseAudioTapIfNeeded()
+                complete(reason)
+            }
         }
         if let closing { closing.stop(save) } else { save() }
     }
@@ -281,7 +450,7 @@ final class EyeCapture: ObservableObject {
         guard phase == .idle, attached, !hub.isDesktopInputBlockedByLock,
               !hub.phonePocketLocked, hub.externalGlassesConnected,
               hub.isEpochActive(hub.currentLogicalSessionEpoch()) else { return }
-        if mode.includesDesktop && ((!canRecord && mode.isRecording) || hub.eyeDesktopImage() == nil) {
+        if mode.includesDesktop && ((!canRecord && mode.isRecording) || !hub.hasAvailableEyeDesktopSource()) {
             hub.showGlassesToast(mode.isRecording ? "等待电脑画面，暂时无法合录" : "等待电脑画面，暂时无法虚实拍照")
             return
         }
@@ -317,10 +486,10 @@ final class EyeCapture: ObservableObject {
         activeMode = mode
         phase = mode.isRecording ? .starting : .photo
         if mode.includesDesktop {
-            plane.put(hub.eyeDesktopImage(), focusProgress: hub.currentGlassesFocusProgress())
+            hub.sampleDetachedEyeDesktop(into: plane)
             let t = Timer(timeInterval:1.0/30.0, repeats:true) { [weak self] _ in
                 guard let self else { return }
-                self.plane.put(self.hub.eyeDesktopImage(), focusProgress: self.hub.currentGlassesFocusProgress())
+                self.hub.sampleDetachedEyeDesktop(into: self.plane)
             }
             sampling = t
             RunLoop.main.add(t, forMode:.common)

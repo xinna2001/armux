@@ -383,6 +383,261 @@ public final class XrealEyeCameraController {
         }
     }
 
+    /**
+     * Zero-contention in-memory 48 kHz mono audio mixer for MR/scene recording (Option A):
+     * Taps raw 16 kHz microphone PCM (even when Mac uplink is muted) + 24 kHz Mac downlink PCM
+     * onto an exact 1,600-sample-per-frame (48,000 / 30) timeline without opening a second AudioRecord.
+     */
+    public static final class EyeAudioMixRing {
+        public static final int SAMPLE_RATE = 48_000;
+        public static final int SAMPLES_PER_VIDEO_FRAME = 1_600;
+        private static final int MAX_BUFFERED_SAMPLES = 24_000; // 500 ms cap
+
+        private int activeCount = 0;
+        private final float[] micRing = new float[MAX_BUFFERED_SAMPLES];
+        private int micHead = 0;
+        private int micCount = 0;
+        private float micPrev = 0f;
+        private boolean hasMicPrev = false;
+
+        private final float[] downRing = new float[MAX_BUFFERED_SAMPLES];
+        private int downHead = 0;
+        private int downCount = 0;
+        private float downPrev = 0f;
+        private boolean hasDownPrev = false;
+
+        public synchronized boolean isActive() {
+            return activeCount > 0;
+        }
+
+        public synchronized void beginRecording() {
+            activeCount++;
+            if (activeCount == 1) {
+                resetLocked();
+            }
+        }
+
+        public synchronized void endRecording() {
+            if (activeCount > 0) activeCount--;
+            if (activeCount == 0) {
+                resetLocked();
+            }
+        }
+
+        private void resetLocked() {
+            micHead = 0;
+            micCount = 0;
+            micPrev = 0f;
+            hasMicPrev = false;
+            downHead = 0;
+            downCount = 0;
+            downPrev = 0f;
+            hasDownPrev = false;
+        }
+
+        private static void pushSample(float[] ring, int[] headCount, float val) {
+            int head = headCount[0];
+            int count = headCount[1];
+            if (count < ring.length) {
+                int tail = (head + count) % ring.length;
+                ring[tail] = val;
+                headCount[1] = count + 1;
+            } else {
+                ring[head] = val;
+                headCount[0] = (head + 1) % ring.length;
+            }
+        }
+
+        /** Upsamples 16 kHz mono PCM16 (exact 1:3 linear interpolation) into the 48 kHz mic ring. */
+        public synchronized void offerMicPcm16k(short[] pcm, int sampleCount) {
+            if (activeCount <= 0 || pcm == null || sampleCount <= 0) return;
+            int n = Math.min(sampleCount, pcm.length);
+            float prev = hasMicPrev ? micPrev : Math.max(-1f, Math.min(1f, (pcm[0] / 32768f) * 1.25f));
+            int[] hc = new int[]{micHead, micCount};
+            for (int i = 0; i < n; i++) {
+                float cur = Math.max(-1f, Math.min(1f, (pcm[i] / 32768f) * 1.25f));
+                pushSample(micRing, hc, prev + (cur - prev) * (1f / 3f));
+                pushSample(micRing, hc, prev + (cur - prev) * (2f / 3f));
+                pushSample(micRing, hc, cur);
+                prev = cur;
+            }
+            micHead = hc[0];
+            micCount = hc[1];
+            micPrev = prev;
+            hasMicPrev = true;
+        }
+
+        /** Upsamples 24 kHz mono little-endian PCM16 (exact 1:2 linear interpolation) into the 48 kHz downlink ring. */
+        public synchronized void offerDownlinkPcm24kLe(byte[] leBytes, int offset, int byteLen) {
+            if (activeCount <= 0 || leBytes == null || offset < 0 || byteLen < 2 || offset + byteLen > leBytes.length) {
+                return;
+            }
+            int sampleCount = byteLen / 2;
+            int lo0 = leBytes[offset] & 0xFF;
+            int hi0 = leBytes[offset + 1];
+            float first = ((short) ((hi0 << 8) | lo0)) / 32768f;
+            float prev = hasDownPrev ? downPrev : first;
+            int[] hc = new int[]{downHead, downCount};
+            for (int i = 0; i < sampleCount; i++) {
+                int p = offset + i * 2;
+                short s = (short) (((leBytes[p + 1]) << 8) | (leBytes[p] & 0xFF));
+                float cur = Math.max(-1f, Math.min(1f, s / 32768f));
+                pushSample(downRing, hc, 0.5f * (prev + cur));
+                pushSample(downRing, hc, cur);
+                prev = cur;
+            }
+            downHead = hc[0];
+            downCount = hc[1];
+            downPrev = prev;
+            hasDownPrev = true;
+        }
+
+        /** Drains exact `count` 48 kHz mixed PCM16 samples with soft-knee limiting and zero-fill on silence. */
+        public synchronized void drainMixedInt16(short[] dst, int count) {
+            if (dst == null || count <= 0) return;
+            int n = Math.min(count, dst.length);
+            for (int i = 0; i < n; i++) {
+                float m = 0f;
+                if (micCount > 0) {
+                    m = micRing[micHead];
+                    micHead = (micHead + 1) % micRing.length;
+                    micCount--;
+                }
+                float d = 0f;
+                if (downCount > 0) {
+                    d = downRing[downHead];
+                    downHead = (downHead + 1) % downRing.length;
+                    downCount--;
+                }
+                float sum = m + d;
+                float absSum = Math.abs(sum);
+                float soft;
+                if (absSum <= 0.80f) {
+                    soft = sum;
+                } else {
+                    float excess = absSum - 0.80f;
+                    float comp = 0.80f + 0.20f * (excess / (0.20f + excess));
+                    soft = sum >= 0f ? comp : -comp;
+                }
+                float clamped = Math.max(-1f, Math.min(1f, soft));
+                dst[i] = (short) Math.round(clamped * 32767f);
+            }
+        }
+    }
+
+    /**
+     * Universal, lighting-frequency-agnostic 24x18 illumination stabilizer for the Eye camera layer:
+     * Suppresses rolling-shutter bands, PWM waves, and exposure stepping without touching spatial edges or desktop text.
+     */
+    public static final class EyeIlluminationStabilizer {
+        public static final int GRID_W = 24;
+        public static final int GRID_H = 18;
+        public static final int CELL_COUNT = GRID_W * GRID_H;
+
+        private float[] emaGrid = null;
+        private float[] prevNormGrid = null;
+        private final float[] rawGain = new float[CELL_COUNT];
+        private final float[] smoothGain = new float[CELL_COUNT];
+
+        public void reset() {
+            emaGrid = null;
+            prevNormGrid = null;
+        }
+
+        public static float[] extractLumaGridFromNv12(ByteBuffer yPlane, int basePos, int width, int height, int stride) {
+            if (yPlane == null || width < GRID_W * 2 || height < GRID_H * 2) return null;
+            int limit = yPlane.limit();
+            int cropW = Math.min(width, height * 16 / 9);
+            int cropH = Math.min(height, width * 9 / 16);
+            int x0 = (width - cropW) / 2;
+            int y0 = (height - cropH) / 2;
+            float[] grid = new float[CELL_COUNT];
+            for (int gy = 0; gy < GRID_H; gy++) {
+                int ys = y0 + (gy * cropH) / GRID_H;
+                int ye = Math.max(ys + 1, y0 + ((gy + 1) * cropH) / GRID_H);
+                int yStep = Math.max(1, (ye - ys) / 4);
+                for (int gx = 0; gx < GRID_W; gx++) {
+                    int xs = x0 + (gx * cropW) / GRID_W;
+                    int xe = Math.max(xs + 1, x0 + ((gx + 1) * cropW) / GRID_W);
+                    int xStep = Math.max(1, (xe - xs) / 4);
+                    int sum = 0, cnt = 0;
+                    for (int y = ys; y < ye; y += yStep) {
+                        int row = basePos + y * stride;
+                        for (int x = xs; x < xe; x += xStep) {
+                            int idx = row + x;
+                            if (idx >= basePos && idx < limit) {
+                                sum += (yPlane.get(idx) & 0xFF);
+                                cnt++;
+                            }
+                        }
+                    }
+                    grid[gy * GRID_W + gx] = cnt > 0 ? ((float) sum / cnt) : 0f;
+                }
+            }
+            return grid;
+        }
+
+        /** Updates temporal EMA and returns smoothed 24x18 multiplicative luma gain (or null when neutral). */
+        public float[] updateAndComputeGain(float[] curGrid, EyeMotion motion) {
+            if (curGrid == null || curGrid.length != CELL_COUNT) return null;
+            float[] normGrid = new float[CELL_COUNT];
+            for (int gy = 0; gy < GRID_H; gy++) {
+                int rb = gy * GRID_W;
+                float rSum = 0f;
+                for (int gx = 0; gx < GRID_W; gx++) rSum += curGrid[rb + gx];
+                float denom = (rSum / GRID_W) + 16f;
+                for (int gx = 0; gx < GRID_W; gx++) normGrid[rb + gx] = curGrid[rb + gx] / denom;
+            }
+            if (emaGrid == null || prevNormGrid == null) {
+                emaGrid = Arrays.copyOf(curGrid, CELL_COUNT);
+                prevNormGrid = normGrid;
+                return null;
+            }
+
+            float structDiffSum = 0f;
+            for (int i = 0; i < CELL_COUNT; i++) {
+                structDiffSum += Math.abs(normGrid[i] - prevNormGrid[i]);
+            }
+            prevNormGrid = normGrid;
+            float meanStructDiff = structDiffSum / CELL_COUNT;
+
+            EyeMotion m = motion != null ? motion : EyeMotion.STILL;
+            float speed = (float) (Math.hypot(m.x, m.y) + Math.abs(m.roll) * 0.6);
+            float motionBoost = Math.min(1f, Math.max(0f, (speed - 0.0018f) / 0.012f));
+            float structBoost = Math.min(1f, Math.max(0f, (meanStructDiff - 0.040f) / 0.085f));
+            float globalBoost = Math.max(motionBoost, structBoost);
+
+            float maxDev = 0f;
+            for (int i = 0; i < CELL_COUNT; i++) {
+                float cur = curGrid[i];
+                float prev = emaGrid[i];
+                float relDiff = Math.abs(cur - prev) / Math.max(prev, 18f);
+                float localBoost = Math.min(1f, Math.max(0f, (relDiff - 0.42f) / 0.35f));
+                float alpha = 0.085f + 0.815f * Math.max(globalBoost, localBoost);
+                float next = prev + alpha * (cur - prev);
+                emaGrid[i] = next;
+                float g = Math.min(1.48f, Math.max(0.66f, (next + 14f) / (cur + 14f)));
+                rawGain[i] = g;
+                float dev = Math.abs(g - 1f);
+                if (dev > maxDev) maxDev = dev;
+            }
+            if (maxDev < 0.004f) return null;
+
+            for (int gy = 0; gy < GRID_H; gy++) {
+                int ym1 = Math.max(0, gy - 1), yp1 = Math.min(GRID_H - 1, gy + 1);
+                for (int gx = 0; gx < GRID_W; gx++) {
+                    int xm1 = Math.max(0, gx - 1), xp1 = Math.min(GRID_W - 1, gx + 1);
+                    float acc =
+                            rawGain[ym1 * GRID_W + xm1] + 2f * rawGain[ym1 * GRID_W + gx] + rawGain[ym1 * GRID_W + xp1] +
+                            2f * rawGain[gy * GRID_W + xm1] + 4f * rawGain[gy * GRID_W + gx] + 2f * rawGain[gy * GRID_W + xp1] +
+                            rawGain[yp1 * GRID_W + xm1] + 2f * rawGain[yp1 * GRID_W + gx] + rawGain[yp1 * GRID_W + xp1];
+                    smoothGain[gy * GRID_W + gx] = acc * (1f / 16f);
+                }
+            }
+            return smoothGain;
+        }
+    }
+
     public static final class EyeWiredRoute {
         public final String interfaceName;
         public final Inet4Address localAddress;
@@ -429,6 +684,7 @@ public final class XrealEyeCameraController {
     private final AtomicBoolean captureInFlight = new AtomicBoolean(false);
     private final AtomicBoolean recordingActive = new AtomicBoolean(false);
     private final AtomicBoolean stopRecordingRequested = new AtomicBoolean(false);
+    private final EyeAudioMixRing audioMixRing = new EyeAudioMixRing();
 
     private volatile boolean eyeAvailable = false;
     private volatile EyeWiredRoute activeRoute = null;
@@ -1129,6 +1385,18 @@ public final class XrealEyeCameraController {
         toggleRecording(context, true);
     }
 
+    public void offerMicPcm16k(short[] pcm, int sampleCount) {
+        if (recordingActive.get()) {
+            audioMixRing.offerMicPcm16k(pcm, sampleCount);
+        }
+    }
+
+    public void offerDownlinkPcm24kLe(byte[] leBytes, int offset, int byteLen) {
+        if (recordingActive.get()) {
+            audioMixRing.offerDownlinkPcm24kLe(leBytes, offset, byteLen);
+        }
+    }
+
     public void toggleRecording(final Context context, final boolean includeDesktop) {
         if (recordingActive.get()) {
             stopRecordingRequested.set(true);
@@ -1143,6 +1411,7 @@ public final class XrealEyeCameraController {
         final Context appCtx = context.getApplicationContext();
         stopRecordingRequested.set(false);
         recordingStartedAtMs = System.currentTimeMillis();
+        audioMixRing.beginRecording();
         recordingActive.set(true);
         notifyStateOnMain();
         mainHandler.removeCallbacks(timerTickRunnable);
@@ -1155,9 +1424,9 @@ public final class XrealEyeCameraController {
                 Socket ctrlSock = null;
                 MediaCodec decoder = null;
                 MediaCodec encoder = null;
+                MediaCodec audioEncoder = null;
                 MediaMuxer muxer = null;
                 boolean muxerStarted = false;
-                int videoTrackIndex = -1;
                 File tempMp4 = new File(appCtx.getCacheDir(), "armux_mr_" + System.currentTimeMillis() + ".mp4");
                 int encodedFrames = 0;
 
@@ -1186,21 +1455,44 @@ public final class XrealEyeCameraController {
                     encoder.configure(encFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
                     encoder.start();
 
+                    try {
+                        audioEncoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
+                        MediaFormat aFmt = MediaFormat.createAudioFormat(
+                                MediaFormat.MIMETYPE_AUDIO_AAC, EyeAudioMixRing.SAMPLE_RATE, 1);
+                        aFmt.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC);
+                        aFmt.setInteger(MediaFormat.KEY_BIT_RATE, 64_000);
+                        aFmt.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 8192);
+                        audioEncoder.configure(aFmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+                        audioEncoder.start();
+                    } catch (Throwable audioInitErr) {
+                        if (audioEncoder != null) {
+                            try { audioEncoder.release(); } catch (Throwable ignored) {}
+                            audioEncoder = null;
+                        }
+                    }
+
                     muxer = new MediaMuxer(tempMp4.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
+                    DualTrackMuxCoordinator muxCoord = new DualTrackMuxCoordinator(muxer, audioEncoder != null);
                     MediaCodec.BufferInfo encInfo = new MediaCodec.BufferInfo();
+                    MediaCodec.BufferInfo audioInfo = new MediaCodec.BufferInfo();
+                    short[] audioChunkPcm = new short[1024];
+                    long audioSamplesQueued = 0L;
 
                     InputStream vis = videoSock.getInputStream();
                     HevcAnnexBInspector inspector = new HevcAnnexBInspector();
                     final CompositionStyle lockedStyle = compositionStyle;
                     final EyeMotionEstimator motionEstimator = new EyeMotionEstimator();
+                    final EyeIlluminationStabilizer lumaStabilizer = new EyeIlluminationStabilizer();
                     final EyeMotion[] latestMotionHolder = new EyeMotion[]{EyeMotion.STILL};
                     Bitmap compositedScratch = Bitmap.createBitmap(MR_WIDTH, MR_HEIGHT, Bitmap.Config.ARGB_8888);
+                    Bitmap pendingSubframeBmp = null;
                     int[] mrArgbScratch = new int[MR_WIDTH * MR_HEIGHT];
                     byte[] mrNv12Scratch = new byte[MR_WIDTH * MR_HEIGHT * 3 / 2];
                     boolean decoderConfigured = false;
-                    long lastEncodeWallMs = 0L;
+                    long lastPacedCameraNs = 0L;
                     long startPtsUs = -1L;
                     long lastPtsUs = -1L;
+                    int lastTick = -1;
 
                     long firstFrameDeadline = System.nanoTime() + 4_000_000_000L;
                     while (!stopRecordingRequested.get()) {
@@ -1223,18 +1515,42 @@ public final class XrealEyeCameraController {
                             decoderConfigured = true;
                         }
 
-                        long nowNs = System.nanoTime();
-                        long nowMs = nowNs / 1_000_000L;
-                        double nowSec = nowNs / 1_000_000_000.0;
+                        long rawNs = System.nanoTime();
+                        long pacedNs;
+                        if (lastPacedCameraNs <= 0L) {
+                            pacedNs = rawNs;
+                        } else {
+                            long minNext = lastPacedCameraNs + 16_666_667L;
+                            long maxLead = rawNs + 32_000_000L;
+                            pacedNs = Math.min(maxLead, Math.max(rawNs, minNext));
+                        }
+                        lastPacedCameraNs = pacedNs;
+                        double nowSec = pacedNs / 1_000_000_000.0;
                         Bitmap eyeBmp = feedAndDrainHevcDecoder(
-                                decoder, hevc, nowMs * 1000L, motionEstimator, nowSec, latestMotionHolder);
+                                decoder, hevc, pacedNs / 1_000L, motionEstimator, lumaStabilizer, nowSec, latestMotionHolder);
                         if (eyeBmp == null) continue;
 
-                        // Thermal & headset smoothness budget: cap MR encoding at 30fps (~32ms interval)
-                        if (nowMs - lastEncodeWallMs < 31L) {
-                            continue;
+                        if (startPtsUs < 0L) startPtsUs = pacedNs / 1_000L;
+                        double elapsedSec = Math.max(0.0, ((pacedNs / 1_000L) - startPtsUs) / 1_000_000.0);
+                        int tick;
+                        if (lastTick < 0) {
+                            tick = 0;
+                        } else {
+                            double expectedNext = (lastTick + 1) / 30.0;
+                            if (elapsedSec < expectedNext - 0.011) {
+                                pendingSubframeBmp = eyeBmp;
+                                continue;
+                            }
+                            int rawTick = (int) Math.round(elapsedSec * 30.0);
+                            tick = Math.max(lastTick + 1, rawTick);
                         }
-                        lastEncodeWallMs = nowMs;
+
+                        if (pendingSubframeBmp != null
+                                && pendingSubframeBmp.getWidth() == eyeBmp.getWidth()
+                                && pendingSubframeBmp.getHeight() == eyeBmp.getHeight()) {
+                            blendBitmap5050Into(eyeBmp, pendingSubframeBmp);
+                        }
+                        pendingSubframeBmp = null;
 
                         Bitmap composited;
                         if (includeDesktop) {
@@ -1269,9 +1585,7 @@ public final class XrealEyeCameraController {
                                     compositedScratch);
                         }
 
-                        if (startPtsUs < 0L) startPtsUs = nowMs * 1000L;
-                        long ptsUs = Math.max(encodedFrames * 33_333L, (nowMs * 1000L) - startPtsUs);
-
+                        long ptsUs = (tick * 1_000_000L) / 30L;
                         int inIdx = encoder.dequeueInputBuffer(12_000L);
                         if (inIdx >= 0) {
                             byte[] nv12 = bitmapToNv12Into(composited, MR_WIDTH, MR_HEIGHT, mrArgbScratch, mrNv12Scratch);
@@ -1286,25 +1600,39 @@ public final class XrealEyeCameraController {
                             }
                             encoder.queueInputBuffer(inIdx, 0, nv12.length, ptsUs, 0);
                             lastPtsUs = ptsUs;
+                            lastTick = tick;
                             encodedFrames++;
                         }
 
-                        int[] trackHolder = new int[]{videoTrackIndex};
-                        boolean[] startedHolder = new boolean[]{muxerStarted};
-                        drainAvcEncoder(encoder, muxer, encInfo, trackHolder, startedHolder, false);
-                        videoTrackIndex = trackHolder[0];
-                        muxerStarted = startedHolder[0];
+                        muxCoord.drainCodec(encoder, true, encInfo, false);
+                        if (audioEncoder != null && lastTick >= 0) {
+                            long targetAudioSamples = (long) (lastTick + 1) * EyeAudioMixRing.SAMPLES_PER_VIDEO_FRAME;
+                            audioSamplesQueued = pumpAudioToAacEncoder(
+                                    audioEncoder, audioMixRing, audioChunkPcm, audioSamplesQueued, targetAudioSamples, muxCoord, audioInfo);
+                        }
+                        muxerStarted = muxCoord.isStarted();
                     }
 
-                    // Signal EOS and drain final encoded MP4 samples
+                    // Signal EOS and drain final encoded video + audio MP4 samples
                     int eosIdx = encoder.dequeueInputBuffer(15_000L);
                     if (eosIdx >= 0) {
-                        encoder.queueInputBuffer(eosIdx, 0, 0, lastPtsUs + 33_333L, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                        encoder.queueInputBuffer(eosIdx, 0, 0, Math.max(0L, lastPtsUs) + 33_333L, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                     }
-                    int[] trackHolder = new int[]{videoTrackIndex};
-                    boolean[] startedHolder = new boolean[]{muxerStarted};
-                    drainAvcEncoder(encoder, muxer, encInfo, trackHolder, startedHolder, true);
-                    muxerStarted = startedHolder[0];
+                    muxCoord.drainCodec(encoder, true, encInfo, true);
+
+                    if (audioEncoder != null && encodedFrames >= 2) {
+                        long endTargetSamples = (long) (lastTick + 1) * EyeAudioMixRing.SAMPLES_PER_VIDEO_FRAME;
+                        audioSamplesQueued = pumpAudioToAacEncoder(
+                                audioEncoder, audioMixRing, audioChunkPcm, audioSamplesQueued, endTargetSamples, muxCoord, audioInfo);
+                        int aEos = audioEncoder.dequeueInputBuffer(15_000L);
+                        if (aEos >= 0) {
+                            long aEndPtsUs = (audioSamplesQueued * 1_000_000L) / EyeAudioMixRing.SAMPLE_RATE;
+                            audioEncoder.queueInputBuffer(aEos, 0, 0, aEndPtsUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM);
+                        }
+                        muxCoord.drainCodec(audioEncoder, false, audioInfo, true);
+                    }
+                    muxCoord.forceStartIfPendingSingleTrack();
+                    muxerStarted = muxCoord.isStarted();
 
                     sendStopAndAwaitAck(ctrlSock, 0x80000102, 350);
                     ctrlSock.close();
@@ -1316,6 +1644,7 @@ public final class XrealEyeCameraController {
                 } finally {
                     mainHandler.removeCallbacks(timerTickRunnable);
                     recordingActive.set(false);
+                    audioMixRing.endRecording();
                     stopRecordingRequested.set(false);
                     if (decoder != null) {
                         try { decoder.stop(); } catch (Throwable ignored) {}
@@ -1324,6 +1653,10 @@ public final class XrealEyeCameraController {
                     if (encoder != null) {
                         try { encoder.stop(); } catch (Throwable ignored) {}
                         try { encoder.release(); } catch (Throwable ignored) {}
+                    }
+                    if (audioEncoder != null) {
+                        try { audioEncoder.stop(); } catch (Throwable ignored) {}
+                        try { audioEncoder.release(); } catch (Throwable ignored) {}
                     }
                     if (muxer != null) {
                         if (muxerStarted) {
@@ -1391,6 +1724,18 @@ public final class XrealEyeCameraController {
             double nowSec,
             EyeMotion[] outMotion
     ) {
+        return feedAndDrainHevcDecoder(decoder, annexB, ptsUs, motionEstimator, null, nowSec, outMotion);
+    }
+
+    private static Bitmap feedAndDrainHevcDecoder(
+            MediaCodec decoder,
+            byte[] annexB,
+            long ptsUs,
+            EyeMotionEstimator motionEstimator,
+            EyeIlluminationStabilizer lumaStabilizer,
+            double nowSec,
+            EyeMotion[] outMotion
+    ) {
         int inIdx = decoder.dequeueInputBuffer(15_000L);
         if (inIdx >= 0) {
             ByteBuffer ib = decoder.getInputBuffer(inIdx);
@@ -1421,18 +1766,33 @@ public final class XrealEyeCameraController {
                     byte[] nv12 = new byte[w * h * 3 / 2];
                     transfer420(raw, nv12, w, h, false);
                     ByteBuffer wrapped = ByteBuffer.wrap(nv12);
-                    if (motionEstimator != null && outMotion != null && outMotion.length > 0) {
-                        outMotion[0] = motionEstimator.updateFromNv12Luma(wrapped, 0, w, h, w, nowSec);
+                    EyeMotion curMotion = EyeMotion.STILL;
+                    if (motionEstimator != null) {
+                        curMotion = motionEstimator.updateFromNv12Luma(wrapped, 0, w, h, w, nowSec);
+                        if (outMotion != null && outMotion.length > 0) outMotion[0] = curMotion;
                     }
-                    latest = nv12BufferToBitmap(wrapped, w, h, w, h);
+                    float[] gainGrid = null;
+                    if (lumaStabilizer != null) {
+                        float[] curGrid = EyeIlluminationStabilizer.extractLumaGridFromNv12(wrapped, 0, w, h, w);
+                        gainGrid = lumaStabilizer.updateAndComputeGain(curGrid, curMotion);
+                    }
+                    latest = nv12BufferToBitmap(wrapped, w, h, w, h, gainGrid);
                 } else {
                     ByteBuffer ob = decoder.getOutputBuffer(outIdx);
                     if (ob != null && info.size >= w * h) {
                         int effStride = Math.max(w, stride);
-                        if (motionEstimator != null && outMotion != null && outMotion.length > 0) {
-                            outMotion[0] = motionEstimator.updateFromNv12Luma(ob, ob.position(), w, h, effStride, nowSec);
+                        int basePos = ob.position();
+                        EyeMotion curMotion = EyeMotion.STILL;
+                        if (motionEstimator != null) {
+                            curMotion = motionEstimator.updateFromNv12Luma(ob, basePos, w, h, effStride, nowSec);
+                            if (outMotion != null && outMotion.length > 0) outMotion[0] = curMotion;
                         }
-                        latest = nv12BufferToBitmap(ob, w, h, effStride, Math.max(h, sliceH));
+                        float[] gainGrid = null;
+                        if (lumaStabilizer != null) {
+                            float[] curGrid = EyeIlluminationStabilizer.extractLumaGridFromNv12(ob, basePos, w, h, effStride);
+                            gainGrid = lumaStabilizer.updateAndComputeGain(curGrid, curMotion);
+                        }
+                        latest = nv12BufferToBitmap(ob, w, h, effStride, Math.max(h, sliceH), gainGrid);
                     }
                 }
             } finally {
@@ -1442,43 +1802,158 @@ public final class XrealEyeCameraController {
         return latest;
     }
 
-    private static void drainAvcEncoder(
-            MediaCodec encoder,
-            MediaMuxer muxer,
-            MediaCodec.BufferInfo info,
-            int[] trackIdxHolder,
-            boolean[] startedHolder,
-            boolean waitForEos
-    ) {
-        int loops = 0;
-        while (loops++ < 60) {
-            int outIdx = encoder.dequeueOutputBuffer(info, waitForEos ? 10_000L : 0L);
-            if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                if (!waitForEos) break;
-            } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                if (!startedHolder[0]) {
-                    trackIdxHolder[0] = muxer.addTrack(encoder.getOutputFormat());
-                    muxer.start();
-                    startedHolder[0] = true;
-                }
-            } else if (outIdx >= 0) {
-                ByteBuffer encoded = encoder.getOutputBuffer(outIdx);
-                if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
-                    info.size = 0;
-                }
-                if (info.size > 0 && startedHolder[0] && encoded != null) {
-                    encoded.position(info.offset);
-                    encoded.limit(info.offset + info.size);
-                    muxer.writeSampleData(trackIdxHolder[0], encoded, info);
-                }
-                encoder.releaseOutputBuffer(outIdx, false);
-                if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                    break;
-                }
-            } else {
-                break;
+    private static final class PendingMuxSample {
+        final boolean isVideo;
+        final byte[] data;
+        final long ptsUs;
+        final int flags;
+
+        PendingMuxSample(boolean isVideo, byte[] data, long ptsUs, int flags) {
+            this.isVideo = isVideo;
+            this.data = data;
+            this.ptsUs = ptsUs;
+            this.flags = flags;
+        }
+    }
+
+    private static final class DualTrackMuxCoordinator {
+        private final MediaMuxer muxer;
+        private final boolean expectAudio;
+        private int videoTrack = -1;
+        private int audioTrack = -1;
+        private boolean started = false;
+        private final List<PendingMuxSample> pending = new ArrayList<>();
+
+        DualTrackMuxCoordinator(MediaMuxer muxer, boolean expectAudio) {
+            this.muxer = muxer;
+            this.expectAudio = expectAudio;
+        }
+
+        boolean isStarted() {
+            return started;
+        }
+
+        private void maybeStartAndFlush() {
+            if (started) return;
+            if (videoTrack >= 0 && (!expectAudio || audioTrack >= 0)) {
+                muxer.start();
+                started = true;
+                flushPending();
             }
         }
+
+        void forceStartIfPendingSingleTrack() {
+            if (!started && videoTrack >= 0) {
+                muxer.start();
+                started = true;
+                flushPending();
+            }
+        }
+
+        private void flushPending() {
+            MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+            for (PendingMuxSample s : pending) {
+                int trk = s.isVideo ? videoTrack : audioTrack;
+                if (trk >= 0 && s.data.length > 0) {
+                    bi.set(0, s.data.length, s.ptsUs, s.flags);
+                    muxer.writeSampleData(trk, ByteBuffer.wrap(s.data), bi);
+                }
+            }
+            pending.clear();
+        }
+
+        void drainCodec(MediaCodec codec, boolean isVideo, MediaCodec.BufferInfo info, boolean waitForEos) {
+            int loops = 0;
+            while (loops++ < 60) {
+                int outIdx = codec.dequeueOutputBuffer(info, waitForEos ? 10_000L : 0L);
+                if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
+                    if (!waitForEos) break;
+                } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (!started) {
+                        int added = muxer.addTrack(codec.getOutputFormat());
+                        if (isVideo) videoTrack = added;
+                        else audioTrack = added;
+                        maybeStartAndFlush();
+                    }
+                } else if (outIdx >= 0) {
+                    ByteBuffer encoded = codec.getOutputBuffer(outIdx);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                        info.size = 0;
+                    }
+                    if (info.size > 0 && encoded != null) {
+                        encoded.position(info.offset);
+                        encoded.limit(info.offset + info.size);
+                        if (started) {
+                            int trk = isVideo ? videoTrack : audioTrack;
+                            if (trk >= 0) {
+                                muxer.writeSampleData(trk, encoded, info);
+                            }
+                        } else if (pending.size() < 90) {
+                            byte[] copy = new byte[info.size];
+                            encoded.get(copy);
+                            pending.add(new PendingMuxSample(isVideo, copy, info.presentationTimeUs, info.flags));
+                        }
+                    }
+                    codec.releaseOutputBuffer(outIdx, false);
+                    if ((info.flags & MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    private static long pumpAudioToAacEncoder(
+            MediaCodec audioEncoder,
+            EyeAudioMixRing ring,
+            short[] chunkScratch,
+            long audioSamplesQueued,
+            long targetSamples,
+            DualTrackMuxCoordinator muxCoord,
+            MediaCodec.BufferInfo audioInfo
+    ) {
+        long cur = audioSamplesQueued;
+        while (cur < targetSamples) {
+            int need = (int) Math.min((long) chunkScratch.length, targetSamples - cur);
+            if (need <= 0) break;
+            int inIdx = audioEncoder.dequeueInputBuffer(2_000L);
+            if (inIdx < 0) break;
+            ByteBuffer inBuf = audioEncoder.getInputBuffer(inIdx);
+            if (inBuf == null) break;
+            int maxSamples = Math.min(need, inBuf.capacity() / 2);
+            if (maxSamples <= 0) break;
+            ring.drainMixedInt16(chunkScratch, maxSamples);
+            inBuf.clear();
+            for (int i = 0; i < maxSamples; i++) {
+                short s = chunkScratch[i];
+                inBuf.put((byte) (s & 0xFF));
+                inBuf.put((byte) ((s >> 8) & 0xFF));
+            }
+            long ptsUs = (cur * 1_000_000L) / EyeAudioMixRing.SAMPLE_RATE;
+            audioEncoder.queueInputBuffer(inIdx, 0, maxSamples * 2, ptsUs, 0);
+            cur += maxSamples;
+            muxCoord.drainCodec(audioEncoder, false, audioInfo, false);
+        }
+        muxCoord.drainCodec(audioEncoder, false, audioInfo, false);
+        return cur;
+    }
+
+    private static void blendBitmap5050Into(Bitmap dst, Bitmap prev) {
+        int w = dst.getWidth(), h = dst.getHeight();
+        int[] a = new int[w * h];
+        int[] b = new int[w * h];
+        dst.getPixels(a, 0, w, 0, 0, w, h);
+        prev.getPixels(b, 0, w, 0, 0, w, h);
+        for (int i = 0; i < a.length; i++) {
+            int ca = a[i], cb = b[i];
+            int r = (((ca >> 16) & 0xFF) + ((cb >> 16) & 0xFF) + 1) >> 1;
+            int g = (((ca >> 8) & 0xFF) + ((cb >> 8) & 0xFF) + 1) >> 1;
+            int bl = ((ca & 0xFF) + (cb & 0xFF) + 1) >> 1;
+            a[i] = 0xFF000000 | (r << 16) | (g << 8) | bl;
+        }
+        dst.setPixels(a, 0, w, 0, 0, w, h);
     }
 
     // COLOR_FormatYUV420Flexible can be planar or interleaved with row padding.
@@ -1512,14 +1987,27 @@ public final class XrealEyeCameraController {
     }
 
     private static Bitmap nv12BufferToBitmap(ByteBuffer buf, int w, int h, int stride, int sliceH) {
+        return nv12BufferToBitmap(buf, w, h, stride, sliceH, null);
+    }
+
+    public static Bitmap nv12BufferToBitmap(ByteBuffer buf, int w, int h, int stride, int sliceH, float[] gainGrid24x18) {
         int[] argb = new int[w * h];
         int basePos = buf.position();
         int limit = buf.limit();
         int uvBase = basePos + stride * sliceH;
+        final boolean hasGain = (gainGrid24x18 != null && gainGrid24x18.length == EyeIlluminationStabilizer.CELL_COUNT);
+        final int gw = EyeIlluminationStabilizer.GRID_W;
+        final int gh = EyeIlluminationStabilizer.GRID_H;
+
         for (int y = 0; y < h; y++) {
             int yRow = basePos + y * stride;
             int uvRow = uvBase + (y >> 1) * stride;
             int outRow = y * w;
+            float gyPos = hasGain ? (((y + 0.5f) * gh / h) - 0.5f) : 0f;
+            int gy0 = hasGain ? Math.max(0, Math.min(gh - 1, (int) Math.floor(gyPos))) : 0;
+            int gy1 = hasGain ? Math.min(gh - 1, gy0 + 1) : 0;
+            float wy = hasGain ? Math.max(0f, Math.min(1f, gyPos - gy0)) : 0f;
+
             for (int x = 0; x < w; x++) {
                 int yIdx = yRow + x;
                 int uvIdx = uvRow + (x & ~1);
@@ -1534,6 +2022,22 @@ public final class XrealEyeCameraController {
                 if (r < 0) r = 0; else if (r > 255) r = 255;
                 if (g < 0) g = 0; else if (g > 255) g = 255;
                 if (b < 0) b = 0; else if (b > 255) b = 255;
+                if (hasGain) {
+                    float gxPos = ((x + 0.5f) * gw / w) - 0.5f;
+                    int gx0 = Math.max(0, Math.min(gw - 1, (int) Math.floor(gxPos)));
+                    int gx1 = Math.min(gw - 1, gx0 + 1);
+                    float wx = Math.max(0f, Math.min(1f, gxPos - gx0));
+                    float g00 = gainGrid24x18[gy0 * gw + gx0];
+                    float g10 = gainGrid24x18[gy0 * gw + gx1];
+                    float g01 = gainGrid24x18[gy1 * gw + gx0];
+                    float g11 = gainGrid24x18[gy1 * gw + gx1];
+                    float top = g00 + (g10 - g00) * wx;
+                    float bot = g01 + (g11 - g01) * wx;
+                    float gain = top + (bot - top) * wy;
+                    r = Math.min(255, Math.max(0, Math.round(r * gain)));
+                    g = Math.min(255, Math.max(0, Math.round(g * gain)));
+                    b = Math.min(255, Math.max(0, Math.round(b * gain)));
+                }
                 argb[outRow + x] = 0xFF000000 | (r << 16) | (g << 8) | b;
             }
         }
