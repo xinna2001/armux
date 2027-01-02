@@ -309,7 +309,19 @@ EXPECTED_PKG_SHA256="__EXPECTED_PKG_SHA256__"
 PKG_URL="${ARMUX_INSTALL_PKG_URL_OVERRIDE:-https://github.com/__GITHUB_REPO__/releases/download/__VOICE_TAG__/ARMux-Safe-__DISPLAY_VER__-macos-arm64.pkg}"
 MIRROR_PKG_URL="${ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE:-https://cnb.cool/xinna2001/armux/-/releases/download/__VOICE_TAG__/ARMux-Safe-__DISPLAY_VER__-macos-arm64.pkg}"
 APP_BUNDLE="${ARMUX_SAFE_APP_PATH_OVERRIDE:-/Applications/ARMux-Safe.app}"
-TMP_PKG="$(mktemp "${TMPDIR:-/tmp}/ARMuxSafe.XXXXXX.pkg")"
+TMP_BASE_DIR="${TMPDIR:-/tmp}"
+TMP_BASE_DIR="${TMP_BASE_DIR%/}"
+TMP_PKG=""
+for _tmp_try in 1 2 3 4 5 6 7 8; do
+  _cand_pkg="${TMP_BASE_DIR}/ARMuxSafe.${RANDOM}.${RANDOM}.${_tmp_try}.pkg"
+  if ( umask 077 && set -C && : > "${_cand_pkg}" ) 2>/dev/null; then
+    TMP_PKG="${_cand_pkg}"
+    break
+  fi
+done
+if [[ -z "${TMP_PKG}" ]]; then
+  TMP_PKG="$(mktemp "${TMP_BASE_DIR}/ARMuxSafe.XXXXXX.pkg")"
+fi
 ACTIVE_CURL_PID=""
 cleanup_installer_temp() {
   if [[ -n "${ACTIVE_CURL_PID:-}" ]]; then
@@ -344,6 +356,7 @@ download_with_speed_guarded_mirror() {
     "${perl_bin}" -e '
 use Time::HiRes ();
 my ($primary_url, $mirror_url, $out_file, $ttfb_limit, $win_sec, $min_bps) = @ARGV;
+my $curl_bin = (-x "/usr/bin/curl") ? "/usr/bin/curl" : "curl";
 unlink($out_file);
 my $has_mono = eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); 1 } ? 1 : 0;
 sub mono_now {
@@ -358,7 +371,7 @@ if ($pid == 0) {
   open(STDOUT, ">&", $wr) or CORE::exit(127);
   close($wr);
   $ENV{LC_ALL} = "C";
-  exec("curl", "-fL", "-N", "-sS", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", "3", "--max-time", "600", $primary_url);
+  exec($curl_bin, "-fL", "-N", "-sS", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", "3", "--max-time", "600", $primary_url);
   CORE::exit(127);
 }
 close($wr);
@@ -390,7 +403,7 @@ my $fallback_to_mirror = sub {
   print STDOUT "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载...\n";
   STDOUT->flush();
   $ENV{LC_ALL} = "C";
-  my @m_args = ("curl", "-fL", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", "8", "--speed-time", "10", "--speed-limit", "16384", "--max-time", "600");
+  my @m_args = ($curl_bin, "-fL", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", "8", "--speed-time", "10", "--speed-limit", "16384", "--max-time", "600");
   if (-t STDERR) {
     push @m_args, "--progress-bar";
   } else {
@@ -408,9 +421,17 @@ my $eof = 0;
 my $fn = fileno($rd);
 
 while (!$eof) {
+  my $rem_wait = 0.015;
+  if (!defined($first_body_t)) {
+    my $left = $ttfb_limit - (mono_now() - $t_start);
+    if ($left <= 0) {
+      $fallback_to_mirror->();
+    }
+    $rem_wait = ($left < 0.025) ? $left : 0.025;
+  }
   my $rin = "";
   vec($rin, $fn, 1) = 1;
-  my $nfound = select(my $rout = $rin, undef, undef, 0.010);
+  my $nfound = select(my $rout = $rin, undef, undef, $rem_wait);
   my $now = mono_now();
   if ($nfound && $nfound > 0 && vec($rout, $fn, 1)) {
     while (1) {
@@ -492,22 +513,22 @@ else
 fi
 
 if [[ -x "/usr/bin/openssl" ]]; then
-  RAW_PKG_DGST="$(/usr/bin/openssl dgst -sha256 "${TMP_PKG}")"
+  RAW_PKG_DGST="$(LC_ALL=C /usr/bin/openssl dgst -sha256 "${TMP_PKG}")"
   ACTUAL_PKG_SHA256="${RAW_PKG_DGST##*= }"
   ACTUAL_PKG_SHA256="${ACTUAL_PKG_SHA256//[[:space:]]/}"
 elif command -v sha256sum >/dev/null 2>&1; then
-  RAW_PKG_SHA256SUM="$(sha256sum "${TMP_PKG}")"
+  RAW_PKG_SHA256SUM="$(LC_ALL=C sha256sum "${TMP_PKG}")"
   ACTUAL_PKG_SHA256="${RAW_PKG_SHA256SUM%% *}"
 elif command -v shasum >/dev/null 2>&1; then
-  RAW_PKG_SHASUM="$(shasum -a 256 "${TMP_PKG}")"
+  RAW_PKG_SHASUM="$(LC_ALL=C shasum -a 256 "${TMP_PKG}")"
   ACTUAL_PKG_SHA256="${RAW_PKG_SHASUM%% *}"
 else
-  RAW_PKG_OPENSSL="$(openssl dgst -sha256 "${TMP_PKG}")"
+  RAW_PKG_OPENSSL="$(LC_ALL=C openssl dgst -sha256 "${TMP_PKG}")"
   ACTUAL_PKG_SHA256="${RAW_PKG_OPENSSL##*= }"
   ACTUAL_PKG_SHA256="${ACTUAL_PKG_SHA256//[[:space:]]/}"
 fi
 if [[ "${ACTUAL_PKG_SHA256}" =~ [A-F] ]]; then
-  ACTUAL_PKG_SHA256="$(printf '%s' "${ACTUAL_PKG_SHA256}" | tr '[:upper:]' '[:lower:]')"
+  ACTUAL_PKG_SHA256="$(printf '%s' "${ACTUAL_PKG_SHA256}" | LC_ALL=C tr '[:upper:]' '[:lower:]')"
 fi
 if [[ "${ACTUAL_PKG_SHA256}" != "${EXPECTED_PKG_SHA256}" ]]; then
   echo "❌ 安装包 SHA-256 校验未通过（实际: ${ACTUAL_PKG_SHA256}，预期: ${EXPECTED_PKG_SHA256}），已拒绝触碰本机进程！" >&2
@@ -515,10 +536,10 @@ if [[ "${ACTUAL_PKG_SHA256}" != "${EXPECTED_PKG_SHA256}" ]]; then
 fi
 
 if [[ "${ARMUX_SKIP_PKGUTIL_CHECK:-0}" != "1" ]] && command -v pkgutil >/dev/null 2>&1; then
-  pkgutil --payload-files "${TMP_PKG}" >/dev/null
+  LC_ALL=C pkgutil --payload-files "${TMP_PKG}" >/dev/null
 fi
-if command -v xattr >/dev/null 2>&1; then
-  xattr -dr com.apple.quarantine "${TMP_PKG}" 2>/dev/null || true
+if command -v xattr >/dev/null 2>&1 && [[ "${ARMUX_INSTALL_DRY_RUN:-0}" != "1" ]]; then
+  LC_ALL=C xattr -d com.apple.quarantine "${TMP_PKG}" 2>/dev/null || true
 fi
 
 HOST_OS="Linux"
@@ -540,14 +561,14 @@ resolve_fast_python3() {
   done
   FAST_PYTHON3="$(command -v python3 2>/dev/null || true)"
 }
-if [[ ! -x "/usr/bin/plutil" ]]; then
+if [[ ! -x "/usr/bin/perl" && ! -x "/usr/bin/plutil" ]]; then
   resolve_fast_python3
 fi
 
 CUR_UID="${EUID:-$(id -u)}"
 if [[ "${CUR_UID}" == "0" ]]; then
   if [[ "${HOST_OS}" == "Darwin" ]]; then
-    TARGET_UID="$(stat -f '%u' /dev/console 2>/dev/null || true)"
+    TARGET_UID="$(LC_ALL=C stat -f '%u' /dev/console 2>/dev/null || true)"
   else
     TARGET_UID="${SUDO_UID:-0}"
   fi
@@ -557,7 +578,7 @@ if [[ "${CUR_UID}" == "0" ]]; then
   fi
   if [[ "${HOST_OS}" == "Darwin" ]]; then
     TARGET_USER="$(id -un "${TARGET_UID}")"
-    TARGET_HOME="$(dscl . -read "/Users/${TARGET_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+    TARGET_HOME="$(LC_ALL=C dscl . -read "/Users/${TARGET_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
   else
     TARGET_HOME="${HOME:-}"
   fi
@@ -571,6 +592,7 @@ if [[ -z "${TARGET_HOME}" || ! -d "${TARGET_HOME}" ]]; then
 fi
 
 BUNDLE_VERSION_RAW=""
+BUNDLE_HAS_STATUS_JSON="0"
 if [[ -e "${APP_BUNDLE}" ]]; then
   if [[ -L "${APP_BUNDLE}" ]]; then
     echo "❌ 检测到异常符号链接应用包: ${APP_BUNDLE}，已中止安装！" >&2
@@ -581,11 +603,18 @@ if [[ -e "${APP_BUNDLE}" ]]; then
     echo "❌ 现有应用缺少有效 Info.plist: ${INFO_PLIST}，已中止安装！" >&2
     exit 1
   fi
+  for bin_rel in "Contents/MacOS/ARMuxSafe" "Contents/MacOS/pockethud-voice-bridge"; do
+    if [[ -L "${APP_BUNDLE}/${bin_rel}" ]]; then
+      echo "❌ 检测到异常符号链接可执行文件: ${APP_BUNDLE}/${bin_rel}，已中止安装！" >&2
+      exit 1
+    fi
+  done
   BUNDLE_ID=""
   BUNDLE_META_PAIR=""
-  if [[ -n "${FAST_PYTHON3}" ]]; then
-    BUNDLE_META_PAIR="$("${FAST_PYTHON3}" -c '
-import plistlib, sys
+  APP_MAIN_BIN="${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
+  run_python_plist_meta() {
+    "${1}" -c '
+import os, plistlib, sys
 with open(sys.argv[1], "rb") as f:
     pl = plistlib.load(f)
 if not isinstance(pl, dict):
@@ -596,18 +625,250 @@ if not isinstance(bid, str) or isinstance(bver, bool) or not isinstance(bver, (s
     sys.exit(1)
 if "\n" in bid or "|" in bid or "\n" in str(bver):
     sys.exit(1)
-sys.stdout.write(f"{bid.strip()}|{str(bver).strip()}")
-' "${INFO_PLIST}" 2>/dev/null || true)"
-  elif [[ -x "/usr/bin/plutil" ]]; then
-    PL_ID="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
-    PL_VER="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
-    if [[ -n "${PL_ID}" && -n "${PL_VER}" ]]; then
-      BUNDLE_META_PAIR="${PL_ID}|${PL_VER}"
+has_st = "0"
+bp = sys.argv[2]
+if os.path.isfile(bp) and not os.path.islink(bp):
+    with open(bp, "rb") as bf:
+        if b"--status-json" in bf.read():
+            has_st = "1"
+sys.stdout.write(f"{bid.strip()}|{str(bver).strip()}|{has_st}")
+' "${INFO_PLIST}" "${APP_MAIN_BIN}" 2>/dev/null || true
+  }
+  if [[ -n "${FAST_PYTHON3:-}" ]]; then
+    BUNDLE_META_PAIR="$(run_python_plist_meta "${FAST_PYTHON3}")"
+  else
+    PERL_META_BIN=""
+    for _pm_cand in "/usr/bin/perl5.34" "/usr/bin/perl5.30" "/usr/bin/perl"; do
+      if [[ -x "${_pm_cand}" ]]; then
+        PERL_META_BIN="${_pm_cand}"
+        break
+      fi
+    done
+    if [[ -z "${PERL_META_BIN}" ]]; then
+      PERL_META_BIN="$(command -v perl 2>/dev/null || true)"
+    fi
+    if [[ -n "${PERL_META_BIN}" ]]; then
+      BUNDLE_META_PAIR="$(LC_ALL=C LANG=C "${PERL_META_BIN}" -e '
+my ($pl_path, $bin_path) = @ARGV;
+open(my $fh, "<", $pl_path) or exit(1);
+binmode($fh);
+local $/ = undef;
+my $raw = <$fh>;
+close($fh);
+exit(1) unless defined($raw) && length($raw) >= 8;
+
+my %top = ();
+
+if (substr($raw, 0, 8) eq "bplist00") {
+  my $len = length($raw);
+  exit(1) if $len < 40;
+  my $tr = substr($raw, $len - 32, 32);
+  my $off_sz = ord(substr($tr, 6, 1));
+  my $ref_sz = ord(substr($tr, 7, 1));
+  exit(1) unless ($off_sz == 1 || $off_sz == 2 || $off_sz == 4 || $off_sz == 8);
+  exit(1) unless ($ref_sz == 1 || $ref_sz == 2 || $ref_sz == 4 || $ref_sz == 8);
+  sub rd_be {
+    my ($buf, $pos, $n) = @_;
+    exit(1) if $pos < 0 || $n < 1 || ($pos + $n) > length($buf);
+    my $v = 0;
+    for (my $i = 0; $i < $n; $i++) {
+      $v = ($v * 256) + ord(substr($buf, $pos + $i, 1));
+    }
+    return $v;
+  }
+  my $num_objs = rd_be($tr, 8, 8);
+  my $top_obj  = rd_be($tr, 16, 8);
+  my $off_tbl  = rd_be($tr, 24, 8);
+  exit(1) if $num_objs < 1 || $num_objs > 65536 || $top_obj >= $num_objs;
+  exit(1) if $off_tbl < 8 || ($off_tbl + ($num_objs * $off_sz)) != ($len - 32);
+  my @offs = ();
+  for (my $i = 0; $i < $num_objs; $i++) {
+    my $o = rd_be($raw, $off_tbl + ($i * $off_sz), $off_sz);
+    exit(1) if $o < 8 || $o >= $off_tbl;
+    push @offs, $o;
+  }
+  my $rd_cnt = sub {
+    my ($p, $lo) = @_;
+    return ($lo, $p) if $lo != 15;
+    exit(1) if $p >= $off_tbl;
+    my $ib = ord(substr($raw, $p, 1));
+    exit(1) if (($ib >> 4) & 0x0f) != 1;
+    my $isz = 1 << ($ib & 0x0f);
+    exit(1) if $isz < 1 || $isz > 8 || ($p + 1 + $isz) > $off_tbl;
+    return (rd_be($raw, $p + 1, $isz), $p + 1 + $isz);
+  };
+  my $dec_scalar = sub {
+    my ($idx) = @_;
+    exit(1) if $idx < 0 || $idx >= $num_objs;
+    my $p = $offs[$idx];
+    my $m = ord(substr($raw, $p, 1));
+    my $hi = ($m >> 4) & 0x0f;
+    my $lo = $m & 0x0f;
+    $p++;
+    if ($hi == 0) {
+      return ["bool", "false"] if $lo == 8;
+      return ["bool", "true"]  if $lo == 9;
+      return ["null", ""];
+    } elsif ($hi == 1) {
+      my $isz = 1 << $lo;
+      exit(1) if $isz < 1 || $isz > 8 || ($p + $isz) > $off_tbl;
+      if ($isz == 8 && (ord(substr($raw, $p, 1)) & 0x80)) {
+        return ["integer", "-1"];
+      }
+      my $iv = rd_be($raw, $p, $isz);
+      return ["integer", sprintf("%.0f", $iv)];
+    } elsif ($hi == 5) {
+      my ($cnt, $np) = $rd_cnt->($p, $lo);
+      exit(1) if ($np + $cnt) > $off_tbl;
+      return ["string", substr($raw, $np, $cnt)];
+    } elsif ($hi == 6) {
+      my ($cnt, $np) = $rd_cnt->($p, $lo);
+      my $blen = $cnt * 2;
+      exit(1) if ($np + $blen) > $off_tbl;
+      require Encode;
+      my $u = Encode::decode("UTF-16BE", substr($raw, $np, $blen));
+      return ["string", Encode::encode("UTF-8", $u)];
+    }
+    return ["other", ""];
+  };
+  my $tp = $offs[$top_obj];
+  my $tm = ord(substr($raw, $tp, 1));
+  exit(1) if (($tm >> 4) & 0x0f) != 13;
+  my ($dcnt, $dp) = $rd_cnt->($tp + 1, $tm & 0x0f);
+  exit(1) if ($dp + ($dcnt * 2 * $ref_sz)) > $off_tbl;
+  for (my $i = 0; $i < $dcnt; $i++) {
+    my $kref = rd_be($raw, $dp + ($i * $ref_sz), $ref_sz);
+    my $vref = rd_be($raw, $dp + (($dcnt + $i) * $ref_sz), $ref_sz);
+    my $kv = $dec_scalar->($kref);
+    exit(1) unless $kv->[0] eq "string";
+    $top{$kv->[1]} = $dec_scalar->($vref);
+  }
+} else {
+  sub unesc {
+    my ($s) = @_;
+    $s =~ s/&#x([0-9A-Fa-f]+);/chr(hex($1))/ge;
+    $s =~ s/&#([0-9]+);/chr(int($1))/ge;
+    $s =~ s/&quot;/"/g;
+    $s =~ s/&apos;/\x27/g;
+    $s =~ s/&lt;/</g;
+    $s =~ s/&gt;/>/g;
+    $s =~ s/&amp;/&/g;
+    return $s;
+  }
+
+  $raw =~ s/^\xEF\xBB\xBF//;
+  $raw =~ s/<!--.*?-->//gs;
+  $raw =~ s/<\?.*?\?>//gs;
+  $raw =~ s/<!DOCTYPE\b[^>\[]*(?:\[[^\]]*\])?\s*>//gis;
+  $raw =~ s/<!\[CDATA\[(.*?)\]\]>/
+    my $c = $1;
+    $c =~ s,&,&amp;,g;
+    $c =~ s,<,&lt;,g;
+    $c =~ s,>,&gt;,g;
+    $c
+  /gse;
+
+  pos($raw) = 0;
+  $raw =~ /\G\s*<plist(?:\s[^>]*)?>\s*/gc or exit(1);
+  if ($raw =~ /\G<dict\s*\/>/gc) {
+    exit(1);
+  }
+  $raw =~ /\G<dict(?:\s[^>]*)?>/gc or exit(1);
+
+  sub skip_nested {
+    my ($open_tag, $rref) = @_;
+    my @st = ($open_tag);
+    while (@st) {
+      if ($$rref =~ /\G[^<]+/gc) {
+        next;
+      }
+      if ($$rref =~ /\G<([A-Za-z0-9_:-]+)(?:\s[^>]*)?\/>/gc) {
+        next;
+      }
+      if ($$rref =~ /\G<\/([A-Za-z0-9_:-]+)\s*>/gc) {
+        my $ct = $1;
+        my $exp = pop @st;
+        exit(1) if !defined($exp) || $ct ne $exp;
+        next;
+      }
+      if ($$rref =~ /\G<([A-Za-z0-9_:-]+)(?:\s[^>]*)?>/gc) {
+        push @st, $1;
+        next;
+      }
+      exit(1);
+    }
+  }
+
+  while (1) {
+    $raw =~ /\G\s*/gc;
+    last if $raw =~ /\G<\/dict\s*>/gc;
+    $raw =~ /\G<key(?:\s[^>]*)?>([^<]*)<\/key\s*>\s*/gc or exit(1);
+    my $k = unesc($1);
+    if ($raw =~ /\G<([A-Za-z0-9_:-]+)\s*(?:\s[^>]*)?\/>/gc) {
+      my $st = $1;
+      if ($st eq "string") {
+        $top{$k} = ["string", ""];
+      } elsif ($st eq "true" || $st eq "false") {
+        $top{$k} = ["bool", $st];
+      } elsif ($st =~ /^(?:dict|array|data)$/) {
+        $top{$k} = [$st, ""];
+      } else {
+        exit(1);
+      }
+    } elsif ($raw =~ /\G<([A-Za-z0-9_:-]+)(?:\s[^>]*)?>/gc) {
+      my $vt = $1;
+      if ($vt eq "dict" || $vt eq "array") {
+        skip_nested($vt, \$raw);
+        $top{$k} = [$vt, ""];
+      } elsif ($vt =~ /^(?:string|integer|real|data|date)$/) {
+        $raw =~ /\G([^<]*)<\/\Q$vt\E\s*>/gc or exit(1);
+        $top{$k} = [$vt, unesc($1)];
+      } else {
+        exit(1);
+      }
+    } else {
+      exit(1);
+    }
+  }
+  $raw =~ /\G\s*<\/plist\s*>\s*\z/gc or exit(1);
+}
+
+exit(1) unless exists($top{"CFBundleIdentifier"}) && exists($top{"CFBundleVersion"});
+my ($id_t, $id_v) = @{$top{"CFBundleIdentifier"}};
+my ($ver_t, $ver_v) = @{$top{"CFBundleVersion"}};
+exit(1) unless $id_t eq "string" && ($ver_t eq "string" || $ver_t eq "integer");
+$id_v =~ s/^\s+|\s+$//g;
+$ver_v =~ s/^\s+|\s+$//g;
+exit(1) if $id_v eq "" || $id_v =~ /[\n|]/ || $ver_v =~ /\n/;
+
+my $has_st = 0;
+if (defined($bin_path) && !-l $bin_path && -f $bin_path) {
+  if (open(my $bfh, "<", $bin_path)) {
+    binmode($bfh);
+    my $bdata = <$bfh>;
+    close($bfh);
+    if (defined($bdata) && index($bdata, "--status-json") >= 0) {
+      $has_st = 1;
+    }
+  }
+}
+print STDOUT "${id_v}|${ver_v}|${has_st}";
+' "${INFO_PLIST}" "${APP_MAIN_BIN}" 2>/dev/null || true)"
+    fi
+    if [[ -z "${PERL_META_BIN}" ]] && declare -F resolve_fast_python3 >/dev/null 2>&1; then
+      resolve_fast_python3
+      if [[ -n "${FAST_PYTHON3:-}" ]]; then
+        BUNDLE_META_PAIR="$(run_python_plist_meta "${FAST_PYTHON3}")"
+      fi
     fi
   fi
   if [[ "${BUNDLE_META_PAIR}" == *"|"* ]]; then
     BUNDLE_ID="${BUNDLE_META_PAIR%%|*}"
-    BUNDLE_VERSION_RAW="${BUNDLE_META_PAIR#*|}"
+    _META_REST="${BUNDLE_META_PAIR#*|}"
+    BUNDLE_VERSION_RAW="${_META_REST%%|*}"
+    if [[ "${_META_REST}" == *"|"* ]]; then
+      BUNDLE_HAS_STATUS_JSON="${_META_REST##*|}"
+    fi
   fi
   if [[ -z "${BUNDLE_ID}" || ! "${BUNDLE_VERSION_RAW}" =~ ^[0-9]+$ ]]; then
     echo "❌ 无法结构化解析现有应用 Info.plist 的 CFBundleIdentifier 或纯数字 CFBundleVersion（${INFO_PLIST}），已中止安装！" >&2
@@ -617,12 +878,6 @@ sys.stdout.write(f"{bid.strip()}|{str(bver).strip()}")
     echo "❌ 现有应用 CFBundleIdentifier 校验不匹配（${BUNDLE_ID:-unknown}），已拒绝停止未知进程！" >&2
     exit 1
   fi
-  for bin_rel in "Contents/MacOS/ARMuxSafe" "Contents/MacOS/pockethud-voice-bridge"; do
-    if [[ -L "${APP_BUNDLE}/${bin_rel}" ]]; then
-      echo "❌ 检测到异常符号链接可执行文件: ${APP_BUNDLE}/${bin_rel}，已中止安装！" >&2
-      exit 1
-    fi
-  done
 fi
 
 STATE_ROOT_DIR="${ARMUX_STATE_DIR_OVERRIDE:-${TARGET_HOME}/.pockethud-voice}"
@@ -630,7 +885,7 @@ IPC_RUN_DIR="${ARMUX_IPC_RUN_DIR_OVERRIDE:-${STATE_ROOT_DIR}/run}"
 SAW_IPC_STATUS_JSON=0
 
 if [[ -e "${APP_BUNDLE}" && -x "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" && "${BUNDLE_VERSION_RAW}" =~ ^[0-9]+$ && "${BUNDLE_VERSION_RAW}" -ge 10704902 ]]; then
-  if LC_ALL=C grep -aq -- "--status-json" "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" 2>/dev/null; then
+  if [[ "${BUNDLE_HAS_STATUS_JSON}" == "1" ]]; then
     resolve_fast_python3
     LIVE_STATUS_RAW=""
     if [[ -n "${FAST_PYTHON3}" ]]; then
@@ -676,9 +931,9 @@ if [[ -e "${IPC_RUN_DIR}" ]]; then
     exit 1
   fi
   if [[ "${HOST_OS}" == "Darwin" ]]; then
-    DIR_STAT="$(stat -f '%u:%Lp' "${IPC_RUN_DIR}")"
+    DIR_STAT="$(LC_ALL=C stat -f '%u:%Lp' "${IPC_RUN_DIR}")"
   else
-    DIR_STAT="$(stat -c '%u:%a' "${IPC_RUN_DIR}")"
+    DIR_STAT="$(LC_ALL=C stat -c '%u:%a' "${IPC_RUN_DIR}")"
   fi
   DIR_UID="${DIR_STAT%%:*}"
   DIR_PERM="${DIR_STAT##*:}"

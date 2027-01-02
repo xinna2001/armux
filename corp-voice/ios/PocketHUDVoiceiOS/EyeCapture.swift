@@ -191,6 +191,7 @@ final class EyePlane {
                 } else {
                     detachContext.render(scaledSource, to: detachedBuf, bounds: detBounds, colorSpace: EyeComposition.colorSpace)
                 }
+                detachContext.clearCaches()
             }
             let freshDetached = CIImage(cvPixelBuffer: detachedBuf)
             lock.lock()
@@ -225,44 +226,46 @@ final class EyePlane {
 
         // Step 3: Composite workspace into output buffer pool on snapQueue, guarded by `snapGen` against `put(nil)` races!
         let performRender = { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            guard self.generation == snapGen else {
+            autoreleasepool {
+                guard let self else { return }
+                self.lock.lock()
+                guard self.generation == snapGen else {
+                    self.lock.unlock()
+                    return
+                }
+                let activePool = Self.ensurePool(
+                    pool: &self.pool,
+                    poolW: &self.poolWidth,
+                    poolH: &self.poolHeight,
+                    width: outW,
+                    height: outH
+                )
                 self.lock.unlock()
-                return
-            }
-            let activePool = Self.ensurePool(
-                pool: &self.pool,
-                poolW: &self.poolWidth,
-                poolH: &self.poolHeight,
-                width: outW,
-                height: outH
-            )
-            self.lock.unlock()
 
-            var outBuf: CVPixelBuffer?
-            if let activePool {
-                let aux = [kCVPixelBufferPoolAllocationThresholdKey: 4] as CFDictionary
-                _ = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, activePool, aux, &outBuf)
-            }
-            if let outBuf {
-                self.snapContext.render(preScaled, to: outBuf, bounds: targetBounds, colorSpace: EyeComposition.colorSpace)
-                let detachedImage = CIImage(cvPixelBuffer: outBuf)
-                self.lock.lock()
-                if self.generation == snapGen {
-                    self.value = detachedImage
-                    self.lastKey = key
-                    self.focusProgress = clampedFocus
-                    self.updated = CACurrentMediaTime()
-                    self.snapInFlight = false
+                var outBuf: CVPixelBuffer?
+                if let activePool {
+                    let aux = [kCVPixelBufferPoolAllocationThresholdKey: 4] as CFDictionary
+                    _ = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, activePool, aux, &outBuf)
                 }
-                self.lock.unlock()
-            } else {
-                self.lock.lock()
-                if self.generation == snapGen {
-                    self.snapInFlight = false
+                if let outBuf {
+                    self.snapContext.render(preScaled, to: outBuf, bounds: targetBounds, colorSpace: EyeComposition.colorSpace)
+                    let detachedImage = CIImage(cvPixelBuffer: outBuf)
+                    self.lock.lock()
+                    if self.generation == snapGen {
+                        self.value = detachedImage
+                        self.lastKey = key
+                        self.focusProgress = clampedFocus
+                        self.updated = CACurrentMediaTime()
+                        self.snapInFlight = false
+                    }
+                    self.lock.unlock()
+                } else {
+                    self.lock.lock()
+                    if self.generation == snapGen {
+                        self.snapInFlight = false
+                    }
+                    self.lock.unlock()
                 }
-                self.lock.unlock()
             }
         }
         if wasEmpty {

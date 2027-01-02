@@ -3,6 +3,7 @@ import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
+import IOSurface
 import QuartzCore
 
 // Only the session and audio transport are mocked. No hardware access.
@@ -580,10 +581,17 @@ func testMovie() throws {
     ]
     precondition(CVPixelBufferPoolCreate(nil, abaPoolAttrs, abaPxAttrs as CFDictionary, &abaPool) == kCVReturnSuccess)
     let reusePlane = EyePlane()
+    let reuseQueue = Mirror(reflecting:reusePlane).children.first { $0.label == "snapQueue" }!.value as! DispatchQueue
     let abaLimitTwo = [kCVPixelBufferPoolAllocationThresholdKey: 2] as CFDictionary
     func fillPoolBuffer(_ bgra: UInt32) -> CVPixelBuffer {
         var pb: CVPixelBuffer?
-        precondition(CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, abaPool!, abaLimitTwo, &pb) == kCVReturnSuccess)
+        var rc = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, abaPool!, abaLimitTwo, &pb)
+        for _ in 0..<20 where rc == kCVReturnWouldExceedAllocationThreshold {
+            CVPixelBufferPoolFlush(abaPool!, [])
+            Thread.sleep(forTimeInterval:0.005)
+            rc = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, abaPool!, abaLimitTwo, &pb)
+        }
+        precondition(rc == kCVReturnSuccess, "2-buffer CVPixelBufferPool allocation failed: \(rc)")
         let b = pb!
         CVPixelBufferLockBaseAddress(b, [])
         let words = CVPixelBufferGetBaseAddress(b)!.assumingMemoryBound(to:UInt32.self)
@@ -591,8 +599,8 @@ func testMovie() throws {
         CVPixelBufferUnlockBaseAddress(b, [])
         return b
     }
-    func sampleReusable(_ pb: CVPixelBuffer) {
-        let tok = UInt(bitPattern:Unmanaged.passUnretained(pb).toOpaque())
+    func sampleReusable(_ pb: CVPixelBuffer, tokenOverride: UInt? = nil) {
+        let tok = tokenOverride ?? UInt(bitPattern:Unmanaged.passUnretained(pb).toOpaque())
         let seed = EyePlane.pixelBufferContentSeed(pb)
         let cropped = EyeComposition.viewport(CIImage(cvPixelBuffer:pb), zoom:2.0, cursor:CGPoint(x:0.375, y:0.5))
         let ext = cropped.extent
@@ -607,31 +615,42 @@ func testMovie() throws {
     }
     var activeDisplayed: CVPixelBuffer?
     var ptrA: UInt = 0, ptrC: UInt = 0
+    var surfIdA: IOSurfaceID = 0, surfIdC: IOSurfaceID = 0
     autoreleasepool {
         let bufA = fillPoolBuffer(0xffff0000) // Red
         ptrA = UInt(bitPattern:Unmanaged.passUnretained(bufA).toOpaque())
+        surfIdA = IOSurfaceGetID(CVPixelBufferGetIOSurface(bufA)!.takeUnretainedValue())
         activeDisplayed = bufA
         sampleReusable(bufA)
     }
+    reuseQueue.sync {}
     let abaOutA = planeRGBA(reusePlane)
     autoreleasepool {
         let bufB = fillPoolBuffer(0xff00ff00) // Green replaces Red
         activeDisplayed = bufB
     }
     autoreleasepool {
-        let bufC = fillPoolBuffer(0xff0000ff) // Blue reuses Red's pooled buffer!
+        let bufC = fillPoolBuffer(0xff0000ff) // Blue reuses Red's pooled surface!
         ptrC = UInt(bitPattern:Unmanaged.passUnretained(bufC).toOpaque())
+        surfIdC = IOSurfaceGetID(CVPixelBufferGetIOSurface(bufC)!.takeUnretainedValue())
         activeDisplayed = bufC
+        #if arch(arm64)
         sampleReusable(bufC)
+        #else
+        sampleReusable(bufC, tokenOverride:ptrA)
+        #endif
     }
-    let reuseQueue = Mirror(reflecting:reusePlane).children.first { $0.label == "snapQueue" }!.value as! DispatchQueue
     reuseQueue.sync {}
     let abaOutC = planeRGBA(reusePlane)
     withExtendedLifetime(activeDisplayed) {}
     activeDisplayed = nil
+    precondition(surfIdA != 0 && surfIdA == surfIdC,
+                 "Expected 2-buffer CVPixelBufferPool to reuse IOSurface A for frame C (\(surfIdA) vs \(surfIdC))")
+    #if arch(arm64)
     precondition(ptrA == ptrC, "Expected 2-buffer CVPixelBufferPool to reuse buffer A address for frame C")
+    #endif
     precondition(abaOutA[0] == 255 && abaOutA[2] == 0 && abaOutC[0] == 0 && abaOutC[2] == 255,
-                 "CVPixelBufferPool A->B->A reuse (reusedPtr=\(ptrA == ptrC)) must update Red->Blue: \(abaOutA)->\(abaOutC)")
+                 "CVPixelBufferPool A->B->A reuse (reusedSurf=\(surfIdA == surfIdC), reusedPtr=\(ptrA == ptrC)) must update Red->Blue: \(abaOutA)->\(abaOutC)")
 
     let target = FileManager.default.temporaryDirectory.appendingPathComponent("armux-test-\(UUID()).mp4")
     defer { try? FileManager.default.removeItem(at:target) }
