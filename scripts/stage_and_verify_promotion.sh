@@ -320,15 +320,17 @@ for _tmp_try in 1 2 3 4 5 6 7 8; do
   fi
 done
 if [[ -z "${TMP_PKG}" ]]; then
-  TMP_PKG="$(mktemp "${TMP_BASE_DIR}/ARMuxSafe.XXXXXX.pkg")"
+  TMP_PKG="$(umask 077 && mktemp "${TMP_BASE_DIR}/ARMuxSafe.XXXXXX.pkg")"
 fi
+TMP_SHA_FILE="${TMP_PKG}.sha256"
+DOWNLOADED_PKG_SHA256=""
 ACTIVE_CURL_PID=""
 cleanup_installer_temp() {
   if [[ -n "${ACTIVE_CURL_PID:-}" ]]; then
     kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
     wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
   fi
-  rm -f "${TMP_PKG}"
+  rm -f "${TMP_PKG}" "${TMP_SHA_FILE}"
 }
 trap 'cleanup_installer_temp' EXIT
 
@@ -336,6 +338,7 @@ download_with_speed_guarded_mirror() {
   local primary_url="${1}"
   local mirror_url="${2}"
   local out_file="${3}"
+  local sha_file="${4}"
   local ttfb_limit_sec="${ARMUX_PRIMARY_TTFB_LIMIT_SEC:-2.8}"
   local window_sec="${ARMUX_PRIMARY_WINDOW_SEC:-2.0}"
   local min_bps="${ARMUX_PRIMARY_MIN_BYTES_PER_SEC:-102400}"
@@ -354,153 +357,527 @@ download_with_speed_guarded_mirror() {
   if [[ -n "${perl_bin}" ]]; then
     local dl_rc=0
     "${perl_bin}" -e '
+use Digest::SHA ();
+use Errno qw(EINTR EAGAIN EWOULDBLOCK);
+use Fcntl qw(O_WRONLY O_CREAT O_TRUNC);
+use IO::Socket::INET ();
 use Time::HiRes ();
-my ($primary_url, $mirror_url, $out_file, $ttfb_limit, $win_sec, $min_bps) = @ARGV;
+
+my ($primary_url, $mirror_url, $out_file, $sha_file, $ttfb_limit, $win_sec, $min_bps) = @ARGV;
 my $curl_bin = (-x "/usr/bin/curl") ? "/usr/bin/curl" : "curl";
-unlink($out_file);
+umask(0077);
 my $has_mono = eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); 1 } ? 1 : 0;
 sub mono_now {
   return $has_mono ? Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) : Time::HiRes::time();
 }
+
 my $t_start = mono_now();
-pipe(my $rd, my $wr) or exit(1);
-my $pid = fork();
-exit(1) unless defined($pid);
-if ($pid == 0) {
-  close($rd);
-  open(STDOUT, ">&", $wr) or CORE::exit(127);
-  close($wr);
-  $ENV{LC_ALL} = "C";
-  exec($curl_bin, "-fL", "-N", "-sS", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", "3", "--max-time", "600", $primary_url);
-  CORE::exit(127);
-}
-close($wr);
-open(my $out_fh, ">", $out_file) or do { kill(9, $pid); exit(1); };
+sysopen(my $out_fh, $out_file, O_WRONLY | O_CREAT | O_TRUNC, 0600) or exit(1);
+chmod(0600, $out_fh);
 binmode($out_fh);
+
+my $active_pid = 0;
+my $active_rd = undef;
+my $active_sock = undef;
+
+my $reap_child = sub {
+  if (defined($active_rd)) {
+    close($active_rd);
+    $active_rd = undef;
+  }
+  if ($active_pid && $active_pid > 0) {
+    kill(9, $active_pid);
+    waitpid($active_pid, 0);
+    $active_pid = 0;
+  }
+  if (defined($active_sock)) {
+    close($active_sock);
+    $active_sock = undef;
+  }
+};
 
 my $cleanup_and_exit = sub {
   my ($code) = @_;
+  $reap_child->();
   close($out_fh);
-  close($rd);
-  if ($pid && $pid > 0) {
-    kill(9, $pid);
-    waitpid($pid, 0);
-    $pid = 0;
-  }
+  unlink($out_file);
+  unlink($sha_file);
   exit($code);
 };
 $SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { $cleanup_and_exit->(130); };
 
-my $fallback_to_mirror = sub {
-  close($out_fh);
-  close($rd);
-  if ($pid && $pid > 0) {
-    kill(9, $pid);
-    waitpid($pid, 0);
-    $pid = 0;
+sub parse_direct_http {
+  my ($u) = @_;
+  return () unless defined($u) && $u =~ /^http:\/\/(\[[0-9A-Fa-f:]+\]|[^\/:?#]+)(?::([0-9]+))?(\/[^\s#]*)?$/i;
+  my $raw_host = $1;
+  my $port = defined($2) ? int($2) : 80;
+  return () if $port < 1 || $port > 65535;
+  my $path = (defined($3) && $3 ne "") ? $3 : "/";
+  my $conn_host = $raw_host;
+  $conn_host =~ s/^\[|\]$//g;
+  my $host_hdr = ($port == 80) ? $raw_host : "${raw_host}:${port}";
+  my $px = $ENV{http_proxy} || $ENV{HTTP_PROXY} || $ENV{all_proxy} || $ENV{ALL_PROXY} || "";
+  if ($px ne "") {
+    my $lc_h = lc($conn_host);
+    my $bypass = ($lc_h eq "127.0.0.1" || $lc_h eq "localhost" || $lc_h eq "::1") ? 1 : 0;
+    if (!$bypass) {
+      my $np = $ENV{no_proxy} || $ENV{NO_PROXY} || "";
+      for my $tok (split(/\s*,\s*/, lc($np))) {
+        next if $tok eq "";
+        $tok =~ s/^\.//;
+        if ($tok eq "*" || $lc_h eq $tok || (length($lc_h) > length($tok) && substr($lc_h, -(length($tok) + 1)) eq ("." . $tok))) {
+          $bypass = 1;
+          last;
+        }
+      }
+    }
+    return () unless $bypass;
   }
-  unlink($out_file);
-  print STDOUT "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载...\n";
-  STDOUT->flush();
-  $ENV{LC_ALL} = "C";
-  my @m_args = ($curl_bin, "-fL", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", "8", "--speed-time", "10", "--speed-limit", "16384", "--max-time", "600");
-  if (-t STDERR) {
-    push @m_args, "--progress-bar";
-  } else {
-    push @m_args, "-sS";
+  return ($conn_host, $port, $path, $host_hdr);
+}
+
+sub resolve_redirect_url {
+  my ($base_u, $loc) = @_;
+  return $loc if $loc =~ /^https?:\/\//i;
+  if ($base_u =~ /^(https?:\/\/[^\/?#]+)(\/[^?#]*)?/i) {
+    my $origin = $1;
+    my $bpath = defined($2) ? $2 : "/";
+    return "${origin}${loc}" if substr($loc, 0, 1) eq "/";
+    $bpath =~ s/[^\/]*$//;
+    return "${origin}${bpath}${loc}";
   }
-  push @m_args, ($mirror_url, "-o", $out_file);
-  exec(@m_args);
-  CORE::exit(1);
+  return $loc;
+}
+
+my $write_sha_and_finish = sub {
+  my ($hex) = @_;
+  close($out_fh) or $cleanup_and_exit->(1);
+  if (defined($sha_file) && $sha_file ne "") {
+    sysopen(my $sfh, $sha_file, O_WRONLY | O_CREAT | O_TRUNC, 0600) or $cleanup_and_exit->(1);
+    chmod(0600, $sfh);
+    my $line = "${hex}\n";
+    my $len = length($line);
+    my $w = syswrite($sfh, $line, $len);
+    close($sfh) or $cleanup_and_exit->(1);
+    $cleanup_and_exit->(1) if !defined($w) || $w != $len;
+  }
+  exit(0);
 };
 
-my $sz = 0;
-my $first_body_t = undef;
-my @hist = ();
-my $eof = 0;
-my $fn = fileno($rd);
+my $stream_via_curl = sub {
+  my ($u, $is_mirror, $t_ref) = @_;
+  seek($out_fh, 0, 0) or $cleanup_and_exit->(1);
+  truncate($out_fh, 0) or $cleanup_and_exit->(1);
+  my $sha = Digest::SHA->new(256);
+  my $cur_ttfb = $is_mirror ? 15.0 : $ttfb_limit;
+  my $cur_win  = $is_mirror ? 10.0 : $win_sec;
+  my $cur_bps  = $is_mirror ? 16384 : $min_bps;
+  my $conn_to  = $is_mirror ? "8" : "3";
 
-while (!$eof) {
-  my $rem_wait = 0.015;
-  if (!defined($first_body_t)) {
-    my $left = $ttfb_limit - (mono_now() - $t_start);
-    if ($left <= 0) {
-      $fallback_to_mirror->();
-    }
-    $rem_wait = ($left < 0.025) ? $left : 0.025;
+  pipe(my $rd, my $wr) or return (0, "pipe_err", "");
+  my $pid = fork();
+  if (!defined($pid)) {
+    close($rd);
+    close($wr);
+    return (0, "fork_err", "");
   }
-  my $rin = "";
-  vec($rin, $fn, 1) = 1;
-  my $nfound = select(my $rout = $rin, undef, undef, $rem_wait);
-  my $now = mono_now();
-  if ($nfound && $nfound > 0 && vec($rout, $fn, 1)) {
-    while (1) {
-      my $n = sysread($rd, my $buf, 65536);
-      if (defined($n) && $n > 0) {
-        my $off = 0;
-        while ($off < $n) {
-          my $w = syswrite($out_fh, $buf, $n - $off, $off);
-          if (!defined($w) || $w <= 0) { $cleanup_and_exit->(1); }
-          $off += $w;
+  if ($pid == 0) {
+    close($rd);
+    open(STDOUT, ">&", $wr) or CORE::exit(127);
+    close($wr);
+    $ENV{LC_ALL} = "C";
+    my @c_args = ($curl_bin, "-fL", "-N", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", $conn_to, "--max-time", "600");
+    if ($is_mirror && -t STDERR) {
+      push @c_args, "--progress-bar";
+    } else {
+      push @c_args, "-sS";
+    }
+    push @c_args, $u;
+    exec(@c_args);
+    CORE::exit(127);
+  }
+  close($wr);
+  $active_pid = $pid;
+  $active_rd = $rd;
+
+  my $sz = 0;
+  my $first_body_t = undef;
+  my @hist = ();
+  my $eof = 0;
+  my $fn = fileno($rd);
+
+  while (!$eof) {
+    my $wait_s = 0.040;
+    if (!defined($first_body_t)) {
+      my $left = $cur_ttfb - (mono_now() - $t_ref);
+      if ($left <= 0) {
+        $reap_child->();
+        return (0, "ttfb_timeout", "");
+      }
+      $wait_s = $left;
+    }
+    my $rin = "";
+    vec($rin, $fn, 1) = 1;
+    my $nfound = select(my $rout = $rin, undef, undef, $wait_s);
+    if ($nfound && $nfound > 0 && vec($rout, $fn, 1)) {
+      while (1) {
+        my $n = sysread($rd, my $buf, 65536);
+        if (defined($n) && $n > 0) {
+          my $off = 0;
+          while ($off < $n) {
+            my $w = syswrite($out_fh, $buf, $n - $off, $off);
+            if (!defined($w) || $w <= 0) { $cleanup_and_exit->(1); }
+            $off += $w;
+          }
+          $sha->add($buf);
+          $sz += $n;
+          my $now = mono_now();
+          if (!defined($first_body_t)) {
+            if (($now - $t_ref) <= $cur_ttfb) {
+              $first_body_t = $now;
+              @hist = ([$now, $sz]);
+            } else {
+              $reap_child->();
+              return (0, "ttfb_late", "");
+            }
+          }
+          my $probe = "";
+          vec($probe, $fn, 1) = 1;
+          last unless (select(my $prout = $probe, undef, undef, 0) || 0) > 0;
+        } elsif (defined($n) && $n == 0) {
+          $eof = 1;
+          last;
+        } elsif ($! == EINTR || $! == EAGAIN || $! == EWOULDBLOCK) {
+          last;
+        } else {
+          $reap_child->();
+          return (0, "read_err", "");
         }
-        $sz += $n;
-        $now = mono_now();
-        if (!defined($first_body_t)) {
-          if (($now - $t_start) <= $ttfb_limit) {
-            $first_body_t = $now;
-            @hist = ([$now, $sz]);
+      }
+    }
+    last if $eof;
+    my $now = mono_now();
+    if (!defined($first_body_t)) {
+      if (($now - $t_ref) >= $cur_ttfb) {
+        $reap_child->();
+        return (0, "ttfb_timeout", "");
+      }
+    } else {
+      push @hist, [$now, $sz];
+      while (@hist > 1 && ($now - $hist[1][0]) >= $cur_win) {
+        shift @hist;
+      }
+      my $dt = $now - $hist[0][0];
+      if ($dt >= $cur_win && ($sz - $hist[0][1]) < ($cur_bps * $dt)) {
+        $reap_child->();
+        return (0, "slow_window", "");
+      }
+    }
+  }
+
+  close($rd);
+  $active_rd = undef;
+  my $reaped = waitpid($pid, 0);
+  my $ok_exit = ($reaped == $pid && $? == 0);
+  $active_pid = 0;
+  if ($ok_exit && defined($first_body_t) && $sz > 0) {
+    return (1, "ok", $sha->hexdigest);
+  }
+  return (0, "curl_exit", "");
+};
+
+my $transfer_url;
+$transfer_url = sub {
+  my ($u, $is_mirror, $t_ref) = @_;
+  my $cur_u = $u;
+  my $cur_ttfb = $is_mirror ? 15.0 : $ttfb_limit;
+  my $cur_win  = $is_mirror ? 10.0 : $win_sec;
+  my $cur_bps  = $is_mirror ? 16384 : $min_bps;
+  my $conn_cap = $is_mirror ? 8.0 : 3.0;
+
+  for (my $redir = 0; $redir <= 5; $redir++) {
+    my ($chost, $cport, $cpath, $hhdr) = parse_direct_http($cur_u);
+    if (!defined($chost)) {
+      return $stream_via_curl->($cur_u, $is_mirror, $t_ref);
+    }
+
+    seek($out_fh, 0, 0) or $cleanup_and_exit->(1);
+    truncate($out_fh, 0) or $cleanup_and_exit->(1);
+    my $sha = Digest::SHA->new(256);
+
+    my $rem_budget = $cur_ttfb - (mono_now() - $t_ref);
+    return (0, "ttfb_timeout", "") if $rem_budget <= 0;
+    my $eff_to = ($rem_budget < $conn_cap) ? $rem_budget : $conn_cap;
+
+    my $sock = IO::Socket::INET->new(
+      PeerHost => $chost,
+      PeerPort => $cport,
+      Proto    => "tcp",
+      Timeout  => $eff_to,
+    );
+    return (0, "connect_err", "") unless defined($sock);
+    binmode($sock);
+    $active_sock = $sock;
+
+    my $req = "GET ${cpath} HTTP/1.1\r\nHost: ${hhdr}\r\nUser-Agent: ARMux-Safe-Installer\r\nAccept: */*\r\nConnection: close\r\n\r\n";
+    my $rlen = length($req);
+    my $roff = 0;
+    while ($roff < $rlen) {
+      my $w = syswrite($sock, $req, $rlen - $roff, $roff);
+      if (!defined($w) || $w <= 0) {
+        next if defined($!) && ($! == EINTR);
+        $reap_child->();
+        return (0, "write_req_err", "");
+      }
+      $roff += $w;
+    }
+
+    my $fn = fileno($sock);
+    my $hbuf = "";
+    my $hend = -1;
+    my $hsep_len = 4;
+    while ($hend < 0) {
+      my $left = $cur_ttfb - (mono_now() - $t_ref);
+      if ($left <= 0) {
+        $reap_child->();
+        return (0, "ttfb_timeout", "");
+      }
+      my $rin = "";
+      vec($rin, $fn, 1) = 1;
+      my $nf = select(my $rout = $rin, undef, undef, $left);
+      if (!$nf || $nf <= 0 || !vec($rout, $fn, 1)) {
+        if ((mono_now() - $t_ref) >= $cur_ttfb) {
+          $reap_child->();
+          return (0, "ttfb_timeout", "");
+        }
+        next;
+      }
+      my $n = sysread($sock, my $chunk, 65536);
+      if (defined($n) && $n > 0) {
+        $hbuf .= $chunk;
+        $hend = index($hbuf, "\r\n\r\n");
+        if ($hend >= 0) {
+          $hsep_len = 4;
+          last;
+        }
+        my $alt = index($hbuf, "\n\n");
+        if ($alt >= 0) {
+          $hend = $alt;
+          $hsep_len = 2;
+          last;
+        }
+        if (length($hbuf) > 65536) {
+          $reap_child->();
+          return (0, "hdr_overflow", "");
+        }
+      } elsif (!defined($n) && ($! == EINTR || $! == EAGAIN || $! == EWOULDBLOCK)) {
+        next;
+      } else {
+        $reap_child->();
+        return (0, "hdr_eof", "");
+      }
+    }
+
+    my $hdr_raw = substr($hbuf, 0, $hend);
+    my $body_init = substr($hbuf, $hend + $hsep_len);
+    if ($hdr_raw !~ /^HTTP\/1\.[01]\s+([0-9]{3})\b/m) {
+      $reap_child->();
+      return (0, "bad_status", "");
+    }
+    my $status = int($1);
+    if ($status == 301 || $status == 302 || $status == 303 || $status == 307 || $status == 308) {
+      if ($hdr_raw =~ /^Location:[ \t]*([^\r\n]+)/mi) {
+        my $loc = $1;
+        $loc =~ s/[ \t]+$//;
+        $reap_child->();
+        $cur_u = resolve_redirect_url($cur_u, $loc);
+        next;
+      }
+      $reap_child->();
+      return (0, "redir_no_loc", "");
+    }
+    if ($status != 200) {
+      $reap_child->();
+      return (0, "http_${status}", "");
+    }
+
+    my $exp_len = undef;
+    if ($hdr_raw =~ /^Content-Length:[ \t]*([0-9]+)[ \t]*\r?$/mi) {
+      $exp_len = int($1);
+    }
+    my $is_chunked = ($hdr_raw =~ /^Transfer-Encoding:[^\r\n]*\bchunked\b/mi) ? 1 : 0;
+
+    my $sz = 0;
+    my $first_body_t = undef;
+    my @hist = ();
+    my $fail_reason = "";
+
+    my $emit_body = sub {
+      my ($b) = @_;
+      my $bl = length($b);
+      return 1 if $bl == 0;
+      if (!$is_chunked && defined($exp_len) && ($sz + $bl) > $exp_len) {
+        $bl = $exp_len - $sz;
+        $b = substr($b, 0, $bl);
+        return 1 if $bl <= 0;
+      }
+      my $off = 0;
+      while ($off < $bl) {
+        my $w = syswrite($out_fh, $b, $bl - $off, $off);
+        if (!defined($w) || $w <= 0) { $cleanup_and_exit->(1); }
+        $off += $w;
+      }
+      $sha->add($b);
+      $sz += $bl;
+      my $now = mono_now();
+      if (!defined($first_body_t)) {
+        if (($now - $t_ref) <= $cur_ttfb) {
+          $first_body_t = $now;
+          @hist = ([$now, $sz]);
+        } else {
+          $fail_reason = "ttfb_late";
+          return 0;
+        }
+      }
+      return 1;
+    };
+
+    my $cbuf = "";
+    my $chunk_done = 0;
+    my $feed_wire = sub {
+      my ($wire) = @_;
+      return 1 if length($wire) == 0;
+      if (!$is_chunked) {
+        return $emit_body->($wire);
+      }
+      $cbuf .= $wire;
+      while (!$chunk_done) {
+        my $le = index($cbuf, "\r\n");
+        last if $le < 0;
+        my $sz_line = substr($cbuf, 0, $le);
+        $sz_line =~ s/;.*$//;
+        $sz_line =~ s/^\s+|\s+$//g;
+        if ($sz_line !~ /^[0-9A-Fa-f]+$/) {
+          $fail_reason = "bad_chunk_hdr";
+          return 0;
+        }
+        my $csz = hex($sz_line);
+        if ($csz == 0) {
+          last if length($cbuf) < ($le + 4);
+          $chunk_done = 1;
+          last;
+        }
+        last if length($cbuf) < ($le + 2 + $csz + 2);
+        my $payload = substr($cbuf, $le + 2, $csz);
+        substr($cbuf, 0, $le + 2 + $csz + 2, "");
+        return 0 unless $emit_body->($payload);
+      }
+      return 1;
+    };
+
+    if (length($body_init) > 0) {
+      if (!$feed_wire->($body_init)) {
+        $reap_child->();
+        return (0, $fail_reason || "init_body_err", "");
+      }
+    }
+
+    my $eof = 0;
+    while (!$eof && !$chunk_done && !(defined($exp_len) && !$is_chunked && $sz >= $exp_len)) {
+      my $wait_s = 0.040;
+      if (!defined($first_body_t)) {
+        my $left = $cur_ttfb - (mono_now() - $t_ref);
+        if ($left <= 0) {
+          $reap_child->();
+          return (0, "ttfb_timeout", "");
+        }
+        $wait_s = $left;
+      }
+      my $rin = "";
+      vec($rin, $fn, 1) = 1;
+      my $nf = select(my $rout = $rin, undef, undef, $wait_s);
+      if ($nf && $nf > 0 && vec($rout, $fn, 1)) {
+        while (1) {
+          my $n = sysread($sock, my $rbuf, 65536);
+          if (defined($n) && $n > 0) {
+            if (!$feed_wire->($rbuf)) {
+              $reap_child->();
+              return (0, $fail_reason || "body_err", "");
+            }
+            last if $chunk_done || (defined($exp_len) && !$is_chunked && $sz >= $exp_len);
+            my $probe = "";
+            vec($probe, $fn, 1) = 1;
+            last unless (select(my $prout = $probe, undef, undef, 0) || 0) > 0;
+          } elsif (defined($n) && $n == 0) {
+            $eof = 1;
+            last;
+          } elsif ($! == EINTR || $! == EAGAIN || $! == EWOULDBLOCK) {
+            last;
           } else {
-            $fallback_to_mirror->();
+            $reap_child->();
+            return (0, "sock_read_err", "");
           }
         }
-        my $probe = "";
-        vec($probe, $fn, 1) = 1;
-        last unless (select(my $prout = $probe, undef, undef, 0) || 0) > 0;
-      } elsif (defined($n) && $n == 0) {
-        $eof = 1;
-        last;
+      }
+      last if $eof || $chunk_done || (defined($exp_len) && !$is_chunked && $sz >= $exp_len);
+      my $now = mono_now();
+      if (!defined($first_body_t)) {
+        if (($now - $t_ref) >= $cur_ttfb) {
+          $reap_child->();
+          return (0, "ttfb_timeout", "");
+        }
       } else {
-        last;
+        push @hist, [$now, $sz];
+        while (@hist > 1 && ($now - $hist[1][0]) >= $cur_win) {
+          shift @hist;
+        }
+        my $dt = $now - $hist[0][0];
+        if ($dt >= $cur_win && ($sz - $hist[0][1]) < ($cur_bps * $dt)) {
+          $reap_child->();
+          return (0, "slow_window", "");
+        }
       }
     }
+
+    $reap_child->();
+    if ($is_chunked && !$chunk_done) {
+      return (0, "incomplete_chunked", "");
+    }
+    if (!$is_chunked && defined($exp_len) && $sz != $exp_len) {
+      return (0, "incomplete_len", "");
+    }
+    if (defined($first_body_t) && $sz > 0) {
+      return (1, "ok", $sha->hexdigest);
+    }
+    return (0, "empty_body", "");
   }
-  last if $eof;
-  $now = mono_now();
-  if (!defined($first_body_t)) {
-    if (($now - $t_start) >= $ttfb_limit) {
-      $fallback_to_mirror->();
-    }
-  } else {
-    push @hist, [$now, $sz];
-    while (@hist > 1 && ($now - $hist[1][0]) >= $win_sec) {
-      shift @hist;
-    }
-    my $dt = $now - $hist[0][0];
-    if ($dt >= $win_sec) {
-      my $gained = $sz - $hist[0][1];
-      if ($gained < ($min_bps * $dt)) {
-        $fallback_to_mirror->();
-      }
-    }
-  }
+  return (0, "too_many_redirects", "");
+};
+
+my ($ok1, $why1, $hex1) = $transfer_url->($primary_url, 0, $t_start);
+if ($ok1) {
+  $write_sha_and_finish->($hex1);
 }
 
-close($out_fh) or exit(1);
-close($rd);
-my $reaped = waitpid($pid, 0);
-my $primary_ok = ($reaped == $pid && $? == 0);
-$pid = 0;
-if ($primary_ok && defined($first_body_t) && $sz > 0) {
-  exit(0);
+my $t_decision = mono_now() - $t_start;
+if (($ENV{ARMUX_INSTALL_TIMING_STDERR} || "") eq "1") {
+  printf STDERR "ARMUX_SWITCH_TIMING reason=%s decision_s=%.6f\n", $why1, $t_decision;
 }
-$fallback_to_mirror->();
-' -- "${primary_url}" "${mirror_url}" "${out_file}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}" || dl_rc="${?}"
+print STDOUT "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载...\n";
+STDOUT->flush();
+
+my ($ok2, $why2, $hex2) = $transfer_url->($mirror_url, 1, mono_now());
+if ($ok2) {
+  $write_sha_and_finish->($hex2);
+}
+$cleanup_and_exit->(1);
+' -- "${primary_url}" "${mirror_url}" "${out_file}" "${sha_file}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}" || dl_rc="${?}"
     return "${dl_rc}"
   fi
 
   if ! LC_ALL=C curl -fL -sS --noproxy "127.0.0.1,localhost" --connect-timeout 3 --speed-time 2 --speed-limit 102400 --max-time 600 "${primary_url}" -o "${out_file}"; then
     echo "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载..."
-    rm -f "${out_file}"
+    : > "${out_file}"
     LC_ALL=C curl -fL -sS --noproxy "127.0.0.1,localhost" --connect-timeout 8 --speed-time 10 --speed-limit 16384 --max-time 600 "${mirror_url}" -o "${out_file}"
   fi
 }
@@ -509,13 +886,21 @@ echo "⬇️  正在下载 ARMUX-Safe-__DISPLAY_VER__ ..."
 if [[ -n "${ARMUX_INSTALL_PKG_URL_OVERRIDE:-}" && -z "${ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE:-}" ]]; then
   curl -fL -sS "${PKG_URL}" -o "${TMP_PKG}"
 else
-  download_with_speed_guarded_mirror "${PKG_URL}" "${MIRROR_PKG_URL}" "${TMP_PKG}"
+  download_with_speed_guarded_mirror "${PKG_URL}" "${MIRROR_PKG_URL}" "${TMP_PKG}" "${TMP_SHA_FILE}"
+  if [[ -s "${TMP_SHA_FILE}" ]]; then
+    read -r DOWNLOADED_PKG_SHA256 < "${TMP_SHA_FILE}" || true
+    rm -f "${TMP_SHA_FILE}"
+  fi
 fi
 
 if [[ -x "/usr/bin/openssl" ]]; then
-  RAW_PKG_DGST="$(LC_ALL=C /usr/bin/openssl dgst -sha256 "${TMP_PKG}")"
-  ACTUAL_PKG_SHA256="${RAW_PKG_DGST##*= }"
-  ACTUAL_PKG_SHA256="${ACTUAL_PKG_SHA256//[[:space:]]/}"
+  if [[ -n "${DOWNLOADED_PKG_SHA256:-}" ]]; then
+    ACTUAL_PKG_SHA256="${DOWNLOADED_PKG_SHA256}"
+  else
+    RAW_PKG_DGST="$(LC_ALL=C /usr/bin/openssl dgst -sha256 "${TMP_PKG}")"
+    ACTUAL_PKG_SHA256="${RAW_PKG_DGST##*= }"
+    ACTUAL_PKG_SHA256="${ACTUAL_PKG_SHA256//[[:space:]]/}"
+  fi
 elif command -v sha256sum >/dev/null 2>&1; then
   RAW_PKG_SHA256SUM="$(LC_ALL=C sha256sum "${TMP_PKG}")"
   ACTUAL_PKG_SHA256="${RAW_PKG_SHA256SUM%% *}"
@@ -614,7 +999,7 @@ if [[ -e "${APP_BUNDLE}" ]]; then
   APP_MAIN_BIN="${APP_BUNDLE}/Contents/MacOS/ARMuxSafe"
   run_python_plist_meta() {
     "${1}" -c '
-import os, plistlib, sys
+import os, plistlib, re, sys
 with open(sys.argv[1], "rb") as f:
     pl = plistlib.load(f)
 if not isinstance(pl, dict):
@@ -623,7 +1008,9 @@ bid = pl.get("CFBundleIdentifier", "")
 bver = pl.get("CFBundleVersion", "")
 if not isinstance(bid, str) or isinstance(bver, bool) or not isinstance(bver, (str, int)):
     sys.exit(1)
-if "\n" in bid or "|" in bid or "\n" in str(bver):
+bid_s = bid.strip()
+bver_s = str(bver).strip()
+if not bid_s or "\n" in bid or "|" in bid or not re.fullmatch(r"[0-9]+", bver_s):
     sys.exit(1)
 has_st = "0"
 bp = sys.argv[2]
@@ -631,7 +1018,7 @@ if os.path.isfile(bp) and not os.path.islink(bp):
     with open(bp, "rb") as bf:
         if b"--status-json" in bf.read():
             has_st = "1"
-sys.stdout.write(f"{bid.strip()}|{str(bver).strip()}|{has_st}")
+sys.stdout.write(f"{bid_s}|{bver_s}|{has_st}")
 ' "${INFO_PLIST}" "${APP_MAIN_BIN}" 2>/dev/null || true
   }
   if [[ -n "${FAST_PYTHON3:-}" ]]; then
@@ -744,6 +1131,24 @@ if (substr($raw, 0, 8) eq "bplist00") {
     $top{$kv->[1]} = $dec_scalar->($vref);
   }
 } else {
+  if (substr($raw, 0, 2) eq "\xFE\xFF") {
+    exit(1) if (length($raw) % 2) != 0;
+    require Encode;
+    $raw = Encode::encode("UTF-8", Encode::decode("UTF-16BE", substr($raw, 2)));
+  } elsif (substr($raw, 0, 2) eq "\xFF\xFE") {
+    exit(1) if (length($raw) % 2) != 0;
+    require Encode;
+    $raw = Encode::encode("UTF-8", Encode::decode("UTF-16LE", substr($raw, 2)));
+  } elsif ($raw =~ /^\x00</) {
+    exit(1) if (length($raw) % 2) != 0;
+    require Encode;
+    $raw = Encode::encode("UTF-8", Encode::decode("UTF-16BE", $raw));
+  } elsif ($raw =~ /^<\x00/) {
+    exit(1) if (length($raw) % 2) != 0;
+    require Encode;
+    $raw = Encode::encode("UTF-8", Encode::decode("UTF-16LE", $raw));
+  }
+
   sub unesc {
     my ($s) = @_;
     $s =~ s/&#x([0-9A-Fa-f]+);/chr(hex($1))/ge;
@@ -820,6 +1225,9 @@ if (substr($raw, 0, 8) eq "bplist00") {
       if ($vt eq "dict" || $vt eq "array") {
         skip_nested($vt, \$raw);
         $top{$k} = [$vt, ""];
+      } elsif ($vt eq "true" || $vt eq "false") {
+        $raw =~ /\G\s*<\/\Q$vt\E\s*>/gc or exit(1);
+        $top{$k} = ["bool", $vt];
       } elsif ($vt =~ /^(?:string|integer|real|data|date)$/) {
         $raw =~ /\G([^<]*)<\/\Q$vt\E\s*>/gc or exit(1);
         $top{$k} = [$vt, unesc($1)];
@@ -839,7 +1247,7 @@ my ($ver_t, $ver_v) = @{$top{"CFBundleVersion"}};
 exit(1) unless $id_t eq "string" && ($ver_t eq "string" || $ver_t eq "integer");
 $id_v =~ s/^\s+|\s+$//g;
 $ver_v =~ s/^\s+|\s+$//g;
-exit(1) if $id_v eq "" || $id_v =~ /[\n|]/ || $ver_v =~ /\n/;
+exit(1) if $id_v eq "" || $id_v =~ /[\n|]/ || $ver_v !~ /^[0-9]+$/;
 
 my $has_st = 0;
 if (defined($bin_path) && !-l $bin_path && -f $bin_path) {
@@ -855,22 +1263,20 @@ if (defined($bin_path) && !-l $bin_path && -f $bin_path) {
 print STDOUT "${id_v}|${ver_v}|${has_st}";
 ' "${INFO_PLIST}" "${APP_MAIN_BIN}" 2>/dev/null || true)"
     fi
-    if [[ -z "${PERL_META_BIN}" ]] && declare -F resolve_fast_python3 >/dev/null 2>&1; then
+    if [[ -z "${BUNDLE_META_PAIR}" ]] && declare -F resolve_fast_python3 >/dev/null 2>&1; then
       resolve_fast_python3
       if [[ -n "${FAST_PYTHON3:-}" ]]; then
         BUNDLE_META_PAIR="$(run_python_plist_meta "${FAST_PYTHON3}")"
       fi
     fi
   fi
-  if [[ "${BUNDLE_META_PAIR}" == *"|"* ]]; then
-    BUNDLE_ID="${BUNDLE_META_PAIR%%|*}"
-    _META_REST="${BUNDLE_META_PAIR#*|}"
-    BUNDLE_VERSION_RAW="${_META_REST%%|*}"
-    if [[ "${_META_REST}" == *"|"* ]]; then
-      BUNDLE_HAS_STATUS_JSON="${_META_REST##*|}"
-    fi
-  fi
-  if [[ -z "${BUNDLE_ID}" || ! "${BUNDLE_VERSION_RAW}" =~ ^[0-9]+$ ]]; then
+  # Match the entire record before consuming the numeric build and status flag.
+  BUNDLE_META_PATTERN='^([^|]+)[|]([0-9]+)[|]([01])$'
+  if [[ "${BUNDLE_META_PAIR}" =~ ${BUNDLE_META_PATTERN} ]]; then
+    BUNDLE_ID="${BASH_REMATCH[1]}"
+    BUNDLE_VERSION_RAW="${BASH_REMATCH[2]}"
+    BUNDLE_HAS_STATUS_JSON="${BASH_REMATCH[3]}"
+  else
     echo "❌ 无法结构化解析现有应用 Info.plist 的 CFBundleIdentifier 或纯数字 CFBundleVersion（${INFO_PLIST}），已中止安装！" >&2
     exit 1
   fi

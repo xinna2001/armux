@@ -3899,7 +3899,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                     self.assertNotEqual(rc2_nover, 0, f"Missing CFBundleVersion in Info.plist must fail closed under {loc}")
                     self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out2_nover)
 
-                    for bad_build_val in ("invalid", True):
+                    for bad_build_val in ("invalid", True, "10806900|suffix"):
                         with (fake_app / "Contents/Info.plist").open("wb") as pf:
                             plistlib.dump(
                                 {"CFBundleIdentifier": "com.pockethud.voice.macos", "CFBundleVersion": bad_build_val},
@@ -3912,6 +3912,19 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                             f"Non-numeric CFBundleVersion {bad_build_val!r} must fail closed under {loc}",
                         )
                         self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out2_badb)
+
+                    # Verify explicit <false></false> boolean & UTF-16 XML Info.plist compatibility
+                    explicit_bool_xml = plistlib.dumps(real_mac_plist).replace(b"<false/>", b"<false></false>")
+                    (fake_app / "Contents/Info.plist").write_bytes(explicit_bool_xml)
+                    rc2_expb, out2_expb, err2_expb = run_install_helper(loc)
+                    self.assertEqual(rc2_expb, 0, f"Explicit <false></false> XML plist failed under {loc}: {err2_expb}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out2_expb)
+
+                    utf16_xml = plistlib.dumps(real_mac_plist).decode("utf-8").replace("UTF-8", "UTF-16").encode("utf-16")
+                    (fake_app / "Contents/Info.plist").write_bytes(utf16_xml)
+                    rc2_u16, out2_u16, err2_u16 = run_install_helper(loc)
+                    self.assertEqual(rc2_u16, 0, f"UTF-16 XML plist failed under {loc}: {err2_u16}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out2_u16)
 
                     # Restore legacy 1.7.3 Info.plist for the saved-brightness check below
                     with (fake_app / "Contents/Info.plist").open("wb") as pf:
@@ -4085,6 +4098,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                                 "ARMUX_IPC_RUN_DIR_OVERRIDE": str(ipc_dir),
                                 "ARMUX_SKIP_PKGUTIL_CHECK": "1",
                                 "ARMUX_INSTALL_DRY_RUN": "1",
+                                "ARMUX_INSTALL_TIMING_STDERR": "1",
                             }
                             for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
                                 env_case.pop(pk, None)
@@ -4097,10 +4111,16 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                                 timeout=timeout_sec,
                             )
                             dt_sec = time.monotonic() - t_start
-                            leftover_pkgs = [p.name for p in case_tmp.glob("ARMuxSafe.*.pkg")]
+                            leftover_pkgs = [p.name for p in case_tmp.glob("ARMuxSafe.*")]
                             self.assertEqual(leftover_pkgs, [], f"Leftover temp pkg files under {loc}: {leftover_pkgs}")
                             out_txt = proc.stdout.decode("utf-8", errors="strict")
-                            _ = proc.stderr.decode("utf-8", errors="strict")
+                            err_txt = proc.stderr.decode("utf-8", errors="strict")
+                            for line in err_txt.splitlines():
+                                if line.startswith("ARMUX_SWITCH_TIMING "):
+                                    print(
+                                        f"[speed-gate loc={loc} path={primary_path}] {line} http_events={[(p, round(t, 4)) for p, t in http_events]} total_s={dt_sec:.4f}",
+                                        flush=True,
+                                    )
                             return proc.returncode, out_txt, dt_sec, list(http_events)
 
                         # 7a: Healthy fast primary (even if mirror is 503) -> stays on GitHub, zero mirror hits!
