@@ -2,8 +2,17 @@
 set -e
 
 CURRENT_EUID="$(/usr/bin/id -u 2>/dev/null || id -u)"
-PYTHON3_BIN="/usr/bin/python3"
-if [[ ! -x "${PYTHON3_BIN}" ]]; then
+PYTHON3_BIN=""
+for _py_cand in \
+  "/Library/Developer/CommandLineTools/usr/bin/python3" \
+  "/Applications/Xcode.app/Contents/Developer/usr/bin/python3" \
+  "/usr/bin/python3"; do
+  if [[ -x "${_py_cand}" ]]; then
+    PYTHON3_BIN="${_py_cand}"
+    break
+  fi
+done
+if [[ -z "${PYTHON3_BIN}" ]]; then
   PYTHON3_BIN="$(command -v python3 2>/dev/null || echo "/usr/bin/python3")"
 fi
 

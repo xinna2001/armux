@@ -38,7 +38,7 @@ extern char **environ;
 #endif
 
 #ifndef PHUD_BRIDGE_VERSION
-#define PHUD_BRIDGE_VERSION "1.8.5"
+#define PHUD_BRIDGE_VERSION "1.8.6"
 #endif
 
 /* Runtime IPC directory & legacy migration note:

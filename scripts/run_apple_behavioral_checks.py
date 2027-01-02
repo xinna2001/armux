@@ -509,9 +509,9 @@ enum UpdaterRoutePolicyCheck {{
 
 {vault_block}
 
-let builtMirrorUrl = UpdaterRoutePolicyCheck.buildConfiguredDomesticMirrorIpaUrl(version: "1.8.5")
+let builtMirrorUrl = UpdaterRoutePolicyCheck.buildConfiguredDomesticMirrorIpaUrl(version: "1.8.6")
 precondition(
-    builtMirrorUrl == "https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.8.5/com.pockethud.voice.ios.ipa",
+    builtMirrorUrl == "https://cnb.cool/xinna2001/armux/-/releases/download/voice-v1.8.6/com.pockethud.voice.ios.ipa",
     "Unexpected built-in iOS CNB mirror SideStore URL: \\(builtMirrorUrl)"
 )
 precondition(
@@ -1843,6 +1843,7 @@ final class CanvasHarness {{
     var streamEpoch: UInt64 = 5
     var formatVersion: UInt64 = 2
     var renderEpoch: UInt64 = 1
+    var desktopContentGeneration: UInt64 = 0
     var previewedStreamEpoch: UInt64 = 0
     var previewedFormatVersion: UInt64 = 0
     var onNeedVideoKeyframe: (() -> Void)?
@@ -2038,7 +2039,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path, help="Path to pocket-mac-hud repository root")
     parser.add_argument("--ipa", type=Path, default=None, help="Optional built iOS IPA for OTA HTTP verification")
-    parser.add_argument("--version", default="1.8.5", help="Expected marketing version string")
+    parser.add_argument("--version", default="1.8.6", help="Expected marketing version string")
     parser.add_argument("--emit-only", type=Path, default=None, help="Emit generated sources to directory without running swiftc")
     parser.add_argument("--out", type=Path, default=None, help="Optional output log path")
     args = parser.parse_args()

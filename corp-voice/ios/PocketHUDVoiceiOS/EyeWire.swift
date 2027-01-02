@@ -151,11 +151,19 @@ final class EyeDecoder {
             sampleSizeEntryCount: 1, sampleSizeArray: &bytes, sampleBufferOut: &sample) == noErr,
             let sample else { throw EyeError.malformed }
         var decoded: CVPixelBuffer?
+        var cbStatus: OSStatus = noErr
         let rc = VTDecompressionSessionDecodeFrame(session, sampleBuffer: sample, flags: [], infoFlagsOut: nil) {
             status, _, pixel, _, _ in
-            if status == noErr { decoded = pixel }
+            cbStatus = status
+            if status == noErr, let pixel {
+                decoded = pixel
+            }
         }
-        guard rc == noErr, let decoded else { reset(); return nil }
+        if rc != noErr || cbStatus != noErr {
+            reset()
+            return nil
+        }
+        guard let decoded else { return nil }
         requireIntra = false
         return decoded
     }

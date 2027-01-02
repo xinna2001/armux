@@ -1461,6 +1461,7 @@ import java.util.Map;
 public final class MediaFormat {
     public static final String MIMETYPE_VIDEO_AVC = "video/avc";
     public static final String MIMETYPE_VIDEO_HEVC = "video/hevc";
+    public static final String MIMETYPE_AUDIO_AAC = "audio/mp4a-latm";
     public static final String KEY_WIDTH = "width";
     public static final String KEY_HEIGHT = "height";
     public static final String KEY_STRIDE = "stride";
@@ -1469,11 +1470,21 @@ public final class MediaFormat {
     public static final String KEY_FRAME_RATE = "frame-rate";
     public static final String KEY_I_FRAME_INTERVAL = "i-frame-interval";
     public static final String KEY_COLOR_FORMAT = "color-format";
+    public static final String KEY_AAC_PROFILE = "aac-profile";
+    public static final String KEY_MAX_INPUT_SIZE = "max-input-size";
+    public static final String KEY_SAMPLE_RATE = "sample-rate";
+    public static final String KEY_CHANNEL_COUNT = "channel-count";
     private final Map<String, Integer> ints = new HashMap<>();
     public static MediaFormat createVideoFormat(String mime, int width, int height) {
         MediaFormat f = new MediaFormat();
         f.setInteger(KEY_WIDTH, width);
         f.setInteger(KEY_HEIGHT, height);
+        return f;
+    }
+    public static MediaFormat createAudioFormat(String mime, int sampleRate, int channelCount) {
+        MediaFormat f = new MediaFormat();
+        f.setInteger(KEY_SAMPLE_RATE, sampleRate);
+        f.setInteger(KEY_CHANNEL_COUNT, channelCount);
         return f;
     }
     public void setInteger(String name, int value) { ints.put(name, value); }
@@ -1487,6 +1498,9 @@ package android.media;
 public final class MediaCodecInfo {
     public static final class CodecCapabilities {
         public static final int COLOR_FormatYUV420Flexible = 0x7F420888;
+    }
+    public static final class CodecProfileLevel {
+        public static final int AACObjectLC = 2;
     }
 }
 """,
@@ -1516,6 +1530,12 @@ public final class MediaCodec {
         public int size;
         public long presentationTimeUs;
         public int flags;
+        public void set(int newOffset, int newSize, long newTimeUs, int newFlags) {
+            this.offset = newOffset;
+            this.size = newSize;
+            this.presentationTimeUs = newTimeUs;
+            this.flags = newFlags;
+        }
     }
     public static MediaCodec createDecoderByType(String type) throws IOException { return new MediaCodec(); }
     public static MediaCodec createEncoderByType(String type) throws IOException { return new MediaCodec(); }
@@ -1573,15 +1593,15 @@ class CorpVoiceEditionTest(unittest.TestCase):
 
         ver_meta = json.loads(
             subprocess.check_output(
-                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.5"],
+                [sys.executable, str(COMPUTE_VERSION_SCRIPT), "1.8.6"],
                 text=True,
             )
         )
         exp_ver = ver_meta["display_version"]
         exp_mkt_ver = ver_meta["marketing_version"]
         exp_build = str(ver_meta["build_number"])
-        self.assertEqual(exp_ver, "1.8.5")
-        self.assertEqual(exp_build, "10805900")
+        self.assertEqual(exp_ver, "1.8.6")
+        self.assertEqual(exp_build, "10806900")
 
         swift_src = (CORP_VOICE_DIR / "macos/PocketHUDVoiceApp/main.swift").read_text(encoding="utf-8")
         java_src = (
@@ -1845,24 +1865,24 @@ class CorpVoiceEditionTest(unittest.TestCase):
         cbv = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cbv)
 
-        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.5 (10805900)
-        for cli_args in ([], ["1.8.5"], ["--version", "1.8.5"]):
+        # Verify default VERSION file, positional arg, and --version flag all produce v1.8.6 (10806900)
+        for cli_args in ([], ["1.8.6"], ["--version", "1.8.6"]):
             meta = json.loads(
                 subprocess.check_output(
                     [sys.executable, str(COMPUTE_VERSION_SCRIPT), *cli_args],
                     text=True,
                 )
             )
-            self.assertEqual(meta["version"], "1.8.5")
-            self.assertEqual(meta["display_version"], "1.8.5")
-            self.assertEqual(meta["marketing_version"], "1.8.5")
-            self.assertEqual(meta["voice_tag"], "voice-v1.8.5")
+            self.assertEqual(meta["version"], "1.8.6")
+            self.assertEqual(meta["display_version"], "1.8.6")
+            self.assertEqual(meta["marketing_version"], "1.8.6")
+            self.assertEqual(meta["voice_tag"], "voice-v1.8.6")
             self.assertFalse(meta["is_prerelease"])
-            self.assertEqual(meta["build_number"], 10805900)
+            self.assertEqual(meta["build_number"], 10806900)
 
-        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900 < 10803900 < 10804900 < 10805900
+        # Explicit monotonic chain check: 173 < 107049 < 10704900 < 10704902..10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900 < 10803900 < 10804900 < 10805900 < 10806900
         self.assertTrue(
-            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900 < 10803900 < 10804900 < 10805900
+            173 < 107049 < 10704900 < 10704902 < 10704903 < 10704904 < 10704905 < 10704906 < 10704907 < 10705100 < 10800900 < 10800902 < 10800903 < 10801900 < 10802900 < 10803900 < 10804900 < 10805900 < 10806900
         )
 
         # Historical shipped builds (162..173) + Candidate #1 (107049) + full collision-free stage progression
@@ -1909,6 +1929,8 @@ class CorpVoiceEditionTest(unittest.TestCase):
             ("1.8.4", None, 10804900),
             ("1.8.5-rc1", None, 10805500),
             ("1.8.5", None, 10805900),
+            ("1.8.6-rc1", None, 10806500),
+            ("1.8.6", None, 10806900),
         ]
         for ver, rev, expected_bnum in progression_specs:
             cmd = [sys.executable, str(COMPUTE_VERSION_SCRIPT), "--version", ver]
@@ -2296,6 +2318,69 @@ public final class AndroidV174BehavioralDriver {
         // Verify VncDesktopController 0x17 IDLE_HEARTBEAT handling never errors or disconnects
         VncDesktopController vnc = VncDesktopController.get();
         vnc.resetTransientState();
+
+        // Verify v1.8.6 Android EyeAudioMixRing pre-roll trimming & stale-subframe rejection
+        assertTrue(XrealEyeCameraController.shouldBlendSubframe(1, 1.0 / 60.0, 1, 2.0 / 60.0),
+                "Adjacent 60fps subframe targeting slot 1 must blend");
+        assertTrue(!XrealEyeCameraController.shouldBlendSubframe(1, 1.0 / 60.0, 6, 0.200),
+                "Cross-slot stale 16.7ms subframe MUST NOT blend into 200ms slot 6");
+        assertTrue(!XrealEyeCameraController.shouldBlendSubframe(1, 0.0, 1, 0.060),
+                "Subframe older than 1/30s MUST NOT blend");
+
+        XrealEyeCameraController.EyeAudioMixRing preRollMixRing = new XrealEyeCameraController.EyeAudioMixRing();
+        preRollMixRing.beginRecording();
+        short[] preMic16k = new short[4800]; // 300ms @ 16kHz -> 14,400 samples @ 48kHz
+        java.util.Arrays.fill(preMic16k, (short) -12000);
+        preRollMixRing.offerMicPcm16k(preMic16k, preMic16k.length);
+        byte[] preDown24k = new byte[7200 * 2]; // 300ms @ 24kHz -> 14,400 samples @ 48kHz
+        for (int i = 0; i < 7200; i++) {
+            short v = -8000;
+            preDown24k[i * 2] = (byte) (v & 0xFF);
+            preDown24k[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+        }
+        preRollMixRing.offerDownlinkPcm24kLe(preDown24k, 0, preDown24k.length);
+
+        // Push 1 video frame (33.33ms = 1,600 @ 48kHz) of positive live signal right at frame 0
+        short[] liveMic16k = new short[534]; // 1,602 samples @ 48kHz
+        java.util.Arrays.fill(liveMic16k, (short) 10000);
+        preRollMixRing.offerMicPcm16k(liveMic16k, liveMic16k.length);
+        byte[] liveDown24k = new byte[800 * 2]; // 1,600 samples @ 48kHz
+        for (int i = 0; i < 800; i++) {
+            short v = 10000;
+            liveDown24k[i * 2] = (byte) (v & 0xFF);
+            liveDown24k[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+        }
+        preRollMixRing.offerDownlinkPcm24kLe(liveDown24k, 0, liveDown24k.length);
+
+        preRollMixRing.alignToFirstVideoFrame(XrealEyeCameraController.EyeAudioMixRing.SAMPLES_PER_VIDEO_FRAME);
+        assertTrue(preRollMixRing.getBufferedMicSamples() == 1600 && preRollMixRing.getBufferedDownlinkSamples() == 1600,
+                "alignToFirstVideoFrame must trim 300ms pre-roll down to exact 1,600-sample frame-0 window");
+        short[] drained0 = new short[1600];
+        preRollMixRing.drainMixedInt16(drained0, 1600);
+        for (int i = 8; i < 1600; i++) {
+            assertTrue(drained0[i] > 15000,
+                    "Drained frame-0 audio must be positive live signal (no negative pre-roll!), sample[" + i + "]=" + drained0[i]);
+        }
+        preRollMixRing.endRecording();
+
+        // Verify 1,000ms (48,000-sample) mid-recording video stall fills overflow gap with silence FIRST
+        // so [500ms, 1000ms) audio stays at samples [24000..48000) instead of shifting 500ms early!
+        XrealEyeCameraController.EyeAudioMixRing stallMixRing = new XrealEyeCameraController.EyeAudioMixRing();
+        stallMixRing.beginRecording();
+        short[] quietMic500ms = new short[8000]; // 500ms @ 16kHz = 24,000 @ 48kHz (0 silence)
+        stallMixRing.offerMicPcm16k(quietMic500ms, quietMic500ms.length);
+        short[] toneMic500ms = new short[8000];  // next 500ms @ 16kHz = 24,000 @ 48kHz (+12000 signal)
+        java.util.Arrays.fill(toneMic500ms, (short) 12000);
+        stallMixRing.offerMicPcm16k(toneMic500ms, toneMic500ms.length);
+        short[] stallOut = new short[48000];
+        stallMixRing.drainMixedInt16(stallOut, 48000);
+        for (int i = 0; i < 24000; i++) {
+            assertTrue(stallOut[i] == 0, "Overflow-dropped [0,500)ms gap must drain as silence first, got " + stallOut[i] + " at " + i);
+        }
+        for (int i = 24010; i < 48000; i++) {
+            assertTrue(stallOut[i] > 10000, "Surviving [500,1000)ms audio must stay aligned after gap, got " + stallOut[i] + " at " + i);
+        }
+        stallMixRing.endRecording();
         assertTrue(vnc.getIdleHeartbeatCount() == 0L, "Initial heartbeat count must be 0");
         assertTrue(vnc.handleControlPacket(0x17, new byte[]{1, 2, 3, 4}, 0, 4),
                 "0x17 IDLE_HEARTBEAT must be recognized and absorbed");
@@ -3104,6 +3189,43 @@ public final class AndroidV174BehavioralDriver {
         byte[] nv12 = XrealEyeCameraController.bitmapToNv12(mrOut, 1920, 1080);
         assertTrue(nv12.length == 1920 * 1080 * 3 / 2, "NV12 frame byte size must equal 3110400");
 
+        // Verify v1.8.6 EyeAudioMixRing (Option A: 16kHz mic + 24kHz Mac downlink -> 48kHz soft-limited PCM16)
+        XrealEyeCameraController.EyeAudioMixRing mixRing = new XrealEyeCameraController.EyeAudioMixRing();
+        mixRing.beginRecording();
+        short[] mic16 = new short[320];
+        java.util.Arrays.fill(mic16, (short) 13000);
+        mixRing.offerMicPcm16k(mic16, 320); // -> 960 samples @ 48kHz
+        byte[] down24Le = new byte[480 * 2]; // -> 960 samples @ 48kHz
+        for (int i = 0; i < 480; i++) {
+            short v = 12000;
+            down24Le[i * 2] = (byte) (v & 0xFF);
+            down24Le[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+        }
+        mixRing.offerDownlinkPcm24kLe(down24Le, 0, down24Le.length);
+        short[] drained = new short[1600]; // 1 full 30fps video frame = 1600 samples
+        mixRing.drainMixedInt16(drained, 1600);
+        assertTrue(drained[100] > 20000 && drained[1599] == 0,
+                "EyeAudioMixRing must mix 960 samples and zero-pad trailing silence cleanly");
+        mixRing.endRecording();
+
+        // Verify v1.8.6 EyeIlluminationStabilizer suppresses stationary rolling-shutter bands without distorting chroma
+        XrealEyeCameraController.EyeIlluminationStabilizer illStab =
+                new XrealEyeCameraController.EyeIlluminationStabilizer();
+        float[] steadyGrid = new float[XrealEyeCameraController.EyeIlluminationStabilizer.CELL_COUNT];
+        java.util.Arrays.fill(steadyGrid, 128f);
+        assertTrue(illStab.updateAndComputeGain(steadyGrid, XrealEyeCameraController.EyeMotion.STILL) == null,
+                "First frame initializes baseline without gain shift");
+        float[] waveGrid = new float[XrealEyeCameraController.EyeIlluminationStabilizer.CELL_COUNT];
+        for (int gy = 0; gy < XrealEyeCameraController.EyeIlluminationStabilizer.GRID_H; gy++) {
+            float rowVal = (gy < XrealEyeCameraController.EyeIlluminationStabilizer.GRID_H / 2) ? 182f : 82f;
+            for (int gx = 0; gx < XrealEyeCameraController.EyeIlluminationStabilizer.GRID_W; gx++) {
+                waveGrid[gy * XrealEyeCameraController.EyeIlluminationStabilizer.GRID_W + gx] = rowVal;
+            }
+        }
+        float[] corrGain = illStab.updateAndComputeGain(waveGrid, XrealEyeCameraController.EyeMotion.STILL);
+        assertTrue(corrGain != null && corrGain[0] < 0.85f && corrGain[corrGain.length - 1] > 1.20f,
+                "EyeIlluminationStabilizer must attenuate bright band and boost dark band on stationary scene");
+
         // Verify VncDesktopController.renderEyeWorkspaceBitmap() zoom crop & 35/65 headset keyboard workspace
         VncDesktopController wsCtrl = VncDesktopController.get();
         java.lang.reflect.Field fbField = VncDesktopController.class.getDeclaredField("frameBitmap");
@@ -3241,6 +3363,8 @@ public final class AndroidV174BehavioralDriver {
                     "CoreFoundation",
                     "-framework",
                     "ApplicationServices",
+                    "-framework",
+                    "Carbon",
                 ]
             res = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"Compile failed:\n{res.stderr}")
@@ -3743,6 +3867,69 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                     self.assertEqual(rc2, 0, f"Case 2 failed under {loc}: {err2}")
                     self.assertIn("DRY_RUN_PREFLIGHT_OK", out2)
 
+                    # Case 2b: Inline/mixed XML Info.plist (<key>CFBundleVersion</key><string>10806900</string> on same line)
+                    # AND binary bplist00 format -> structured parser must extract BOTH ID & build number (and fail closed if version missing)!
+                    inline_ver_xml = (
+                        '<?xml version="1.0" encoding="UTF-8"?>\n'
+                        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                        '<plist version="1.0"><dict>\n'
+                        '  <key>CFBundleIdentifier</key>\n'
+                        '  <string>com.pockethud.voice.macos</string>\n'
+                        '  <key>CFBundleVersion</key><string>10806900</string>\n'
+                        '</dict></plist>\n'
+                    )
+                    (fake_app / "Contents/Info.plist").write_text(inline_ver_xml, encoding="utf-8")
+                    rc2_inl, out2_inl, err2_inl = run_install_helper(loc)
+                    self.assertEqual(rc2_inl, 0, f"Inline CFBundleVersion XML plist failed under {loc}: {err2_inl}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out2_inl)
+
+                    with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                        plistlib.dump(
+                            {"CFBundleIdentifier": "com.pockethud.voice.macos", "CFBundleVersion": "10806900"},
+                            pf,
+                            fmt=plistlib.FMT_BINARY,
+                        )
+                    rc2_bin, out2_bin, err2_bin = run_install_helper(loc)
+                    self.assertEqual(rc2_bin, 0, f"Binary bplist00 Info.plist failed under {loc}: {err2_bin}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out2_bin)
+
+                    with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                        plistlib.dump({"CFBundleIdentifier": "com.pockethud.voice.macos"}, pf)
+                    rc2_nover, out2_nover, _ = run_install_helper(loc)
+                    self.assertNotEqual(rc2_nover, 0, f"Missing CFBundleVersion in Info.plist must fail closed under {loc}")
+                    self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out2_nover)
+
+                    for bad_build_val in ("invalid", True, "10806900|suffix"):
+                        with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                            plistlib.dump(
+                                {"CFBundleIdentifier": "com.pockethud.voice.macos", "CFBundleVersion": bad_build_val},
+                                pf,
+                            )
+                        rc2_badb, out2_badb, _ = run_install_helper(loc)
+                        self.assertNotEqual(
+                            rc2_badb,
+                            0,
+                            f"Non-numeric CFBundleVersion {bad_build_val!r} must fail closed under {loc}",
+                        )
+                        self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out2_badb)
+
+                    # Verify explicit <false></false> boolean & UTF-16 XML Info.plist compatibility
+                    explicit_bool_xml = plistlib.dumps(real_mac_plist).replace(b"<false/>", b"<false></false>")
+                    (fake_app / "Contents/Info.plist").write_bytes(explicit_bool_xml)
+                    rc2_expb, out2_expb, err2_expb = run_install_helper(loc)
+                    self.assertEqual(rc2_expb, 0, f"Explicit <false></false> XML plist failed under {loc}: {err2_expb}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out2_expb)
+
+                    utf16_xml = plistlib.dumps(real_mac_plist).decode("utf-8").replace("UTF-8", "UTF-16").encode("utf-16")
+                    (fake_app / "Contents/Info.plist").write_bytes(utf16_xml)
+                    rc2_u16, out2_u16, err2_u16 = run_install_helper(loc)
+                    self.assertEqual(rc2_u16, 0, f"UTF-16 XML plist failed under {loc}: {err2_u16}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out2_u16)
+
+                    # Restore legacy 1.7.3 Info.plist for the saved-brightness check below
+                    with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                        plistlib.dump({"CFBundleIdentifier": "com.pockethud.voice", "CFBundleVersion": "173"}, pf)
+
                     # Also verify legacy 1.7.3 without IPC status.json blocks if saved-brightness.txt exists
                     (ipc_dir / "status.json").unlink()
                     (state_dir / "saved-brightness.txt").write_text("0.72\n", encoding="utf-8")
@@ -3911,6 +4098,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                                 "ARMUX_IPC_RUN_DIR_OVERRIDE": str(ipc_dir),
                                 "ARMUX_SKIP_PKGUTIL_CHECK": "1",
                                 "ARMUX_INSTALL_DRY_RUN": "1",
+                                "ARMUX_INSTALL_TIMING_STDERR": "1",
                             }
                             for pk in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"):
                                 env_case.pop(pk, None)
@@ -3923,10 +4111,16 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                                 timeout=timeout_sec,
                             )
                             dt_sec = time.monotonic() - t_start
-                            leftover_pkgs = [p.name for p in case_tmp.glob("ARMuxSafe.*.pkg")]
+                            leftover_pkgs = [p.name for p in case_tmp.glob("ARMuxSafe.*")]
                             self.assertEqual(leftover_pkgs, [], f"Leftover temp pkg files under {loc}: {leftover_pkgs}")
                             out_txt = proc.stdout.decode("utf-8", errors="strict")
-                            _ = proc.stderr.decode("utf-8", errors="strict")
+                            err_txt = proc.stderr.decode("utf-8", errors="strict")
+                            for line in err_txt.splitlines():
+                                if line.startswith(("ARMUX_SWITCH_TIMING ", "ARMUX_PRIMARY_TIMING ")):
+                                    print(
+                                        f"[speed-gate loc={loc} path={primary_path}] {line} http_events={[(p, round(t, 4)) for p, t in http_events]} total_s={dt_sec:.4f}",
+                                        flush=True,
+                                    )
                             return proc.returncode, out_txt, dt_sec, list(http_events)
 
                         # 7a: Healthy fast primary (even if mirror is 503) -> stays on GitHub, zero mirror hits!
@@ -4624,7 +4818,7 @@ sleep 30
                 "-Wall",
                 "-Wextra",
                 "-Werror",
-                '-DPHUD_BRIDGE_VERSION="1.8.5"',
+                '-DPHUD_BRIDGE_VERSION="1.8.6"',
                 str(CORP_VOICE_DIR / "macos/VoiceBridge/pockethud_voice_bridge.c"),
                 str(CORP_VOICE_DIR / "common/phud_rfb_ard.c"),
                 "-lpthread",
@@ -4652,7 +4846,7 @@ sleep 30
             self.assertEqual(cres.returncode, 0, f"Bridge compile failed:\n{cres.stderr}")
             sres = subprocess.run([str(bridge_bin), "--self-test"], capture_output=True, text=True)
             self.assertEqual(sres.returncode, 0, f"Bridge self-test failed:\n{sres.stderr}\n{sres.stdout}")
-            self.assertIn("v1.8.5", sres.stdout)
+            self.assertIn("v1.8.6", sres.stdout)
 
             # 2) Compile phud_rfb_ard shared library and test non-continuous :5900 unlock lease against mock RFB server
             so_ext = ".dylib" if sys.platform == "darwin" else ".so"
@@ -4800,7 +4994,7 @@ sleep 30
             self.assertTrue(observed["sent_non_visual"])
             self.assertNotIn("unexpected_client_bytes", observed)
 
-            # 3) Emit all Swift behavioral check harnesses for v1.8.5 and run C11 audio_switch check
+            # 3) Emit all Swift behavioral check harnesses for v1.8.6 and run C11 audio_switch check
             emit_dir = tmp_path / "emitted-swift"
             emit_res = subprocess.run(
                 [
@@ -4808,7 +5002,7 @@ sleep 30
                     str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"),
                     str(REPO_ROOT),
                     "--version",
-                    "1.8.5",
+                    "1.8.6",
                     "--emit-only",
                     str(emit_dir),
                 ],
@@ -4826,7 +5020,7 @@ sleep 30
                 self.assertTrue((emit_dir / req_swift).is_file(), f"Missing emitted {req_swift}")
 
             c_chk = subprocess.run(
-                [sys.executable, str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"), str(REPO_ROOT), "--version", "1.8.5"],
+                [sys.executable, str(REPO_ROOT / "scripts/run_apple_behavioral_checks.py"), str(REPO_ROOT), "--version", "1.8.6"],
                 capture_output=True,
                 text=True,
             )
@@ -4901,6 +5095,25 @@ sleep 30
         for four_char in ("实景拍照", "虚实拍照", "实景录屏", "虚实录屏"):
             self.assertIn(four_char, ios_eye_cap)
             self.assertIn(four_char, and_main_src)
+        # v1.8.6 detached EyePlane pool (0 live renderer pin), universal EyeSceneStabilizer & Option A 48kHz AAC audio tap
+        ios_eye_mov = (CORP_VOICE_DIR / "ios/PocketHUDVoiceiOS/EyeMovie.swift").read_text(encoding="utf-8")
+        and_eye_src = (CORP_VOICE_DIR / "android/app/src/main/java/com/pockethud/voice/XrealEyeCameraController.java").read_text(encoding="utf-8")
+        and_svc_src = (CORP_VOICE_DIR / "android/app/src/main/java/com/pockethud/voice/VoiceDuplexService.java").read_text(encoding="utf-8")
+        self.assertIn("sampleDetachedEyeDesktop", ios_src)
+        self.assertIn("withTransientEyeDesktopSource", ios_src)
+        self.assertIn("EyeAudioTap.shared.pushMicBuffer", ios_src)
+        self.assertIn("EyeAudioTap.shared.pushDownlink24k", ios_src)
+        self.assertIn("final class EyeSceneStabilizer", ios_eye_mov)
+        self.assertIn("alignToFirstVideoFrame", ios_eye_mov)
+        self.assertIn("kAudioFormatMPEG4AAC", ios_eye_mov)
+        self.assertIn("updateDetached(", ios_eye_cap)
+        self.assertIn("CIRenderDestination", ios_eye_cap)
+        self.assertIn("desktopContentGeneration", ios_src)
+        self.assertIn("EyeIlluminationStabilizer", and_eye_src)
+        self.assertIn("EyeAudioMixRing", and_eye_src)
+        self.assertIn("shouldBlendSubframe", and_eye_src)
+        self.assertIn("offerMicPcm16k", and_svc_src)
+        self.assertIn("offerDownlinkPcm24kLe", and_svc_src)
 
 
 

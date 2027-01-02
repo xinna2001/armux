@@ -1680,6 +1680,7 @@ public class VoiceDuplexService extends Service {
                         break;
                     }
                     backoffMs = 250L;
+                    XrealEyeCameraController.get().offerMicPcm16k(pcm, UP_SAMPLES_20MS);
 
                     if (micMuted && !dictationFnMicOverride) {
                         continue;
@@ -1847,10 +1848,13 @@ public class VoiceDuplexService extends Service {
                         }
                         track = createResilientAudioTrack(trackBufBytes, curHeadset);
                     }
-                    if (track != null && payload[0] == 'P' && payload[1] == 'H' && payload[2] == 'U' && payload[3] == 'D') {
-                        try {
-                            track.write(payload, 12, flen - 12);
-                        } catch (Throwable ignored) {}
+                    if (payload[0] == 'P' && payload[1] == 'H' && payload[2] == 'U' && payload[3] == 'D') {
+                        XrealEyeCameraController.get().offerDownlinkPcm24kLe(payload, 12, flen - 12);
+                        if (track != null) {
+                            try {
+                                track.write(payload, 12, flen - 12);
+                            } catch (Throwable ignored) {}
+                        }
                     }
                 } else if (ftype == PHV1_TYPE_META && flen > 0) {
                     String meta = new String(payload, 0, flen, StandardCharsets.UTF_8).trim();
@@ -2333,7 +2337,7 @@ public class VoiceDuplexService extends Service {
                 : new Notification.Builder(this);
 
         b.setSmallIcon(R.drawable.ic_stat_armux)
-                .setContentTitle("ARMux 全双工语音与远程触控 v1.8.5")
+                .setContentTitle("ARMux 全双工语音与远程触控 v1.8.6")
                 .setContentText(content)
                 .setContentIntent(openPi)
                 .setOngoing(true)
