@@ -311,17 +311,7 @@ MIRROR_PKG_URL="${ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE:-https://cnb.cool/xinna2
 APP_BUNDLE="${ARMUX_SAFE_APP_PATH_OVERRIDE:-/Applications/ARMux-Safe.app}"
 TMP_BASE_DIR="${TMPDIR:-/tmp}"
 TMP_BASE_DIR="${TMP_BASE_DIR%/}"
-TMP_PKG=""
-for _tmp_try in 1 2 3 4 5 6 7 8; do
-  _cand_pkg="${TMP_BASE_DIR}/ARMuxSafe.${RANDOM}.${RANDOM}.${_tmp_try}.pkg"
-  if ( umask 077 && set -C && : > "${_cand_pkg}" ) 2>/dev/null; then
-    TMP_PKG="${_cand_pkg}"
-    break
-  fi
-done
-if [[ -z "${TMP_PKG}" ]]; then
-  TMP_PKG="$(umask 077 && mktemp "${TMP_BASE_DIR}/ARMuxSafe.XXXXXX.pkg")"
-fi
+TMP_PKG="${TMP_BASE_DIR}/ARMuxSafe.${RANDOM}.${RANDOM}.${RANDOM}.pkg"
 TMP_SHA_FILE="${TMP_PKG}.sha256"
 DOWNLOADED_PKG_SHA256=""
 PRECOMPUTED_BUNDLE_META_PAIR=""
@@ -336,6 +326,21 @@ cleanup_installer_temp() {
   rm -f "${TMP_PKG}" "${TMP_SHA_FILE}"
 }
 trap 'cleanup_installer_temp' EXIT
+
+ensure_exclusive_tmp_pkg() {
+  [[ -f "${TMP_PKG}" && ! -L "${TMP_PKG}" ]] && return 0
+  local _tmp_try=""
+  local _cand_pkg=""
+  for _tmp_try in 1 2 3 4 5 6 7 8; do
+    _cand_pkg="${TMP_PKG}"
+    [[ "${_tmp_try}" -gt 1 ]] && _cand_pkg="${TMP_BASE_DIR}/ARMuxSafe.${RANDOM}.${RANDOM}.${RANDOM}.${_tmp_try}.pkg"
+    if ( umask 077 && set -C && : > "${_cand_pkg}" ) 2>/dev/null; then
+      TMP_PKG="${_cand_pkg}"
+      return 0
+    fi
+  done
+  TMP_PKG="$(umask 077 && mktemp "${TMP_BASE_DIR}/ARMuxSafe.XXXXXX.pkg")"
+}
 
 download_with_speed_guarded_mirror() {
   local primary_url="${1}"
@@ -362,19 +367,27 @@ download_with_speed_guarded_mirror() {
 
   if [[ -n "${perl_bin}" ]]; then
     local dl_rc=0
+    local dl_meta_out=""
+    exec 4>&1
+    dl_meta_out="$(
+      export LC_ALL=C LANG=C
+      exec 3>&1 1>&4
     "${perl_bin}" -e '
+BEGIN {
+  require Time::HiRes;
+  our $HAS_MONO = eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); 1 } ? 1 : 0;
+  sub mono_now {
+    return $HAS_MONO ? Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) : Time::HiRes::time();
+  }
+  our $T_BOOT = mono_now();
+}
 use Errno qw(EINTR EAGAIN EWOULDBLOCK EINPROGRESS);
-use Fcntl qw(O_WRONLY O_CREAT O_TRUNC F_GETFL F_SETFL O_NONBLOCK);
+use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_TRUNC F_GETFL F_SETFL O_NONBLOCK F_GETFD F_SETFD FD_CLOEXEC);
 use Socket qw(AF_INET SOCK_STREAM SOL_SOCKET SO_ERROR pack_sockaddr_in inet_aton);
-use Time::HiRes ();
 
 my ($primary_url, $mirror_url, $out_file, $sha_file, $expected_sha, $app_bundle_arg, $ipc_dir_arg, $ttfb_limit, $win_sec, $min_bps) = @ARGV;
 my $curl_bin = (-x "/usr/bin/curl") ? "/usr/bin/curl" : "curl";
 umask(0077);
-my $has_mono = eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); 1 } ? 1 : 0;
-sub mono_now {
-  return $has_mono ? Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) : Time::HiRes::time();
-}
 
 # Avoid ~145ms Darwin select() timer-coalescing overshoot by waking ~180ms early and finishing in 5ms steps.
 sub deadline_wait {
@@ -386,9 +399,21 @@ sub deadline_wait {
 }
 
 my $t_start = mono_now();
-sysopen(my $out_fh, $out_file, O_WRONLY | O_CREAT | O_TRUNC, 0600) or exit(1);
+my $t_compiled_abs = $t_start;
+$t_start = $T_BOOT;
+my $t_compiled = $t_compiled_abs - $t_start;
+
+my $meta_fh = undef;
+if (open($meta_fh, ">&=3")) {
+  binmode($meta_fh);
+  my $mfl = fcntl($meta_fh, F_GETFD, 0);
+  fcntl($meta_fh, F_SETFD, $mfl | FD_CLOEXEC) if defined($mfl);
+}
+
+sysopen(my $out_fh, $out_file, O_WRONLY | O_CREAT | O_EXCL, 0600) or exit(1);
 chmod(0600, $out_fh);
 binmode($out_fh);
+my $t_pkg_open = mono_now() - $t_start;
 
 my $sha_loaded = 0;
 my $ensure_sha = sub {
@@ -402,6 +427,7 @@ my $ensure_sha = sub {
 my $active_pid = 0;
 my $active_rd = undef;
 my $active_sock = undef;
+my $primary_req_obs = -1.0;
 my $last_ttfb_obs = -1.0;
 my $last_done_obs = -1.0;
 
@@ -719,11 +745,23 @@ my $write_sha_and_finish = sub {
     ($meta_line, $ipc_line) = precompute_local_meta($app_bundle_arg, $ipc_dir_arg);
   }
   my $t_meta_done = mono_now() - $t_start;
-  if (defined($switched_reason) && (($ENV{ARMUX_INSTALL_TIMING_STDERR} || "") eq "1")) {
-    printf STDERR "ARMUX_SWITCH_TIMING reason=%s decision_s=%.6f mirror_ttfb_s=%.6f mirror_done_s=%.6f meta_done_s=%.6f\n",
-      $switched_reason, $t_dec, $last_ttfb_obs, $t_dl_done, $t_meta_done;
+  if (($ENV{ARMUX_INSTALL_TIMING_STDERR} || "") eq "1") {
+    if (defined($switched_reason)) {
+      printf STDERR "ARMUX_SWITCH_TIMING reason=%s decision_s=%.6f mirror_ttfb_s=%.6f mirror_done_s=%.6f meta_done_s=%.6f compile_s=%.6f pkg_open_s=%.6f primary_req_s=%.6f\n",
+        $switched_reason, $t_dec, $last_ttfb_obs, $t_dl_done, $t_meta_done, $t_compiled, $t_pkg_open, $primary_req_obs;
+    } else {
+      printf STDERR "ARMUX_PRIMARY_TIMING compile_s=%.6f pkg_open_s=%.6f primary_req_s=%.6f primary_ttfb_s=%.6f primary_done_s=%.6f meta_done_s=%.6f\n",
+        $t_compiled, $t_pkg_open, $primary_req_obs, $last_ttfb_obs, $t_dl_done, $t_meta_done;
+    }
   }
-  if (defined($sha_file) && $sha_file ne "") {
+  if (defined($meta_fh)) {
+    my $payload = "${hex}\n${meta_line}\n${ipc_line}\nEND";
+    my $len = length($payload);
+    my $w = syswrite($meta_fh, $payload, $len);
+    close($meta_fh) or $cleanup_and_exit->(1);
+    $meta_fh = undef;
+    $cleanup_and_exit->(1) if !defined($w) || $w != $len;
+  } elsif (defined($sha_file) && $sha_file ne "") {
     sysopen(my $sfh, $sha_file, O_WRONLY | O_CREAT | O_TRUNC, 0600) or $cleanup_and_exit->(1);
     chmod(0600, $sfh);
     my $payload = "${hex}\n${meta_line}\n${ipc_line}\n";
@@ -753,9 +791,11 @@ my $stream_via_curl = sub {
   }
   if ($pid == 0) {
     close($rd);
+    if (defined($meta_fh)) { close($meta_fh); }
     open(STDOUT, ">&", $wr) or CORE::exit(127);
     close($wr);
     $ENV{LC_ALL} = "C";
+    $ENV{LANG} = "C";
     my @c_args = ($curl_bin, "-fL", "-N", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", $conn_to, "--max-time", "600");
     if ($is_mirror && -t STDERR) {
       push @c_args, "--progress-bar";
@@ -769,6 +809,9 @@ my $stream_via_curl = sub {
   close($wr);
   $active_pid = $pid;
   $active_rd = $rd;
+  if (!$is_mirror && $primary_req_obs < 0) {
+    $primary_req_obs = mono_now() - $t_start;
+  }
   my $sha = $ensure_sha->();
 
   my $sz = 0;
@@ -779,7 +822,7 @@ my $stream_via_curl = sub {
   my $fn = fileno($rd);
 
   while (!$eof) {
-    my $wait_s = 0.040;
+    my $wait_s = 0.025;
     if (!defined($first_body_t)) {
       my $left = $cur_ttfb - (mono_now() - $t_ref);
       if ($left <= 0) {
@@ -787,6 +830,14 @@ my $stream_via_curl = sub {
         return (0, "ttfb_timeout", "");
       }
       $wait_s = deadline_wait($left);
+    } elsif (@hist == 1 && $sz > $hist[0][1]) {
+      $wait_s = 0.005;
+    } elsif (@hist) {
+      my $anc = (@hist > 1 && ($sz - $hist[1][1]) < ($cur_bps * $cur_win)) ? $hist[1] : $hist[0];
+      my $wrem = $cur_win - (mono_now() - $anc->[0]);
+      if ($wrem <= 0.220 && ($sz - $anc->[1]) < ($cur_bps * $cur_win)) {
+        $wait_s = deadline_wait($wrem > 0.005 ? $wrem : 0.005);
+      }
     }
     my $rin = "";
     vec($rin, $fn, 1) = 1;
@@ -828,7 +879,7 @@ my $stream_via_curl = sub {
         $reap_child->();
         return (0, "ttfb_timeout", "");
       }
-    } elsif (($now - $last_hist_t) >= 0.040) {
+    } elsif (($now - $last_hist_t) >= 0.010 || (@hist == 1 && $sz > $hist[0][1] && ($now - $last_hist_t) >= 0.002)) {
       $last_hist_t = $now;
       push @hist, [$now, $sz];
       while (@hist > 1 && ($now - $hist[1][0]) >= $cur_win) {
@@ -891,6 +942,9 @@ $transfer_url = sub {
         return (0, "write_req_err", "");
       }
       $roff += $w;
+    }
+    if (!$is_mirror && $primary_req_obs < 0) {
+      $primary_req_obs = mono_now() - $t_start;
     }
 
     # Load Digest::SHA AFTER sending GET so module load overlaps with server response / TTFB wait!
@@ -1068,7 +1122,7 @@ $transfer_url = sub {
 
     my $eof = 0;
     while (!$eof && !$chunk_done && !(defined($exp_len) && !$is_chunked && $sz >= $exp_len)) {
-      my $wait_s = 0.040;
+      my $wait_s = 0.025;
       if (!defined($first_body_t)) {
         my $left = $cur_ttfb - (mono_now() - $t_ref);
         if ($left <= 0) {
@@ -1076,6 +1130,14 @@ $transfer_url = sub {
           return (0, "ttfb_timeout", "");
         }
         $wait_s = deadline_wait($left);
+      } elsif (@hist == 1 && $sz > $hist[0][1]) {
+        $wait_s = 0.005;
+      } elsif (@hist) {
+        my $anc = (@hist > 1 && ($sz - $hist[1][1]) < ($cur_bps * $cur_win)) ? $hist[1] : $hist[0];
+        my $wrem = $cur_win - (mono_now() - $anc->[0]);
+        if ($wrem <= 0.220 && ($sz - $anc->[1]) < ($cur_bps * $cur_win)) {
+          $wait_s = deadline_wait($wrem > 0.005 ? $wrem : 0.005);
+        }
       }
       my $rin = "";
       vec($rin, $fn, 1) = 1;
@@ -1101,7 +1163,7 @@ $transfer_url = sub {
           $reap_child->();
           return (0, "ttfb_timeout", "");
         }
-      } elsif (($now - $last_hist_t) >= 0.040) {
+      } elsif (($now - $last_hist_t) >= 0.010 || (@hist == 1 && $sz > $hist[0][1] && ($now - $last_hist_t) >= 0.002)) {
         $last_hist_t = $now;
         push @hist, [$now, $sz];
         while (@hist > 1 && ($now - $hist[1][0]) >= $cur_win) {
@@ -1145,10 +1207,23 @@ if ($ok2) {
   $write_sha_and_finish->($hex2, $why1, $t_decision);
 }
 $cleanup_and_exit->(1);
-' -- "${primary_url}" "${mirror_url}" "${out_file}" "${sha_file}" "${expected_sha}" "${app_bundle_arg}" "${ipc_dir_arg}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}" || dl_rc="${?}"
+' -- "${primary_url}" "${mirror_url}" "${out_file}" "${sha_file}" "${expected_sha}" "${app_bundle_arg}" "${ipc_dir_arg}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}"
+    )" || dl_rc="${?}"
+    exec 4>&-
+    if [[ "${dl_rc}" -eq 0 && -n "${dl_meta_out}" ]]; then
+      local _nl="
+"
+      DOWNLOADED_PKG_SHA256="${dl_meta_out%%"${_nl}"*}"
+      local _dl_rest="${dl_meta_out#*"${_nl}"}"
+      PRECOMPUTED_BUNDLE_META_PAIR="${_dl_rest%%"${_nl}"*}"
+      _dl_rest="${_dl_rest#*"${_nl}"}"
+      PRECOMPUTED_IPC_DIR_STAT="${_dl_rest%%"${_nl}"*}"
+    fi
     return "${dl_rc}"
   fi
 
+  ensure_exclusive_tmp_pkg
+  out_file="${TMP_PKG}"
   if ! LC_ALL=C curl -fL -sS --noproxy "127.0.0.1,localhost" --connect-timeout 3 --speed-time 2 --speed-limit 102400 --max-time 600 "${primary_url}" -o "${out_file}"; then
     echo "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载..."
     : > "${out_file}"
@@ -1158,10 +1233,11 @@ $cleanup_and_exit->(1);
 
 echo "⬇️  正在下载 ARMUX-Safe-__DISPLAY_VER__ ..."
 if [[ -n "${ARMUX_INSTALL_PKG_URL_OVERRIDE:-}" && -z "${ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE:-}" ]]; then
+  ensure_exclusive_tmp_pkg
   curl -fL -sS "${PKG_URL}" -o "${TMP_PKG}"
 else
   download_with_speed_guarded_mirror "${PKG_URL}" "${MIRROR_PKG_URL}" "${TMP_PKG}" "${TMP_SHA_FILE}" "${EXPECTED_PKG_SHA256}" "${APP_BUNDLE}" "${EARLY_IPC_DIR}"
-  if [[ -s "${TMP_SHA_FILE}" ]]; then
+  if [[ -z "${DOWNLOADED_PKG_SHA256:-}" && -s "${TMP_SHA_FILE}" ]]; then
     {
       IFS= read -r DOWNLOADED_PKG_SHA256 || true
       IFS= read -r PRECOMPUTED_BUNDLE_META_PAIR || true
@@ -1571,6 +1647,8 @@ SAW_IPC_STATUS_JSON=0
 
 if [[ -e "${APP_BUNDLE}" && -x "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" && "${BUNDLE_VERSION_RAW}" =~ ^[0-9]+$ && "${BUNDLE_VERSION_RAW}" -ge 10704902 ]]; then
   if [[ "${BUNDLE_HAS_STATUS_JSON}" == "1" ]]; then
+    # The status query may span a restart or a change in the run directory.
+    PRECOMPUTED_IPC_DIR_STAT=""
     resolve_fast_python3
     LIVE_STATUS_RAW=""
     if [[ -n "${FAST_PYTHON3}" ]]; then

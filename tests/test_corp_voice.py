@@ -4116,7 +4116,7 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                             out_txt = proc.stdout.decode("utf-8", errors="strict")
                             err_txt = proc.stderr.decode("utf-8", errors="strict")
                             for line in err_txt.splitlines():
-                                if line.startswith("ARMUX_SWITCH_TIMING "):
+                                if line.startswith(("ARMUX_SWITCH_TIMING ", "ARMUX_PRIMARY_TIMING ")):
                                     print(
                                         f"[speed-gate loc={loc} path={primary_path}] {line} http_events={[(p, round(t, 4)) for p, t in http_events]} total_s={dt_sec:.4f}",
                                         flush=True,

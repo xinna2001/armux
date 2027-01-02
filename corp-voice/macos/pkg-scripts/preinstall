@@ -693,39 +693,50 @@ if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && -n "${CONSOLE_UID}"
           -f "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" && \
           -f "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" ]]; then
       if [[ -x "/usr/bin/openssl" ]]; then
+        _bh_records=0
         for _bh_bin in \
           "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
           "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch"; do
           _bh_raw="$(LC_ALL=C /usr/bin/openssl dgst -sha256 "${_bh_bin}" 2>/dev/null || true)"
           _bh_hex="${_bh_raw##*= }"
           _bh_hex="${_bh_hex//[[:space:]]/}"
-          if [[ -n "${_bh_hex}" ]]; then
+          if [[ "${_bh_hex}" =~ ^[[:xdigit:]]{64}$ ]]; then
             printf '%s  %s\n' "${_bh_hex}" "${_bh_bin}"
+            _bh_records=$((_bh_records + 1))
           fi
         done > "${BH_SIG_FILE}"
+        if [[ "${_bh_records}" -ne 2 ]]; then
+          rm -f "${BH_SIG_FILE}"
+        fi
       else
         "${PYTHON3_BIN}" - \
           "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
           "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" \
-          > "${BH_SIG_FILE}" <<'PY' 2>/dev/null || true
-import hashlib, sys
-for p in sys.argv[1:]:
+          "${BH_SIG_FILE}" <<'PY' 2>/dev/null || rm -f "${BH_SIG_FILE}"
+import hashlib, os, sys
+paths, out_path = sys.argv[1:3], sys.argv[3]
+lines = []
+for p in paths:
     with open(p, "rb") as f:
-        print(f"{hashlib.sha256(f.read()).hexdigest()}  {p}")
+        lines.append(f"{hashlib.sha256(f.read()).hexdigest()}  {p}\n")
+if len(lines) == 2:
+    with open(out_path, "w", encoding="utf-8") as out:
+        out.writelines(lines)
+elif os.path.exists(out_path):
+    os.unlink(out_path)
 PY
       fi
-      chmod 0600 "${BH_SIG_FILE}" >/dev/null 2>&1 || true
+      if [[ -f "${BH_SIG_FILE}" ]]; then
+        chmod 0600 "${BH_SIG_FILE}" >/dev/null 2>&1 || true
+      fi
     fi
   fi
 
   # Controlled SIGTERM ONLY (never force-terminate ARMuxSafe!). Wait up to ~12s (6 * 0.05s + 47 * 0.25s) for clean exit.
-  PROC_EXITED=1
   if [[ "${PROC_RUNNING}" -eq 1 ]]; then
-    PROC_EXITED=0
     signal_verified_pids TERM "${CONSOLE_UID}" "${APP_EXEC}" "${LEGACY_EXEC}" "${BRIDGE_EXEC}"
     for ((i = 0; i < 53; i++)); do
       if ! has_any_verified_pids "${CONSOLE_UID}" "${APP_EXEC}" "${LEGACY_EXEC}" "${BRIDGE_EXEC}"; then
-        PROC_EXITED=1
         break
       fi
       if [[ "${i}" -lt 6 ]]; then
@@ -737,7 +748,7 @@ PY
   fi
 
   # Re-verify process exit & screen lock before finishing preinstall; never force-terminate or unshield!
-  if [[ "${PROC_EXITED}" -ne 1 ]]; then
+  if has_any_verified_pids "${CONSOLE_UID}" "${APP_EXEC}" "${LEGACY_EXEC}" "${BRIDGE_EXEC}"; then
     echo "[ARMux Installer] ARMux-Safe 未在 12 秒内完成安全退出（可能仍在等待系统锁屏确认），已中止覆盖升级以保护防窥遮罩；请先正常退出 ARMux-Safe 后重试。" >&2
     exit 1
   fi
@@ -778,28 +789,42 @@ else
           -f "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" && \
           -f "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" ]]; then
       if [[ -x "/usr/bin/openssl" ]]; then
+        _bh_records=0
         for _bh_bin in \
           "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
           "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch"; do
           _bh_raw="$(LC_ALL=C /usr/bin/openssl dgst -sha256 "${_bh_bin}" 2>/dev/null || true)"
           _bh_hex="${_bh_raw##*= }"
           _bh_hex="${_bh_hex//[[:space:]]/}"
-          if [[ -n "${_bh_hex}" ]]; then
+          if [[ "${_bh_hex}" =~ ^[[:xdigit:]]{64}$ ]]; then
             printf '%s  %s\n' "${_bh_hex}" "${_bh_bin}"
+            _bh_records=$((_bh_records + 1))
           fi
         done > "${BH_SIG_FILE}"
+        if [[ "${_bh_records}" -ne 2 ]]; then
+          rm -f "${BH_SIG_FILE}"
+        fi
       else
         "${PYTHON3_BIN}" - \
           "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
           "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" \
-          > "${BH_SIG_FILE}" <<'PY' 2>/dev/null || true
-import hashlib, sys
-for p in sys.argv[1:]:
+          "${BH_SIG_FILE}" <<'PY' 2>/dev/null || rm -f "${BH_SIG_FILE}"
+import hashlib, os, sys
+paths, out_path = sys.argv[1:3], sys.argv[3]
+lines = []
+for p in paths:
     with open(p, "rb") as f:
-        print(f"{hashlib.sha256(f.read()).hexdigest()}  {p}")
+        lines.append(f"{hashlib.sha256(f.read()).hexdigest()}  {p}\n")
+if len(lines) == 2:
+    with open(out_path, "w", encoding="utf-8") as out:
+        out.writelines(lines)
+elif os.path.exists(out_path):
+    os.unlink(out_path)
 PY
       fi
-      chmod 0600 "${BH_SIG_FILE}" >/dev/null 2>&1 || true
+      if [[ -f "${BH_SIG_FILE}" ]]; then
+        chmod 0600 "${BH_SIG_FILE}" >/dev/null 2>&1 || true
+      fi
     fi
   fi
 fi
