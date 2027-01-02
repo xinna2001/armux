@@ -3,6 +3,7 @@ import Combine
 import AVFoundation
 import CoreImage
 import CoreVideo
+import IOSurface
 import Photos
 import QuartzCore
 #if os(iOS)
@@ -14,8 +15,16 @@ import UIKit
 // <= 1920x1240 4-surface pool (and skips GPU work completely when the displayed surface + cursor state
 // has not changed), so the live AR glasses hardware decode pool is NEVER retained across frames or starved!
 final class EyePlane {
+    static func pixelBufferContentSeed(_ pixel: CVPixelBuffer) -> UInt32 {
+        if let surf = CVPixelBufferGetIOSurface(pixel)?.takeUnretainedValue() {
+            return IOSurfaceGetSeed(surf)
+        }
+        return 0
+    }
+
     struct SourceCropKey: Equatable {
         let sourceToken: UInt
+        let surfaceSeed: UInt32
         let contentGeneration: UInt64
         let cropX: Int
         let cropY: Int
@@ -35,6 +44,7 @@ final class EyePlane {
 
         init(
             sourceToken: UInt,
+            surfaceSeed: UInt32 = 0,
             contentGeneration: UInt64 = 0,
             cropX: Int = 0,
             cropY: Int = 0,
@@ -50,6 +60,7 @@ final class EyePlane {
         ) {
             self.source = SourceCropKey(
                 sourceToken: sourceToken,
+                surfaceSeed: surfaceSeed,
                 contentGeneration: contentGeneration,
                 cropX: cropX,
                 cropY: cropY,

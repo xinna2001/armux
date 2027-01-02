@@ -490,10 +490,23 @@ else
   fi
 fi
 
-if command -v shasum >/dev/null 2>&1; then
-  ACTUAL_PKG_SHA256="$(shasum -a 256 "${TMP_PKG}" | awk '{print tolower($1)}')"
+if [[ -x "/usr/bin/openssl" ]]; then
+  RAW_PKG_DGST="$(/usr/bin/openssl dgst -sha256 "${TMP_PKG}")"
+  ACTUAL_PKG_SHA256="${RAW_PKG_DGST##*= }"
+  ACTUAL_PKG_SHA256="${ACTUAL_PKG_SHA256//[[:space:]]/}"
+elif command -v sha256sum >/dev/null 2>&1; then
+  RAW_PKG_SHA256SUM="$(sha256sum "${TMP_PKG}")"
+  ACTUAL_PKG_SHA256="${RAW_PKG_SHA256SUM%% *}"
+elif command -v shasum >/dev/null 2>&1; then
+  RAW_PKG_SHASUM="$(shasum -a 256 "${TMP_PKG}")"
+  ACTUAL_PKG_SHA256="${RAW_PKG_SHASUM%% *}"
 else
-  ACTUAL_PKG_SHA256="$(sha256sum "${TMP_PKG}" | awk '{print tolower($1)}')"
+  RAW_PKG_OPENSSL="$(openssl dgst -sha256 "${TMP_PKG}")"
+  ACTUAL_PKG_SHA256="${RAW_PKG_OPENSSL##*= }"
+  ACTUAL_PKG_SHA256="${ACTUAL_PKG_SHA256//[[:space:]]/}"
+fi
+if [[ "${ACTUAL_PKG_SHA256}" =~ [A-F] ]]; then
+  ACTUAL_PKG_SHA256="$(printf '%s' "${ACTUAL_PKG_SHA256}" | tr '[:upper:]' '[:lower:]')"
 fi
 if [[ "${ACTUAL_PKG_SHA256}" != "${EXPECTED_PKG_SHA256}" ]]; then
   echo "❌ 安装包 SHA-256 校验未通过（实际: ${ACTUAL_PKG_SHA256}，预期: ${EXPECTED_PKG_SHA256}），已拒绝触碰本机进程！" >&2
@@ -507,9 +520,27 @@ if command -v xattr >/dev/null 2>&1; then
   xattr -dr com.apple.quarantine "${TMP_PKG}" 2>/dev/null || true
 fi
 
-CUR_UID="$(id -u)"
+HOST_OS="Linux"
+if [[ -d "/System/Library/Frameworks" ]]; then
+  HOST_OS="Darwin"
+fi
+FAST_PYTHON3=""
+for _py_cand in \
+  "/Library/Developer/CommandLineTools/usr/bin/python3" \
+  "/Applications/Xcode.app/Contents/Developer/usr/bin/python3" \
+  "/usr/bin/python3"; do
+  if [[ -x "${_py_cand}" ]]; then
+    FAST_PYTHON3="${_py_cand}"
+    break
+  fi
+done
+if [[ -z "${FAST_PYTHON3}" ]]; then
+  FAST_PYTHON3="$(command -v python3 2>/dev/null || true)"
+fi
+
+CUR_UID="${EUID:-$(id -u)}"
 if [[ "${CUR_UID}" == "0" ]]; then
-  if [[ "$(uname -s)" == "Darwin" ]]; then
+  if [[ "${HOST_OS}" == "Darwin" ]]; then
     TARGET_UID="$(stat -f '%u' /dev/console 2>/dev/null || true)"
   else
     TARGET_UID="${SUDO_UID:-0}"
@@ -518,13 +549,14 @@ if [[ "${CUR_UID}" == "0" ]]; then
     echo "❌ 未检测到已登录的桌面用户会话（UID=0），已拒绝盲装！" >&2
     exit 1
   fi
+  if [[ "${HOST_OS}" == "Darwin" ]]; then
+    TARGET_USER="$(id -un "${TARGET_UID}")"
+    TARGET_HOME="$(dscl . -read "/Users/${TARGET_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
+  else
+    TARGET_HOME="${HOME:-}"
+  fi
 else
   TARGET_UID="${CUR_UID}"
-fi
-TARGET_USER="$(id -un "${TARGET_UID}")"
-if [[ "${CUR_UID}" == "0" && "$(uname -s)" == "Darwin" ]]; then
-  TARGET_HOME="$(dscl . -read "/Users/${TARGET_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')"
-else
   TARGET_HOME="${HOME:-}"
 fi
 if [[ -z "${TARGET_HOME}" || ! -d "${TARGET_HOME}" ]]; then
@@ -544,12 +576,43 @@ if [[ -e "${APP_BUNDLE}" ]]; then
     exit 1
   fi
   BUNDLE_ID=""
-  if [[ -x "/usr/bin/plutil" ]]; then
-    BUNDLE_ID="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
-    BUNDLE_VERSION_RAW="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
-  elif command -v python3 >/dev/null 2>&1; then
-    BUNDLE_ID="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleIdentifier",""))' "${INFO_PLIST}" 2>/dev/null || true)"
-    BUNDLE_VERSION_RAW="$(python3 -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleVersion",""))' "${INFO_PLIST}" 2>/dev/null || true)"
+  PLIST_XML=""
+  FIRST_PLIST_LINE=""
+  IFS= read -r FIRST_PLIST_LINE < "${INFO_PLIST}" || true
+  if [[ "${FIRST_PLIST_LINE}" == "<?xml"* ]]; then
+    PLIST_XML="$(<"${INFO_PLIST}")"
+  elif [[ -x "/usr/bin/plutil" ]]; then
+    PLIST_XML="$(/usr/bin/plutil -convert xml1 -o - "${INFO_PLIST}" 2>/dev/null || true)"
+  fi
+  if [[ -n "${PLIST_XML}" ]]; then
+    WANT_PLIST_KEY=""
+    while IFS= read -r xml_line; do
+      if [[ "${xml_line}" == *"<key>CFBundleIdentifier</key>"* ]]; then
+        WANT_PLIST_KEY="id"
+      elif [[ "${xml_line}" == *"<key>CFBundleVersion</key>"* ]]; then
+        WANT_PLIST_KEY="ver"
+      elif [[ -n "${WANT_PLIST_KEY}" && "${xml_line}" == *"<string>"*"</string>"* ]]; then
+        xml_val="${xml_line#*<string>}"
+        xml_val="${xml_val%%</string>*}"
+        if [[ "${WANT_PLIST_KEY}" == "id" && -z "${BUNDLE_ID}" ]]; then
+          BUNDLE_ID="${xml_val}"
+        elif [[ "${WANT_PLIST_KEY}" == "ver" && -z "${BUNDLE_VERSION_RAW}" ]]; then
+          BUNDLE_VERSION_RAW="${xml_val}"
+        fi
+        WANT_PLIST_KEY=""
+      elif [[ -n "${WANT_PLIST_KEY}" && "${xml_line}" == *"<key>"* ]]; then
+        WANT_PLIST_KEY=""
+      fi
+    done <<< "${PLIST_XML}"
+  fi
+  if [[ -z "${BUNDLE_ID}" ]]; then
+    if [[ -x "/usr/bin/plutil" ]]; then
+      BUNDLE_ID="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
+      BUNDLE_VERSION_RAW="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
+    elif [[ -n "${FAST_PYTHON3}" ]]; then
+      BUNDLE_ID="$("${FAST_PYTHON3}" -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleIdentifier",""))' "${INFO_PLIST}" 2>/dev/null || true)"
+      BUNDLE_VERSION_RAW="$("${FAST_PYTHON3}" -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleVersion",""))' "${INFO_PLIST}" 2>/dev/null || true)"
+    fi
   fi
   if [[ "${BUNDLE_ID}" != "com.pockethud.voice.macos" && "${BUNDLE_ID}" != "com.pockethud.voice" && "${BUNDLE_ID}" != "com.pockethud.voice.mac" ]]; then
     echo "❌ 现有应用 CFBundleIdentifier 校验不匹配（${BUNDLE_ID:-unknown}），已拒绝停止未知进程！" >&2
@@ -570,8 +633,8 @@ SAW_IPC_STATUS_JSON=0
 if [[ -e "${APP_BUNDLE}" && -x "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" && "${BUNDLE_VERSION_RAW}" =~ ^[0-9]+$ && "${BUNDLE_VERSION_RAW}" -ge 10704902 ]]; then
   if LC_ALL=C grep -aq -- "--status-json" "${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" 2>/dev/null; then
     LIVE_STATUS_RAW=""
-    if command -v python3 >/dev/null 2>&1; then
-      LIVE_STATUS_RAW="$(ARMUX_IPC_RUN_DIR_OVERRIDE="${ARMUX_IPC_RUN_DIR_OVERRIDE:-}" ARMUX_STATUS_RUN_DIRS_OVERRIDE="${ARMUX_STATUS_RUN_DIRS_OVERRIDE:-}" python3 -c '
+    if [[ -n "${FAST_PYTHON3}" ]]; then
+      LIVE_STATUS_RAW="$(ARMUX_IPC_RUN_DIR_OVERRIDE="${ARMUX_IPC_RUN_DIR_OVERRIDE:-}" ARMUX_STATUS_RUN_DIRS_OVERRIDE="${ARMUX_STATUS_RUN_DIRS_OVERRIDE:-}" "${FAST_PYTHON3}" -c '
 import os, signal, subprocess, sys
 p = subprocess.Popen([sys.argv[1], "--status-json"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
 try:
@@ -588,7 +651,7 @@ except subprocess.TimeoutExpired:
     else
       LIVE_STATUS_RAW="$("${APP_BUNDLE}/Contents/MacOS/ARMuxSafe" --status-json 2>/dev/null || echo "__STATUS_ERR__")"
     fi
-    LIVE_COMPACT="$(printf '%s' "${LIVE_STATUS_RAW}" | tr -d '[:space:]')"
+    LIVE_COMPACT="${LIVE_STATUS_RAW//[[:space:]]/}"
     if [[ -z "${LIVE_COMPACT}" || "${LIVE_COMPACT}" == "__STATUS_TIMEOUT__" || "${LIVE_COMPACT}" == "__STATUS_ERR__" || "${LIVE_COMPACT}" != \{*\} ]]; then
       echo "❌ 无法确认现有 ARMux-Safe 运行状态（${LIVE_COMPACT:-empty}），已拒绝盲目覆盖升级！请先正常退出应用后再重试。" >&2
       exit 1
@@ -612,13 +675,13 @@ if [[ -e "${IPC_RUN_DIR}" ]]; then
     echo "❌ 运行态目录异常（非私有目录）: ${IPC_RUN_DIR}" >&2
     exit 1
   fi
-  if [[ "$(uname -s)" == "Darwin" ]]; then
-    DIR_UID="$(stat -f '%u' "${IPC_RUN_DIR}")"
-    DIR_PERM="$(stat -f '%Lp' "${IPC_RUN_DIR}")"
+  if [[ "${HOST_OS}" == "Darwin" ]]; then
+    DIR_STAT="$(stat -f '%u:%Lp' "${IPC_RUN_DIR}")"
   else
-    DIR_UID="$(stat -c '%u' "${IPC_RUN_DIR}")"
-    DIR_PERM="$(stat -c '%a' "${IPC_RUN_DIR}")"
+    DIR_STAT="$(stat -c '%u:%a' "${IPC_RUN_DIR}")"
   fi
+  DIR_UID="${DIR_STAT%%:*}"
+  DIR_PERM="${DIR_STAT##*:}"
   if [[ "${DIR_UID}" != "${TARGET_UID}" || "${DIR_PERM}" != *00 ]]; then
     echo "❌ 运行态私有目录属主或权限异常（UID=${DIR_UID}，perm=${DIR_PERM}），已拒绝操作！" >&2
     exit 1
@@ -626,7 +689,8 @@ if [[ -e "${IPC_RUN_DIR}" ]]; then
   shopt -s nullglob
   for status_json in "${IPC_RUN_DIR}"/*.json; do
     [[ -L "${status_json}" ]] && { echo "❌ 检测到异常状态文件软链: ${status_json}" >&2; exit 1; }
-    COMPACT_JSON="$(tr -d '[:space:]' < "${status_json}" 2>/dev/null || true)"
+    RAW_STATUS_JSON="$(<"${status_json}")"
+    COMPACT_JSON="${RAW_STATUS_JSON//[[:space:]]/}"
     if [[ -z "${COMPACT_JSON}" || "${COMPACT_JSON}" != \{*\} ]]; then
       echo "❌ 运行态状态文件不完整或损坏（${status_json}），无法确认空闲安全态，已中止升级！" >&2
       exit 1

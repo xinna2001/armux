@@ -510,6 +510,126 @@ func testMovie() throws {
     precondition(liveEnergy > 0.20 && preEnergy < 0.04,
                  "300ms pre-roll must be trimmed at frame 0 (live=\(liveEnergy), pre=\(preEnergy))")
 
+    // Verify 1,000ms (30-tick) mid-recording video stall fills the dropped gap with silence FIRST
+    // so surviving [700ms, 1200ms) audio stays at [700ms, 1200ms) instead of shifting 500ms early!
+    let stallTarget = FileManager.default.temporaryDirectory.appendingPathComponent("armux-stall-\(UUID()).mp4")
+    defer { try? FileManager.default.removeItem(at:stallTarget) }
+    let stallTap = EyeAudioTap()
+    stallTap.beginRecording()
+    let stallMovie = try EyeMovie(url:stallTarget, context:ctx, audioTap:stallTap)
+    for tick in 0..<45 {
+        let on = (21..<36).contains(tick) // [700ms, 1200ms)
+        let mb = AVAudioPCMBuffer(pcmFormat:mf48, frameCapacity:1600)!
+        mb.frameLength = 1600
+        for n in 0..<1600 {
+            mb.floatChannelData![0][n] = on ? Float(0.16 * sin(2.0 * .pi * 1200.0 * Double(n) / 48000.0)) : 0
+        }
+        stallTap.pushMicBuffer(mb)
+        let d24 = (0..<800).map { on ? Float(0.20 * sin(2.0 * .pi * 1500.0 * Double($0) / 24000.0)) : Float(0) }
+        d24.withUnsafeBufferPointer { stallTap.pushDownlink24k($0) }
+        if tick <= 5 || tick >= 35 {
+            try stallMovie.append(eye:field, desktop:screen, at:Double(tick) / 30.0)
+        }
+        Thread.sleep(forTimeInterval:0.008)
+    }
+    let stallDone = DispatchSemaphore(value:0)
+    stallMovie.finish { ok in precondition(ok); stallDone.signal() }
+    precondition(stallDone.wait(timeout:.now() + 8.0) == .success)
+    stallTap.endRecording()
+
+    let stallAsset = AVURLAsset(url:stallTarget)
+    let stallATracks = loadTracksSync(stallAsset, mediaType:.audio)
+    precondition(!stallATracks.isEmpty)
+    let stallAReader = try AVAssetReader(asset:stallAsset)
+    let stallAOut = AVAssetReaderTrackOutput(track:stallATracks[0], outputSettings:[
+        AVFormatIDKey: kAudioFormatLinearPCM,
+        AVSampleRateKey: 48000,
+        AVNumberOfChannelsKey: 1,
+        AVLinearPCMBitDepthKey: 32,
+        AVLinearPCMIsFloatKey: true,
+        AVLinearPCMIsBigEndianKey: false,
+        AVLinearPCMIsNonInterleaved: false
+    ])
+    stallAReader.add(stallAOut)
+    precondition(stallAReader.startReading())
+    var stallPcm: [Float] = []
+    while let sb = stallAOut.copyNextSampleBuffer(), let bb = CMSampleBufferGetDataBuffer(sb) {
+        let len = CMBlockBufferGetDataLength(bb)
+        var raw = [Float](repeating:0, count:len / 4)
+        _ = raw.withUnsafeMutableBytes { ptr in
+            CMBlockBufferCopyDataBytes(bb, atOffset:0, dataLength:len, destination:ptr.baseAddress!)
+        }
+        stallPcm.append(contentsOf:raw)
+    }
+    precondition(stallPcm.count >= 64000)
+    let gapWin = stallPcm[(250 * 48)..<(650 * 48)]   // [250ms, 650ms) MUST stay silent!
+    let onWin = stallPcm[(750 * 48)..<(1150 * 48)]   // [750ms, 1150ms) MUST contain the 1200/1500Hz tone!
+    let gapEnergy = toneAmp(gapWin, hz:1200.0) + toneAmp(gapWin, hz:1500.0)
+    let onEnergy = toneAmp(onWin, hz:1200.0) + toneAmp(onWin, hz:1500.0)
+    precondition(gapEnergy < 0.03 && onEnergy > 0.20,
+                 "1000ms video stall must NOT shift [700,1200)ms audio early (gap=\(gapEnergy), on=\(onEnergy))")
+
+    // Verify real IOSurface CVPixelBufferPool A -> B -> A address reuse invalidates EyePlane via pixelBufferContentSeed!
+    var abaPool: CVPixelBufferPool?
+    let abaPoolAttrs = [kCVPixelBufferPoolMinimumBufferCountKey: 2] as CFDictionary
+    let abaPxAttrs: [String: Any] = [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: splitW,
+        kCVPixelBufferHeightKey as String: splitH,
+        kCVPixelBufferIOSurfacePropertiesKey as String: [:] as [String: Any]
+    ]
+    precondition(CVPixelBufferPoolCreate(nil, abaPoolAttrs, abaPxAttrs as CFDictionary, &abaPool) == kCVReturnSuccess)
+    let reusePlane = EyePlane()
+    func fillPoolBuffer(_ bgra: UInt32) -> CVPixelBuffer {
+        var pb: CVPixelBuffer?
+        precondition(CVPixelBufferPoolCreatePixelBuffer(nil, abaPool!, &pb) == kCVReturnSuccess)
+        let b = pb!
+        CVPixelBufferLockBaseAddress(b, [])
+        let words = CVPixelBufferGetBaseAddress(b)!.assumingMemoryBound(to:UInt32.self)
+        words.initialize(repeating:bgra, count:(CVPixelBufferGetBytesPerRow(b) / 4) * splitH)
+        CVPixelBufferUnlockBaseAddress(b, [])
+        return b
+    }
+    func sampleReusable(_ pb: CVPixelBuffer) {
+        let tok = UInt(bitPattern:Unmanaged.passUnretained(pb).toOpaque())
+        let seed = EyePlane.pixelBufferContentSeed(pb)
+        let cropped = EyeComposition.viewport(CIImage(cvPixelBuffer:pb), zoom:2.0, cursor:CGPoint(x:0.375, y:0.5))
+        let ext = cropped.extent
+        let key = EyePlane.SnapshotStateKey(
+            sourceToken:tok, surfaceSeed:seed, contentGeneration:1,
+            cropX:Int(ext.minX.rounded()), cropY:Int(ext.minY.rounded()),
+            width:Int(ext.width.rounded()), height:Int(ext.height.rounded()),
+            zoomMilli:2000, cursorXPermille:500, cursorYPermille:500,
+            touching:true, keyboardVisible:false, keyboardBottom:false, keyboardShifted:false
+        )
+        reusePlane.updateDetached(key:key, focusProgress:1.0, sourceImage:cropped) { $0 }
+    }
+    var activeDisplayed: CVPixelBuffer?
+    var ptrA: UInt = 0, ptrC: UInt = 0
+    autoreleasepool {
+        let bufA = fillPoolBuffer(0xffff0000) // Red
+        ptrA = UInt(bitPattern:Unmanaged.passUnretained(bufA).toOpaque())
+        activeDisplayed = bufA
+        sampleReusable(bufA)
+    }
+    let abaOutA = planeRGBA(reusePlane)
+    autoreleasepool {
+        let bufB = fillPoolBuffer(0xff00ff00) // Green replaces Red
+        activeDisplayed = bufB
+    }
+    autoreleasepool {
+        let bufC = fillPoolBuffer(0xff0000ff) // Blue reuses Red's pooled buffer!
+        ptrC = UInt(bitPattern:Unmanaged.passUnretained(bufC).toOpaque())
+        activeDisplayed = bufC
+        sampleReusable(bufC)
+    }
+    let reuseQueue = Mirror(reflecting:reusePlane).children.first { $0.label == "snapQueue" }!.value as! DispatchQueue
+    reuseQueue.sync {}
+    let abaOutC = planeRGBA(reusePlane)
+    activeDisplayed = nil
+    precondition(abaOutA[0] == 255 && abaOutA[2] == 0 && abaOutC[0] == 0 && abaOutC[2] == 255,
+                 "CVPixelBufferPool A->B->A reuse (reusedPtr=\(ptrA == ptrC)) must update Red->Blue: \(abaOutA)->\(abaOutC)")
+
     let target = FileManager.default.temporaryDirectory.appendingPathComponent("armux-test-\(UUID()).mp4")
     defer { try? FileManager.default.removeItem(at:target) }
     let movieTap = EyeAudioTap()

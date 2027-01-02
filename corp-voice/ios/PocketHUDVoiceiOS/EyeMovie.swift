@@ -21,11 +21,13 @@ final class EyeAudioTap {
     private var activeCount = 0
     private var micRing: [Float] = []
     private var micReadIndex = 0
+    private var micOverflowDropped = 0
     private var micResamplePos = 0.0
     private var micLastSample: Float = 0
 
     private var downRing: [Float] = []
     private var downReadIndex = 0
+    private var downOverflowDropped = 0
     private var downPrevSample: Float = 0
     private var hasDownPrev = false
 
@@ -59,15 +61,17 @@ final class EyeAudioTap {
     private func resetLocked() {
         micRing.removeAll(keepingCapacity: true)
         micReadIndex = 0
+        micOverflowDropped = 0
         micResamplePos = 0
         micLastSample = 0
         downRing.removeAll(keepingCapacity: true)
         downReadIndex = 0
+        downOverflowDropped = 0
         downPrevSample = 0
         hasDownPrev = false
     }
 
-    private func compactAndCap(_ ring: inout [Float], readIndex: inout Int) {
+    private func compactAndCap(_ ring: inout [Float], readIndex: inout Int, overflowDropped: inout Int) {
         let unread = ring.count - readIndex
         if unread <= 0 {
             ring.removeAll(keepingCapacity: true)
@@ -75,7 +79,9 @@ final class EyeAudioTap {
             return
         }
         if unread > Self.maxBufferedSamples {
-            readIndex = ring.count - Self.maxBufferedSamples
+            let drop = unread - Self.maxBufferedSamples
+            readIndex += drop
+            overflowDropped = min(Self.sampleRate * 60, overflowDropped + drop)
         }
         if readIndex >= 4096 {
             ring.removeFirst(readIndex)
@@ -141,7 +147,7 @@ final class EyeAudioTap {
         if pos < 0 { pos = 0 }
         micResamplePos = pos
         micLastSample = prev
-        compactAndCap(&micRing, readIndex: &micReadIndex)
+        compactAndCap(&micRing, readIndex: &micReadIndex, overflowDropped: &micOverflowDropped)
         lock.unlock()
     }
 
@@ -162,7 +168,7 @@ final class EyeAudioTap {
         }
         downPrevSample = prev
         hasDownPrev = true
-        compactAndCap(&downRing, readIndex: &downReadIndex)
+        compactAndCap(&downRing, readIndex: &downReadIndex, overflowDropped: &downOverflowDropped)
         lock.unlock()
     }
 
@@ -172,11 +178,11 @@ final class EyeAudioTap {
         if activeCount > 0 {
             if !mic.isEmpty {
                 micRing.append(contentsOf: mic)
-                compactAndCap(&micRing, readIndex: &micReadIndex)
+                compactAndCap(&micRing, readIndex: &micReadIndex, overflowDropped: &micOverflowDropped)
             }
             if !downlink.isEmpty {
                 downRing.append(contentsOf: downlink)
-                compactAndCap(&downRing, readIndex: &downReadIndex)
+                compactAndCap(&downRing, readIndex: &downReadIndex, overflowDropped: &downOverflowDropped)
             }
         }
         lock.unlock()
@@ -193,24 +199,42 @@ final class EyeAudioTap {
         if downRing.count - downReadIndex > cap {
             downReadIndex = downRing.count - cap
         }
-        compactAndCap(&micRing, readIndex: &micReadIndex)
-        compactAndCap(&downRing, readIndex: &downReadIndex)
+        micOverflowDropped = 0
+        downOverflowDropped = 0
+        compactAndCap(&micRing, readIndex: &micReadIndex, overflowDropped: &micOverflowDropped)
+        compactAndCap(&downRing, readIndex: &downReadIndex, overflowDropped: &downOverflowDropped)
         lock.unlock()
     }
 
-    /// Pops and mixes exact `count` 48 kHz Int16 samples, zero-filling any quiet gap so A/V PTS never drifts.
+    /// Pops and mixes exact `count` 48 kHz Int16 samples, inserting silence at any overflow-dropped gap FIRST
+    /// so surviving post-stall audio never shifts earlier on the MP4 timeline.
     func drainMixedInt16(count: Int) -> [Int16] {
         guard count > 0 else { return [] }
         var out = [Int16](repeating: 0, count: count)
         lock.lock()
-        let micAvail = max(0, micRing.count - micReadIndex)
-        let downAvail = max(0, downRing.count - downReadIndex)
-        let micTake = min(count, micAvail)
-        let downTake = min(count, downAvail)
-
         for i in 0..<count {
-            let m: Float = (i < micTake) ? micRing[micReadIndex + i] : 0
-            let d: Float = (i < downTake) ? downRing[downReadIndex + i] : 0
+            let m: Float
+            if micOverflowDropped > 0 {
+                micOverflowDropped -= 1
+                m = 0
+            } else if micReadIndex < micRing.count {
+                m = micRing[micReadIndex]
+                micReadIndex += 1
+            } else {
+                m = 0
+            }
+
+            let d: Float
+            if downOverflowDropped > 0 {
+                downOverflowDropped -= 1
+                d = 0
+            } else if downReadIndex < downRing.count {
+                d = downRing[downReadIndex]
+                downReadIndex += 1
+            } else {
+                d = 0
+            }
+
             let sum = m + d
             let absSum = abs(sum)
             let soft: Float
@@ -226,10 +250,8 @@ final class EyeAudioTap {
             out[i] = Int16((clamped * 32767.0).rounded())
         }
 
-        micReadIndex += micTake
-        downReadIndex += downTake
-        compactAndCap(&micRing, readIndex: &micReadIndex)
-        compactAndCap(&downRing, readIndex: &downReadIndex)
+        compactAndCap(&micRing, readIndex: &micReadIndex, overflowDropped: &micOverflowDropped)
+        compactAndCap(&downRing, readIndex: &downReadIndex, overflowDropped: &downOverflowDropped)
         lock.unlock()
         return out
     }

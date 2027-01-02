@@ -397,12 +397,14 @@ public final class XrealEyeCameraController {
         private final float[] micRing = new float[MAX_BUFFERED_SAMPLES];
         private int micHead = 0;
         private int micCount = 0;
+        private int micOverflowDropped = 0;
         private float micPrev = 0f;
         private boolean hasMicPrev = false;
 
         private final float[] downRing = new float[MAX_BUFFERED_SAMPLES];
         private int downHead = 0;
         private int downCount = 0;
+        private int downOverflowDropped = 0;
         private float downPrev = 0f;
         private boolean hasDownPrev = false;
 
@@ -427,24 +429,27 @@ public final class XrealEyeCameraController {
         private void resetLocked() {
             micHead = 0;
             micCount = 0;
+            micOverflowDropped = 0;
             micPrev = 0f;
             hasMicPrev = false;
             downHead = 0;
             downCount = 0;
+            downOverflowDropped = 0;
             downPrev = 0f;
             hasDownPrev = false;
         }
 
-        private static void pushSample(float[] ring, int[] headCount, float val) {
-            int head = headCount[0];
-            int count = headCount[1];
+        private static void pushSample(float[] ring, int[] headCountDrop, float val) {
+            int head = headCountDrop[0];
+            int count = headCountDrop[1];
             if (count < ring.length) {
                 int tail = (head + count) % ring.length;
                 ring[tail] = val;
-                headCount[1] = count + 1;
+                headCountDrop[1] = count + 1;
             } else {
                 ring[head] = val;
-                headCount[0] = (head + 1) % ring.length;
+                headCountDrop[0] = (head + 1) % ring.length;
+                headCountDrop[2] = Math.min(SAMPLE_RATE * 60, headCountDrop[2] + 1);
             }
         }
 
@@ -453,7 +458,7 @@ public final class XrealEyeCameraController {
             if (activeCount <= 0 || pcm == null || sampleCount <= 0) return;
             int n = Math.min(sampleCount, pcm.length);
             float prev = hasMicPrev ? micPrev : Math.max(-1f, Math.min(1f, (pcm[0] / 32768f) * 1.25f));
-            int[] hc = new int[]{micHead, micCount};
+            int[] hc = new int[]{micHead, micCount, micOverflowDropped};
             for (int i = 0; i < n; i++) {
                 float cur = Math.max(-1f, Math.min(1f, (pcm[i] / 32768f) * 1.25f));
                 pushSample(micRing, hc, prev + (cur - prev) * (1f / 3f));
@@ -463,6 +468,7 @@ public final class XrealEyeCameraController {
             }
             micHead = hc[0];
             micCount = hc[1];
+            micOverflowDropped = hc[2];
             micPrev = prev;
             hasMicPrev = true;
         }
@@ -477,7 +483,7 @@ public final class XrealEyeCameraController {
             int hi0 = leBytes[offset + 1];
             float first = ((short) ((hi0 << 8) | lo0)) / 32768f;
             float prev = hasDownPrev ? downPrev : first;
-            int[] hc = new int[]{downHead, downCount};
+            int[] hc = new int[]{downHead, downCount, downOverflowDropped};
             for (int i = 0; i < sampleCount; i++) {
                 int p = offset + i * 2;
                 short s = (short) (((leBytes[p + 1]) << 8) | (leBytes[p] & 0xFF));
@@ -488,6 +494,7 @@ public final class XrealEyeCameraController {
             }
             downHead = hc[0];
             downCount = hc[1];
+            downOverflowDropped = hc[2];
             downPrev = prev;
             hasDownPrev = true;
         }
@@ -508,6 +515,8 @@ public final class XrealEyeCameraController {
                 downHead = (downHead + drop) % downRing.length;
                 downCount = cap;
             }
+            micOverflowDropped = 0;
+            downOverflowDropped = 0;
         }
 
         public synchronized int getBufferedMicSamples() {
@@ -518,19 +527,23 @@ public final class XrealEyeCameraController {
             return downCount;
         }
 
-        /** Drains exact `count` 48 kHz mixed PCM16 samples with soft-knee limiting and zero-fill on silence. */
+        /** Drains exact `count` 48 kHz mixed PCM16 samples, zero-filling any overflow-dropped gap FIRST so post-stall audio never shifts early. */
         public synchronized void drainMixedInt16(short[] dst, int count) {
             if (dst == null || count <= 0) return;
             int n = Math.min(count, dst.length);
             for (int i = 0; i < n; i++) {
                 float m = 0f;
-                if (micCount > 0) {
+                if (micOverflowDropped > 0) {
+                    micOverflowDropped--;
+                } else if (micCount > 0) {
                     m = micRing[micHead];
                     micHead = (micHead + 1) % micRing.length;
                     micCount--;
                 }
                 float d = 0f;
-                if (downCount > 0) {
+                if (downOverflowDropped > 0) {
+                    downOverflowDropped--;
+                } else if (downCount > 0) {
                     d = downRing[downHead];
                     downHead = (downHead + 1) % downRing.length;
                     downCount--;

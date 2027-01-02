@@ -2362,6 +2362,25 @@ public final class AndroidV174BehavioralDriver {
                     "Drained frame-0 audio must be positive live signal (no negative pre-roll!), sample[" + i + "]=" + drained0[i]);
         }
         preRollMixRing.endRecording();
+
+        // Verify 1,000ms (48,000-sample) mid-recording video stall fills overflow gap with silence FIRST
+        // so [500ms, 1000ms) audio stays at samples [24000..48000) instead of shifting 500ms early!
+        XrealEyeCameraController.EyeAudioMixRing stallMixRing = new XrealEyeCameraController.EyeAudioMixRing();
+        stallMixRing.beginRecording();
+        short[] quietMic500ms = new short[8000]; // 500ms @ 16kHz = 24,000 @ 48kHz (0 silence)
+        stallMixRing.offerMicPcm16k(quietMic500ms, quietMic500ms.length);
+        short[] toneMic500ms = new short[8000];  // next 500ms @ 16kHz = 24,000 @ 48kHz (+12000 signal)
+        java.util.Arrays.fill(toneMic500ms, (short) 12000);
+        stallMixRing.offerMicPcm16k(toneMic500ms, toneMic500ms.length);
+        short[] stallOut = new short[48000];
+        stallMixRing.drainMixedInt16(stallOut, 48000);
+        for (int i = 0; i < 24000; i++) {
+            assertTrue(stallOut[i] == 0, "Overflow-dropped [0,500)ms gap must drain as silence first, got " + stallOut[i] + " at " + i);
+        }
+        for (int i = 24010; i < 48000; i++) {
+            assertTrue(stallOut[i] > 10000, "Surviving [500,1000)ms audio must stay aligned after gap, got " + stallOut[i] + " at " + i);
+        }
+        stallMixRing.endRecording();
         assertTrue(vnc.getIdleHeartbeatCount() == 0L, "Initial heartbeat count must be 0");
         assertTrue(vnc.handleControlPacket(0x17, new byte[]{1, 2, 3, 4}, 0, 4),
                 "0x17 IDLE_HEARTBEAT must be recognized and absorbed");

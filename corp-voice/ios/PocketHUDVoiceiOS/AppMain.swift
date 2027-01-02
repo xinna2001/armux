@@ -1694,6 +1694,7 @@ final class DesktopCanvasUIView: UIView {
                 var acceptedLive = false
                 var acceptedPreviewKeyframe = false
                 self.renderStateLock.lock()
+                self.desktopContentGeneration &+= 1
                 if self.renderEpoch == epoch &&
                    !self.phoneBackgroundPaused &&
                    self.streamEpoch == sampleStreamEpoch &&
@@ -1774,6 +1775,7 @@ final class DesktopCanvasUIView: UIView {
             var acceptedLive = false
             var acceptedPreviewKeyframe = false
             self.renderStateLock.lock()
+            self.desktopContentGeneration &+= 1
             if self.renderEpoch == epoch &&
                !self.phoneBackgroundPaused &&
                self.streamEpoch == sampleStreamEpoch &&
@@ -1817,7 +1819,9 @@ final class DesktopCanvasUIView: UIView {
         renderStateLock.lock()
         let allowed = offMainRenderAllowed
         var needMainBootstrap = false
-        if !allowed && !primedForOffMain && !mainBootstrapPending && !phoneBackgroundPaused && showImage {
+        if allowed {
+            desktopContentGeneration &+= 1
+        } else if !primedForOffMain && !mainBootstrapPending && !phoneBackgroundPaused && showImage {
             mainBootstrapPending = true
             needMainBootstrap = true
         }
@@ -1877,7 +1881,6 @@ final class DesktopCanvasUIView: UIView {
         self.normCursor = normCursor
         self.userTouchingCursor = userTouching
         self.hasVideoFrame = true
-        self.desktopContentGeneration &+= 1
         if sizeChanged || becameVisible || videoLayer.frame.isEmpty || imageLayer.frame.isEmpty {
             applyGeometryNoTransaction()
         } else {
@@ -1891,6 +1894,7 @@ final class DesktopCanvasUIView: UIView {
         primedForOffMain = canOffMain
         offMainRenderAllowed = canOffMain
         mainBootstrapPending = false
+        desktopContentGeneration &+= 1
         renderStateLock.unlock()
 
         guard showImage && !phoneBackgroundPaused else { return }
@@ -1915,7 +1919,6 @@ final class DesktopCanvasUIView: UIView {
         CATransaction.setDisableActions(true)
         imageLayer.contents = cgImg
         self.hasVncFrame = true
-        self.desktopContentGeneration &+= 1
         let sizeChanged = (self.logicalSize != logicalSize)
         self.logicalSize = logicalSize
         self.normCursor = normCursor
@@ -1928,6 +1931,7 @@ final class DesktopCanvasUIView: UIView {
         updateLayerVisibilityNoTransaction()
         CATransaction.commit()
         renderStateLock.lock()
+        desktopContentGeneration &+= 1
         let visibleNow = showImage && !phoneBackgroundPaused
         renderStateLock.unlock()
         return visibleNow
@@ -1961,22 +1965,24 @@ final class DesktopCanvasUIView: UIView {
         previewedStreamEpoch = 0
         previewedFormatVersion = 0
         renderEpoch &+= 1
+        desktopContentGeneration &+= 1
         renderStateLock.unlock()
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hasVideoFrame = false
-        desktopContentGeneration &+= 1
         flushVideoLayerAndRenderer(removeImage: true)
         updateLayerVisibilityNoTransaction()
         CATransaction.commit()
     }
 
     func clearVncFrame() {
+        renderStateLock.lock()
+        desktopContentGeneration &+= 1
+        renderStateLock.unlock()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hasVncFrame = false
-        desktopContentGeneration &+= 1
         imageLayer.contents = nil
         updateLayerVisibilityNoTransaction()
         CATransaction.commit()
@@ -2026,24 +2032,27 @@ final class DesktopCanvasUIView: UIView {
     }
 
     func withTransientEyeDesktopSource<R>(
-        _ body: (_ cropped: CIImage, _ sourceToken: UInt, _ contentGeneration: UInt64, _ zoomMilli: Int) -> R
+        _ body: (_ cropped: CIImage, _ sourceToken: UInt, _ surfaceSeed: UInt32, _ contentGeneration: UInt64, _ zoomMilli: Int) -> R
     ) -> R? {
         guard window != nil, showImage, acceptsVisibleLiveVideo else { return nil }
         let zMilli = Int((viewportZoomScale * 1000.0).rounded())
+        renderStateLock.lock()
         let cGen = desktopContentGeneration
+        renderStateLock.unlock()
         return autoreleasepool {
             if hasVideoFrame {
                 if #available(iOS 17.4, *), let frame = videoLayer.sampleBufferRenderer.displayedPixelBuffer() {
                     let tok = UInt(bitPattern: Unmanaged.passUnretained(frame).toOpaque())
+                    let seed = EyePlane.pixelBufferContentSeed(frame)
                     let cropped = EyeComposition.viewport(CIImage(cvPixelBuffer: frame), zoom: viewportZoomScale, cursor: normCursor)
-                    return body(cropped, tok, cGen, zMilli)
+                    return body(cropped, tok, seed, cGen, zMilli)
                 }
             } else if hasVncFrame, let contents = imageLayer.contents,
                       CFGetTypeID(contents as CFTypeRef) == CGImage.typeID {
                 let cg = contents as! CGImage
                 let tok = UInt(bitPattern: Unmanaged.passUnretained(cg).toOpaque())
                 let cropped = EyeComposition.viewport(CIImage(cgImage: cg), zoom: viewportZoomScale, cursor: normCursor)
-                return body(cropped, tok, cGen, zMilli)
+                return body(cropped, tok, 0, cGen, zMilli)
             }
             return nil
         }
@@ -6132,10 +6141,11 @@ final class SharedVoiceDesktopHub: ObservableObject {
         let focusNow = currentGlassesFocusProgress()
         for canvas in canvases.allObjects {
             if let screen = canvas.window?.windowScene?.screen, screen !== phone {
-                let didSample: Bool = canvas.withTransientEyeDesktopSource { cropped, tok, contentGen, zoomMilli in
+                let didSample: Bool = canvas.withTransientEyeDesktopSource { cropped, tok, surfaceSeed, contentGen, zoomMilli in
                     let ext = cropped.extent
                     let key = EyePlane.SnapshotStateKey(
                         sourceToken: tok,
+                        surfaceSeed: surfaceSeed,
                         contentGeneration: contentGen,
                         cropX: Int(ext.minX.rounded()),
                         cropY: Int(ext.minY.rounded()),
