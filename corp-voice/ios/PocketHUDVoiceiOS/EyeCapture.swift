@@ -14,26 +14,72 @@ import UIKit
 // <= 1920x1240 4-surface pool (and skips GPU work completely when the displayed surface + cursor state
 // has not changed), so the live AR glasses hardware decode pool is NEVER retained across frames or starved!
 final class EyePlane {
-    struct SnapshotStateKey: Equatable {
+    struct SourceCropKey: Equatable {
         let sourceToken: UInt
+        let contentGeneration: UInt64
+        let cropX: Int
+        let cropY: Int
         let width: Int
         let height: Int
         let zoomMilli: Int
+    }
+
+    struct SnapshotStateKey: Equatable {
+        let source: SourceCropKey
         let cursorXPermille: Int
         let cursorYPermille: Int
         let touching: Bool
         let keyboardVisible: Bool
         let keyboardBottom: Bool
         let keyboardShifted: Bool
+
+        init(
+            sourceToken: UInt,
+            contentGeneration: UInt64 = 0,
+            cropX: Int = 0,
+            cropY: Int = 0,
+            width: Int,
+            height: Int,
+            zoomMilli: Int,
+            cursorXPermille: Int,
+            cursorYPermille: Int,
+            touching: Bool,
+            keyboardVisible: Bool,
+            keyboardBottom: Bool,
+            keyboardShifted: Bool
+        ) {
+            self.source = SourceCropKey(
+                sourceToken: sourceToken,
+                contentGeneration: contentGeneration,
+                cropX: cropX,
+                cropY: cropY,
+                width: width,
+                height: height,
+                zoomMilli: zoomMilli
+            )
+            self.cursorXPermille = cursorXPermille
+            self.cursorYPermille = cursorYPermille
+            self.touching = touching
+            self.keyboardVisible = keyboardVisible
+            self.keyboardBottom = keyboardBottom
+            self.keyboardShifted = keyboardShifted
+        }
     }
 
     private let lock = NSLock()
     private let snapQueue = DispatchQueue(label: "com.pockethud.eye.desktopsnap", qos: .userInteractive)
+    private lazy var detachContext = CIContext(options: [.cacheIntermediates: false])
     private lazy var snapContext = CIContext(options: [.cacheIntermediates: false])
+    private var detachPool: CVPixelBufferPool?
+    private var detachPoolWidth: Int = 0
+    private var detachPoolHeight: Int = 0
     private var pool: CVPixelBufferPool?
     private var poolWidth: Int = 0
     private var poolHeight: Int = 0
+    private var cachedSourceKey: SourceCropKey?
+    private var cachedSourceImage: CIImage?
     private var lastKey: SnapshotStateKey?
+    private var generation: UInt64 = 0
     private var snapInFlight = false
     private var value: CIImage?
     private var focusProgress: CGFloat = 1.0
@@ -41,9 +87,13 @@ final class EyePlane {
 
     func put(_ image: CIImage?, focusProgress: CGFloat = 1.0) {
         lock.lock()
+        generation &+= 1
         value = image
+        snapInFlight = false
         if image == nil {
             lastKey = nil
+            cachedSourceKey = nil
+            cachedSourceImage = nil
         }
         self.focusProgress = max(0, min(1, focusProgress))
         updated = CACurrentMediaTime()
@@ -53,7 +103,8 @@ final class EyePlane {
     func updateDetached(
         key: SnapshotStateKey,
         focusProgress: CGFloat,
-        buildWorkspaceImage: () -> CIImage
+        sourceImage: CIImage,
+        buildWorkspaceImage: (_ detachedSource: CIImage) -> CIImage
     ) {
         let clampedFocus = max(0, min(1, focusProgress))
         lock.lock()
@@ -68,20 +119,88 @@ final class EyePlane {
             lock.unlock()
             return
         }
+        let snapGen = generation
+        let wasEmpty = (value == nil)
+        let reusableDetached = (cachedSourceKey == key.source) ? cachedSourceImage : nil
         snapInFlight = true
         lock.unlock()
 
-        let renderedWorkspace = buildWorkspaceImage()
+        // Step 1: Synchronously detach from the live hardware CVPixelBuffer BEFORE any async queue boundary!
+        let maxW: CGFloat = 1920
+        let maxH: CGFloat = 1240
+        let detachedSource: CIImage
+        if let reusableDetached {
+            detachedSource = reusableDetached
+        } else {
+            let rawExtent = sourceImage.extent
+            guard rawExtent.width > 1, rawExtent.height > 1 else {
+                lock.lock()
+                if generation == snapGen { snapInFlight = false }
+                lock.unlock()
+                return
+            }
+            let srcScale = min(1.0, min(maxW / rawExtent.width, maxH / rawExtent.height))
+            let detW = max(2, Int((rawExtent.width * srcScale).rounded()) & ~1)
+            let detH = max(2, Int((rawExtent.height * srcScale).rounded()) & ~1)
+            let detBounds = CGRect(x: 0, y: 0, width: detW, height: detH)
+            let detSx = CGFloat(detW) / rawExtent.width
+            let detSy = CGFloat(detH) / rawExtent.height
+
+            var detachedBuf: CVPixelBuffer?
+            lock.lock()
+            let srcPool = Self.ensurePool(
+                pool: &detachPool,
+                poolW: &detachPoolWidth,
+                poolH: &detachPoolHeight,
+                width: detW,
+                height: detH
+            )
+            lock.unlock()
+
+            if let srcPool {
+                let aux = [kCVPixelBufferPoolAllocationThresholdKey: 4] as CFDictionary
+                _ = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, srcPool, aux, &detachedBuf)
+            }
+            guard let detachedBuf else {
+                lock.lock()
+                if generation == snapGen { snapInFlight = false }
+                lock.unlock()
+                return
+            }
+
+            autoreleasepool {
+                let scaledSource = sourceImage
+                    .transformed(by: CGAffineTransform(translationX: -rawExtent.minX, y: -rawExtent.minY))
+                    .transformed(by: CGAffineTransform(scaleX: detSx, y: detSy))
+                    .cropped(to: detBounds)
+                let dest = CIRenderDestination(pixelBuffer: detachedBuf)
+                dest.colorSpace = EyeComposition.colorSpace
+                if let task = try? detachContext.startTask(toRender: scaledSource, from: detBounds, to: dest, at: .zero) {
+                    _ = try? task.waitUntilCompleted()
+                } else {
+                    detachContext.render(scaledSource, to: detachedBuf, bounds: detBounds, colorSpace: EyeComposition.colorSpace)
+                }
+            }
+            let freshDetached = CIImage(cvPixelBuffer: detachedBuf)
+            lock.lock()
+            if generation == snapGen {
+                cachedSourceKey = key.source
+                cachedSourceImage = freshDetached
+            }
+            lock.unlock()
+            detachedSource = freshDetached
+        }
+
+        // Step 2: Build workspace overlay graph on caller thread (referencing ONLY `detachedSource`, never hardware buffer!)
+        let renderedWorkspace = buildWorkspaceImage(detachedSource)
         let srcExtent = renderedWorkspace.extent
         guard srcExtent.width > 1, srcExtent.height > 1 else {
             lock.lock()
-            snapInFlight = false
+            if generation == snapGen { snapInFlight = false }
             lock.unlock()
             return
         }
 
-        let maxW: CGFloat = 1920
-        let maxH: CGFloat = 1240
         let scale = min(1.0, min(maxW / srcExtent.width, maxH / srcExtent.height))
         let outW = max(2, Int((srcExtent.width * scale).rounded()) & ~1)
         let outH = max(2, Int((srcExtent.height * scale).rounded()) & ~1)
@@ -93,19 +212,24 @@ final class EyePlane {
             .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
             .cropped(to: targetBounds)
 
-        let wasEmpty: Bool = {
-            lock.lock()
-            let empty = (value == nil)
-            lock.unlock()
-            return empty
-        }()
+        // Step 3: Composite workspace into output buffer pool on snapQueue, guarded by `snapGen` against `put(nil)` races!
         let performRender = { [weak self] in
             guard let self else { return }
-            var outBuf: CVPixelBuffer?
             self.lock.lock()
-            let activePool = self.ensurePoolLocked(width: outW, height: outH)
+            guard self.generation == snapGen else {
+                self.lock.unlock()
+                return
+            }
+            let activePool = Self.ensurePool(
+                pool: &self.pool,
+                poolW: &self.poolWidth,
+                poolH: &self.poolHeight,
+                width: outW,
+                height: outH
+            )
             self.lock.unlock()
 
+            var outBuf: CVPixelBuffer?
             if let activePool {
                 let aux = [kCVPixelBufferPoolAllocationThresholdKey: 4] as CFDictionary
                 _ = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, activePool, aux, &outBuf)
@@ -114,15 +238,19 @@ final class EyePlane {
                 self.snapContext.render(preScaled, to: outBuf, bounds: targetBounds, colorSpace: EyeComposition.colorSpace)
                 let detachedImage = CIImage(cvPixelBuffer: outBuf)
                 self.lock.lock()
-                self.value = detachedImage
-                self.lastKey = key
-                self.focusProgress = clampedFocus
-                self.updated = CACurrentMediaTime()
-                self.snapInFlight = false
+                if self.generation == snapGen {
+                    self.value = detachedImage
+                    self.lastKey = key
+                    self.focusProgress = clampedFocus
+                    self.updated = CACurrentMediaTime()
+                    self.snapInFlight = false
+                }
                 self.lock.unlock()
             } else {
                 self.lock.lock()
-                self.snapInFlight = false
+                if self.generation == snapGen {
+                    self.snapInFlight = false
+                }
                 self.lock.unlock()
             }
         }
@@ -133,13 +261,19 @@ final class EyePlane {
         }
     }
 
-    private func ensurePoolLocked(width: Int, height: Int) -> CVPixelBufferPool? {
-        if let pool, poolWidth == width, poolHeight == height {
+    private static func ensurePool(
+        pool: inout CVPixelBufferPool?,
+        poolW: inout Int,
+        poolH: inout Int,
+        width: Int,
+        height: Int
+    ) -> CVPixelBufferPool? {
+        if let pool, poolW == width, poolH == height {
             return pool
         }
         pool = nil
-        poolWidth = 0
-        poolHeight = 0
+        poolW = 0
+        poolH = 0
         let poolAttrs = [kCVPixelBufferPoolMinimumBufferCountKey: 2] as CFDictionary
         let pixelAttrs: [String: Any] = [
             kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
@@ -152,8 +286,8 @@ final class EyePlane {
         if CVPixelBufferPoolCreate(nil, poolAttrs, pixelAttrs as CFDictionary, &created) == kCVReturnSuccess,
            let created {
             pool = created
-            poolWidth = width
-            poolHeight = height
+            poolW = width
+            poolH = height
             return created
         }
         return nil
@@ -178,7 +312,7 @@ private final class EyeJob {
     private let recording: Bool
     private let includeDesktop: Bool
     private let layout: EyeComposition
-    private let onRecording: () -> Void
+    private let onRecording: (Bool) -> Void
     private let completion: (String) -> Void
     private let canCapture: () -> Bool
     private lazy var context = CIContext(options:[.cacheIntermediates:false])
@@ -196,7 +330,7 @@ private final class EyeJob {
     private var cancelled = false
 
     init(plane: EyePlane, recording: Bool, includeDesktop: Bool, layout: EyeComposition, routes: [EyeRoute],
-         canCapture: @escaping () -> Bool, onRecording: @escaping () -> Void,
+         canCapture: @escaping () -> Bool, onRecording: @escaping (Bool) -> Void,
          completion: @escaping (String) -> Void) {
         self.plane = plane
         self.recording = recording
@@ -324,7 +458,10 @@ private final class EyeJob {
                 camera: pixel,
                 focusProgress: includeDesktop ? snap.focusProgress : nil
             )
-            if wasEmpty && movie?.frames == 1 { DispatchQueue.main.async(execute:onRecording) }
+            if wasEmpty, let movie, movie.frames == 1 {
+                let hasAudio = movie.hasAudioTrack
+                DispatchQueue.main.async { [onRecording] in onRecording(hasAudio) }
+            }
         } catch { end(reason:"录制失败，请检查可用空间") }
     }
 
@@ -505,10 +642,15 @@ final class EyeCapture: ObservableObject {
                 let h = SharedVoiceDesktopHub.shared
                 let gate = h.atomicLockGateSnapshot()
                 return h.isEpochActive(epoch) && !gate.locked && !gate.awaitingPostUnlockKeyframe
-            }, onRecording:{ [weak self] in
+            }, onRecording:{ [weak self] hasAudio in
                 guard let self, self.phase == .starting else { return }
                 self.since = Date()
                 self.phase = .recording
+                if !hasAudio {
+                    self.hub.showGlassesToast("音频编码器不可用，本次仅录制画面")
+                } else if self.hub.voice.muted {
+                    self.hub.showGlassesToast("开始录屏 · 闭麦仅静音电脑，仍收录解说")
+                }
             }, completion:{ [weak self] message in
                 guard let self else { return }
                 self.releaseDesktop()

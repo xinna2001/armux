@@ -328,16 +328,19 @@ download_primary_with_speed_guard() {
   local min_bps="${ARMUX_PRIMARY_MIN_BYTES_PER_SEC:-102400}"
   rm -f "${out_file}"
 
-  local perl_bin="/usr/bin/perl"
-  if [[ ! -x "${perl_bin}" ]]; then
+  local perl_bin=""
+  for _perl_cand in "/usr/bin/perl5.34" "/usr/bin/perl5.30" "/usr/bin/perl"; do
+    if [[ -x "${_perl_cand}" ]]; then
+      perl_bin="${_perl_cand}"
+      break
+    fi
+  done
+  if [[ -z "${perl_bin}" ]]; then
     perl_bin="$(command -v perl 2>/dev/null || true)"
   fi
 
   if [[ -n "${perl_bin}" ]]; then
     "${perl_bin}" -e '
-use strict;
-use warnings;
-use POSIX qw(:sys_wait_h);
 use Time::HiRes ();
 my ($url, $out_file, $ttfb_limit, $win_sec, $min_bps) = @ARGV;
 unlink($out_file);
@@ -350,8 +353,8 @@ my $pid = fork();
 exit(1) unless defined($pid);
 if ($pid == 0) {
   $ENV{LC_ALL} = "C";
-  exec("curl", "-fL", "-N", "-sS", "--connect-timeout", "3", "--max-time", "600", $url, "-o", $out_file);
-  POSIX::_exit(127);
+  exec("curl", "-fL", "-N", "-sS", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", "3", "--max-time", "600", $url, "-o", $out_file);
+  CORE::exit(127);
 }
 my $kill_child = sub {
   if ($pid && $pid > 0) {
@@ -375,7 +378,7 @@ while (1) {
       exit(1);
     }
   }
-  my $reaped = waitpid($pid, WNOHANG);
+  my $reaped = waitpid($pid, 1);
   if ($reaped == $pid) {
     my $st = $?;
     $pid = 0;
@@ -483,8 +486,7 @@ if [[ -n "${ARMUX_INSTALL_PKG_URL_OVERRIDE:-}" && -z "${ARMUX_INSTALL_MIRROR_PKG
 else
   if ! download_primary_with_speed_guard "${PKG_URL}" "${TMP_PKG}"; then
     echo "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载..."
-    rm -f "${TMP_PKG}"
-    LC_ALL=C curl -fL --connect-timeout 8 --speed-time 10 --speed-limit 16384 --max-time 600 --progress-bar "${MIRROR_PKG_URL}" -o "${TMP_PKG}"
+    LC_ALL=C curl -fL --noproxy "127.0.0.1,localhost" --connect-timeout 8 --speed-time 10 --speed-limit 16384 --max-time 600 --progress-bar "${MIRROR_PKG_URL}" -o "${TMP_PKG}"
   fi
 fi
 

@@ -182,6 +182,22 @@ final class EyeAudioTap {
         lock.unlock()
     }
 
+    /// Discards pre-roll audio accumulated while the USB camera was opening before video frame 0,
+    /// keeping at most `keepLatestSamples` (default 1 video frame = 33.3 ms) so A/V onset aligns at t = 0.
+    func alignToFirstVideoFrame(keepLatestSamples: Int = Int(EyeAudioTap.samplesPerVideoFrame)) {
+        let cap = max(0, keepLatestSamples)
+        lock.lock()
+        if micRing.count - micReadIndex > cap {
+            micReadIndex = micRing.count - cap
+        }
+        if downRing.count - downReadIndex > cap {
+            downReadIndex = downRing.count - cap
+        }
+        compactAndCap(&micRing, readIndex: &micReadIndex)
+        compactAndCap(&downRing, readIndex: &downReadIndex)
+        lock.unlock()
+    }
+
     /// Pops and mixes exact `count` 48 kHz Int16 samples, zero-filling any quiet gap so A/V PTS never drifts.
     func drainMixedInt16(count: Int) -> [Int16] {
         guard count > 0 else { return [] }
@@ -232,11 +248,22 @@ final class EyeSceneStabilizer {
     private var emaGrid: [Float] = []
     private var prevNormGrid: [Float] = []
     private var smoothedGain = [Float](repeating: 1.0, count: cellCount)
-    private var rgbaHalfGain = [Float](repeating: 0.5, count: cellCount * 4)
+    private var rgbaQuarterGain = [Float](repeating: 0.25, count: cellCount * 4)
 
     func reset() {
         emaGrid.removeAll(keepingCapacity: true)
         prevNormGrid.removeAll(keepingCapacity: true)
+    }
+
+    static func averageLumaGrids(_ a: [Float]?, _ b: [Float]?) -> [Float]? {
+        if let a, let b, a.count == cellCount, b.count == cellCount {
+            var out = [Float](repeating: 0, count: cellCount)
+            for i in 0..<cellCount {
+                out[i] = 0.5 * (a[i] + b[i])
+            }
+            return out
+        }
+        return b ?? a
     }
 
     func stabilize(world: CIImage, camera: CVPixelBuffer?, motion: EyeMotion) -> CIImage {
@@ -315,19 +342,22 @@ final class EyeSceneStabilizer {
                     rawGain[yp1 * gw + xm1] + 2 * rawGain[yp1 * gw + gx] + rawGain[yp1 * gw + xp1]
                 let g = acc * (1.0 / 16.0)
                 smoothedGain[gy * gw + gx] = g
-                let half = min(0.95, max(0.25, g * 0.5))
+                // Convert perceptual sRGB Y' gain `g` into CoreImage's linear-light working space (`L ~ V^2.2`)
+                // and scale by 0.25 so `quarter` stays strictly inside [0.05, 0.95] before CIColorMatrix * 4.0!
+                let gLin = powf(max(0.1, g), 2.2)
+                let quarter = min(0.95, max(0.05, gLin * 0.25))
                 // CIImage(bitmapData:) row 0 is the TOP row of the image, matching CVPixelBuffer row 0!
                 let pBase = (gy * gw + gx) * 4
-                rgbaHalfGain[pBase] = half
-                rgbaHalfGain[pBase + 1] = half
-                rgbaHalfGain[pBase + 2] = half
-                rgbaHalfGain[pBase + 3] = 1.0
+                rgbaQuarterGain[pBase] = quarter
+                rgbaQuarterGain[pBase + 1] = quarter
+                rgbaQuarterGain[pBase + 2] = quarter
+                rgbaQuarterGain[pBase + 3] = 1.0
             }
         }
 
         let canvas = EyeComposition.extent
-        let byteLen = rgbaHalfGain.count * MemoryLayout<Float>.size
-        let data = rgbaHalfGain.withUnsafeBytes { Data($0) }
+        let byteLen = rgbaQuarterGain.count * MemoryLayout<Float>.size
+        let data = rgbaQuarterGain.withUnsafeBytes { Data($0) }
         guard data.count == byteLen else { return world }
         let smallGain = CIImage(
             bitmapData: data,
@@ -338,18 +368,18 @@ final class EyeSceneStabilizer {
         )
         let sx = canvas.width / CGFloat(gw)
         let sy = canvas.height / CGFloat(gh)
-        let fullHalfGain = smallGain
+        let fullQuarterGain = smallGain
             .clampedToExtent()
             .transformed(by: CGAffineTransform(scaleX: sx, y: sy))
             .cropped(to: canvas)
 
-        let halfScaled = world.applyingFilter("CIMultiplyCompositing", parameters: [
-            kCIInputBackgroundImageKey: fullHalfGain
+        let quarterScaled = world.applyingFilter("CIMultiplyCompositing", parameters: [
+            kCIInputBackgroundImageKey: fullQuarterGain
         ])
-        return halfScaled.applyingFilter("CIColorMatrix", parameters: [
-            "inputRVector": CIVector(x: 2.0, y: 0, z: 0, w: 0),
-            "inputGVector": CIVector(x: 0, y: 2.0, z: 0, w: 0),
-            "inputBVector": CIVector(x: 0, y: 0, z: 2.0, w: 0),
+        return quarterScaled.applyingFilter("CIColorMatrix", parameters: [
+            "inputRVector": CIVector(x: 4.0, y: 0, z: 0, w: 0),
+            "inputGVector": CIVector(x: 0, y: 4.0, z: 0, w: 0),
+            "inputBVector": CIVector(x: 0, y: 0, z: 4.0, w: 0),
             "inputAVector": CIVector(x: 0, y: 0, z: 0, w: 1.0)
         ]).cropped(to: canvas)
     }
@@ -546,11 +576,19 @@ final class EyeMovie {
     private let estimator = EyeMotionEstimator()
     private let stabilizer = EyeSceneStabilizer()
     private let audioTap: EyeAudioTap
+    private struct PendingSubframe {
+        let image: CIImage
+        let lumaGrid: [Float]?
+        let targetTick: Int64
+        let time: TimeInterval
+    }
+
     private var origin: TimeInterval?
     private var lastTick: Int64 = -1
-    private var pendingSubframeEye: CIImage?
+    private var pendingSubframe: PendingSubframe?
     private var audioSamplesWritten: Int64 = 0
     private(set) var frames = 0
+    var hasAudioTrack: Bool { audioInput != nil }
 
     init(url: URL, context: CIContext, layout: EyeComposition = EyeComposition(), audioTap: EyeAudioTap = .shared) throws {
         self.url = url
@@ -635,32 +673,53 @@ final class EyeMovie {
         } else {
             let expectedNext = Double(lastTick + 1) / 30.0
             if elapsed < expectedNext - 0.011 {
-                // High-rate (>30fps) intermediate camera frame: cache for 2-frame supersampled blending on the next slot!
-                pendingSubframeEye = eye
+                // High-rate (>30fps) intermediate camera frame: cache ONLY for the immediately following target slot!
+                let subGrid = camera.flatMap { EyeSceneStabilizer.extractLumaGrid($0) }
+                pendingSubframe = PendingSubframe(
+                    image: eye,
+                    lumaGrid: subGrid,
+                    targetTick: lastTick + 1,
+                    time: time
+                )
                 pumpAudio(upToSamples: (lastTick + 1) * EyeAudioTap.samplesPerVideoFrame)
                 return
             }
             let rawTick = Int64((elapsed * 30.0).rounded())
             tick = max(lastTick + 1, rawTick)
         }
-        guard tick > lastTick, input.isReadyForMoreMediaData else { return }
+        guard tick > lastTick else { return }
+        guard input.isReadyForMoreMediaData else {
+            pendingSubframe = nil
+            return
+        }
 
         var pixel: CVPixelBuffer?
         let limit = [kCVPixelBufferPoolAllocationThresholdKey: 6] as CFDictionary
         let rc = CVPixelBufferPoolCreatePixelBufferWithAuxAttributes(nil, pool, limit, &pixel)
-        if rc == kCVReturnWouldExceedAllocationThreshold { return }
+        if rc == kCVReturnWouldExceedAllocationThreshold {
+            pendingSubframe = nil
+            return
+        }
         guard rc == kCVReturnSuccess, let pixel else { throw EyeError.encoder }
 
+        let curGrid = camera.flatMap { EyeSceneStabilizer.extractLumaGrid($0) }
         let blendedEye: CIImage
-        if let sub = pendingSubframeEye, sub.extent == eye.extent {
+        let effectiveGrid: [Float]?
+        if let sub = pendingSubframe,
+           sub.targetTick == tick,
+           time >= sub.time,
+           (time - sub.time) <= (1.0 / 30.0),
+           sub.image.extent == eye.extent {
             blendedEye = eye.applyingFilter("CIDissolveTransition", parameters: [
-                kCIInputTargetImageKey: sub,
+                kCIInputTargetImageKey: sub.image,
                 kCIInputTimeKey: 0.5
             ]).cropped(to: eye.extent)
+            effectiveGrid = EyeSceneStabilizer.averageLumaGrids(sub.lumaGrid, curGrid)
         } else {
             blendedEye = eye
+            effectiveGrid = curGrid
         }
-        pendingSubframeEye = nil
+        pendingSubframe = nil
 
         let motion: EyeMotion
         if let camera {
@@ -669,7 +728,12 @@ final class EyeMovie {
             motion = .still
         }
         let rawWorld = layout.sceneOnly(eye: blendedEye)
-        let stableWorld = stabilizer.stabilize(world: rawWorld, camera: camera, motion: motion)
+        let stableWorld: CIImage
+        if let effectiveGrid {
+            stableWorld = stabilizer.stabilizeWithLumaGrid(world: rawWorld, lumaGrid: effectiveGrid, motion: motion)
+        } else {
+            stableWorld = rawWorld
+        }
 
         let image: CIImage
         if let desktop {
@@ -683,7 +747,10 @@ final class EyeMovie {
         guard adaptor.append(pixel, withPresentationTime: CMTime(value:tick,timescale:30)) else {
             throw EyeError.encoder
         }
-        if origin == nil { origin = time }
+        if origin == nil {
+            origin = time
+            audioTap.alignToFirstVideoFrame(keepLatestSamples: Int(EyeAudioTap.samplesPerVideoFrame))
+        }
         frames += 1
         lastTick = tick
         pumpAudio(upToSamples: (tick + 1) * EyeAudioTap.samplesPerVideoFrame)
@@ -757,14 +824,14 @@ final class EyeMovie {
     }
 
     func cancel() {
-        pendingSubframeEye = nil
+        pendingSubframe = nil
         stabilizer.reset()
         if writer.status == .writing { writer.cancelWriting() }
         try? FileManager.default.removeItem(at: url)
     }
 
     func finish(_ done: @escaping (Bool) -> Void) {
-        pendingSubframeEye = nil
+        pendingSubframe = nil
         stabilizer.reset()
         guard frames >= 2, writer.status == .writing else { cancel(); done(false); return }
         let endTick = lastTick + 1

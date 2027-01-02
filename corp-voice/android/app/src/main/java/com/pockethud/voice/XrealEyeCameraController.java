@@ -492,6 +492,32 @@ public final class XrealEyeCameraController {
             hasDownPrev = true;
         }
 
+        /**
+         * Discards pre-roll audio accumulated while opening the USB camera before video frame 0,
+         * keeping at most `keepLatestSamples` (1 video frame = 1,600 samples = 33.3 ms) per channel.
+         */
+        public synchronized void alignToFirstVideoFrame(int keepLatestSamples) {
+            int cap = Math.max(0, keepLatestSamples);
+            if (micCount > cap) {
+                int drop = micCount - cap;
+                micHead = (micHead + drop) % micRing.length;
+                micCount = cap;
+            }
+            if (downCount > cap) {
+                int drop = downCount - cap;
+                downHead = (downHead + drop) % downRing.length;
+                downCount = cap;
+            }
+        }
+
+        public synchronized int getBufferedMicSamples() {
+            return micCount;
+        }
+
+        public synchronized int getBufferedDownlinkSamples() {
+            return downCount;
+        }
+
         /** Drains exact `count` 48 kHz mixed PCM16 samples with soft-knee limiting and zero-fill on silence. */
         public synchronized void drainMixedInt16(short[] dst, int count) {
             if (dst == null || count <= 0) return;
@@ -1469,6 +1495,7 @@ public final class XrealEyeCameraController {
                             try { audioEncoder.release(); } catch (Throwable ignored) {}
                             audioEncoder = null;
                         }
+                        notifyToastOnMain("音频编码器不可用，本次仅录制画面");
                     }
 
                     muxer = new MediaMuxer(tempMp4.getAbsolutePath(), MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4);
@@ -1486,6 +1513,8 @@ public final class XrealEyeCameraController {
                     final EyeMotion[] latestMotionHolder = new EyeMotion[]{EyeMotion.STILL};
                     Bitmap compositedScratch = Bitmap.createBitmap(MR_WIDTH, MR_HEIGHT, Bitmap.Config.ARGB_8888);
                     Bitmap pendingSubframeBmp = null;
+                    int pendingSubframeTargetTick = -1;
+                    double pendingSubframeElapsedSec = -1.0;
                     int[] mrArgbScratch = new int[MR_WIDTH * MR_HEIGHT];
                     byte[] mrNv12Scratch = new byte[MR_WIDTH * MR_HEIGHT * 3 / 2];
                     boolean decoderConfigured = false;
@@ -1539,6 +1568,8 @@ public final class XrealEyeCameraController {
                             double expectedNext = (lastTick + 1) / 30.0;
                             if (elapsedSec < expectedNext - 0.011) {
                                 pendingSubframeBmp = eyeBmp;
+                                pendingSubframeTargetTick = lastTick + 1;
+                                pendingSubframeElapsedSec = elapsedSec;
                                 continue;
                             }
                             int rawTick = (int) Math.round(elapsedSec * 30.0);
@@ -1546,11 +1577,14 @@ public final class XrealEyeCameraController {
                         }
 
                         if (pendingSubframeBmp != null
+                                && shouldBlendSubframe(pendingSubframeTargetTick, pendingSubframeElapsedSec, tick, elapsedSec)
                                 && pendingSubframeBmp.getWidth() == eyeBmp.getWidth()
                                 && pendingSubframeBmp.getHeight() == eyeBmp.getHeight()) {
                             blendBitmap5050Into(eyeBmp, pendingSubframeBmp);
                         }
                         pendingSubframeBmp = null;
+                        pendingSubframeTargetTick = -1;
+                        pendingSubframeElapsedSec = -1.0;
 
                         Bitmap composited;
                         if (includeDesktop) {
@@ -1599,6 +1633,12 @@ public final class XrealEyeCameraController {
                                 inBuf.put(nv12);
                             }
                             encoder.queueInputBuffer(inIdx, 0, nv12.length, ptsUs, 0);
+                            if (encodedFrames == 0) {
+                                audioMixRing.alignToFirstVideoFrame(EyeAudioMixRing.SAMPLES_PER_VIDEO_FRAME);
+                                if (audioEncoder != null && VoiceDuplexService.isMicMuted()) {
+                                    notifyToastOnMain("开始录屏 · 闭麦仅静音电脑，仍收录解说");
+                                }
+                            }
                             lastPtsUs = ptsUs;
                             lastTick = tick;
                             encodedFrames++;
@@ -1938,6 +1978,18 @@ public final class XrealEyeCameraController {
         }
         muxCoord.drainCodec(audioEncoder, false, audioInfo, false);
         return cur;
+    }
+
+    public static boolean shouldBlendSubframe(
+            int pendingTargetTick,
+            double pendingElapsedSec,
+            int currentTick,
+            double currentElapsedSec
+    ) {
+        return pendingTargetTick >= 0
+                && pendingTargetTick == currentTick
+                && currentElapsedSec >= pendingElapsedSec
+                && (currentElapsedSec - pendingElapsedSec) <= (1.0 / 30.0);
     }
 
     private static void blendBitmap5050Into(Bitmap dst, Bitmap prev) {

@@ -1877,6 +1877,7 @@ final class DesktopCanvasUIView: UIView {
         self.normCursor = normCursor
         self.userTouchingCursor = userTouching
         self.hasVideoFrame = true
+        self.desktopContentGeneration &+= 1
         if sizeChanged || becameVisible || videoLayer.frame.isEmpty || imageLayer.frame.isEmpty {
             applyGeometryNoTransaction()
         } else {
@@ -1914,6 +1915,7 @@ final class DesktopCanvasUIView: UIView {
         CATransaction.setDisableActions(true)
         imageLayer.contents = cgImg
         self.hasVncFrame = true
+        self.desktopContentGeneration &+= 1
         let sizeChanged = (self.logicalSize != logicalSize)
         self.logicalSize = logicalSize
         self.normCursor = normCursor
@@ -1964,6 +1966,7 @@ final class DesktopCanvasUIView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hasVideoFrame = false
+        desktopContentGeneration &+= 1
         flushVideoLayerAndRenderer(removeImage: true)
         updateLayerVisibilityNoTransaction()
         CATransaction.commit()
@@ -1973,6 +1976,7 @@ final class DesktopCanvasUIView: UIView {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hasVncFrame = false
+        desktopContentGeneration &+= 1
         imageLayer.contents = nil
         updateLayerVisibilityNoTransaction()
         CATransaction.commit()
@@ -2004,6 +2008,8 @@ final class DesktopCanvasUIView: UIView {
         CATransaction.commit()
     }
 
+    private(set) var desktopContentGeneration: UInt64 = 0
+
     func hasAvailableEyeDesktopFrame() -> Bool {
         guard window != nil, showImage, acceptsVisibleLiveVideo else { return false }
         if hasVideoFrame {
@@ -2020,23 +2026,24 @@ final class DesktopCanvasUIView: UIView {
     }
 
     func withTransientEyeDesktopSource<R>(
-        _ body: (_ cropped: CIImage, _ sourceToken: UInt, _ zoomMilli: Int) -> R
+        _ body: (_ cropped: CIImage, _ sourceToken: UInt, _ contentGeneration: UInt64, _ zoomMilli: Int) -> R
     ) -> R? {
         guard window != nil, showImage, acceptsVisibleLiveVideo else { return nil }
         let zMilli = Int((viewportZoomScale * 1000.0).rounded())
+        let cGen = desktopContentGeneration
         return autoreleasepool {
             if hasVideoFrame {
                 if #available(iOS 17.4, *), let frame = videoLayer.sampleBufferRenderer.displayedPixelBuffer() {
                     let tok = UInt(bitPattern: Unmanaged.passUnretained(frame).toOpaque())
                     let cropped = EyeComposition.viewport(CIImage(cvPixelBuffer: frame), zoom: viewportZoomScale, cursor: normCursor)
-                    return body(cropped, tok, zMilli)
+                    return body(cropped, tok, cGen, zMilli)
                 }
             } else if hasVncFrame, let contents = imageLayer.contents,
                       CFGetTypeID(contents as CFTypeRef) == CGImage.typeID {
                 let cg = contents as! CGImage
                 let tok = UInt(bitPattern: Unmanaged.passUnretained(cg).toOpaque())
                 let cropped = EyeComposition.viewport(CIImage(cgImage: cg), zoom: viewportZoomScale, cursor: normCursor)
-                return body(cropped, tok, zMilli)
+                return body(cropped, tok, cGen, zMilli)
             }
             return nil
         }
@@ -6125,10 +6132,13 @@ final class SharedVoiceDesktopHub: ObservableObject {
         let focusNow = currentGlassesFocusProgress()
         for canvas in canvases.allObjects {
             if let screen = canvas.window?.windowScene?.screen, screen !== phone {
-                let didSample: Bool = canvas.withTransientEyeDesktopSource { cropped, tok, zoomMilli in
+                let didSample: Bool = canvas.withTransientEyeDesktopSource { cropped, tok, contentGen, zoomMilli in
                     let ext = cropped.extent
                     let key = EyePlane.SnapshotStateKey(
                         sourceToken: tok,
+                        contentGeneration: contentGen,
+                        cropX: Int(ext.minX.rounded()),
+                        cropY: Int(ext.minY.rounded()),
                         width: Int(ext.width.rounded()),
                         height: Int(ext.height.rounded()),
                         zoomMilli: zoomMilli,
@@ -6139,9 +6149,9 @@ final class SharedVoiceDesktopHub: ObservableObject {
                         keyboardBottom: bottomNow,
                         keyboardShifted: shiftedNow
                     )
-                    plane.updateDetached(key: key, focusProgress: focusNow) {
+                    plane.updateDetached(key: key, focusProgress: focusNow, sourceImage: cropped) { detached in
                         self.eyeWorkspace.render(
-                            cropped,
+                            detached,
                             cursor: point,
                             touching: touchingNow,
                             keyboardVisible: showKeys,

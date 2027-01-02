@@ -2318,6 +2318,50 @@ public final class AndroidV174BehavioralDriver {
         // Verify VncDesktopController 0x17 IDLE_HEARTBEAT handling never errors or disconnects
         VncDesktopController vnc = VncDesktopController.get();
         vnc.resetTransientState();
+
+        // Verify v1.8.6 Android EyeAudioMixRing pre-roll trimming & stale-subframe rejection
+        assertTrue(XrealEyeCameraController.shouldBlendSubframe(1, 1.0 / 60.0, 1, 2.0 / 60.0),
+                "Adjacent 60fps subframe targeting slot 1 must blend");
+        assertTrue(!XrealEyeCameraController.shouldBlendSubframe(1, 1.0 / 60.0, 6, 0.200),
+                "Cross-slot stale 16.7ms subframe MUST NOT blend into 200ms slot 6");
+        assertTrue(!XrealEyeCameraController.shouldBlendSubframe(1, 0.0, 1, 0.060),
+                "Subframe older than 1/30s MUST NOT blend");
+
+        XrealEyeCameraController.EyeAudioMixRing preRollMixRing = new XrealEyeCameraController.EyeAudioMixRing();
+        preRollMixRing.beginRecording();
+        short[] preMic16k = new short[4800]; // 300ms @ 16kHz -> 14,400 samples @ 48kHz
+        java.util.Arrays.fill(preMic16k, (short) -12000);
+        preRollMixRing.offerMicPcm16k(preMic16k, preMic16k.length);
+        byte[] preDown24k = new byte[7200 * 2]; // 300ms @ 24kHz -> 14,400 samples @ 48kHz
+        for (int i = 0; i < 7200; i++) {
+            short v = -8000;
+            preDown24k[i * 2] = (byte) (v & 0xFF);
+            preDown24k[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+        }
+        preRollMixRing.offerDownlinkPcm24kLe(preDown24k, 0, preDown24k.length);
+
+        // Push 1 video frame (33.33ms = 1,600 @ 48kHz) of positive live signal right at frame 0
+        short[] liveMic16k = new short[534]; // 1,602 samples @ 48kHz
+        java.util.Arrays.fill(liveMic16k, (short) 10000);
+        preRollMixRing.offerMicPcm16k(liveMic16k, liveMic16k.length);
+        byte[] liveDown24k = new byte[800 * 2]; // 1,600 samples @ 48kHz
+        for (int i = 0; i < 800; i++) {
+            short v = 10000;
+            liveDown24k[i * 2] = (byte) (v & 0xFF);
+            liveDown24k[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
+        }
+        preRollMixRing.offerDownlinkPcm24kLe(liveDown24k, 0, liveDown24k.length);
+
+        preRollMixRing.alignToFirstVideoFrame(XrealEyeCameraController.EyeAudioMixRing.SAMPLES_PER_VIDEO_FRAME);
+        assertTrue(preRollMixRing.getBufferedMicSamples() == 1600 && preRollMixRing.getBufferedDownlinkSamples() == 1600,
+                "alignToFirstVideoFrame must trim 300ms pre-roll down to exact 1,600-sample frame-0 window");
+        short[] drained0 = new short[1600];
+        preRollMixRing.drainMixedInt16(drained0, 1600);
+        for (int i = 8; i < 1600; i++) {
+            assertTrue(drained0[i] > 15000,
+                    "Drained frame-0 audio must be positive live signal (no negative pre-roll!), sample[" + i + "]=" + drained0[i]);
+        }
+        preRollMixRing.endRecording();
         assertTrue(vnc.getIdleHeartbeatCount() == 0L, "Initial heartbeat count must be 0");
         assertTrue(vnc.handleControlPacket(0x17, new byte[]{1, 2, 3, 4}, 0, 4),
                 "0x17 IDLE_HEARTBEAT must be recognized and absorbed");
@@ -3300,6 +3344,8 @@ public final class AndroidV174BehavioralDriver {
                     "CoreFoundation",
                     "-framework",
                     "ApplicationServices",
+                    "-framework",
+                    "Carbon",
                 ]
             res = subprocess.run(cmd, capture_output=True, text=True)
             self.assertEqual(res.returncode, 0, f"Compile failed:\n{res.stderr}")
@@ -4969,10 +5015,14 @@ sleep 30
         self.assertIn("EyeAudioTap.shared.pushMicBuffer", ios_src)
         self.assertIn("EyeAudioTap.shared.pushDownlink24k", ios_src)
         self.assertIn("final class EyeSceneStabilizer", ios_eye_mov)
+        self.assertIn("alignToFirstVideoFrame", ios_eye_mov)
         self.assertIn("kAudioFormatMPEG4AAC", ios_eye_mov)
         self.assertIn("updateDetached(", ios_eye_cap)
+        self.assertIn("CIRenderDestination", ios_eye_cap)
+        self.assertIn("desktopContentGeneration", ios_src)
         self.assertIn("EyeIlluminationStabilizer", and_eye_src)
         self.assertIn("EyeAudioMixRing", and_eye_src)
+        self.assertIn("shouldBlendSubframe", and_eye_src)
         self.assertIn("offerMicPcm16k", and_svc_src)
         self.assertIn("offerDownlinkPcm24kLe", and_svc_src)
 

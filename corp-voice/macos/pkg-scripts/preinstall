@@ -2,8 +2,17 @@
 set -e
 
 CURRENT_EUID="$(/usr/bin/id -u 2>/dev/null || id -u)"
-PYTHON3_BIN="/usr/bin/python3"
-if [[ ! -x "${PYTHON3_BIN}" ]]; then
+PYTHON3_BIN=""
+for _py_cand in \
+  "/Library/Developer/CommandLineTools/usr/bin/python3" \
+  "/Applications/Xcode.app/Contents/Developer/usr/bin/python3" \
+  "/usr/bin/python3"; do
+  if [[ -x "${_py_cand}" ]]; then
+    PYTHON3_BIN="${_py_cand}"
+    break
+  fi
+done
+if [[ -z "${PYTHON3_BIN}" ]]; then
   PYTHON3_BIN="$(command -v python3 2>/dev/null || echo "/usr/bin/python3")"
 fi
 
@@ -139,19 +148,37 @@ run_as_console_user() {
   fi
 }
 
-# Strictly enumerate PIDs matching BOTH target console UID AND exact bundle executable path (never blind pkill by name!)
-list_verified_pids_for_exec() {
+# Strictly enumerate PIDs matching BOTH target console UID AND exact bundle executable path(s) in a single `ps -u` pass!
+list_verified_pids_for_execs() {
   local target_uid="${1}"
-  local target_exec="${2}"
-  [[ -n "${target_uid}" && -n "${target_exec}" ]] || return 0
-  (/bin/ps -axo pid=,uid=,args= 2>/dev/null || ps -eo pid=,uid=,args= 2>/dev/null || true) | awk -v want_uid="${target_uid}" -v want_bin="${target_exec}" '
+  shift
+  [[ -n "${target_uid}" && "$#" -gt 0 ]] || return 0
+  local joined_bins=""
+  local b=""
+  for b in "$@"; do
+    [[ -n "${b}" ]] || continue
+    if [[ -z "${joined_bins}" ]]; then
+      joined_bins="${b}"
+    else
+      joined_bins="${joined_bins}"$'\x1f'"${b}"
+    fi
+  done
+  [[ -n "${joined_bins}" ]] || return 0
+  (/bin/ps -u "${target_uid}" -o pid=,uid=,args= 2>/dev/null || /bin/ps -axo pid=,uid=,args= 2>/dev/null || ps -eo pid=,uid=,args= 2>/dev/null || true) | awk -v want_uid="${target_uid}" -v want_bins="${joined_bins}" '
+    BEGIN {
+      nb = split(want_bins, bins, "\x1f");
+    }
     {
       pid = $1; uid = $2;
       if (uid != want_uid || pid <= 1) next;
       sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", $0);
       if ($0 ~ /--(status-json|restore-audio|restore-backlight|configure-audio|self-test)/) next;
-      if ($0 == want_bin || index($0, want_bin " ") == 1) {
-        print pid;
+      for (i = 1; i <= nb; i++) {
+        wb = bins[i];
+        if (wb != "" && ($0 == wb || index($0, wb " ") == 1)) {
+          print pid;
+          break;
+        }
       }
     }
   '
@@ -161,27 +188,20 @@ signal_verified_pids() {
   local sig="${1}"
   local target_uid="${2}"
   shift 2
-  local bin_path pid
-  for bin_path in "$@"; do
-    while IFS= read -r pid; do
-      if [[ -n "${pid}" ]]; then
-        kill "-${sig}" "${pid}" >/dev/null 2>&1 || true
-      fi
-    done < <(list_verified_pids_for_exec "${target_uid}" "${bin_path}")
-  done
+  local pid=""
+  while IFS= read -r pid; do
+    if [[ -n "${pid}" ]]; then
+      kill "-${sig}" "${pid}" >/dev/null 2>&1 || true
+    fi
+  done < <(list_verified_pids_for_execs "${target_uid}" "$@")
 }
 
 has_any_verified_pids() {
   local target_uid="${1}"
   shift
-  local bin_path found
-  for bin_path in "$@"; do
-    found="$(list_verified_pids_for_exec "${target_uid}" "${bin_path}" | head -n 1)"
-    if [[ -n "${found}" ]]; then
-      return 0
-    fi
-  done
-  return 1
+  local found=""
+  found="$(list_verified_pids_for_execs "${target_uid}" "$@" | head -n 1)"
+  [[ -n "${found}" ]]
 }
 
 # Query macOS CGSession screen lock state as console user with hard 2.0s timeout (Quartz -> ctypes CoreGraphics -> ioreg)
@@ -646,10 +666,15 @@ if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && -n "${CONSOLE_UID}"
     if [[ ! -e "${BH_SIG_FILE}" && ! -L "${BH_SIG_FILE}" && \
           -f "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" && \
           -f "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" ]]; then
-      /usr/bin/shasum -a 256 \
+      "${PYTHON3_BIN}" - \
         "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
         "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" \
-        > "${BH_SIG_FILE}" 2>/dev/null || true
+        > "${BH_SIG_FILE}" <<'PY' 2>/dev/null || true
+import hashlib, sys
+for p in sys.argv[1:]:
+    with open(p, "rb") as f:
+        print(f"{hashlib.sha256(f.read()).hexdigest()}  {p}")
+PY
       chmod 0600 "${BH_SIG_FILE}" >/dev/null 2>&1 || true
     fi
   fi
@@ -706,10 +731,15 @@ else
     if [[ ! -e "${BH_SIG_FILE}" && ! -L "${BH_SIG_FILE}" && \
           -f "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" && \
           -f "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" ]]; then
-      /usr/bin/shasum -a 256 \
+      "${PYTHON3_BIN}" - \
         "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver/Contents/MacOS/BlackHole2ch" \
         "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver/Contents/MacOS/BlackHole16ch" \
-        > "${BH_SIG_FILE}" 2>/dev/null || true
+        > "${BH_SIG_FILE}" <<'PY' 2>/dev/null || true
+import hashlib, sys
+for p in sys.argv[1:]:
+    with open(p, "rb") as f:
+        print(f"{hashlib.sha256(f.read()).hexdigest()}  {p}")
+PY
       chmod 0600 "${BH_SIG_FILE}" >/dev/null 2>&1 || true
     fi
   fi
