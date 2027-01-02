@@ -3867,6 +3867,42 @@ echo "Signer #1 certificate SHA-256 digest: {PINNED_ANDROID_CERT_SHA256}"
                     self.assertEqual(rc2, 0, f"Case 2 failed under {loc}: {err2}")
                     self.assertIn("DRY_RUN_PREFLIGHT_OK", out2)
 
+                    # Case 2b: Inline/mixed XML Info.plist (<key>CFBundleVersion</key><string>10806900</string> on same line)
+                    # AND binary bplist00 format -> structured parser must extract BOTH ID & build number (and fail closed if version missing)!
+                    inline_ver_xml = (
+                        '<?xml version="1.0" encoding="UTF-8"?>\n'
+                        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
+                        '<plist version="1.0"><dict>\n'
+                        '  <key>CFBundleIdentifier</key>\n'
+                        '  <string>com.pockethud.voice.macos</string>\n'
+                        '  <key>CFBundleVersion</key><string>10806900</string>\n'
+                        '</dict></plist>\n'
+                    )
+                    (fake_app / "Contents/Info.plist").write_text(inline_ver_xml, encoding="utf-8")
+                    rc2_inl, out2_inl, err2_inl = run_install_helper(loc)
+                    self.assertEqual(rc2_inl, 0, f"Inline CFBundleVersion XML plist failed under {loc}: {err2_inl}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out2_inl)
+
+                    with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                        plistlib.dump(
+                            {"CFBundleIdentifier": "com.pockethud.voice.macos", "CFBundleVersion": "10806900"},
+                            pf,
+                            fmt=plistlib.FMT_BINARY,
+                        )
+                    rc2_bin, out2_bin, err2_bin = run_install_helper(loc)
+                    self.assertEqual(rc2_bin, 0, f"Binary bplist00 Info.plist failed under {loc}: {err2_bin}")
+                    self.assertIn("DRY_RUN_PREFLIGHT_OK", out2_bin)
+
+                    with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                        plistlib.dump({"CFBundleIdentifier": "com.pockethud.voice.macos"}, pf)
+                    rc2_nover, out2_nover, _ = run_install_helper(loc)
+                    self.assertNotEqual(rc2_nover, 0, f"Missing CFBundleVersion in Info.plist must fail closed under {loc}")
+                    self.assertNotIn("DRY_RUN_PREFLIGHT_OK", out2_nover)
+
+                    # Restore legacy 1.7.3 Info.plist for the saved-brightness check below
+                    with (fake_app / "Contents/Info.plist").open("wb") as pf:
+                        plistlib.dump({"CFBundleIdentifier": "com.pockethud.voice", "CFBundleVersion": "173"}, pf)
+
                     # Also verify legacy 1.7.3 without IPC status.json blocks if saved-brightness.txt exists
                     (ipc_dir / "status.json").unlink()
                     (state_dir / "saved-brightness.txt").write_text("0.72\n", encoding="utf-8")

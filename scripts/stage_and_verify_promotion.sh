@@ -320,13 +320,13 @@ cleanup_installer_temp() {
 }
 trap 'cleanup_installer_temp' EXIT
 
-download_primary_with_speed_guard() {
-  local url="${1}"
-  local out_file="${2}"
+download_with_speed_guarded_mirror() {
+  local primary_url="${1}"
+  local mirror_url="${2}"
+  local out_file="${3}"
   local ttfb_limit_sec="${ARMUX_PRIMARY_TTFB_LIMIT_SEC:-2.8}"
   local window_sec="${ARMUX_PRIMARY_WINDOW_SEC:-2.0}"
   local min_bps="${ARMUX_PRIMARY_MIN_BYTES_PER_SEC:-102400}"
-  rm -f "${out_file}"
 
   local perl_bin=""
   for _perl_cand in "/usr/bin/perl5.34" "/usr/bin/perl5.30" "/usr/bin/perl"; do
@@ -342,60 +342,110 @@ download_primary_with_speed_guard() {
   if [[ -n "${perl_bin}" ]]; then
     "${perl_bin}" -e '
 use Time::HiRes ();
-my ($url, $out_file, $ttfb_limit, $win_sec, $min_bps) = @ARGV;
+my ($primary_url, $mirror_url, $out_file, $ttfb_limit, $win_sec, $min_bps) = @ARGV;
 unlink($out_file);
 my $has_mono = eval { Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()); 1 } ? 1 : 0;
 sub mono_now {
   return $has_mono ? Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) : Time::HiRes::time();
 }
 my $t_start = mono_now();
+pipe(my $rd, my $wr) or exit(1);
 my $pid = fork();
 exit(1) unless defined($pid);
 if ($pid == 0) {
+  close($rd);
+  open(STDOUT, ">&", $wr) or CORE::exit(127);
+  close($wr);
   $ENV{LC_ALL} = "C";
-  exec("curl", "-fL", "-N", "-sS", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", "3", "--max-time", "600", $url, "-o", $out_file);
+  exec("curl", "-fL", "-N", "-sS", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", "3", "--max-time", "600", $primary_url);
   CORE::exit(127);
 }
-my $kill_child = sub {
+close($wr);
+open(my $out_fh, ">", $out_file) or do { kill(9, $pid); exit(1); };
+binmode($out_fh);
+
+my $cleanup_and_exit = sub {
+  my ($code) = @_;
+  close($out_fh);
+  close($rd);
   if ($pid && $pid > 0) {
     kill(9, $pid);
     waitpid($pid, 0);
     $pid = 0;
   }
+  exit($code);
 };
-$SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { $kill_child->(); exit(130); };
+$SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { $cleanup_and_exit->(130); };
+
+my $fallback_to_mirror = sub {
+  close($out_fh);
+  close($rd);
+  if ($pid && $pid > 0) {
+    kill(9, $pid);
+    waitpid($pid, 1);
+  }
+  unlink($out_file);
+  print STDOUT "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载...\n";
+  STDOUT->flush();
+  $ENV{LC_ALL} = "C";
+  my @m_args = ("curl", "-fL", "--noproxy", "127.0.0.1,localhost", "--connect-timeout", "8", "--speed-time", "10", "--speed-limit", "16384", "--max-time", "600");
+  if (-t STDERR) {
+    push @m_args, "--progress-bar";
+  } else {
+    push @m_args, "-sS";
+  }
+  push @m_args, ($mirror_url, "-o", $out_file);
+  exec(@m_args);
+  CORE::exit(1);
+};
+
+my $sz = 0;
 my $first_body_t = undef;
 my @hist = ();
-while (1) {
+my $eof = 0;
+my $fn = fileno($rd);
+
+while (!$eof) {
+  my $rin = "";
+  vec($rin, $fn, 1) = 1;
+  my $nfound = select(my $rout = $rin, undef, undef, 0.010);
   my $now = mono_now();
-  my $sz = (-f $out_file) ? ((-s _) || 0) : 0;
-  if (!defined($first_body_t) && $sz > 0) {
-    if (($now - $t_start) <= $ttfb_limit) {
-      $first_body_t = $now;
-      @hist = ([$now, $sz]);
-    } else {
-      $kill_child->();
-      exit(1);
+  if ($nfound && $nfound > 0 && vec($rout, $fn, 1)) {
+    while (1) {
+      my $n = sysread($rd, my $buf, 65536);
+      if (defined($n) && $n > 0) {
+        my $off = 0;
+        while ($off < $n) {
+          my $w = syswrite($out_fh, $buf, $n - $off, $off);
+          if (!defined($w) || $w <= 0) { $cleanup_and_exit->(1); }
+          $off += $w;
+        }
+        $sz += $n;
+        $now = mono_now();
+        if (!defined($first_body_t)) {
+          if (($now - $t_start) <= $ttfb_limit) {
+            $first_body_t = $now;
+            @hist = ([$now, $sz]);
+          } else {
+            $fallback_to_mirror->();
+          }
+        }
+        my $probe = "";
+        vec($probe, $fn, 1) = 1;
+        last unless (select(my $prout = $probe, undef, undef, 0) || 0) > 0;
+      } elsif (defined($n) && $n == 0) {
+        $eof = 1;
+        last;
+      } else {
+        last;
+      }
     }
   }
-  my $reaped = waitpid($pid, 1);
-  if ($reaped == $pid) {
-    my $st = $?;
-    $pid = 0;
-    my $final_now = mono_now();
-    my $final_sz = (-f $out_file) ? ((-s _) || 0) : 0;
-    if (!defined($first_body_t) && $final_sz > 0 && ($final_now - $t_start) <= $ttfb_limit) {
-      $first_body_t = $final_now;
-    }
-    if ($st == 0 && defined($first_body_t) && $final_sz > 0) {
-      exit(0);
-    }
-    exit(1);
-  }
+  last if $eof;
+  $now = mono_now();
   if (!defined($first_body_t)) {
     if (($now - $t_start) >= $ttfb_limit) {
-      $kill_child->();
-      exit(1);
+      $fallback_to_mirror->();
     }
   } else {
     push @hist, [$now, $sz];
@@ -406,88 +456,39 @@ while (1) {
     if ($dt >= $win_sec) {
       my $gained = $sz - $hist[0][1];
       if ($gained < ($min_bps * $dt)) {
-        $kill_child->();
-        exit(1);
+        $fallback_to_mirror->();
       }
     }
   }
-  select(undef, undef, undef, 0.025);
 }
-' -- "${url}" "${out_file}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}" &
+
+close($out_fh) or exit(1);
+close($rd);
+waitpid($pid, 0);
+if ($? == 0 && defined($first_body_t) && $sz > 0) {
+  exit(0);
+}
+$fallback_to_mirror->();
+' -- "${primary_url}" "${mirror_url}" "${out_file}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}" &
     ACTIVE_CURL_PID="${!}"
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 -c '
-import os, signal, subprocess, sys, time
-url, out_file, ttfb_limit, win_sec, min_bps = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5])
-try:
-    os.unlink(out_file)
-except FileNotFoundError:
-    pass
-env = dict(os.environ, LC_ALL="C")
-t_start = time.monotonic()
-proc = subprocess.Popen(["curl", "-fL", "-N", "-sS", "--connect-timeout", "3", "--max-time", "600", url, "-o", out_file], env=env)
-def kill_child(*_a):
-    if proc.poll() is None:
-        proc.kill()
-        proc.wait()
-for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
-    signal.signal(sig, lambda *_a: (kill_child(), sys.exit(130)))
-first_body_t = None
-hist = []
-while True:
-    now = time.monotonic()
-    sz = os.path.getsize(out_file) if os.path.isfile(out_file) else 0
-    if first_body_t is None and sz > 0:
-        if (now - t_start) <= ttfb_limit:
-            first_body_t = now
-            hist = [(now, sz)]
-        else:
-            kill_child()
-            sys.exit(1)
-    rc = proc.poll()
-    if rc is not None:
-        final_now = time.monotonic()
-        final_sz = os.path.getsize(out_file) if os.path.isfile(out_file) else 0
-        if first_body_t is None and final_sz > 0 and (final_now - t_start) <= ttfb_limit:
-            first_body_t = final_now
-        sys.exit(0 if (rc == 0 and first_body_t is not None and final_sz > 0) else 1)
-    if first_body_t is None:
-        if (now - t_start) >= ttfb_limit:
-            kill_child()
-            sys.exit(1)
-    else:
-        hist.append((now, sz))
-        while len(hist) > 1 and (now - hist[1][0]) >= win_sec:
-            hist.pop(0)
-        dt = now - hist[0][0]
-        if dt >= win_sec and (sz - hist[0][1]) < (min_bps * dt):
-            kill_child()
-            sys.exit(1)
-    time.sleep(0.025)
-' "${url}" "${out_file}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}" &
-    ACTIVE_CURL_PID="${!}"
-  else
-    LC_ALL=C curl -fL -sS --connect-timeout 3 --speed-time 2 --speed-limit 102400 --max-time 600 "${url}" -o "${out_file}" &
-    ACTIVE_CURL_PID="${!}"
+    local wait_rc=0
+    wait "${ACTIVE_CURL_PID}" || wait_rc="${?}"
+    ACTIVE_CURL_PID=""
+    return "${wait_rc}"
   fi
 
-  local wait_rc=0
-  wait "${ACTIVE_CURL_PID}" || wait_rc="${?}"
-  ACTIVE_CURL_PID=""
-  if [[ "${wait_rc}" -eq 0 && -s "${out_file}" ]]; then
-    return 0
+  if ! LC_ALL=C curl -fL -sS --noproxy "127.0.0.1,localhost" --connect-timeout 3 --speed-time 2 --speed-limit 102400 --max-time 600 "${primary_url}" -o "${out_file}"; then
+    echo "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载..."
+    rm -f "${out_file}"
+    LC_ALL=C curl -fL -sS --noproxy "127.0.0.1,localhost" --connect-timeout 8 --speed-time 10 --speed-limit 16384 --max-time 600 "${mirror_url}" -o "${out_file}"
   fi
-  return 1
 }
 
 echo "⬇️  正在下载 ARMUX-Safe-__DISPLAY_VER__ ..."
 if [[ -n "${ARMUX_INSTALL_PKG_URL_OVERRIDE:-}" && -z "${ARMUX_INSTALL_MIRROR_PKG_URL_OVERRIDE:-}" ]]; then
-  curl -fL --progress-bar "${PKG_URL}" -o "${TMP_PKG}"
+  curl -fL -sS "${PKG_URL}" -o "${TMP_PKG}"
 else
-  if ! download_primary_with_speed_guard "${PKG_URL}" "${TMP_PKG}"; then
-    echo "⚠️  GitHub 官方源连接受限或响应过慢，自动切换至 CNB 国内镜像源继续下载..."
-    LC_ALL=C curl -fL --noproxy "127.0.0.1,localhost" --connect-timeout 8 --speed-time 10 --speed-limit 16384 --max-time 600 --progress-bar "${MIRROR_PKG_URL}" -o "${TMP_PKG}"
-  fi
+  download_with_speed_guarded_mirror "${PKG_URL}" "${MIRROR_PKG_URL}" "${TMP_PKG}"
 fi
 
 if [[ -x "/usr/bin/openssl" ]]; then
@@ -571,48 +572,41 @@ if [[ -e "${APP_BUNDLE}" ]]; then
     exit 1
   fi
   INFO_PLIST="${APP_BUNDLE}/Contents/Info.plist"
-  if [[ ! -f "${INFO_PLIST}" ]]; then
-    echo "❌ 现有应用缺少 Info.plist: ${INFO_PLIST}，已中止安装！" >&2
+  if [[ ! -f "${INFO_PLIST}" || -L "${INFO_PLIST}" ]]; then
+    echo "❌ 现有应用缺少有效 Info.plist: ${INFO_PLIST}，已中止安装！" >&2
     exit 1
   fi
   BUNDLE_ID=""
-  PLIST_XML=""
-  FIRST_PLIST_LINE=""
-  IFS= read -r FIRST_PLIST_LINE < "${INFO_PLIST}" || true
-  if [[ "${FIRST_PLIST_LINE}" == "<?xml"* ]]; then
-    PLIST_XML="$(<"${INFO_PLIST}")"
+  BUNDLE_META_PAIR=""
+  if [[ -n "${FAST_PYTHON3}" ]]; then
+    BUNDLE_META_PAIR="$("${FAST_PYTHON3}" -c '
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    pl = plistlib.load(f)
+if not isinstance(pl, dict):
+    sys.exit(1)
+bid = pl.get("CFBundleIdentifier", "")
+bver = pl.get("CFBundleVersion", "")
+if not isinstance(bid, str) or not isinstance(bver, (str, int)):
+    sys.exit(1)
+if "\n" in bid or "|" in bid or "\n" in str(bver):
+    sys.exit(1)
+sys.stdout.write(f"{bid.strip()}|{str(bver).strip()}")
+' "${INFO_PLIST}" 2>/dev/null || true)"
   elif [[ -x "/usr/bin/plutil" ]]; then
-    PLIST_XML="$(/usr/bin/plutil -convert xml1 -o - "${INFO_PLIST}" 2>/dev/null || true)"
-  fi
-  if [[ -n "${PLIST_XML}" ]]; then
-    WANT_PLIST_KEY=""
-    while IFS= read -r xml_line; do
-      if [[ "${xml_line}" == *"<key>CFBundleIdentifier</key>"* ]]; then
-        WANT_PLIST_KEY="id"
-      elif [[ "${xml_line}" == *"<key>CFBundleVersion</key>"* ]]; then
-        WANT_PLIST_KEY="ver"
-      elif [[ -n "${WANT_PLIST_KEY}" && "${xml_line}" == *"<string>"*"</string>"* ]]; then
-        xml_val="${xml_line#*<string>}"
-        xml_val="${xml_val%%</string>*}"
-        if [[ "${WANT_PLIST_KEY}" == "id" && -z "${BUNDLE_ID}" ]]; then
-          BUNDLE_ID="${xml_val}"
-        elif [[ "${WANT_PLIST_KEY}" == "ver" && -z "${BUNDLE_VERSION_RAW}" ]]; then
-          BUNDLE_VERSION_RAW="${xml_val}"
-        fi
-        WANT_PLIST_KEY=""
-      elif [[ -n "${WANT_PLIST_KEY}" && "${xml_line}" == *"<key>"* ]]; then
-        WANT_PLIST_KEY=""
-      fi
-    done <<< "${PLIST_XML}"
-  fi
-  if [[ -z "${BUNDLE_ID}" ]]; then
-    if [[ -x "/usr/bin/plutil" ]]; then
-      BUNDLE_ID="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
-      BUNDLE_VERSION_RAW="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
-    elif [[ -n "${FAST_PYTHON3}" ]]; then
-      BUNDLE_ID="$("${FAST_PYTHON3}" -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleIdentifier",""))' "${INFO_PLIST}" 2>/dev/null || true)"
-      BUNDLE_VERSION_RAW="$("${FAST_PYTHON3}" -c 'import plistlib,sys; print(plistlib.load(open(sys.argv[1],"rb")).get("CFBundleVersion",""))' "${INFO_PLIST}" 2>/dev/null || true)"
+    PL_ID="$(/usr/bin/plutil -extract CFBundleIdentifier raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
+    PL_VER="$(/usr/bin/plutil -extract CFBundleVersion raw -o - "${INFO_PLIST}" 2>/dev/null || true)"
+    if [[ -n "${PL_ID}" && -n "${PL_VER}" ]]; then
+      BUNDLE_META_PAIR="${PL_ID}|${PL_VER}"
     fi
+  fi
+  if [[ "${BUNDLE_META_PAIR}" == *"|"* ]]; then
+    BUNDLE_ID="${BUNDLE_META_PAIR%%|*}"
+    BUNDLE_VERSION_RAW="${BUNDLE_META_PAIR#*|}"
+  fi
+  if [[ -z "${BUNDLE_ID}" || -z "${BUNDLE_VERSION_RAW}" ]]; then
+    echo "❌ 无法结构化解析现有应用 Info.plist 的 CFBundleIdentifier 或 CFBundleVersion（${INFO_PLIST}），已中止安装！" >&2
+    exit 1
   fi
   if [[ "${BUNDLE_ID}" != "com.pockethud.voice.macos" && "${BUNDLE_ID}" != "com.pockethud.voice" && "${BUNDLE_ID}" != "com.pockethud.voice.mac" ]]; then
     echo "❌ 现有应用 CFBundleIdentifier 校验不匹配（${BUNDLE_ID:-unknown}），已拒绝停止未知进程！" >&2

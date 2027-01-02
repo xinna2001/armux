@@ -1843,6 +1843,7 @@ final class CanvasHarness {{
     var streamEpoch: UInt64 = 5
     var formatVersion: UInt64 = 2
     var renderEpoch: UInt64 = 1
+    var desktopContentGeneration: UInt64 = 0
     var previewedStreamEpoch: UInt64 = 0
     var previewedFormatVersion: UInt64 = 0
     var onNeedVideoKeyframe: (() -> Void)?

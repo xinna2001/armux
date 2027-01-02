@@ -626,7 +626,9 @@ func testMovie() throws {
     let reuseQueue = Mirror(reflecting:reusePlane).children.first { $0.label == "snapQueue" }!.value as! DispatchQueue
     reuseQueue.sync {}
     let abaOutC = planeRGBA(reusePlane)
+    withExtendedLifetime(activeDisplayed) {}
     activeDisplayed = nil
+    precondition(ptrA == ptrC, "Expected 2-buffer CVPixelBufferPool to reuse buffer A address for frame C")
     precondition(abaOutA[0] == 255 && abaOutA[2] == 0 && abaOutC[0] == 0 && abaOutC[2] == 255,
                  "CVPixelBufferPool A->B->A reuse (reusedPtr=\(ptrA == ptrC)) must update Red->Blue: \(abaOutA)->\(abaOutC)")
 
