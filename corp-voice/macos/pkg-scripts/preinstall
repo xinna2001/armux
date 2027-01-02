@@ -1,7 +1,7 @@
 #!/bin/bash
 set -e
 
-CURRENT_EUID="$(/usr/bin/id -u 2>/dev/null || id -u)"
+CURRENT_EUID="${EUID:-$(/usr/bin/id -u 2>/dev/null || id -u)}"
 PYTHON3_BIN=""
 for _py_cand in \
   "/Library/Developer/CommandLineTools/usr/bin/python3" \
@@ -46,32 +46,216 @@ read_installed_bundle_meta() {
     echo "INVALID"
     return 0
   fi
-  if [[ -x "/usr/bin/plutil" ]]; then
-    local pl_id=""
-    local pl_ver=""
-    pl_id="$(LC_ALL=C LANG=C /usr/bin/plutil -extract CFBundleIdentifier raw -o - "${APP_PLIST}" 2>/dev/null || true)"
-    pl_ver="$(LC_ALL=C LANG=C /usr/bin/plutil -extract CFBundleVersion raw -o - "${APP_PLIST}" 2>/dev/null || true)"
-    if [[ -n "${pl_id}" ]]; then
-      local ver_num="0"
-      if [[ "${pl_ver}" =~ ^[0-9]+$ ]]; then
-        ver_num="${pl_ver}"
-      fi
-      case "${pl_id}" in
-        com.pockethud.voice.macos|com.pockethud.voice|com.pockethud.voice.mac)
-          echo "OK:${pl_id}:${ver_num}"
-          return 0
-          ;;
-        *)
-          echo "REJECT:${pl_id}"
-          return 0
-          ;;
-      esac
+  local perl_bin=""
+  local _pc=""
+  for _pc in "/usr/bin/perl5.34" "/usr/bin/perl5.30" "/usr/bin/perl"; do
+    if [[ -x "${_pc}" ]]; then
+      perl_bin="${_pc}"
+      break
+    fi
+  done
+  if [[ -n "${perl_bin}" ]]; then
+    local pm_out=""
+    pm_out="$(LC_ALL=C LANG=C "${perl_bin}" -e '
+my ($pl_path, $bin_path) = @ARGV;
+if (-l $pl_path || !-f $pl_path) { print "INVALID\n"; exit 0; }
+open(my $fh, "<", $pl_path) or do { print "INVALID\n"; exit 0; };
+binmode($fh);
+local $/ = undef;
+my $raw = <$fh>;
+close($fh);
+if (!defined($raw) || length($raw) < 8) { print "INVALID\n"; exit 0; }
+my %top = ();
+my $ok = eval {
+  if (substr($raw, 0, 8) eq "bplist00") {
+    my $len = length($raw);
+    die "len" if $len < 40;
+    my $tr = substr($raw, $len - 32, 32);
+    my $off_sz = ord(substr($tr, 6, 1));
+    my $ref_sz = ord(substr($tr, 7, 1));
+    die "sz" unless ($off_sz == 1 || $off_sz == 2 || $off_sz == 4 || $off_sz == 8);
+    die "rsz" unless ($ref_sz == 1 || $ref_sz == 2 || $ref_sz == 4 || $ref_sz == 8);
+    my $rd_be = sub {
+      my ($buf, $pos, $n) = @_;
+      die "oob" if $pos < 0 || $n < 1 || ($pos + $n) > length($buf);
+      my $v = 0;
+      for (my $i = 0; $i < $n; $i++) { $v = ($v * 256) + ord(substr($buf, $pos + $i, 1)); }
+      return $v;
+    };
+    my $num_objs = $rd_be->($tr, 8, 8);
+    my $top_obj  = $rd_be->($tr, 16, 8);
+    my $off_tbl  = $rd_be->($tr, 24, 8);
+    die "hdr" if $num_objs < 1 || $num_objs > 65536 || $top_obj >= $num_objs;
+    die "tbl" if $off_tbl < 8 || ($off_tbl + ($num_objs * $off_sz)) != ($len - 32);
+    my @offs = ();
+    for (my $i = 0; $i < $num_objs; $i++) {
+      my $o = $rd_be->($raw, $off_tbl + ($i * $off_sz), $off_sz);
+      die "off" if $o < 8 || $o >= $off_tbl;
+      push @offs, $o;
+    }
+    my $rd_cnt = sub {
+      my ($p, $lo) = @_;
+      return ($lo, $p) if $lo != 15;
+      die "cnt" if $p >= $off_tbl;
+      my $ib = ord(substr($raw, $p, 1));
+      die "cntm" if (($ib >> 4) & 0x0f) != 1;
+      my $isz = 1 << ($ib & 0x0f);
+      die "cnts" if $isz < 1 || $isz > 8 || ($p + 1 + $isz) > $off_tbl;
+      return ($rd_be->($raw, $p + 1, $isz), $p + 1 + $isz);
+    };
+    my $dec_sc = sub {
+      my ($idx) = @_;
+      die "idx" if $idx < 0 || $idx >= $num_objs;
+      my $p = $offs[$idx];
+      my $m = ord(substr($raw, $p, 1));
+      my $hi = ($m >> 4) & 0x0f;
+      my $lo = $m & 0x0f;
+      $p++;
+      if ($hi == 0) {
+        return ["bool", "false"] if $lo == 8;
+        return ["bool", "true"]  if $lo == 9;
+        return ["null", ""];
+      } elsif ($hi == 1) {
+        my $isz = 1 << $lo;
+        die "int" if $isz < 1 || $isz > 8 || ($p + $isz) > $off_tbl;
+        return ["integer", "-1"] if ($isz == 8 && (ord(substr($raw, $p, 1)) & 0x80));
+        return ["integer", sprintf("%.0f", $rd_be->($raw, $p, $isz))];
+      } elsif ($hi == 5) {
+        my ($cnt, $np) = $rd_cnt->($p, $lo);
+        die "str" if ($np + $cnt) > $off_tbl;
+        return ["string", substr($raw, $np, $cnt)];
+      } elsif ($hi == 6) {
+        my ($cnt, $np) = $rd_cnt->($p, $lo);
+        my $blen = $cnt * 2;
+        die "ustr" if ($np + $blen) > $off_tbl;
+        require Encode;
+        return ["string", Encode::encode("UTF-8", Encode::decode("UTF-16BE", substr($raw, $np, $blen)))];
+      }
+      return ["other", ""];
+    };
+    my $tp = $offs[$top_obj];
+    my $tm = ord(substr($raw, $tp, 1));
+    die "top" if (($tm >> 4) & 0x0f) != 13;
+    my ($dcnt, $dp) = $rd_cnt->($tp + 1, $tm & 0x0f);
+    die "dlen" if ($dp + ($dcnt * 2 * $ref_sz)) > $off_tbl;
+    for (my $i = 0; $i < $dcnt; $i++) {
+      my $kv = $dec_sc->($rd_be->($raw, $dp + ($i * $ref_sz), $ref_sz));
+      die "k" unless $kv->[0] eq "string";
+      $top{$kv->[1]} = $dec_sc->($rd_be->($raw, $dp + (($dcnt + $i) * $ref_sz), $ref_sz));
+    }
+  } else {
+    if (substr($raw, 0, 2) eq "\xFE\xFF") {
+      die "u16" if (length($raw) % 2) != 0;
+      require Encode;
+      $raw = Encode::encode("UTF-8", Encode::decode("UTF-16BE", substr($raw, 2)));
+    } elsif (substr($raw, 0, 2) eq "\xFF\xFE") {
+      die "u16" if (length($raw) % 2) != 0;
+      require Encode;
+      $raw = Encode::encode("UTF-8", Encode::decode("UTF-16LE", substr($raw, 2)));
+    } elsif ($raw =~ /^\x00</) {
+      die "u16" if (length($raw) % 2) != 0;
+      require Encode;
+      $raw = Encode::encode("UTF-8", Encode::decode("UTF-16BE", $raw));
+    } elsif ($raw =~ /^<\x00/) {
+      die "u16" if (length($raw) % 2) != 0;
+      require Encode;
+      $raw = Encode::encode("UTF-8", Encode::decode("UTF-16LE", $raw));
+    }
+    my $unesc = sub {
+      my ($s) = @_;
+      $s =~ s/&#x([0-9A-Fa-f]+);/chr(hex($1))/ge;
+      $s =~ s/&#([0-9]+);/chr(int($1))/ge;
+      $s =~ s/&quot;/"/g;
+      $s =~ s/&apos;/\x27/g;
+      $s =~ s/&lt;/</g;
+      $s =~ s/&gt;/>/g;
+      $s =~ s/&amp;/&/g;
+      return $s;
+    };
+    $raw =~ s/^\xEF\xBB\xBF//;
+    $raw =~ s/<!--.*?-->//gs;
+    $raw =~ s/<\?.*?\?>//gs;
+    $raw =~ s/<!DOCTYPE\b[^>\[]*(?:\[[^\]]*\])?\s*>//gis;
+    $raw =~ s/<!\[CDATA\[(.*?)\]\]>/my $c=$1; $c=~s,&,&amp;,g; $c=~s,<,&lt;,g; $c=~s,>,&gt;,g; $c/gse;
+    pos($raw) = 0;
+    $raw =~ /\G\s*<plist(?:\s[^>]*)?>\s*/gc or die "pl";
+    die "ed" if $raw =~ /\G<dict\s*\/>/gc;
+    $raw =~ /\G<dict(?:\s[^>]*)?>/gc or die "d";
+    my $skip_n = sub {
+      my ($ot, $rr) = @_;
+      my @st = ($ot);
+      while (@st) {
+        next if $$rr =~ /\G[^<]+/gc;
+        next if $$rr =~ /\G<([A-Za-z0-9_:-]+)(?:\s[^>]*)?\/>/gc;
+        if ($$rr =~ /\G<\/([A-Za-z0-9_:-]+)\s*>/gc) {
+          my $ct = $1; my $ex = pop @st;
+          die "mm" if !defined($ex) || $ct ne $ex;
+          next;
+        }
+        if ($$rr =~ /\G<([A-Za-z0-9_:-]+)(?:\s[^>]*)?>/gc) { push @st, $1; next; }
+        die "badx";
+      }
+    };
+    while (1) {
+      $raw =~ /\G\s*/gc;
+      last if $raw =~ /\G<\/dict\s*>/gc;
+      $raw =~ /\G<key(?:\s[^>]*)?>([^<]*)<\/key\s*>\s*/gc or die "k";
+      my $k = $unesc->($1);
+      if ($raw =~ /\G<([A-Za-z0-9_:-]+)\s*(?:\s[^>]*)?\/>/gc) {
+        my $st = $1;
+        if ($st eq "string") { $top{$k} = ["string", ""]; }
+        elsif ($st eq "true" || $st eq "false") { $top{$k} = ["bool", $st]; }
+        elsif ($st =~ /^(?:dict|array|data)$/) { $top{$k} = [$st, ""]; }
+        else { die "st"; }
+      } elsif ($raw =~ /\G<([A-Za-z0-9_:-]+)(?:\s[^>]*)?>/gc) {
+        my $vt = $1;
+        if ($vt eq "dict" || $vt eq "array") { $skip_n->($vt, \$raw); $top{$k} = [$vt, ""]; }
+        elsif ($vt eq "true" || $vt eq "false") { $raw =~ /\G\s*<\/\Q$vt\E\s*>/gc or die "bc"; $top{$k} = ["bool", $vt]; }
+        elsif ($vt =~ /^(?:string|integer|real|data|date)$/) { $raw =~ /\G([^<]*)<\/\Q$vt\E\s*>/gc or die "vc"; $top{$k} = [$vt, $unesc->($1)]; }
+        else { die "vt"; }
+      } else { die "el"; }
+    }
+    $raw =~ /\G\s*<\/plist\s*>\s*\z/gc or die "end";
+  }
+  1;
+};
+if (!$ok || !exists($top{"CFBundleIdentifier"})) { print "INVALID\n"; exit 0; }
+my ($id_t, $id_v) = @{$top{"CFBundleIdentifier"}};
+if ($id_t ne "string") { print "INVALID\n"; exit 0; }
+$id_v =~ s/^\s+|\s+$//g;
+my %allowed = ("com.pockethud.voice.macos" => 1, "com.pockethud.voice" => 1, "com.pockethud.voice.mac" => 1);
+if (!$allowed{$id_v}) { print "REJECT:${id_v}\n"; exit 0; }
+my $ver_num = 0;
+if (exists($top{"CFBundleVersion"})) {
+  my ($vt, $vv) = @{$top{"CFBundleVersion"}};
+  if ($vt eq "string" || $vt eq "integer") {
+    $vv =~ s/^\s+|\s+$//g;
+    $ver_num = $vv if $vv =~ /^[0-9]+$/;
+  }
+}
+my ($has_st, $has_rb) = (0, 0);
+if (defined($bin_path) && !-l $bin_path && -f $bin_path && -x $bin_path) {
+  if (open(my $bfh, "<", $bin_path)) {
+    binmode($bfh);
+    my $bd = <$bfh>;
+    close($bfh);
+    if (defined($bd)) {
+      $has_st = 1 if index($bd, "--status-json") >= 0;
+      $has_rb = 1 if index($bd, "--restore-backlight") >= 0;
+    }
+  }
+}
+print "OK:${id_v}:${ver_num}:${has_st}:${has_rb}\n";
+' "${APP_PLIST}" "${APP_EXEC}" 2>/dev/null || true)"
+    if [[ -n "${pm_out}" ]]; then
+      echo "${pm_out}"
+      return 0
     fi
   fi
-  "${PYTHON3_BIN}" - "${APP_PLIST}" <<'PY' 2>/dev/null || echo "INVALID"
+  "${PYTHON3_BIN}" - "${APP_PLIST}" "${APP_EXEC}" <<'PY' 2>/dev/null || echo "INVALID"
 import os, plistlib, sys
 
-plist_path = sys.argv[1]
+plist_path, bin_path = sys.argv[1], sys.argv[2]
 if not os.path.isfile(plist_path) or os.path.islink(plist_path):
     print("INVALID")
     sys.exit(0)
@@ -83,8 +267,9 @@ except Exception:
     sys.exit(0)
 
 bid = str(pl.get("CFBundleIdentifier", "")).strip()
-bver_raw = str(pl.get("CFBundleVersion", "")).strip()
-bver_num = int(bver_raw) if bver_raw.isdigit() else 0
+bver_raw = pl.get("CFBundleVersion", "")
+bver_s = "" if isinstance(bver_raw, bool) else str(bver_raw).strip()
+bver_num = int(bver_s) if bver_s.isdigit() else 0
 allowed = {
     "com.pockethud.voice.macos",
     "com.pockethud.voice",
@@ -93,21 +278,37 @@ allowed = {
 if bid not in allowed:
     print(f"REJECT:{bid}")
     sys.exit(0)
-print(f"OK:{bid}:{bver_num}")
+has_st = 0
+has_rb = 0
+if bin_path and os.path.isfile(bin_path) and not os.path.islink(bin_path) and os.access(bin_path, os.X_OK):
+    try:
+        with open(bin_path, "rb") as bf:
+            bd = bf.read()
+        has_st = 1 if b"--status-json" in bd else 0
+        has_rb = 1 if b"--restore-backlight" in bd else 0
+    except Exception:
+        pass
+print(f"OK:{bid}:{bver_num}:{has_st}:{has_rb}")
 PY
 }
 
 # Verify existing bundle identity (accepts com.pockethud.voice.macos, com.pockethud.voice, com.pockethud.voice.mac)
-# and extract numeric CFBundleVersion so we NEVER invoke --status-json on <= 1.7.3!
+# and extract numeric CFBundleVersion + binary capability flags so we NEVER invoke --status-json on <= 1.7.3!
 INSTALLED_BUNDLE_ID=""
 INSTALLED_BUILD_NUM="0"
+BIN_HAS_STATUS_JSON=0
+BIN_HAS_RESTORE_BACKLIGHT=0
 if [[ -e "${APP_BUNDLE}" ]]; then
   BUNDLE_META="$(read_installed_bundle_meta)"
   case "${BUNDLE_META}" in
     OK:*)
       REST_META="${BUNDLE_META#OK:}"
       INSTALLED_BUNDLE_ID="${REST_META%%:*}"
-      INSTALLED_BUILD_NUM="${REST_META##*:}"
+      REST_META="${REST_META#*:}"
+      INSTALLED_BUILD_NUM="${REST_META%%:*}"
+      REST_META="${REST_META#*:}"
+      BIN_HAS_STATUS_JSON="${REST_META%%:*}"
+      BIN_HAS_RESTORE_BACKLIGHT="${REST_META##*:}"
       ;;
     REJECT:*)
       BAD_BID="${BUNDLE_META#REJECT:}"
@@ -121,15 +322,15 @@ if [[ -e "${APP_BUNDLE}" ]]; then
   esac
 fi
 
-CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
+CONSOLE_USER=""
 CONSOLE_UID=""
 CONSOLE_HOME=""
 USER_RUN_DIR=""
 
-if [[ "${CURRENT_EUID}" -ne 0 ]]; then
-  if [[ -n "${ARMUX_CONSOLE_USER_OVERRIDE:-}" ]]; then
-    CONSOLE_USER="${ARMUX_CONSOLE_USER_OVERRIDE}"
-  fi
+if [[ "${CURRENT_EUID}" -ne 0 && -n "${ARMUX_CONSOLE_USER_OVERRIDE:-}" ]]; then
+  CONSOLE_USER="${ARMUX_CONSOLE_USER_OVERRIDE}"
+else
+  CONSOLE_USER="$(stat -f "%Su" /dev/console 2>/dev/null || echo "")"
 fi
 
 if [[ -n "${CONSOLE_USER}" && "${CONSOLE_USER}" != "root" && "${CONSOLE_USER}" != "loginwindow" && "${CONSOLE_USER}" != "_mbsetupuser" ]]; then
@@ -174,40 +375,39 @@ run_as_console_user() {
   fi
 }
 
-# Strictly enumerate PIDs matching BOTH target console UID AND exact bundle executable path(s) in a single `ps -u` pass!
+# Strictly enumerate PIDs matching BOTH target console UID AND exact bundle executable path(s) in a single `ps -u` pass (pure Bash filtering, zero awk/head sub-execs)!
 list_verified_pids_for_execs() {
   local target_uid="${1}"
   shift
   [[ -n "${target_uid}" && "$#" -gt 0 ]] || return 0
-  local joined_bins=""
+  local has_bin=0
   local b=""
   for b in "$@"; do
-    [[ -n "${b}" ]] || continue
-    if [[ -z "${joined_bins}" ]]; then
-      joined_bins="${b}"
-    else
-      joined_bins="${joined_bins}"$'\x1f'"${b}"
+    if [[ -n "${b}" ]]; then
+      has_bin=1
+      break
     fi
   done
-  [[ -n "${joined_bins}" ]] || return 0
-  (/bin/ps -u "${target_uid}" -o pid=,uid=,args= 2>/dev/null || /bin/ps -axo pid=,uid=,args= 2>/dev/null || ps -eo pid=,uid=,args= 2>/dev/null || true) | awk -v want_uid="${target_uid}" -v want_bins="${joined_bins}" '
-    BEGIN {
-      nb = split(want_bins, bins, "\x1f");
-    }
-    {
-      pid = $1; uid = $2;
-      if (uid != want_uid || pid <= 1) next;
-      sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/, "", $0);
-      if ($0 ~ /--(status-json|restore-audio|restore-backlight|configure-audio|self-test)/) next;
-      for (i = 1; i <= nb; i++) {
-        wb = bins[i];
-        if (wb != "" && ($0 == wb || index($0, wb " ") == 1)) {
-          print pid;
-          break;
-        }
-      }
-    }
-  '
+  [[ "${has_bin}" -eq 1 ]] || return 0
+  local pid=""
+  local uid=""
+  local cmdline=""
+  while read -r pid uid cmdline; do
+    [[ -n "${pid}" && "${uid}" == "${target_uid}" ]] || continue
+    [[ "${pid}" =~ ^[0-9]+$ && "${pid}" -gt 1 ]] || continue
+    case " ${cmdline} " in
+      *" --status-json "*|*" --restore-audio "*|*" --restore-backlight "*|*" --configure-audio "*|*" --self-test "*)
+        continue
+        ;;
+    esac
+    for b in "$@"; do
+      [[ -n "${b}" ]] || continue
+      if [[ "${cmdline}" == "${b}" || "${cmdline}" == "${b} "* ]]; then
+        printf '%s\n' "${pid}"
+        break
+      fi
+    done
+  done < <(LC_ALL=C /bin/ps -u "${target_uid}" -o pid=,uid=,args= 2>/dev/null || LC_ALL=C /bin/ps -axo pid=,uid=,args= 2>/dev/null || LC_ALL=C ps -eo pid=,uid=,args= 2>/dev/null || true)
 }
 
 signal_verified_pids() {
@@ -225,9 +425,14 @@ signal_verified_pids() {
 has_any_verified_pids() {
   local target_uid="${1}"
   shift
-  local found=""
-  found="$(list_verified_pids_for_execs "${target_uid}" "$@" | head -n 1)"
-  [[ -n "${found}" ]]
+  [[ -n "${target_uid}" && "$#" -gt 0 ]] || return 1
+  local pid=""
+  while IFS= read -r pid; do
+    if [[ -n "${pid}" ]]; then
+      return 0
+    fi
+  done < <(list_verified_pids_for_execs "${target_uid}" "$@")
+  return 1
 }
 
 # Query macOS CGSession screen lock state as console user with hard 2.0s timeout (Quartz -> ctypes CoreGraphics -> ioreg)
@@ -352,10 +557,8 @@ PY
 
 # Capability check: ONLY call --status-json if CFBundleVersion >= 10704902 AND binary contains "--status-json", with hard 2.5s killpg timeout!
 SUPPORTS_STATUS_JSON=0
-if [[ -x "${APP_EXEC}" && ! -L "${APP_EXEC}" && "${INSTALLED_BUILD_NUM}" -ge 10704902 ]]; then
-  if LC_ALL=C grep -aq -- "--status-json" "${APP_EXEC}" 2>/dev/null; then
-    SUPPORTS_STATUS_JSON=1
-  fi
+if [[ -x "${APP_EXEC}" && ! -L "${APP_EXEC}" && "${INSTALLED_BUILD_NUM}" -ge 10704902 && "${BIN_HAS_STATUS_JSON}" -eq 1 ]]; then
+  SUPPORTS_STATUS_JSON=1
 fi
 
 run_bounded_status_json() {
@@ -770,7 +973,7 @@ PY
   fi
 
   # Only call --restore-backlight when safe (idle with no unconfirmed lock, auto-lock disabled, or screen confirmed locked)
-  if [[ -x "${APP_EXEC}" && ! -L "${APP_EXEC}" ]] && LC_ALL=C grep -aq -- "--restore-backlight" "${APP_EXEC}" 2>/dev/null; then
+  if [[ -x "${APP_EXEC}" && ! -L "${APP_EXEC}" && "${BIN_HAS_RESTORE_BACKLIGHT}" -eq 1 ]]; then
     if [[ "${AUTO_LOCK_ON}" -eq 0 || "${IS_LOCKED}" -eq 1 || ( ! -e "${CONSOLE_HOME}/.pockethud-voice/saved_brightness.txt" && ! -e "${CONSOLE_HOME}/.pockethud-voice/saved-brightness.txt" ) ]]; then
       run_as_console_user "${APP_EXEC}" --restore-backlight >/dev/null 2>&1 || true
     fi
@@ -829,7 +1032,7 @@ PY
   fi
 fi
 
-if [[ ! -L "${LEGACY_BUNDLE}" ]]; then
+if [[ -e "${LEGACY_BUNDLE}" && ! -L "${LEGACY_BUNDLE}" ]]; then
   rm -rf "${LEGACY_BUNDLE}" >/dev/null 2>&1 || true
 fi
 

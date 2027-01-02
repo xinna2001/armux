@@ -313,6 +313,7 @@ TMP_BASE_DIR="${TMPDIR:-/tmp}"
 TMP_BASE_DIR="${TMP_BASE_DIR%/}"
 TMP_PKG="${TMP_BASE_DIR}/ARMuxSafe.${RANDOM}.${RANDOM}.${RANDOM}.pkg"
 TMP_SHA_FILE="${TMP_PKG}.sha256"
+OWNED_TMP_PKG=""
 DOWNLOADED_PKG_SHA256=""
 PRECOMPUTED_BUNDLE_META_PAIR=""
 PRECOMPUTED_IPC_DIR_STAT=""
@@ -323,12 +324,16 @@ cleanup_installer_temp() {
     kill "${ACTIVE_CURL_PID}" 2>/dev/null || true
     wait "${ACTIVE_CURL_PID}" 2>/dev/null || true
   fi
-  rm -f "${TMP_PKG}" "${TMP_SHA_FILE}"
+  if [[ -n "${OWNED_TMP_PKG:-}" ]]; then
+    rm -f "${OWNED_TMP_PKG}" "${OWNED_TMP_PKG}.sha256"
+  fi
 }
 trap 'cleanup_installer_temp' EXIT
 
 ensure_exclusive_tmp_pkg() {
-  [[ -f "${TMP_PKG}" && ! -L "${TMP_PKG}" ]] && return 0
+  if [[ -n "${OWNED_TMP_PKG:-}" && "${OWNED_TMP_PKG}" == "${TMP_PKG}" && -f "${TMP_PKG}" && ! -L "${TMP_PKG}" ]]; then
+    return 0
+  fi
   local _tmp_try=""
   local _cand_pkg=""
   for _tmp_try in 1 2 3 4 5 6 7 8; do
@@ -336,10 +341,12 @@ ensure_exclusive_tmp_pkg() {
     [[ "${_tmp_try}" -gt 1 ]] && _cand_pkg="${TMP_BASE_DIR}/ARMuxSafe.${RANDOM}.${RANDOM}.${RANDOM}.${_tmp_try}.pkg"
     if ( umask 077 && set -C && : > "${_cand_pkg}" ) 2>/dev/null; then
       TMP_PKG="${_cand_pkg}"
+      OWNED_TMP_PKG="${_cand_pkg}"
       return 0
     fi
   done
   TMP_PKG="$(umask 077 && mktemp "${TMP_BASE_DIR}/ARMuxSafe.XXXXXX.pkg")"
+  OWNED_TMP_PKG="${TMP_PKG}"
 }
 
 download_with_speed_guarded_mirror() {
@@ -380,48 +387,64 @@ BEGIN {
     return $HAS_MONO ? Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) : Time::HiRes::time();
   }
   our $T_BOOT = mono_now();
+  our $T_BOOT_REAL = Time::HiRes::time();
 }
 use Errno qw(EINTR EAGAIN EWOULDBLOCK EINPROGRESS);
-use Fcntl qw(O_WRONLY O_CREAT O_EXCL O_TRUNC F_GETFL F_SETFL O_NONBLOCK F_GETFD F_SETFD FD_CLOEXEC);
+use Fcntl qw(O_RDWR O_WRONLY O_CREAT O_EXCL O_TRUNC F_GETFL F_SETFL O_NONBLOCK F_GETFD F_SETFD FD_CLOEXEC);
 use Socket qw(AF_INET SOCK_STREAM SOL_SOCKET SO_ERROR pack_sockaddr_in inet_aton);
 
 my ($primary_url, $mirror_url, $out_file, $sha_file, $expected_sha, $app_bundle_arg, $ipc_dir_arg, $ttfb_limit, $win_sec, $min_bps) = @ARGV;
 my $curl_bin = (-x "/usr/bin/curl") ? "/usr/bin/curl" : "curl";
 umask(0077);
 
-# Avoid ~145ms Darwin select() timer-coalescing overshoot by waking ~180ms early and finishing in 5ms steps.
+# Avoid ~145ms Darwin select() timer-coalescing overshoot by waking ~180ms early and finishing in 1ms steps.
 sub deadline_wait {
   my ($left) = @_;
-  return 0.001 if $left <= 0.001;
+  return 0.001 if $left <= 0.022;
   return ($left - 0.180) if $left > 0.200;
-  return 0.005 if $left > 0.006;
-  return $left;
+  return 0.005;
 }
 
 my $t_start = mono_now();
 my $t_compiled_abs = $t_start;
-$t_start = $T_BOOT;
-my $t_compiled = $t_compiled_abs - $t_start;
 
 my $meta_fh = undef;
+my $spawn_lag = 0.0;
 if (open($meta_fh, ">&=3")) {
   binmode($meta_fh);
   my $mfl = fcntl($meta_fh, F_GETFD, 0);
   fcntl($meta_fh, F_SETFD, $mfl | FD_CLOEXEC) if defined($mfl);
+  my @pst = Time::HiRes::stat($meta_fh);
+  if (@pst && defined($pst[10]) && $pst[10] > 1000000000 && $pst[10] != int($pst[10])) {
+    my $raw_lag = $T_BOOT_REAL - $pst[10];
+    if ($raw_lag > 0.0 && $raw_lag < 1.5) {
+      $spawn_lag = $raw_lag;
+    }
+  }
 }
 
-sysopen(my $out_fh, $out_file, O_WRONLY | O_CREAT | O_EXCL, 0600) or exit(1);
+# Account for Bash->Perl execve delay measured from the FD 3 pipe creation clock,
+# while guaranteeing primary always retains >= 2.555s of real network TTFB budget.
+my $max_spawn_credit = ($ttfb_limit > 2.555) ? ($ttfb_limit - 2.555) : 0.0;
+my $spawn_credit = ($spawn_lag > $max_spawn_credit) ? $max_spawn_credit : $spawn_lag;
+$t_start = $T_BOOT - $spawn_credit;
+my $t_compiled = $t_compiled_abs - $T_BOOT;
+
+my $out_fh = undef;
+if (!sysopen($out_fh, $out_file, O_RDWR | O_CREAT | O_EXCL, 0600)) {
+  if (defined($meta_fh)) { close($meta_fh); }
+  exit(75);
+}
 chmod(0600, $out_fh);
 binmode($out_fh);
-my $t_pkg_open = mono_now() - $t_start;
+my $t_pkg_open = mono_now() - $T_BOOT;
 
 my $sha_loaded = 0;
-my $ensure_sha = sub {
+my $preload_sha = sub {
   if (!$sha_loaded) {
     require Digest::SHA;
     $sha_loaded = 1;
   }
-  return Digest::SHA->new(256);
 };
 
 my $active_pid = 0;
@@ -736,6 +759,22 @@ sub precompute_local_meta {
   return ($meta_out, $ipc_out);
 }
 
+my $compute_file_sha256 = sub {
+  $preload_sha->();
+  defined(sysseek($out_fh, 0, 0)) or $cleanup_and_exit->(1);
+  my $sha = Digest::SHA->new(256);
+  while (1) {
+    my $rn = sysread($out_fh, my $hchunk, 262144);
+    if (!defined($rn)) {
+      next if ($! == EINTR);
+      $cleanup_and_exit->(1);
+    }
+    last if $rn == 0;
+    $sha->add($hchunk);
+  }
+  return $sha->hexdigest;
+};
+
 my $write_sha_and_finish = sub {
   my ($hex, $switched_reason, $t_dec) = @_;
   close($out_fh) or $cleanup_and_exit->(1);
@@ -747,11 +786,11 @@ my $write_sha_and_finish = sub {
   my $t_meta_done = mono_now() - $t_start;
   if (($ENV{ARMUX_INSTALL_TIMING_STDERR} || "") eq "1") {
     if (defined($switched_reason)) {
-      printf STDERR "ARMUX_SWITCH_TIMING reason=%s decision_s=%.6f mirror_ttfb_s=%.6f mirror_done_s=%.6f meta_done_s=%.6f compile_s=%.6f pkg_open_s=%.6f primary_req_s=%.6f\n",
-        $switched_reason, $t_dec, $last_ttfb_obs, $t_dl_done, $t_meta_done, $t_compiled, $t_pkg_open, $primary_req_obs;
+      printf STDERR "ARMUX_SWITCH_TIMING reason=%s decision_s=%.6f mirror_ttfb_s=%.6f mirror_done_s=%.6f meta_done_s=%.6f compile_s=%.6f pkg_open_s=%.6f primary_req_s=%.6f spawn_lag_s=%.6f\n",
+        $switched_reason, $t_dec, $last_ttfb_obs, $t_dl_done, $t_meta_done, $t_compiled, $t_pkg_open, $primary_req_obs, $spawn_lag;
     } else {
-      printf STDERR "ARMUX_PRIMARY_TIMING compile_s=%.6f pkg_open_s=%.6f primary_req_s=%.6f primary_ttfb_s=%.6f primary_done_s=%.6f meta_done_s=%.6f\n",
-        $t_compiled, $t_pkg_open, $primary_req_obs, $last_ttfb_obs, $t_dl_done, $t_meta_done;
+      printf STDERR "ARMUX_PRIMARY_TIMING compile_s=%.6f pkg_open_s=%.6f primary_req_s=%.6f primary_ttfb_s=%.6f primary_done_s=%.6f meta_done_s=%.6f spawn_lag_s=%.6f\n",
+        $t_compiled, $t_pkg_open, $primary_req_obs, $last_ttfb_obs, $t_dl_done, $t_meta_done, $spawn_lag;
     }
   }
   if (defined($meta_fh)) {
@@ -775,7 +814,7 @@ my $write_sha_and_finish = sub {
 
 my $stream_via_curl = sub {
   my ($u, $is_mirror, $t_ref) = @_;
-  seek($out_fh, 0, 0) or $cleanup_and_exit->(1);
+  defined(sysseek($out_fh, 0, 0)) or $cleanup_and_exit->(1);
   truncate($out_fh, 0) or $cleanup_and_exit->(1);
   my $cur_ttfb = $is_mirror ? 15.0 : $ttfb_limit;
   my $cur_win  = $is_mirror ? 10.0 : $win_sec;
@@ -809,10 +848,10 @@ my $stream_via_curl = sub {
   close($wr);
   $active_pid = $pid;
   $active_rd = $rd;
+  my $fork_mono = mono_now();
   if (!$is_mirror && $primary_req_obs < 0) {
-    $primary_req_obs = mono_now() - $t_start;
+    $primary_req_obs = $fork_mono - $T_BOOT;
   }
-  my $sha = $ensure_sha->();
 
   my $sz = 0;
   my $first_body_t = undef;
@@ -829,14 +868,20 @@ my $stream_via_curl = sub {
         $reap_child->();
         return (0, "ttfb_timeout", "");
       }
-      $wait_s = deadline_wait($left);
+      if (!$sha_loaded && (mono_now() - $fork_mono) < 0.060 && $left > 0.50) {
+        $wait_s = 0.060;
+      } else {
+        $wait_s = deadline_wait($left);
+      }
     } elsif (@hist == 1 && $sz > $hist[0][1]) {
       $wait_s = 0.005;
     } elsif (@hist) {
       my $anc = (@hist > 1 && ($sz - $hist[1][1]) < ($cur_bps * $cur_win)) ? $hist[1] : $hist[0];
       my $wrem = $cur_win - (mono_now() - $anc->[0]);
       if ($wrem <= 0.220 && ($sz - $anc->[1]) < ($cur_bps * $cur_win)) {
-        $wait_s = deadline_wait($wrem > 0.005 ? $wrem : 0.005);
+        $wait_s = deadline_wait($wrem > 0.001 ? $wrem : 0.001);
+      } elsif (!$sha_loaded && @hist > 1 && $wrem > 0.60) {
+        $wait_s = 0.002;
       }
     }
     my $rin = "";
@@ -851,7 +896,6 @@ my $stream_via_curl = sub {
           if (!defined($w) || $w <= 0) { $cleanup_and_exit->(1); }
           $off += $w;
         }
-        $sha->add($buf);
         $sz += $n;
         my $now = mono_now();
         if (!defined($first_body_t)) {
@@ -870,6 +914,14 @@ my $stream_via_curl = sub {
       } elsif (!($! == EINTR || $! == EAGAIN || $! == EWOULDBLOCK)) {
         $reap_child->();
         return (0, "read_err", "");
+      }
+    } elsif (!$sha_loaded) {
+      if (!defined($first_body_t)) {
+        if ((mono_now() - $fork_mono) >= 0.055 && ($cur_ttfb - (mono_now() - $t_ref)) > 0.45) {
+          $preload_sha->();
+        }
+      } elsif (@hist > 1 && ($cur_win - (mono_now() - $hist[0][0])) > 0.55) {
+        $preload_sha->();
       }
     }
     last if $eof;
@@ -899,8 +951,9 @@ my $stream_via_curl = sub {
   my $ok_exit = ($reaped == $pid && $? == 0);
   $active_pid = 0;
   if ($ok_exit && defined($first_body_t) && $sz > 0) {
+    my $hex = $compute_file_sha256->();
     $last_done_obs = mono_now() - $t_start;
-    return (1, "ok", $sha->hexdigest);
+    return (1, "ok", $hex);
   }
   return (0, "curl_exit", "");
 };
@@ -920,7 +973,7 @@ $transfer_url = sub {
       return $stream_via_curl->($cur_u, $is_mirror, $t_ref);
     }
 
-    seek($out_fh, 0, 0) or $cleanup_and_exit->(1);
+    defined(sysseek($out_fh, 0, 0)) or $cleanup_and_exit->(1);
     truncate($out_fh, 0) or $cleanup_and_exit->(1);
 
     my $rem_budget = $cur_ttfb - (mono_now() - $t_ref);
@@ -944,16 +997,14 @@ $transfer_url = sub {
       $roff += $w;
     }
     if (!$is_mirror && $primary_req_obs < 0) {
-      $primary_req_obs = mono_now() - $t_start;
+      $primary_req_obs = mono_now() - $T_BOOT;
     }
-
-    # Load Digest::SHA AFTER sending GET so module load overlaps with server response / TTFB wait!
-    my $sha = $ensure_sha->();
 
     my $fn = fileno($sock);
     my $hbuf = "";
     my $hend = -1;
     my $hsep_len = 4;
+    my $peeked_hdr = 0;
     while ($hend < 0) {
       my $left = $cur_ttfb - (mono_now() - $t_ref);
       if ($left <= 0) {
@@ -962,8 +1013,13 @@ $transfer_url = sub {
       }
       my $rin = "";
       vec($rin, $fn, 1) = 1;
-      my $nf = select(my $rout = $rin, undef, undef, deadline_wait($left));
+      my $hwait = (!$sha_loaded && !$peeked_hdr && $left > 0.50) ? 0.015 : deadline_wait($left);
+      $peeked_hdr = 1;
+      my $nf = select(my $rout = $rin, undef, undef, $hwait);
       if (!$nf || $nf <= 0 || !vec($rout, $fn, 1)) {
+        if (!$sha_loaded && ($cur_ttfb - (mono_now() - $t_ref)) > 0.45) {
+          $preload_sha->();
+        }
         if ((mono_now() - $t_ref) >= $cur_ttfb) {
           $reap_child->();
           return (0, "ttfb_timeout", "");
@@ -1046,7 +1102,6 @@ $transfer_url = sub {
         if (!defined($w) || $w <= 0) { $cleanup_and_exit->(1); }
         $off += $w;
       }
-      $sha->add($b);
       $sz += $bl;
       my $now = mono_now();
       if (!defined($first_body_t)) {
@@ -1136,7 +1191,9 @@ $transfer_url = sub {
         my $anc = (@hist > 1 && ($sz - $hist[1][1]) < ($cur_bps * $cur_win)) ? $hist[1] : $hist[0];
         my $wrem = $cur_win - (mono_now() - $anc->[0]);
         if ($wrem <= 0.220 && ($sz - $anc->[1]) < ($cur_bps * $cur_win)) {
-          $wait_s = deadline_wait($wrem > 0.005 ? $wrem : 0.005);
+          $wait_s = deadline_wait($wrem > 0.001 ? $wrem : 0.001);
+        } elsif (!$sha_loaded && @hist > 1 && $wrem > 0.60) {
+          $wait_s = 0.002;
         }
       }
       my $rin = "";
@@ -1155,6 +1212,8 @@ $transfer_url = sub {
           $reap_child->();
           return (0, "sock_read_err", "");
         }
+      } elsif (!$sha_loaded && defined($first_body_t) && @hist > 1 && ($cur_win - (mono_now() - $hist[0][0])) > 0.55) {
+        $preload_sha->();
       }
       last if $eof || $chunk_done || (defined($exp_len) && !$is_chunked && $sz >= $exp_len);
       my $now = mono_now();
@@ -1185,8 +1244,9 @@ $transfer_url = sub {
       return (0, "incomplete_len", "");
     }
     if (defined($first_body_t) && $sz > 0) {
+      my $hex = $compute_file_sha256->();
       $last_done_obs = mono_now() - $t_start;
-      return (1, "ok", $sha->hexdigest);
+      return (1, "ok", $hex);
     }
     return (0, "empty_body", "");
   }
@@ -1210,6 +1270,9 @@ $cleanup_and_exit->(1);
 ' -- "${primary_url}" "${mirror_url}" "${out_file}" "${sha_file}" "${expected_sha}" "${app_bundle_arg}" "${ipc_dir_arg}" "${ttfb_limit_sec}" "${window_sec}" "${min_bps}"
     )" || dl_rc="${?}"
     exec 4>&-
+    if [[ "${dl_rc}" -ne 75 ]]; then
+      OWNED_TMP_PKG="${out_file}"
+    fi
     if [[ "${dl_rc}" -eq 0 && -n "${dl_meta_out}" ]]; then
       local _nl="
 "
